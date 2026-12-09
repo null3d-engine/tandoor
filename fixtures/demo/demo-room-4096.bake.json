@@ -15,7 +15,9 @@
 				"bench_leg_1",
 				"bench_leg_2",
 				"bench_seat",
+				"candlestick",
 				"ceiling",
+				"copper_kettle",
 				"crate_1",
 				"crate_2",
 				"crate_3",
@@ -23,6 +25,9 @@
 				"crate_5",
 				"crate_6",
 				"floor",
+				"iron_pot",
+				"label_crate",
+				"plinth",
 				"rug",
 				"shelf_board_1",
 				"shelf_board_2",
@@ -33,13 +38,21 @@
 				"table_leg_3",
 				"table_leg_4",
 				"table_top",
+				"toolbox",
+				"vase",
 				"wall_east",
-				"wall_north",
+				"wall_north_above",
+				"wall_north_below",
+				"wall_north_left",
+				"wall_north_right",
 				"wall_south",
 				"wall_west"
 			],
 			"blockers": [
-				"column"
+				"column",
+				"emissive_panel",
+				"glass_pane",
+				"varnish_box"
 			],
 			"noShadowCast": [
 				"rug"
@@ -75,7 +88,7 @@
 				1.0
 			],
 			"watts": 500.0,
-			"radius": 0.06,
+			"radius": 0.2,
 			"castShadows": true,
 			"position": [
 				-1.2,
@@ -113,9 +126,9 @@
 			"kind": "spot",
 			"group": "room",
 			"color": [
-				1.0,
-				0.86,
-				0.68
+				0.8,
+				0.9,
+				1.0
 			],
 			"watts": 250.0,
 			"radius": 0.03,
@@ -134,13 +147,57 @@
 			"spotBlend": 0.45
 		},
 		{
+			"name": "accent_spot",
+			"kind": "spot",
+			"group": "room",
+			"color": [
+				1.0,
+				0.35,
+				0.75
+			],
+			"watts": 120.0,
+			"radius": 0.02,
+			"castShadows": true,
+			"position": [
+				-2.4,
+				2.5,
+				1.7
+			],
+			"target": [
+				-2.291615,
+				2.20194,
+				0.751626
+			],
+			"spotSizeDeg": 30.000001,
+			"spotBlend": 0.2
+		},
+		{
+			"name": "range_lamp",
+			"kind": "point",
+			"group": "room",
+			"color": [
+				1.0,
+				0.6,
+				0.2
+			],
+			"watts": 60.0,
+			"radius": 0.03,
+			"castShadows": true,
+			"position": [
+				-2.0,
+				1.1,
+				1.3
+			],
+			"range": 1.2
+		},
+		{
 			"name": "wash_1",
 			"kind": "point",
 			"group": "room",
 			"color": [
 				1.0,
-				0.78,
-				0.55
+				0.7,
+				0.35
 			],
 			"watts": 140.0,
 			"radius": 0.04,
@@ -156,9 +213,9 @@
 			"kind": "point",
 			"group": "room",
 			"color": [
-				1.0,
-				0.78,
-				0.55
+				0.5,
+				0.95,
+				0.9
 			],
 			"watts": 140.0,
 			"radius": 0.04,
@@ -174,9 +231,9 @@
 			"kind": "point",
 			"group": "room",
 			"color": [
+				0.7,
 				1.0,
-				0.78,
-				0.55
+				0.6
 			],
 			"watts": 140.0,
 			"radius": 0.04,
@@ -192,9 +249,9 @@
 			"kind": "point",
 			"group": "room",
 			"color": [
-				1.0,
-				0.78,
-				0.55
+				0.8,
+				0.7,
+				1.0
 			],
 			"watts": 140.0,
 			"radius": 0.04,
@@ -203,6 +260,51 @@
 				0.0,
 				1.9,
 				-1.6
+			]
+		},
+		{
+			"name": "area_panel",
+			"kind": "area",
+			"group": "room",
+			"color": [
+				0.75,
+				0.85,
+				1.0
+			],
+			"watts": 200.0,
+			"radius": 0.0,
+			"castShadows": true,
+			"position": [
+				-1.5,
+				2.65,
+				-0.8
+			],
+			"area": [
+				1.2,
+				0.6
+			],
+			"direction": [
+				0.0,
+				-1.0,
+				-0.0
+			]
+		},
+		{
+			"name": "sun",
+			"kind": "sun",
+			"group": "room",
+			"color": [
+				1.0,
+				0.92,
+				0.78
+			],
+			"watts": 4.0,
+			"radius": 0.0,
+			"castShadows": true,
+			"direction": [
+				0.179424,
+				-0.403705,
+				0.897123
 			]
 		},
 		{
@@ -246,7 +348,8 @@
 			"key",
 			"fill",
 			"spot_north",
-			"spot_east"
+			"spot_east",
+			"sun"
 		],
 		"weighting": "luminance",
 		"size": 1024

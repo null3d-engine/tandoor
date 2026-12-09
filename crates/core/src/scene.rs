@@ -270,10 +270,10 @@ mod tests {
         let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
         let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake).expect("scene");
 
-        assert_eq!(scene.triangle_count, 132_254);
-        assert_eq!(scene.meshes.len(), 27);
-        assert_eq!(scene.targets().count(), 26);
-        assert_eq!(scene.materials.len(), 7);
+        assert_eq!(scene.triangle_count, 197_788);
+        assert_eq!(scene.meshes.len(), 40);
+        assert_eq!(scene.targets().count(), 36);
+        assert_eq!(scene.materials.len(), 15);
 
         let rug = scene
             .meshes
