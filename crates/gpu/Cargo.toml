@@ -10,4 +10,5 @@ rust-version.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
 pollster.workspace = true
+tandoor-core.workspace = true
 wgpu.workspace = true

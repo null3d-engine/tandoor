@@ -5,7 +5,11 @@
 //! wgpu device, the acceleration structures and the tracers.
 
 pub mod bake;
+pub mod exr;
+pub mod hash;
 pub mod manifest;
+pub mod raster;
+pub mod scene;
 
 /// The baker's version, taken from the crate metadata.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
