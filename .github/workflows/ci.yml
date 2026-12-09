@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Refuse game paths and large binaries
         run: |
-          if git grep -n -i -E 'falmouth|prowfish|velvet-pool' -- . ':!README.md' ':!docs/decisions' ':!AGENTS.md'; then
+          if git grep -n -i -E 'falmouth|prowfish|velvet-pool' -- . ':!README.md' ':!docs/decisions' ':!AGENTS.md' ':!.github/workflows/ci.yml'; then
             echo "A game name is in a committed file" >&2
             exit 1
           fi
