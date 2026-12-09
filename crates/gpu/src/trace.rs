@@ -211,10 +211,10 @@ pub fn trace_page(
         usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let rays = device.create_buffer(&BufferDescriptor {
+    let ray_counter = device.create_buffer(&BufferDescriptor {
         label: Some("ray count"),
         size: 4,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let rays_readback = device.create_buffer(&BufferDescriptor {
@@ -323,13 +323,14 @@ pub fn trace_page(
             },
             BindGroupEntry {
                 binding: 9,
-                resource: rays.as_entire_binding(),
+                resource: ray_counter.as_entire_binding(),
             },
         ],
     });
 
     let started = Instant::now();
     let mut bands = Vec::new();
+    let mut ray_total = 0_u64;
     for row_start in (0..height).step_by(BAND_ROWS as usize) {
         let row_end = (row_start + BAND_ROWS).min(height);
         let page_start = row_start as usize * width as usize;
@@ -358,6 +359,7 @@ pub fn trace_page(
             pad2: 0.0,
         };
         queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+        queue.write_buffer(&ray_counter, 0, &0_u32.to_le_bytes());
 
         let band_started = Instant::now();
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
@@ -376,6 +378,17 @@ pub fn trace_page(
         device
             .poll(PollType::wait_indefinitely())
             .context("a trace band did not finish")?;
+
+        let mut readback = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("ray count readback"),
+        });
+        readback.copy_buffer_to_buffer(&ray_counter, 0, &rays_readback, 0, 4);
+        queue.submit(Some(readback.finish()));
+        device
+            .poll(PollType::wait_indefinitely())
+            .context("a ray count readback did not finish")?;
+        ray_total += read_u32(device, &rays_readback)? as u64;
+
         bands.push(BandTiming {
             rows: (row_start, row_end),
             texels: (end - start) as u32,
@@ -387,14 +400,12 @@ pub fn trace_page(
         label: Some("trace readback"),
     });
     encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, page_bytes);
-    encoder.copy_buffer_to_buffer(&rays, 0, &rays_readback, 0, 4);
     queue.submit(Some(encoder.finish()));
     device
         .poll(PollType::wait_indefinitely())
         .context("the page readback did not finish")?;
 
     let radiance = read_vec4(device, &readback, page_bytes)?;
-    let ray_count = read_u32(device, &rays_readback)? as u64;
     let seconds = started.elapsed().as_secs_f64();
 
     Ok(TraceReport {
@@ -402,7 +413,7 @@ pub fn trace_page(
         height,
         samples,
         radiance,
-        rays: ray_count,
+        rays: ray_total,
         seconds,
         bands,
     })

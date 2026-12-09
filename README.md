@@ -69,10 +69,10 @@ cargo run -p tandoor-cli -- probe fixtures/demo/demo-room.glb \
   fixtures/demo/demo-room.bake.json --out out/demo
 ```
 
-The probe writes a scanline 32-bit EXR and a manifest. On the demo's 2048 page,
-2.93 million valid texels trace 1.24 billion rays at 256 samples in 1.16 s on an
-M3 Max. The full bake command lands in Phase 1. The docs live in
-[`docs/`](docs/index.md).
+The probe writes a scanline 32-bit EXR and a manifest. On the demo's 4096 page,
+11.67 million valid texels trace 4.94 billion rays at 256 samples in 4.43 s on
+an M3 Max; the 2048 page takes 1.16 s. The full bake command lands in Phase 1.
+The docs live in [`docs/`](docs/index.md).
 
 ## Repository
 
