@@ -1,0 +1,11 @@
+//! The parts of the baker that do not touch the GPU.
+//!
+//! The scene loader, the bake description, the texel rasteriser, the light
+//! table, the EXR writer and the manifest live here. The GPU crate owns the
+//! wgpu device, the acceleration structures and the tracers.
+
+pub mod bake;
+pub mod manifest;
+
+/// The baker's version, taken from the crate metadata.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,0 +1,264 @@
+{
+	"schemaVersion": 0,
+	"scene": {
+		"file": "demo-room.glb",
+		"unitScale": 1.0
+	},
+	"pages": [
+		{
+			"name": "demo",
+			"width": 4096,
+			"height": 4096,
+			"uvSet": 1,
+			"targets": [
+				"bench_back",
+				"bench_leg_1",
+				"bench_leg_2",
+				"bench_seat",
+				"ceiling",
+				"crate_1",
+				"crate_2",
+				"crate_3",
+				"crate_4",
+				"crate_5",
+				"crate_6",
+				"floor",
+				"rug",
+				"shelf_board_1",
+				"shelf_board_2",
+				"shelf_side_1",
+				"shelf_side_2",
+				"table_leg_1",
+				"table_leg_2",
+				"table_leg_3",
+				"table_leg_4",
+				"table_top",
+				"wall_east",
+				"wall_north",
+				"wall_south",
+				"wall_west"
+			],
+			"blockers": [
+				"column"
+			],
+			"noShadowCast": [
+				"rug"
+			]
+		}
+	],
+	"lights": [
+		{
+			"name": "key",
+			"kind": "point",
+			"group": "room",
+			"color": [
+				1.0,
+				0.82,
+				0.62
+			],
+			"watts": 800.0,
+			"radius": 0.06,
+			"castShadows": true,
+			"position": [
+				1.2,
+				2.4,
+				-0.6
+			]
+		},
+		{
+			"name": "fill",
+			"kind": "point",
+			"group": "room",
+			"color": [
+				0.72,
+				0.84,
+				1.0
+			],
+			"watts": 500.0,
+			"radius": 0.06,
+			"castShadows": true,
+			"position": [
+				-1.2,
+				2.4,
+				0.6
+			]
+		},
+		{
+			"name": "spot_north",
+			"kind": "spot",
+			"group": "room",
+			"color": [
+				1.0,
+				0.9,
+				0.75
+			],
+			"watts": 300.0,
+			"radius": 0.03,
+			"castShadows": true,
+			"position": [
+				0.0,
+				2.5,
+				-1.8
+			],
+			"target": [
+				0.195329,
+				1.816349,
+				-1.096816
+			],
+			"spotSizeDeg": 50.0,
+			"spotBlend": 0.5
+		},
+		{
+			"name": "spot_east",
+			"kind": "spot",
+			"group": "room",
+			"color": [
+				1.0,
+				0.86,
+				0.68
+			],
+			"watts": 250.0,
+			"radius": 0.03,
+			"castShadows": true,
+			"position": [
+				2.2,
+				2.3,
+				1.4
+			],
+			"target": [
+				1.568745,
+				1.724444,
+				0.880143
+			],
+			"spotSizeDeg": 54.999999,
+			"spotBlend": 0.45
+		},
+		{
+			"name": "wash_1",
+			"kind": "point",
+			"group": "room",
+			"color": [
+				1.0,
+				0.78,
+				0.55
+			],
+			"watts": 140.0,
+			"radius": 0.04,
+			"castShadows": true,
+			"position": [
+				-2.6,
+				1.9,
+				-0.0
+			]
+		},
+		{
+			"name": "wash_2",
+			"kind": "point",
+			"group": "room",
+			"color": [
+				1.0,
+				0.78,
+				0.55
+			],
+			"watts": 140.0,
+			"radius": 0.04,
+			"castShadows": true,
+			"position": [
+				2.6,
+				1.9,
+				-0.0
+			]
+		},
+		{
+			"name": "wash_3",
+			"kind": "point",
+			"group": "room",
+			"color": [
+				1.0,
+				0.78,
+				0.55
+			],
+			"watts": 140.0,
+			"radius": 0.04,
+			"castShadows": true,
+			"position": [
+				0.0,
+				1.9,
+				1.6
+			]
+		},
+		{
+			"name": "wash_4",
+			"kind": "point",
+			"group": "room",
+			"color": [
+				1.0,
+				0.78,
+				0.55
+			],
+			"watts": 140.0,
+			"radius": 0.04,
+			"castShadows": true,
+			"position": [
+				0.0,
+				1.9,
+				-1.6
+			]
+		},
+		{
+			"name": "spill",
+			"kind": "spot",
+			"group": "spill",
+			"color": [
+				1.0,
+				0.88,
+				0.7
+			],
+			"watts": 80.0,
+			"radius": 0.0,
+			"castShadows": false,
+			"position": [
+				0.0,
+				2.65,
+				-0.0
+			],
+			"target": [
+				0.185408,
+				1.667338,
+				-0.0
+			],
+			"spotSizeDeg": 130.000001,
+			"spotBlend": 0.9
+		}
+	],
+	"groups": [
+		{
+			"name": "room",
+			"mode": "indirect"
+		},
+		{
+			"name": "spill",
+			"mode": "direct-indirect"
+		}
+	],
+	"direction": {
+		"lights": [
+			"key",
+			"fill",
+			"spot_north",
+			"spot_east"
+		],
+		"weighting": "luminance",
+		"size": 1024
+	},
+	"settings": {
+		"samples": 256,
+		"bounces": 10,
+		"diffuseBounces": 8,
+		"indirectClamp": 1.0,
+		"seed": 1,
+		"gain": 1.0,
+		"denoise": false
+	},
+	"sources": {}
+}
