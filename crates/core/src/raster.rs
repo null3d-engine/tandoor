@@ -1487,6 +1487,19 @@ fn barycentric(point: Vec2, a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Option<[f3
     }
 }
 
+/// Whether a UV point lies inside or on the triangle. The rasteriser's
+/// coverage rule uses this predicate, so a consumer that repeats the rule
+/// should call it rather than recompute the weights.
+pub fn contains_uv(point: [f32; 2], triangle: [[f32; 2]; 3]) -> bool {
+    barycentric(
+        Vec2::from_array(point),
+        triangle[0],
+        triangle[1],
+        triangle[2],
+    )
+    .is_some()
+}
+
 /// Barycentrics of the triangle's closest point in UV: the perpendicular
 /// foot when the point lies inside, otherwise the closest point on the
 /// nearest edge segment (which includes the vertices).

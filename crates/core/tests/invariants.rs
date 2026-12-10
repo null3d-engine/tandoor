@@ -13,7 +13,7 @@ use tandoor_core::bake::{BakeDescription, Light, LightKind, Page, SceneRef, Sett
 use tandoor_core::bvh::{Bvh, Ray};
 use tandoor_core::exr::write_radiance;
 use tandoor_core::light::{LightSet, area_axes, clamp_indirect, range_window, spot_attenuation};
-use tandoor_core::raster::rasterise;
+use tandoor_core::raster::{contains_uv, rasterise};
 use tandoor_core::scene::{Mesh, Scene};
 
 fn l1(value: [f32; 3]) -> f32 {
@@ -138,29 +138,6 @@ proptest! {
     }
 }
 
-/// The barycentric weights of a point in a triangle, or none outside it.
-///
-/// The epsilon matches the rasteriser's edge tolerance.
-fn barycentric(point: [f32; 2], triangle: [[f32; 2]; 3]) -> Option<[f32; 3]> {
-    let [a, b, c] = triangle;
-    let v0 = [b[0] - a[0], b[1] - a[1]];
-    let v1 = [c[0] - a[0], c[1] - a[1]];
-    let v2 = [point[0] - a[0], point[1] - a[1]];
-    let denominator = v0[0] * v1[1] - v1[0] * v0[1];
-    if denominator.abs() < 1e-20 {
-        return None;
-    }
-    let l1 = (v2[0] * v1[1] - v1[0] * v2[1]) / denominator;
-    let l2 = (v0[0] * v2[1] - v2[0] * v0[1]) / denominator;
-    let l0 = 1.0 - l1 - l2;
-    let epsilon = -1e-6;
-    if l0 >= epsilon && l1 >= epsilon && l2 >= epsilon {
-        Some([l0, l1, l2])
-    } else {
-        None
-    }
-}
-
 fn uv_triangle() -> impl Strategy<Value = [[f32; 2]; 3]> {
     (
         0.02_f32..=0.98,
@@ -271,7 +248,7 @@ proptest! {
                     (x as f32 + 0.5) / width as f32,
                     (y as f32 + 0.5) / height as f32,
                 ];
-                let centre_inside = barycentric(centre, uv).is_some();
+                let centre_inside = contains_uv(centre, uv);
                 let covered = raster.is_covered(x, y);
                 prop_assert!(
                     !centre_inside || covered,
@@ -286,7 +263,7 @@ proptest! {
                             (x as f32 + sx) / width as f32,
                             (y as f32 + sy) / height as f32,
                         ];
-                        if barycentric(sample, uv).is_some() {
+                        if contains_uv(sample, uv) {
                             sample_inside = true;
                             break;
                         }
