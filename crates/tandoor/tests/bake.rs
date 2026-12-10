@@ -446,10 +446,10 @@ fn a_gpu_bake_reports_the_traced_settings() {
         .as_f64()
         .expect("the outside-chart share");
     assert!((share - outside_hits as f64 / checked_hits as f64).abs() < 1e-12);
-    assert_eq!(value["footprint"]["status"], "notChecked");
+    assert_eq!(value["footprint"]["status"], "passed");
     assert_eq!(
-        value["footprint"]["pageCheck"], "belowResolutionFloor",
-        "a small page does not resolve the page epsilon"
+        value["footprint"]["pageCheck"], "checked",
+        "a zero page epsilon is exact and needs no floor"
     );
     let limit = value["footprint"]["maxOutsideChartShare"]
         .as_f64()
@@ -726,8 +726,12 @@ fn the_demo_page_reports_its_footprint_share() {
     );
     assert!(footprint.outside_chart_hits <= footprint.checked_hits);
     assert!(footprint.beyond_band_hits <= footprint.outside_chart_hits);
-    assert_eq!(footprint.status, FootprintStatus::NotChecked);
-    assert_eq!(footprint.page_check, PageCheck::BelowResolutionFloor);
+    assert_eq!(
+        footprint.beyond_band_hits, 0,
+        "the page passes with no hit beyond"
+    );
+    assert_eq!(footprint.status, FootprintStatus::Passed);
+    assert_eq!(footprint.page_check, PageCheck::Checked);
     assert_eq!(
         footprint.distance_buckets.total(),
         footprint.outside_chart_hits,
@@ -780,10 +784,10 @@ fn the_demo_page_reports_its_footprint_share() {
 
     let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
-    assert_eq!(value["footprint"]["status"], "notChecked");
+    assert_eq!(value["footprint"]["status"], "passed");
     assert_eq!(
-        value["footprint"]["pageCheck"], "belowResolutionFloor",
-        "a zero page epsilon has no finite resolution floor; the target bands decide"
+        value["footprint"]["pageCheck"], "checked",
+        "a zero page epsilon is exact: the page check runs and no hit lies beyond"
     );
     assert_eq!(value["footprint"]["basis"], "paddingRing");
     assert_eq!(value["footprint"]["ringTexels"].as_u64(), Some(8));
@@ -854,6 +858,11 @@ fn a_one_target_page_relies_on_its_target_band() {
     options.software = true;
     options.samples = Some(16);
 
+    // These two pages use different bounce counts: the full page runs one
+    // bounce so the residual is diluted, the subset runs the full path. The
+    // assertions compare page-check reasons and target bands, not equal
+    // residuals.
+    //
     // The full page passes: the page check stays below its resolution floor,
     // and the one beyond hit on the vase is diluted under the target epsilon.
     let mut full = base.clone();

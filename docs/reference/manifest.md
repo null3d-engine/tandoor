@@ -86,8 +86,9 @@ beyond-band hits exceed `footprintEpsilon` of its checked hits. A target fails
 when its own beyond-band hits exceed `footprintTargetEpsilon` of its own checked
 hits; a target with fewer than 16 checked hits cannot fail. The page and target
 epsilons differ because one small target can carry a page's whole accepted
-residual. Their defaults are 2e-6 and 1e-3, and a zero page epsilon has no finite
-floor, so the target bands decide.
+residual. Their defaults are 2e-6 and 1e-3. A zero page epsilon is exact: it
+allows no beyond hit, so its floor is zero and the page check runs subject to the
+two-target rule.
 
 Geometric integrity is a separate failure. A target with light-map area but no
 covered texel is refused, and the audit still refuses overlaps, bad margins and
@@ -136,10 +137,11 @@ the page shares remain diagnostics.
 
 The demo's shipping 2048 page checked 2,520,857 hits; 12,296 (0.4878%) landed
 outside a chart, all in the 1-2 texel band, so 0 lay beyond the 8-texel band. Its
-page epsilon is 0, so the page check has no finite floor; its target epsilon is
-1e-3, and every target reports 0 beyond. A 256 page is not tested or shipped;
-its page check is below the floor there, so the target band decides any residual
-on that page.
+page epsilon is 0, so the page check has exact resolution and no floor; it runs
+and passes, and every target reports 0 beyond. A 256 page with the default page
+epsilon has 166,171 checked hits, below the 8,000,000 floor, so the page check
+does not run; its two beyond-ring hits are below the floor's resolution, and the
+target band decides. That page is not tested or shipped.
 
 ### Coordinates
 

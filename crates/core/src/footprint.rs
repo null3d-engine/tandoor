@@ -36,13 +36,13 @@ pub const DEFAULT_TARGET_EPSILON: f64 = 1e-3;
 ///
 /// The epsilon allows `epsilon * checked` beyond hits. Below this count that
 /// allowance is under the per-target floor of [`TARGET_MIN_CHECKED_HITS`], so
-/// one hit swings the page status. A zero epsilon has no finite resolution, so
-/// the page check never runs.
+/// one hit swings the page status. A zero epsilon allows no beyond hit at all,
+/// so it resolves exactly and needs no floor.
 pub fn page_resolution_floor(epsilon: f64) -> f64 {
     if epsilon > 0.0 {
         TARGET_MIN_CHECKED_HITS as f64 / epsilon
     } else {
-        f64::INFINITY
+        0.0
     }
 }
 
@@ -147,9 +147,10 @@ mod tests {
 
     #[test]
     fn a_page_needs_two_targets_and_the_resolution_floor() {
-        // The floor is where the epsilon allows the target's 16-hit minimum.
+        // The floor is where the epsilon allows the target's 16-hit minimum. A
+        // zero epsilon is exact, so it needs no floor.
         assert_eq!(page_resolution_floor(2e-6), 8_000_000.0);
-        assert_eq!(page_resolution_floor(0.0), f64::INFINITY);
+        assert_eq!(page_resolution_floor(0.0), 0.0);
 
         assert_eq!(
             page_check_reason(2, 8_000_000, 2e-6),
@@ -170,8 +171,8 @@ mod tests {
         );
         assert_eq!(
             page_check_reason(3, 4_000_000, 0.0),
-            FootprintPageCheck::BelowResolutionFloor,
-            "a zero epsilon has no finite floor"
+            FootprintPageCheck::Checked,
+            "a zero epsilon is exact, so the page check runs"
         );
     }
 

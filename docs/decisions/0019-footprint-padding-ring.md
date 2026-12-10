@@ -50,9 +50,10 @@ all, and its page share is that target's share.
 
 The page check therefore runs only when at least two targets contribute checked
 hits and the page's checked hits reach the resolution floor `16 / epsilon`, the
-count at which the epsilon allows the target floor. Otherwise the page status is
-`notChecked`, `pageCheck` records `singleTarget` or `belowResolutionFloor`, and
-the target bands decide. The page's counts and shares stay in the manifest as
+count at which the epsilon allows the target floor. A zero epsilon is exact: it
+allows no beyond hit, so its floor is zero and the check runs subject to the
+two-target rule. Otherwise the page status is `notChecked`, `pageCheck` records
+`singleTarget` or `belowResolutionFloor`, and the target bands decide. The page's counts and shares stay in the manifest as
 diagnostics. A solved page check keeps the same failure as before.
 
 The checked-hits floor alone is not enough. A single-target crop can carry
@@ -107,14 +108,15 @@ chart. All were from 1 to under 2 page texels from a chart. No hit lay beyond th
 8-texel ring, so the demo passes the page and the target checks with the same
 rule; every target reports zero beyond-ring hits. The demo description states the
 ring fields, the page epsilon 0 (its measured residual is zero) and the target
-epsilon 1e-3. The smaller 512-page tests read the same UV band and pass without a
+epsilon 1e-3. A zero epsilon is exact, so no floor applies: the page check runs
+and passes with zero beyond-ring hits. The smaller 512-page tests read the same UV band and pass without a
 change to their page.
 
-A 256-page bake would fail the demo: it has 2 beyond-ring hits of 166,171 checked
-hits, which is 1.2e-5, six times the default page epsilon of 2e-6 (the demo's
-explicit epsilon is 0). That page is neither tested nor shipped. If a consumer
-ever uses it, those two hits must be fixed or the page epsilon raised for that
-bake.
+A 256-page bake with the default page epsilon (2e-6) has 166,171 checked hits,
+below the 8,000,000 floor, so the page check does not run. Its two beyond-ring
+hits are below the floor's resolution, and the target band decides. Raising the
+page epsilon does not change the target's band, so it is not the remedy for those
+hits. That page is neither tested nor shipped.
 
 ## Contact gaps
 
