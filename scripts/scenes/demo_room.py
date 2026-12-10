@@ -12,7 +12,7 @@ The scene is a material and lighting testbed:
 - matte plaster and cloth, textured oak with a normal map;
 - ceramic, marble and a clearcoated box;
 - brass, steel with a metallic-roughness map, iron and copper;
-- a glass pane with transmission, an emissive panel and an alpha-masked label;
+- a glass pane with transmission, an emissive panel and an alpha-blended label;
 - point, spot, sun and area lights, with warm, cool and accent colours;
 - a range-limited point, a shadowless bake-only spill and a shadowless decal.
 
@@ -706,7 +706,7 @@ def main():
             f"- Geometry: {len(targets)} targets and {len(blockers)} blockers, {triangles} triangles.\n"
             "- Materials: matte plaster and cloth, textured oak with a normal map, ceramic, "
             "marble, brass, steel with a metallic-roughness map, iron, copper, glass, a "
-            "clearcoated box, an emissive panel and an alpha-masked label.\n"
+            "clearcoated box, an emissive panel and an alpha-blended label.\n"
             "- Lights: point, spot, sun, area and a range-limited point, with warm, cool and "
             "accent colours, plus a shadowless bake-only spill.\n"
             f"- Pages: {PAGE_SIZE} and 4096 texels a side.\n\n"

@@ -1525,6 +1525,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tandoor-parity"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "exr",
+ "serde",
+ "serde_json",
+ "tandoor-core",
+ "thiserror",
+]
+
+[[package]]
 name = "target-features"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -192,6 +192,7 @@ proptest! {
                 positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
                 normals: vec![[0.0, 0.0, 1.0]; 3],
                 light_uvs: uv.to_vec(),
+                material_uvs: Vec::new(),
                 indices: vec![0, 1, 2],
                 material: 0,
                 target: true,
@@ -199,6 +200,7 @@ proptest! {
                 casts_shadow: true,
             }],
             materials: Vec::new(),
+            images: Vec::new(),
             triangle_count: 1,
         };
         let page = Page {

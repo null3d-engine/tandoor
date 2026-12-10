@@ -19,13 +19,17 @@ use tandoor_core::bake::{BakeDescription, LightMode};
 use tandoor_core::bvh::Bvh;
 use tandoor_core::light::{Extent, LightSet, kind_index};
 use tandoor_core::raster::Rasterised;
-use tandoor_core::scene::Scene;
+use tandoor_core::scene::{Material, Scene};
+use tandoor_core::texture::{MaterialTextureRef, TextureImage, WrapMode};
 use wgpu::util::DeviceExt;
 use wgpu::{
     BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
     BindingResource, BindingType, Buffer, BufferBindingType, BufferDescriptor, BufferUsages,
-    CommandEncoderDescriptor, ComputePassDescriptor, ComputePipelineDescriptor, Device,
-    PipelineLayoutDescriptor, PollType, Queue, ShaderModuleDescriptor, ShaderSource, ShaderStages,
+    CommandEncoderDescriptor, ComputePassDescriptor, ComputePipelineDescriptor, Device, Extent3d,
+    Origin3d, PipelineLayoutDescriptor, PollType, Queue, SamplerBindingType, SamplerDescriptor,
+    ShaderModuleDescriptor, ShaderSource, ShaderStages, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureSampleType,
+    TextureUsages, TextureView, TextureViewDimension,
 };
 
 use crate::scene::{NO_SHADOW_MASK, SHADOW_MASK, UploadedScene};
@@ -231,11 +235,36 @@ struct GpuTriangle {
     info: [u32; 4],
 }
 
+/// No texture layer is bound to a material slot.
+const NO_TEXTURE: u32 = u32::MAX;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuMaterial {
+    /// The base colour factor's rgb and the metallic factor.
     base: [f32; 4],
+    /// The roughness and the emissive factor, which the bake does not trace.
     params: [f32; 4],
+    /// The base layer, the metallic-roughness layer and each slot's packed wrap
+    /// modes. [`NO_TEXTURE`] marks a slot that reads the factor alone.
+    texture: [u32; 4],
+    /// The base colour transform's offset x and y and its rotation's cosine and
+    /// sine.
+    base_transform: [f32; 4],
+    /// The base colour transform's scale x and y.
+    base_scale: [f32; 4],
+    /// The metallic-roughness transform's offset and rotation.
+    metallic_transform: [f32; 4],
+    /// The metallic-roughness transform's scale.
+    metallic_scale: [f32; 4],
+    /// The base colour image's rectangle in the array, as origin x and y and
+    /// size x and y in layer fractions.
+    base_rect: [f32; 4],
+    /// The metallic-roughness image's rectangle in the array.
+    metallic_rect: [f32; 4],
+    /// The alpha mode (0 opaque, 1 mask, 2 blend), the mask cutoff and the
+    /// base colour factor's alpha.
+    alpha: [f32; 4],
 }
 
 #[repr(C)]
@@ -368,7 +397,7 @@ pub fn trace_page(
         anyhow::bail!("the bake description has no lights");
     }
 
-    let trace = GpuTrace::new(device, inputs, software)?;
+    let trace = GpuTrace::new(device, queue, inputs, software)?;
     // Diffuse paths stop at the smaller limit. Zero keeps the direct-only fast
     // path that the fixture comparison uses.
     let bounces = inputs
@@ -538,7 +567,7 @@ pub fn probe_ray_hits(
         return Ok(Vec::new());
     }
 
-    let trace = GpuTrace::new(device, inputs, software)?;
+    let trace = GpuTrace::new(device, queue, inputs, software)?;
     let output = empty_storage(device, "probe radiance");
     let ray_buffer = create_storage(device, "probe rays", bytemuck::cast_slice(rays));
     let hit_bytes = (rays.len() * std::mem::size_of::<ProbeHit>()) as u64;
@@ -602,6 +631,8 @@ struct GpuTrace {
     /// The indices of the lights that the direct pass samples.
     direct_lights: Buffer,
     starts: Buffer,
+    /// The material texture arrays and the layer that each image uses.
+    textures: UploadedTextures,
     /// The software hierarchy's nodes, or none on the hardware path.
     bvh_nodes: Option<Buffer>,
     /// The software hierarchy's triangle order, or none on the hardware path.
@@ -614,30 +645,18 @@ struct GpuTrace {
 }
 
 impl GpuTrace {
-    fn new(device: &Device, inputs: &TraceInputs<'_>, software: bool) -> Result<Self> {
+    fn new(
+        device: &Device,
+        queue: &Queue,
+        inputs: &TraceInputs<'_>,
+        software: bool,
+    ) -> Result<Self> {
         if !software && inputs.uploaded.is_none() {
             anyhow::bail!("the hardware path needs acceleration structures");
         }
-        let triangles = triangle_records(inputs.scene, inputs.raster);
-        let materials: Vec<GpuMaterial> = inputs
-            .scene
-            .materials
-            .iter()
-            .map(|material| GpuMaterial {
-                base: [
-                    material.base_color[0],
-                    material.base_color[1],
-                    material.base_color[2],
-                    1.0,
-                ],
-                params: [
-                    material.metallic,
-                    material.roughness,
-                    material.emissive[0],
-                    material.emissive[1],
-                ],
-            })
-            .collect();
+        let triangles = triangle_records(inputs.scene, inputs.raster)?;
+        let textures = upload_textures(device, queue, inputs.scene)?;
+        let materials = material_records(inputs.scene, &textures);
         let tables = light_records(inputs.bake, reference_point(inputs.raster));
         let triangle_starts: Vec<u32> = if software {
             Vec::new()
@@ -738,6 +757,7 @@ impl GpuTrace {
             kind_order: kind_order_buffer,
             direct_lights: direct_lights_buffer,
             starts: starts_buffer,
+            textures,
             bvh_nodes,
             bvh_order,
             bvh,
@@ -826,6 +846,22 @@ impl GpuTrace {
                 binding: 15,
                 resource: self.direct_lights.as_entire_binding(),
             },
+            BindGroupEntry {
+                binding: 16,
+                resource: BindingResource::TextureView(&self.textures.base_view),
+            },
+            BindGroupEntry {
+                binding: 17,
+                resource: BindingResource::Sampler(&self.textures.sampler),
+            },
+            BindGroupEntry {
+                binding: 18,
+                resource: BindingResource::TextureView(&self.textures.metallic_view),
+            },
+            BindGroupEntry {
+                binding: 19,
+                resource: BindingResource::Sampler(&self.textures.sampler),
+            },
         ]);
         if !self.software {
             let uploaded = uploaded.expect("the hardware bind group needs structures");
@@ -846,11 +882,49 @@ impl GpuTrace {
     }
 }
 
-fn triangle_records(scene: &Scene, raster: &Rasterised) -> Vec<GpuTriangle> {
-    raster
+fn triangle_records(scene: &Scene, raster: &Rasterised) -> Result<Vec<GpuTriangle>> {
+    // The rasteriser flattens scene meshes in order and each mesh's indices in
+    // order, so the flat triangle list lines up with a second walk here. The
+    // walk supplies the texture coordinates that the raster triangle does not
+    // carry; the checks catch a scene whose order has drifted.
+    let mut material_uvs: Vec<[[f32; 2]; 3]> = Vec::with_capacity(raster.triangles.len());
+    for (mesh_index, mesh) in scene.meshes.iter().enumerate() {
+        for triangle in mesh.indices.as_chunks::<3>().0 {
+            let at = material_uvs.len();
+            anyhow::ensure!(
+                at < raster.triangles.len(),
+                "the scene has more triangles than the page"
+            );
+            anyhow::ensure!(
+                raster.triangles[at].mesh as usize == mesh_index,
+                "raster triangle {at} names mesh {}, not {mesh_index}",
+                raster.triangles[at].mesh
+            );
+            let corner = |index: u32| {
+                mesh.material_uvs
+                    .get(index as usize)
+                    .copied()
+                    .unwrap_or([0.0, 0.0])
+            };
+            material_uvs.push([
+                corner(triangle[0]),
+                corner(triangle[1]),
+                corner(triangle[2]),
+            ]);
+        }
+    }
+    anyhow::ensure!(
+        material_uvs.len() == raster.triangles.len(),
+        "the scene has {} triangles, but the page has {}",
+        material_uvs.len(),
+        raster.triangles.len()
+    );
+
+    Ok(raster
         .triangles
         .iter()
-        .map(|triangle| {
+        .zip(material_uvs)
+        .map(|(triangle, material_uvs)| {
             // The triangle mask mirrors the mesh's TLAS instance mask, so the
             // software path filters exactly as the hardware path does.
             let mask = if scene.meshes[triangle.mesh as usize].casts_shadow {
@@ -895,13 +969,28 @@ fn triangle_records(scene: &Scene, raster: &Rasterised) -> Vec<GpuTriangle> {
                     triangle.normals[2][2],
                     0.0,
                 ],
-                uv0: [triangle.uvs[0][0], triangle.uvs[0][1], 0.0, 0.0],
-                uv1: [triangle.uvs[1][0], triangle.uvs[1][1], 0.0, 0.0],
-                uv2: [triangle.uvs[2][0], triangle.uvs[2][1], 0.0, 0.0],
+                uv0: [
+                    triangle.uvs[0][0],
+                    triangle.uvs[0][1],
+                    material_uvs[0][0],
+                    material_uvs[0][1],
+                ],
+                uv1: [
+                    triangle.uvs[1][0],
+                    triangle.uvs[1][1],
+                    material_uvs[1][0],
+                    material_uvs[1][1],
+                ],
+                uv2: [
+                    triangle.uvs[2][0],
+                    triangle.uvs[2][1],
+                    material_uvs[2][0],
+                    material_uvs[2][1],
+                ],
                 info: [triangle.material, triangle.mesh, u32::from(mask), 0],
             }
         })
-        .collect()
+        .collect())
 }
 
 fn soft_structure(
@@ -1029,6 +1118,414 @@ fn light_records(bake: &BakeDescription, reference: [f32; 3]) -> LightTables {
     }
 }
 
+/// The two material texture arrays and the layer that each image reads.
+struct UploadedTextures {
+    base_view: TextureView,
+    metallic_view: TextureView,
+    sampler: wgpu::Sampler,
+    /// The base array's square side, in texels.
+    base_side: u32,
+    /// The metallic-roughness array's square side, in texels.
+    metallic_side: u32,
+    /// The base colour layer of each decoded image, or [`NO_TEXTURE`].
+    base_layers: Vec<u32>,
+    /// The metallic-roughness layer of each decoded image, or [`NO_TEXTURE`].
+    metallic_layers: Vec<u32>,
+}
+
+/// One created texture array.
+struct BuiltTexture {
+    view: TextureView,
+    side: u32,
+}
+
+/// One material texture array's shape and size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextureArrayMemory {
+    /// The array's layers.
+    pub layers: u32,
+    /// The square side of every layer, in texels.
+    pub side: u32,
+    /// The array's bytes.
+    pub bytes: u64,
+}
+
+/// The material texture arrays that a scene needs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextureMemory {
+    /// The sRGB base colour array.
+    pub base: TextureArrayMemory,
+    /// The linear metallic-roughness array.
+    pub metallic: TextureArrayMemory,
+}
+
+impl TextureMemory {
+    /// The two arrays' total size in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.base.bytes + self.metallic.bytes
+    }
+}
+
+/// The material texture arrays that a scene would upload.
+///
+/// The size follows the upload rule: one array for each colour role, its side
+/// the largest image side in that role, and one layer for each image.
+pub fn texture_memory(scene: &Scene) -> TextureMemory {
+    let base_layers = role_layers(scene, |material| material.base_color_texture);
+    let metallic_layers = role_layers(scene, |material| material.metallic_roughness_texture);
+    TextureMemory {
+        base: array_memory(scene, &base_layers),
+        metallic: array_memory(scene, &metallic_layers),
+    }
+}
+
+/// The shape of one array and its byte size.
+fn array_memory(scene: &Scene, layers: &[u32]) -> TextureArrayMemory {
+    let referenced: Vec<(usize, u32)> = layers
+        .iter()
+        .enumerate()
+        .filter_map(|(image, &layer)| (layer != NO_TEXTURE).then_some((image, layer)))
+        .collect();
+    let layer_count = referenced
+        .iter()
+        .map(|(_, layer)| *layer + 1)
+        .max()
+        .unwrap_or(1);
+    let side = referenced
+        .iter()
+        .map(|(image, _)| {
+            let image = &scene.images[*image];
+            image.width.max(image.height).max(1)
+        })
+        .max()
+        .unwrap_or(1);
+    TextureArrayMemory {
+        layers: layer_count,
+        side,
+        bytes: u64::from(side) * u64::from(side) * 4 * u64::from(layer_count),
+    }
+}
+
+/// Upload every sampled image into one array for each colour role.
+///
+/// An array's side is the largest side among its images. Each image sits at its
+/// layer's origin at its native resolution; a rectangle narrower or shorter
+/// than the side is padded with a one-texel border that repeats the edge, so
+/// the bilinear tap that falls outside the rectangle reads the edge value. The
+/// image's rectangle travels in the material record, and the shader maps the
+/// wrapped coordinate into it. No image is resampled: a source texel keeps its
+/// value and its centre.
+fn upload_textures(device: &Device, queue: &Queue, scene: &Scene) -> Result<UploadedTextures> {
+    let base_layers = role_layers(scene, |material| material.base_color_texture);
+    let metallic_layers = role_layers(scene, |material| material.metallic_roughness_texture);
+    let limits = device.limits();
+    let base = texture_array(
+        device,
+        queue,
+        scene,
+        &base_layers,
+        true,
+        "base colour",
+        &limits,
+    )?;
+    let metallic = texture_array(
+        device,
+        queue,
+        scene,
+        &metallic_layers,
+        false,
+        "metallic-roughness",
+        &limits,
+    )?;
+    // Wrapping happens in the shader, so the sampler only clamps. Filtering is
+    // bilinear at level zero: the reference samplers are mag LINEAR with min
+    // LINEAR_MIPMAP_LINEAR, but a bake never reads a mip, and a point shade has
+    // no ray differentials to choose one. A nearest or mipmapped reference
+    // material would need those modes honoured.
+    let sampler = device.create_sampler(&SamplerDescriptor {
+        label: Some("material sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    });
+    Ok(UploadedTextures {
+        base_view: base.view,
+        metallic_view: metallic.view,
+        sampler,
+        base_side: base.side,
+        metallic_side: metallic.side,
+        base_layers,
+        metallic_layers,
+    })
+}
+
+/// The layer of each image for one slot, or [`NO_TEXTURE`] when unused.
+fn role_layers(scene: &Scene, slot: impl Fn(&Material) -> Option<MaterialTextureRef>) -> Vec<u32> {
+    let mut layers = vec![NO_TEXTURE; scene.images.len()];
+    let mut next = 0_u32;
+    for material in &scene.materials {
+        let Some(texture) = slot(material) else {
+            continue;
+        };
+        let layer = &mut layers[texture.image as usize];
+        if *layer == NO_TEXTURE {
+            *layer = next;
+            next += 1;
+        }
+    }
+    layers
+}
+
+/// Refuse an array that the adapter cannot hold, naming the field and its
+/// limit.
+fn check_array_limits(
+    memory: TextureArrayMemory,
+    label: &str,
+    max_dimension: u32,
+    max_layers: u32,
+) -> Result<()> {
+    anyhow::ensure!(
+        memory.side <= max_dimension,
+        "a {label} texture is {} texels wide, above the adapter's {max_dimension} limit",
+        memory.side
+    );
+    anyhow::ensure!(
+        memory.layers <= max_layers,
+        "the {label} array needs {} layers, above the adapter's {max_layers} limit",
+        memory.layers
+    );
+    Ok(())
+}
+
+/// Create one array and write every referenced image into its layer.
+fn texture_array(
+    device: &Device,
+    queue: &Queue,
+    scene: &Scene,
+    layers: &[u32],
+    srgb: bool,
+    label: &str,
+    limits: &wgpu::Limits,
+) -> Result<BuiltTexture> {
+    let referenced: Vec<(usize, u32)> = layers
+        .iter()
+        .enumerate()
+        .filter_map(|(image, &layer)| (layer != NO_TEXTURE).then_some((image, layer)))
+        .collect();
+    let memory = array_memory(scene, layers);
+    let (side, layer_count) = (memory.side, memory.layers);
+    check_array_limits(
+        memory,
+        label,
+        limits.max_texture_dimension_2d,
+        limits.max_texture_array_layers,
+    )?;
+
+    let format = if srgb {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let texture = device.create_texture(&TextureDescriptor {
+        label: Some(&format!("{label} array")),
+        size: Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: layer_count,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+
+    if referenced.is_empty() {
+        // The layout always binds both arrays; a white layer stands in for one
+        // that no material reads.
+        write_layer(queue, &texture, 1, 0, &[255, 255, 255, 255]);
+    }
+    for (image, layer) in &referenced {
+        let image = &scene.images[*image];
+        match place_layer(image, side) {
+            None => write_layer(queue, &texture, side, *layer, &image.rgba),
+            Some(pixels) => write_layer(queue, &texture, side, *layer, &pixels),
+        }
+    }
+
+    // A one-layer array still binds as an array, so the layout needs the view
+    // dimension stated rather than inferred.
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    Ok(BuiltTexture { view, side })
+}
+
+/// Place an image at its layer's origin and pad the taps a bilinear filter can
+/// reach outside its rectangle with the image's edge.
+///
+/// Returns none when the image already fills the layer. The padding is the
+/// same one-texel edge the sampler clamps to when the image filled the layer,
+/// so a smaller image samples at the same values for the same coordinates.
+fn place_layer(image: &TextureImage, side: u32) -> Option<Vec<u8>> {
+    let width = image.width as usize;
+    let height = image.height as usize;
+    let side = side as usize;
+    if width == side && height == side {
+        return None;
+    }
+    let mut out = vec![0_u8; side * side * 4];
+    for y in 0..height {
+        let from = y * width * 4;
+        out[y * side * 4..y * side * 4 + width * 4]
+            .copy_from_slice(&image.rgba[from..from + width * 4]);
+    }
+    // The tap a bilinear filter takes past the right edge repeats the last
+    // column; past the bottom edge it repeats the last row. The corner is the
+    // last texel on both axes.
+    if width < side {
+        for y in 0..height {
+            let from = (y * width + width - 1) * 4;
+            let to = (y * side + width) * 4;
+            out[to..to + 4].copy_from_slice(&image.rgba[from..from + 4]);
+        }
+    }
+    if height < side {
+        for x in 0..=width.min(side - 1) {
+            let source = (height - 1) * width + x.min(width - 1);
+            let to = (height * side + x) * 4;
+            out[to..to + 4].copy_from_slice(&image.rgba[source * 4..source * 4 + 4]);
+        }
+    }
+    Some(out)
+}
+
+/// An image's rectangle in its layer, as origin and size in layer fractions.
+fn texture_rect(image: &TextureImage, side: u32) -> [f32; 4] {
+    [
+        0.0,
+        0.0,
+        image.width as f32 / side as f32,
+        image.height as f32 / side as f32,
+    ]
+}
+
+/// Write one square layer of RGBA bytes into an array texture.
+fn write_layer(queue: &Queue, texture: &wgpu::Texture, side: u32, layer: u32, pixels: &[u8]) {
+    queue.write_texture(
+        TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: Origin3d {
+                x: 0,
+                y: 0,
+                z: layer,
+            },
+            aspect: TextureAspect::All,
+        },
+        pixels,
+        TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(side * 4),
+            rows_per_image: Some(side),
+        },
+        Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+/// Build the GPU's material records from the shared material model.
+fn material_records(scene: &Scene, textures: &UploadedTextures) -> Vec<GpuMaterial> {
+    scene
+        .materials
+        .iter()
+        .map(|material| {
+            let base_layer = material.base_color_texture.map_or(NO_TEXTURE, |texture| {
+                textures.base_layers[texture.image as usize]
+            });
+            let metallic_layer = material
+                .metallic_roughness_texture
+                .map_or(NO_TEXTURE, |texture| {
+                    textures.metallic_layers[texture.image as usize]
+                });
+            let base_rect = material
+                .base_color_texture
+                .map_or([0.0, 0.0, 1.0, 1.0], |texture| {
+                    texture_rect(&scene.images[texture.image as usize], textures.base_side)
+                });
+            let metallic_rect =
+                material
+                    .metallic_roughness_texture
+                    .map_or([0.0, 0.0, 1.0, 1.0], |texture| {
+                        texture_rect(
+                            &scene.images[texture.image as usize],
+                            textures.metallic_side,
+                        )
+                    });
+            GpuMaterial {
+                base: [
+                    material.base_color[0],
+                    material.base_color[1],
+                    material.base_color[2],
+                    material.metallic,
+                ],
+                params: [
+                    material.roughness,
+                    material.emissive[0],
+                    material.emissive[1],
+                    material.emissive[2],
+                ],
+                texture: [
+                    base_layer,
+                    metallic_layer,
+                    pack_wrap(material.base_color_texture),
+                    pack_wrap(material.metallic_roughness_texture),
+                ],
+                base_transform: transform_record(material.base_color_texture),
+                base_scale: scale_record(material.base_color_texture),
+                metallic_transform: transform_record(material.metallic_roughness_texture),
+                metallic_scale: scale_record(material.metallic_roughness_texture),
+                base_rect,
+                metallic_rect,
+                alpha: [
+                    material.alpha_mode.code() as f32,
+                    material.alpha_cutoff,
+                    material.base_color_alpha,
+                    0.0,
+                ],
+            }
+        })
+        .collect()
+}
+
+/// The transform's translation and rotation, as the shader reads them.
+fn transform_record(texture: Option<MaterialTextureRef>) -> [f32; 4] {
+    let transform = texture.map(|texture| texture.transform).unwrap_or_default();
+    let (sin, cos) = transform.rotation.sin_cos();
+    [transform.offset[0], transform.offset[1], cos, sin]
+}
+
+/// The transform's scale, as the shader reads it.
+fn scale_record(texture: Option<MaterialTextureRef>) -> [f32; 4] {
+    let transform = texture.map(|texture| texture.transform).unwrap_or_default();
+    [transform.scale[0], transform.scale[1], 0.0, 0.0]
+}
+
+/// Pack one axis's wrap mode into a byte.
+fn pack_wrap(texture: Option<MaterialTextureRef>) -> u32 {
+    let wrap = texture.map_or([WrapMode::Repeat; 2], |texture| texture.wrap);
+    wrap[0] as u32 | (wrap[1] as u32) << 8
+}
+
 /// The mean surface point of a page, used to weight the light selection.
 ///
 /// A light's expected contribution depends on its distance, and the weights
@@ -1105,8 +1602,34 @@ fn bind_group_entries(software: bool) -> Vec<BindGroupLayoutEntry> {
         storage_entry(13, true),
         storage_entry(14, true),
         storage_entry(15, true),
+        texture_entry(16),
+        sampler_entry(17),
+        texture_entry(18),
+        sampler_entry(19),
     ]);
     entries
+}
+
+fn texture_entry(binding: u32) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::COMPUTE,
+        ty: BindingType::Texture {
+            sample_type: TextureSampleType::Float { filterable: true },
+            view_dimension: TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::COMPUTE,
+        ty: BindingType::Sampler(SamplerBindingType::Filtering),
+        count: None,
+    }
 }
 
 fn storage_entry(binding: u32, read_only: bool) -> BindGroupLayoutEntry {
@@ -1153,4 +1676,230 @@ fn read_values<T: Pod>(device: &Device, buffer: &Buffer, bytes: u64) -> Result<V
 
 fn read_u32(device: &Device, buffer: &Buffer) -> Result<u32> {
     Ok(read_values::<u32>(device, buffer, 4)?[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tandoor_core::scene::AlphaMode;
+    use tandoor_core::texture::TextureTransform;
+
+    fn texel(data: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+        let at = (y * width + x) * 4;
+        data[at..at + 4].try_into().expect("four channels")
+    }
+
+    fn striped(width: u32, height: u32) -> TextureImage {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            let value = if y == 0 { 0 } else { 255 };
+            for _ in 0..width {
+                rgba.extend([value, value, value, 255]);
+            }
+        }
+        TextureImage {
+            name: "striped".to_owned(),
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn a_non_square_image_keeps_its_texels_and_its_taps() {
+        // Four texels wide and two tall: the top row is black and the bottom
+        // row is white. The layer is four wide, so only the bottom edge needs a
+        // border.
+        let image = striped(4, 2);
+        let placed = place_layer(&image, 4).expect("the shorter axis needs a border");
+        assert_eq!(placed.len(), 4 * 4 * 4);
+        for x in 0..4 {
+            assert_eq!(texel(&placed, 4, x, 0), [0, 0, 0, 255], "row 0 at {x}");
+            assert_eq!(
+                texel(&placed, 4, x, 1),
+                [255, 255, 255, 255],
+                "row 1 at {x}"
+            );
+            // The row past the image repeats the last row, so the tap at
+            // v = 1 reads the edge value instead of blending with padding.
+            assert_eq!(
+                texel(&placed, 4, x, 2),
+                [255, 255, 255, 255],
+                "bottom tap at {x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_narrow_image_keeps_its_right_border_and_corner() {
+        // Two texels wide and four tall in an eight-side layer: the right
+        // column, the bottom row and the corner where they meet are all padding
+        // that the bilinear taps can reach.
+        let width = 2_usize;
+        let height = 4_usize;
+        let mut rgba = vec![0_u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let at = (y * width + x) * 4;
+                let value = (x * 16 + y) as u8;
+                rgba[at..at + 4].copy_from_slice(&[value, value, value, 255]);
+            }
+        }
+        let image = TextureImage {
+            name: "narrow".to_owned(),
+            width: width as u32,
+            height: height as u32,
+            rgba: rgba.clone(),
+        };
+        let placed = place_layer(&image, 8).expect("both borders are needed");
+
+        for y in 0..height {
+            assert_eq!(texel(&placed, 8, 0, y), texel(&rgba, width, 0, y));
+            assert_eq!(texel(&placed, 8, 1, y), texel(&rgba, width, 1, y));
+            assert_eq!(
+                texel(&placed, 8, 2, y),
+                texel(&rgba, width, 1, y),
+                "right border at row {y}"
+            );
+        }
+        for x in 0..=width {
+            let source = x.min(width - 1);
+            assert_eq!(
+                texel(&placed, 8, x, height),
+                texel(&rgba, width, source, height - 1),
+                "bottom border at column {x}"
+            );
+        }
+        assert_eq!(
+            texel(&placed, 8, width, height),
+            texel(&rgba, width, width - 1, height - 1),
+            "the corner repeats the image's bottom-right texel"
+        );
+    }
+
+    #[test]
+    fn a_wide_image_keeps_its_corner_texels() {
+        let width = 512_usize;
+        let height = 256_usize;
+        let mut rgba = vec![0_u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let at = (y * width + x) * 4;
+                rgba[at] = (x % 256) as u8;
+                rgba[at + 1] = y as u8;
+                rgba[at + 2] = ((x + y) % 251) as u8;
+                rgba[at + 3] = 255;
+            }
+        }
+        let image = TextureImage {
+            name: "wide".to_owned(),
+            width: width as u32,
+            height: height as u32,
+            rgba: rgba.clone(),
+        };
+        let placed = place_layer(&image, 512).expect("the shorter axis needs a border");
+        for (x, y) in [(0, 0), (511, 0), (0, 255), (511, 255), (123, 77)] {
+            assert_eq!(
+                texel(&placed, 512, x, y),
+                texel(&rgba, 512, x, y),
+                "corner or interior texel ({x}, {y})"
+            );
+        }
+        for x in [0, 1, 255, 511] {
+            assert_eq!(
+                texel(&placed, 512, x, 256),
+                texel(&rgba, 512, x, 255),
+                "bottom tap at {x}"
+            );
+        }
+
+        // A full-size image is written in place with no copy.
+        let square = TextureImage {
+            name: "square".to_owned(),
+            width: 256,
+            height: 256,
+            rgba: vec![9; 256 * 256 * 4],
+        };
+        assert!(place_layer(&square, 256).is_none());
+    }
+
+    fn scene_with_base_images(images: Vec<TextureImage>, refs: &[u32]) -> Scene {
+        let materials = refs
+            .iter()
+            .enumerate()
+            .map(|(index, &image)| Material {
+                name: format!("material-{index}"),
+                base_color: [1.0; 3],
+                base_color_alpha: 1.0,
+                metallic: 0.0,
+                roughness: 1.0,
+                emissive: [0.0; 3],
+                alpha_mode: AlphaMode::Opaque,
+                alpha_cutoff: 0.5,
+                base_color_texture: Some(MaterialTextureRef {
+                    image,
+                    uv_set: 0,
+                    wrap: [WrapMode::Repeat; 2],
+                    transform: TextureTransform::default(),
+                }),
+                metallic_roughness_texture: None,
+            })
+            .collect();
+        Scene {
+            meshes: Vec::new(),
+            materials,
+            images,
+            triangle_count: 0,
+        }
+    }
+
+    #[test]
+    fn a_shared_image_holds_one_layer() {
+        let scene = scene_with_base_images(vec![striped(4, 2), striped(8, 4)], &[0, 0, 1]);
+        let layers = role_layers(&scene, |material| material.base_color_texture);
+        assert_eq!(layers, vec![0, 1], "image 0 is shared by two materials");
+        let memory = texture_memory(&scene);
+        assert_eq!(memory.base.layers, 2);
+        assert_eq!(memory.base.side, 8, "the largest side wins");
+    }
+
+    #[test]
+    fn an_array_over_a_limit_names_the_field() {
+        let memory = TextureArrayMemory {
+            layers: 300,
+            side: 9000,
+            bytes: 0,
+        };
+        let error = check_array_limits(memory, "base colour", 8192, 256)
+            .expect_err("the side and the layer count are both over")
+            .to_string();
+        assert!(error.contains("9000") && error.contains("8192"), "{error}");
+
+        let memory = TextureArrayMemory {
+            layers: 300,
+            side: 64,
+            bytes: 0,
+        };
+        let error = check_array_limits(memory, "metallic-roughness", 8192, 256)
+            .expect_err("the layer count is over")
+            .to_string();
+        assert!(
+            error.contains("300") && error.contains("256") && error.contains("metallic-roughness"),
+            "{error}"
+        );
+
+        assert!(
+            check_array_limits(
+                TextureArrayMemory {
+                    layers: 256,
+                    side: 8192,
+                    bytes: 0,
+                },
+                "base colour",
+                8192,
+                256,
+            )
+            .is_ok()
+        );
+    }
 }

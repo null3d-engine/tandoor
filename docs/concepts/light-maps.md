@@ -49,5 +49,6 @@ glTF y-up frame, as three signed bytes times 127.
 
 - [Bake description](../reference/bake-description.md)
 - [Manifest](../reference/manifest.md)
+- [Materials and alpha](materials.md)
 - [Command line](../cli.md)
 - [D-0015: Tandoor writes linear E/pi](../decisions/0015-linear-radiance-contract.md)

@@ -28,8 +28,29 @@ struct Triangle {
 };
 
 struct Material {
+    // rgb base colour factor, a metallic factor.
     base: vec4f,
+    // x roughness, yzw emissive factor (not traced).
     params: vec4f,
+    // x base colour layer, y metallic-roughness layer, z/w their packed wrap
+    // modes. NO_TEXTURE marks a slot that reads its factor alone.
+    texture: vec4u,
+    // Base colour transform: offset x, offset y, rotation cosine, sine.
+    base_transform: vec4f,
+    // Base colour transform: scale x, scale y.
+    base_scale: vec4f,
+    // Metallic-roughness transform: offset and rotation.
+    metallic_transform: vec4f,
+    // Metallic-roughness transform: scale.
+    metallic_scale: vec4f,
+    // Base colour image rectangle: origin x and y, size x and y in layer
+    // fractions. A full-size image reads (0, 0, 1, 1).
+    base_rect: vec4f,
+    // Metallic-roughness image rectangle.
+    metallic_rect: vec4f,
+    // x alpha mode (0 opaque, 1 mask, 2 blend), y mask cutoff, z base colour
+    // factor alpha.
+    alpha: vec4f,
 };
 
 struct Light {
@@ -90,12 +111,23 @@ struct ProbeHit {
 @group(0) @binding(13) var<storage, read> kind_info: array<u32>;
 @group(0) @binding(14) var<storage, read> kind_order: array<u32>;
 @group(0) @binding(15) var<storage, read> direct_lights: array<u32>;
+@group(0) @binding(16) var base_texture: texture_2d_array<f32>;
+@group(0) @binding(17) var material_sampler: sampler;
+@group(0) @binding(18) var metallic_texture: texture_2d_array<f32>;
+@group(0) @binding(19) var metallic_sampler: sampler;
 
 const PI: f32 = 3.141592653589793;
 const SHADOW_CULL: u32 = 0xFEu;
 const GATHER_CULL: u32 = 0xFFu;
 const T_MIN: f32 = 1e-4;
 const NO_LIGHT: u32 = 0xFFFFFFFFu;
+const NO_TEXTURE: u32 = 0xFFFFFFFFu;
+const WRAP_REPEAT: u32 = 0u;
+const WRAP_MIRROR: u32 = 1u;
+// The most transparent surfaces one ray crosses before it is terminated.
+const TRANSPARENT_HIT_LIMIT: u32 = 16u;
+// A transmission below this share is treated as blocked.
+const TRANSMISSION_EPSILON: f32 = 1e-4;
 
 struct Hit {
     hit: u32,
@@ -242,8 +274,17 @@ fn light_contribution(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) -
     return light.color.rgb * value;
 }
 
-fn shadowed(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) -> bool {
+/// The share of a light that reaches a point through transparent surfaces.
+///
+/// The ray marches through transparent hits, multiplying the transmission by
+/// one minus each hit's alpha, and stops at the first opaque hit. This is the
+/// shadow rule, not the indirect cap: up to `TRANSPARENT_HIT_LIMIT` transparent
+/// hits are crossed, and the 17th transparent hit blocks the light.
+fn shadow_transmission(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) -> f32 {
     let light = lights[index];
+    var origin = point + normal * 1e-4;
+    // The first segment keeps the direction and the maximum distance that the
+    // opaque march used, so an opaque scene traces exactly the same ray.
     var direction: vec3f;
     var t_max: f32;
     if u32(light.params.x) == 2u {
@@ -255,8 +296,45 @@ fn shadowed(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) -> bool {
         direction = delta / distance;
         t_max = distance - 1e-4;
     }
-    let hit = trace(point + normal * 1e-4, direction, t_max, SHADOW_CULL);
-    return hit.hit != 0u;
+    var transmission = 1.0;
+    var transparent_hits = 0u;
+    loop {
+        let hit = trace(origin, direction, t_max, SHADOW_CULL);
+        if hit.hit == 0u {
+            return transmission;
+        }
+        let triangle = triangles[hit.triangle];
+        let h1 = hit.bary.x;
+        let h2 = hit.bary.y;
+        let h0 = 1.0 - h1 - h2;
+        let hit_point = triangle.p0.xyz * h0 + triangle.p1.xyz * h1 + triangle.p2.xyz * h2;
+        let material_uv = triangle.uv0.zw * h0 + triangle.uv1.zw * h1 + triangle.uv2.zw * h2;
+        let alpha = material_alpha(materials[triangle.info.x], material_uv);
+        if alpha >= 1.0 {
+            return 0.0;
+        }
+        // In the shadow march, up to TRANSPARENT_HIT_LIMIT transparent hits are
+        // crossed; the 17th transparent hit blocks the light. This bounds the
+        // loop on a deep stack, where the remaining transmission is tiny.
+        if transparent_hits >= TRANSPARENT_HIT_LIMIT {
+            return 0.0;
+        }
+        transparent_hits = transparent_hits + 1u;
+        transmission = transmission * (1.0 - alpha);
+        if transmission <= TRANSMISSION_EPSILON {
+            return 0.0;
+        }
+        origin = hit_point + direction * 1e-4;
+        if u32(light.params.x) != 2u {
+            let delta = emitter - origin;
+            let distance = length(delta);
+            direction = delta / distance;
+            t_max = distance - 1e-4;
+        }
+    }
+    // The loop only leaves by returning; the value keeps the type checker
+    // satisfied.
+    return 0.0;
 }
 
 /// The Cycles indirect clamp: scale the whole colour when its summed magnitude
@@ -356,6 +434,118 @@ fn choose_light_at_hit(kind: u32, point: vec3f, u: f32) -> Choice {
     return Choice(chosen, total / chosen_weight);
 }
 
+/// Fold one texture coordinate into the unit interval by its wrap mode.
+fn wrap_coordinate(value: f32, mode: u32) -> f32 {
+    if mode == WRAP_REPEAT {
+        return value - floor(value);
+    }
+    if mode == WRAP_MIRROR {
+        let folded = value - 2.0 * floor(value * 0.5);
+        return select(folded, 2.0 - folded, folded > 1.0);
+    }
+    return clamp(value, 0.0, 1.0);
+}
+
+/// Apply a texture transform and its wrap modes, then map the image's unit
+/// square into its rectangle in the layer.
+fn texture_coordinate(
+    uv: vec2f,
+    packed_wrap: u32,
+    transform: vec4f,
+    scale: vec4f,
+    rect: vec4f,
+) -> vec2f {
+    let scaled = vec2f(uv.x * scale.x, uv.y * scale.y);
+    let shifted = vec2f(
+        transform.z * scaled.x - transform.w * scaled.y + transform.x,
+        transform.w * scaled.x + transform.z * scaled.y + transform.y,
+    );
+    let wrapped = vec2f(
+        wrap_coordinate(shifted.x, packed_wrap & 0xFFu),
+        wrap_coordinate(shifted.y, (packed_wrap >> 8u) & 0xFFu),
+    );
+    return rect.xy + wrapped * rect.zw;
+}
+
+/// A surface's diffuse albedo: its textured base colour times the diffuse share.
+///
+/// The metallic-roughness image packs metallic in blue. Principled's diffuse
+/// lobe is weighted by one minus the metalness, so a full metal reflects no
+/// diffuse light and a dielectric keeps the whole albedo.
+fn material_albedo(material: Material, uv: vec2f) -> vec3f {
+    // The base colour image's alpha is read by `material_alpha`, not here.
+    var base = material.base.rgb;
+    var metallic = material.base.a;
+    if material.texture.x != NO_TEXTURE {
+        let coordinate = texture_coordinate(
+            uv,
+            material.texture.z,
+            material.base_transform,
+            material.base_scale,
+            material.base_rect,
+        );
+        base = base * textureSampleLevel(
+            base_texture,
+            material_sampler,
+            coordinate,
+            i32(material.texture.x),
+            0.0,
+        ).rgb;
+    }
+    if material.texture.y != NO_TEXTURE {
+        let coordinate = texture_coordinate(
+            uv,
+            material.texture.w,
+            material.metallic_transform,
+            material.metallic_scale,
+            material.metallic_rect,
+        );
+        metallic = metallic * textureSampleLevel(
+            metallic_texture,
+            metallic_sampler,
+            coordinate,
+            i32(material.texture.y),
+            0.0,
+        ).b;
+    }
+    return base * (1.0 - clamp(metallic, 0.0, 1.0));
+}
+
+/// A surface's alpha at a point.
+///
+/// An opaque material is one and reads no image, so its arithmetic is exactly
+/// the opaque bake's. A mask is one where the factor times the image alpha
+/// reaches the cutoff and zero below it. A blend keeps that product, so a
+/// partly transparent surface carries a proportional share of its diffuse
+/// response and the complement passes through.
+fn material_alpha(material: Material, uv: vec2f) -> f32 {
+    let mode = u32(material.alpha.x);
+    if mode == 0u {
+        return 1.0;
+    }
+    var alpha = material.alpha.z;
+    if material.texture.x != NO_TEXTURE {
+        let coordinate = texture_coordinate(
+            uv,
+            material.texture.z,
+            material.base_transform,
+            material.base_scale,
+            material.base_rect,
+        );
+        alpha = alpha * textureSampleLevel(
+            base_texture,
+            material_sampler,
+            coordinate,
+            i32(material.texture.x),
+            0.0,
+        ).a;
+    }
+    if mode == 1u {
+        return select(0.0, 1.0, alpha >= material.alpha.y);
+    }
+    return clamp(alpha, 0.0, 1.0);
+}
+
 /// Direct light from every light that the bake owns.
 ///
 /// Each such light is sampled on its emitter; a light without an extent needs
@@ -376,9 +566,7 @@ fn direct_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> ve
             let emitter = sample_emitter(index, random(state), random(state));
             var value = light_contribution(point, normal, index, emitter);
             if light.params2.x > 0.5 && any(value > vec3f(0.0)) {
-                if shadowed(point, normal, index, emitter) {
-                    value = vec3f(0.0);
-                }
+                value = value * shadow_transmission(point, normal, index, emitter);
             }
             accumulated = accumulated + value;
         }
@@ -424,45 +612,82 @@ fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> 
         var origin = point;
         var shading_normal = normal;
         var throughput = vec3f(1.0);
+        var ended = false;
         for (var bounce = 0u; bounce < uniforms.bounces; bounce = bounce + 1u) {
             let direction = cosine_hemisphere(shading_normal, random(state), random(state));
-            let hit = trace(origin + shading_normal * 1e-4, direction, 1e30, GATHER_CULL);
-            if hit.hit == 0u {
+            var ray_origin = origin + shading_normal * 1e-4;
+            var transparent_hits = 0u;
+            loop {
+                let hit = trace(ray_origin, direction, 1e30, GATHER_CULL);
+                if hit.hit == 0u {
+                    ended = true;
+                    break;
+                }
+
+                let triangle = triangles[hit.triangle];
+                let h1 = hit.bary.x;
+                let h2 = hit.bary.y;
+                let h0 = 1.0 - h1 - h2;
+                let hit_point = triangle.p0.xyz * h0 + triangle.p1.xyz * h1 + triangle.p2.xyz * h2;
+                var hit_normal = normalize(
+                    triangle.n0.xyz * h0 + triangle.n1.xyz * h1 + triangle.n2.xyz * h2,
+                );
+                if dot(hit_normal, direction) > 0.0 {
+                    hit_normal = -hit_normal;
+                }
+                let material = materials[triangle.info.x];
+                let material_uv =
+                    triangle.uv0.zw * h0 + triangle.uv1.zw * h1 + triangle.uv2.zw * h2;
+
+                // The branch is the estimator: an opaque surface always takes
+                // the surface branch, a clear one always passes, and a partial
+                // one is chosen with its own probability. No inverse weight is
+                // applied, so the mean is alpha times the surface contribution
+                // plus (1 - alpha) times the pass-through contribution.
+                let alpha = material_alpha(material, material_uv);
+                var surface = alpha >= 1.0;
+                if alpha > 0.0 && alpha < 1.0 {
+                    surface = random(state) < alpha;
+                }
+                if !surface {
+                    // The cap bounds pass-through crossings, not surfaces: this
+                    // hit's surface branch was available above, and only a pass
+                    // beyond the limit drops the path.
+                    if transparent_hits >= TRANSPARENT_HIT_LIMIT {
+                        ended = true;
+                        break;
+                    }
+                    transparent_hits = transparent_hits + 1u;
+                    ray_origin = hit_point + direction * 1e-4;
+                    continue;
+                }
+
+                throughput = throughput * material_albedo(material, material_uv);
+                let choice = choose_light_at_hit(kind, hit_point, random(state));
+                if choice.index != NO_LIGHT {
+                    let emitter = sample_emitter(choice.index, random(state), random(state));
+                    var value =
+                        throughput
+                        * light_contribution(hit_point, hit_normal, choice.index, emitter)
+                        * choice.inverse;
+                    if lights[choice.index].params2.x > 0.5 && any(value > vec3f(0.0)) {
+                        value = value * shadow_transmission(
+                            hit_point,
+                            hit_normal,
+                            choice.index,
+                            emitter,
+                        );
+                    }
+                    sums[kind] = sums[kind] + clamp_contribution(value);
+                }
+
+                origin = hit_point;
+                shading_normal = hit_normal;
                 break;
             }
-
-            let triangle = triangles[hit.triangle];
-            let h1 = hit.bary.x;
-            let h2 = hit.bary.y;
-            let h0 = 1.0 - h1 - h2;
-            let hit_point = triangle.p0.xyz * h0 + triangle.p1.xyz * h1 + triangle.p2.xyz * h2;
-            var hit_normal = normalize(
-                triangle.n0.xyz * h0 + triangle.n1.xyz * h1 + triangle.n2.xyz * h2,
-            );
-            if dot(hit_normal, direction) > 0.0 {
-                hit_normal = -hit_normal;
+            if ended {
+                break;
             }
-            let material = materials[triangle.info.x];
-            let albedo = material.base.rgb * (1.0 - material.params.x);
-            throughput = throughput * albedo;
-
-            let choice = choose_light_at_hit(kind, hit_point, random(state));
-            if choice.index != NO_LIGHT {
-                let emitter = sample_emitter(choice.index, random(state), random(state));
-                var value =
-                    throughput
-                    * light_contribution(hit_point, hit_normal, choice.index, emitter)
-                    * choice.inverse;
-                if lights[choice.index].params2.x > 0.5 && any(value > vec3f(0.0)) {
-                    if shadowed(hit_point, hit_normal, choice.index, emitter) {
-                        value = vec3f(0.0);
-                    }
-                }
-                sums[kind] = sums[kind] + clamp_contribution(value);
-            }
-
-            origin = hit_point;
-            shading_normal = hit_normal;
         }
         counts[kind] = counts[kind] + 1u;
     }
@@ -525,6 +750,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         triangle.n0.xyz * weights.x + triangle.n1.xyz * weights.y + triangle.n2.xyz * weights.z,
     );
 
+    let material = materials[triangle.info.x];
+    let material_uv =
+        triangle.uv0.zw * weights.x + triangle.uv1.zw * weights.y + triangle.uv2.zw * weights.z;
+    let alpha = material_alpha(material, material_uv);
+
     var state = uniforms.seed ^ (texel.page * 747796405u) + 1u;
     let direct = direct_lighting(point, normal, &state);
     var indirect = vec3f(0.0);
@@ -532,7 +762,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         indirect = indirect_lighting(point, normal, &state);
     }
 
-    out[texel.page] = vec4f(direct + indirect, 1.0);
+    // Principled's alpha mixes the surface with a transparent BSDF, so the
+    // DIFFUSE pass stores alpha times the opaque result; an opaque surface
+    // multiplies by exactly one. Near-zero alpha texels are stored raw; a
+    // consumer's post-process may zero-fill them, so a downstream comparison
+    // applies that post-process first. A zero alpha stores zero but still
+    // traces the light; an early return there is a possible later optimisation,
+    // not a correctness change.
+    out[texel.page] = vec4f((direct + indirect) * alpha, 1.0);
 }
 
 @compute @workgroup_size(64)

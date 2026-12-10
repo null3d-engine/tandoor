@@ -44,7 +44,7 @@ seven textures cover the cases the baker and the engine must handle:
 - matte plaster and cloth, textured oak with a normal map;
 - ceramic, marble and a clearcoated box;
 - brass, steel with a metallic-roughness map, iron and copper;
-- a glass pane, an emissive panel and an alpha-masked label;
+- a glass pane, an emissive panel and an alpha-blended label;
 - point, spot, sun and area lights, a range-limited point and a shadowless
   bake-only spill, in warm, cool and accent colours.
 

@@ -947,6 +947,7 @@ mod tests {
             positions: vec![[0.0, 0.0, z], [1.0, 0.0, z], [0.0, 1.0, z]],
             normals: vec![[0.0, 0.0, 1.0]; 3],
             light_uvs,
+            material_uvs: Vec::new(),
             indices: vec![0, 1, 2],
             material: 0,
             target,
@@ -963,6 +964,7 @@ mod tests {
                 mesh("column", -1.0, false, Vec::new()),
             ],
             materials: Vec::new(),
+            images: Vec::new(),
             triangle_count: 2,
         };
         let page = Page {
@@ -1043,6 +1045,7 @@ mod tests {
                 vec![[2.0, 2.0], [3.0, 2.0], [2.0, 3.0]],
             )],
             materials: Vec::new(),
+            images: Vec::new(),
             triangle_count: 1,
         };
         let page = Page {
@@ -1089,6 +1092,7 @@ mod tests {
         let scene = Scene {
             meshes: vec![mesh("panel", 0.0, true, uv.to_vec())],
             materials: Vec::new(),
+            images: Vec::new(),
             triangle_count: 1,
         };
         let page = small_page(8, 13, &["panel"]);
@@ -1132,6 +1136,7 @@ mod tests {
         let scene = Scene {
             meshes: vec![mesh("panel", 0.0, true, uv.to_vec())],
             materials: Vec::new(),
+            images: Vec::new(),
             triangle_count: 1,
         };
         let page = small_page(8, 8, &["panel"]);
@@ -1183,6 +1188,7 @@ mod tests {
                     mesh("second", 0.0, true, second.clone()),
                 ],
                 materials: Vec::new(),
+                images: Vec::new(),
                 triangle_count: 2,
             };
             let page = small_page(8, 8, &["first", "second"]);
@@ -1219,6 +1225,7 @@ mod tests {
         let scene = Scene {
             meshes: vec![two_triangle_mesh(positions, uvs)],
             materials: Vec::new(),
+            images: Vec::new(),
             triangle_count: 2,
         };
         let page = small_page(8, 8, &["panel"]);
@@ -1250,6 +1257,7 @@ mod tests {
         let scene = Scene {
             meshes: vec![mesh("panel", 0.0, true, uv.to_vec())],
             materials: Vec::new(),
+            images: Vec::new(),
             triangle_count: 1,
         };
         let page = small_page(16, 10, &["panel"]);
@@ -1275,6 +1283,7 @@ mod tests {
         let scene = Scene {
             meshes: vec![first, second],
             materials: Vec::new(),
+            images: Vec::new(),
             triangle_count: 2,
         };
         let page = small_page(64, 64, &["first", "second"]);
@@ -1293,6 +1302,7 @@ mod tests {
         let scene = Scene {
             meshes: vec![mesh("panel", 0.0, true, vec![[0.5, 0.5]; 3])],
             materials: Vec::new(),
+            images: Vec::new(),
             triangle_count: 1,
         };
         let page = small_page(8, 8, &["panel"]);
@@ -1311,6 +1321,7 @@ mod tests {
         let scene = Scene {
             meshes: vec![panel],
             materials: Vec::new(),
+            images: Vec::new(),
             triangle_count: 1,
         };
         let page = small_page(8, 8, &["panel"]);
@@ -1370,6 +1381,7 @@ mod tests {
                 mesh("second", 1.0, true, Vec::new()),
             ],
             materials: Vec::new(),
+            images: Vec::new(),
             triangle_count: 2,
         }
     }
@@ -1448,6 +1460,7 @@ mod tests {
                 mesh(name, 0.0, true, uvs),
             ],
             materials: Vec::new(),
+            images: Vec::new(),
             triangle_count: 2,
         }
     }
@@ -1480,6 +1493,7 @@ mod tests {
             normals: vec![[0.0, 0.0, 1.0]; positions.len()],
             positions,
             light_uvs: uvs,
+            material_uvs: Vec::new(),
             indices: vec![0, 1, 2, 3, 4, 5],
             material: 0,
             target: true,
@@ -1492,6 +1506,7 @@ mod tests {
         let scene = Scene {
             meshes: vec![two_triangle_mesh(positions, uvs)],
             materials: Vec::new(),
+            images: Vec::new(),
             triangle_count: 2,
         };
         let page = small_page(64, 64, &["panel"]);
@@ -1629,6 +1644,7 @@ mod tests {
                 mesh("second", 0.0, true, second.to_vec()),
             ],
             materials: Vec::new(),
+            images: Vec::new(),
             triangle_count: 2,
         };
         let page = small_page(8, 8, &["first", "second"]);

@@ -9,8 +9,8 @@ pub use device::{AdapterReport, adapters, open_device};
 pub use scene::{UploadedScene, upload_scene};
 pub use smoke::{SmokeReport, ray_query_smoke};
 pub use trace::{
-    BandTiming, Cancelled, ProbeHit, ProbeRay, TraceInputs, TraceReport, probe_ray_hits,
-    shader_source, trace_page,
+    BandTiming, Cancelled, ProbeHit, ProbeRay, TextureArrayMemory, TextureMemory, TraceInputs,
+    TraceReport, probe_ray_hits, shader_source, texture_memory, trace_page,
 };
 pub use wgpu::Features;
 

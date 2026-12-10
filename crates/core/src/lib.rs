@@ -12,6 +12,7 @@ pub mod light;
 pub mod manifest;
 pub mod raster;
 pub mod scene;
+pub mod texture;
 
 /// The baker's version, taken from the crate metadata.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

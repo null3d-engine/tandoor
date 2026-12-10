@@ -12,7 +12,7 @@ use tandoor_core::bake::{
 use tandoor_core::bvh::{Bvh, Ray};
 use tandoor_core::light::{LightRecord, LightSet, Random, clamp_indirect};
 use tandoor_core::raster::{Rasterised, rasterise};
-use tandoor_core::scene::{Material, Mesh, Scene};
+use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_gpu::{TraceInputs, open_device, trace_page};
 
 const SHADOW_MASK: u32 = 0xFF;
@@ -40,9 +40,14 @@ fn white_material() -> Material {
     Material {
         name: "white".to_owned(),
         base_color: [0.8, 0.8, 0.8],
+        base_color_alpha: 1.0,
         metallic: 0.0,
         roughness: 1.0,
         emissive: [0.0; 3],
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        base_color_texture: None,
+        metallic_roughness_texture: None,
     }
 }
 
@@ -57,6 +62,7 @@ fn fixture_floor() -> Mesh {
         ],
         normals: vec![[0.0, 1.0, 0.0]; 4],
         light_uvs: floor_uvs(),
+        material_uvs: Vec::new(),
         indices: vec![0, 1, 3, 0, 3, 2],
         material: 0,
         target: true,
@@ -76,6 +82,7 @@ fn fixture_scene() -> Scene {
         ],
         normals: vec![[0.0, -1.0, 0.0]; 4],
         light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
         indices: vec![0, 2, 3, 0, 3, 1],
         material: 0,
         target: false,
@@ -85,6 +92,7 @@ fn fixture_scene() -> Scene {
     Scene {
         meshes: vec![fixture_floor(), ceiling],
         materials: vec![white_material()],
+        images: Vec::new(),
         triangle_count: 4,
     }
 }
@@ -93,6 +101,7 @@ fn floor_scene() -> Scene {
     Scene {
         meshes: vec![fixture_floor()],
         materials: vec![white_material()],
+        images: Vec::new(),
         triangle_count: 2,
     }
 }
@@ -110,6 +119,7 @@ fn furnace_scene(half: f32) -> Scene {
         ],
         normals: vec![[0.0, -1.0, 0.0]; 4],
         light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
         indices: vec![0, 2, 3, 0, 3, 1],
         material: 0,
         target: false,
@@ -119,6 +129,7 @@ fn furnace_scene(half: f32) -> Scene {
     Scene {
         meshes: vec![fixture_floor(), ceiling],
         materials: vec![white_material()],
+        images: Vec::new(),
         triangle_count: 4,
     }
 }
@@ -136,6 +147,7 @@ fn penumbra_scene() -> Scene {
         ],
         normals: vec![[0.0, -1.0, 0.0]; 4],
         light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
         indices: vec![0, 2, 3, 0, 3, 1],
         material: 0,
         target: false,
@@ -145,6 +157,7 @@ fn penumbra_scene() -> Scene {
     Scene {
         meshes: vec![fixture_floor(), plate],
         materials: vec![white_material()],
+        images: Vec::new(),
         triangle_count: 4,
     }
 }

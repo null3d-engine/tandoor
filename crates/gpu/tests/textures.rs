@@ -1,0 +1,2313 @@
+//! Textured material response.
+//!
+//! The kernel samples the base colour in linear light and the
+//! metallic-roughness image for the diffuse share. These tests pin the sRGB
+//! decode, the metal suppression, the UV, wrap and transform path against a CPU
+//! reference that mirrors the kernel, and check that the direct pass never
+//! reads the albedo. The demo page test reports the texture memory and the
+//! tracing cost; an ignored test measures the page at its two production sizes.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use tandoor_core::bake::{
+    BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SceneRef, Settings,
+};
+use tandoor_core::bvh::{Bvh, Ray};
+use tandoor_core::light::{LightRecord, LightSet, Random};
+use tandoor_core::raster::{Rasterised, rasterise};
+use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
+use tandoor_core::texture::{MaterialTextureRef, TextureImage, TextureTransform, WrapMode};
+use tandoor_gpu::{TraceInputs, TraceReport, open_device, texture_memory, trace_page};
+
+const SHADOW_MASK: u32 = 0xFF;
+const NO_SHADOW_MASK: u32 = 0x01;
+const SHADOW_CULL: u32 = 0xFE;
+const GATHER_CULL: u32 = 0xFF;
+const HALF: f32 = 1000.0;
+
+fn demo_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo")
+}
+
+fn page(width: u32, height: u32) -> Page {
+    Page {
+        name: "textured".to_owned(),
+        width,
+        height,
+        uv_set: 1,
+        sampled_sizes: Vec::new(),
+        targets: vec!["floor".to_owned()],
+        blockers: vec!["ceiling".to_owned()],
+        no_shadow_cast: Vec::new(),
+    }
+}
+
+fn floor_uvs() -> Vec<[f32; 2]> {
+    vec![[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]]
+}
+
+fn white_material() -> Material {
+    Material {
+        name: "white".to_owned(),
+        base_color: [1.0, 1.0, 1.0],
+        base_color_alpha: 1.0,
+        metallic: 0.0,
+        roughness: 1.0,
+        emissive: [0.0; 3],
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        base_color_texture: None,
+        metallic_roughness_texture: None,
+    }
+}
+
+fn floor_mesh() -> Mesh {
+    Mesh {
+        name: "floor".to_owned(),
+        positions: vec![
+            [-1.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+        ],
+        normals: vec![[0.0, 1.0, 0.0]; 4],
+        light_uvs: floor_uvs(),
+        material_uvs: floor_uvs(),
+        indices: vec![0, 1, 3, 0, 3, 2],
+        material: 0,
+        target: true,
+        blocker: false,
+        casts_shadow: true,
+    }
+}
+
+/// A huge ceiling over the floor. It carries the material that the tests
+/// texture; its coordinates follow its world position.
+fn ceiling_mesh(material: usize) -> Mesh {
+    let corners = [
+        [-HALF, 2.0, HALF],
+        [HALF, 2.0, HALF],
+        [-HALF, 2.0, -HALF],
+        [HALF, 2.0, -HALF],
+    ];
+    let material_uvs = corners
+        .iter()
+        .map(|corner| {
+            [
+                (corner[0] + HALF) / (2.0 * HALF),
+                (corner[2] + HALF) / (2.0 * HALF),
+            ]
+        })
+        .collect();
+    Mesh {
+        name: "ceiling".to_owned(),
+        positions: corners.to_vec(),
+        normals: vec![[0.0, -1.0, 0.0]; 4],
+        light_uvs: Vec::new(),
+        material_uvs,
+        indices: vec![0, 2, 3, 0, 3, 1],
+        material,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+    }
+}
+
+/// A furnace whose ceiling carries a textured material.
+fn textured_scene(
+    base: Option<TextureImage>,
+    metallic: Option<TextureImage>,
+    metallic_factor: f32,
+    transform: TextureTransform,
+    wrap: [WrapMode; 2],
+) -> Scene {
+    let mut images = Vec::new();
+    let base_texture = base.map(|image| {
+        let layer = images.len() as u32;
+        images.push(image);
+        MaterialTextureRef {
+            image: layer,
+            uv_set: 0,
+            wrap,
+            transform,
+        }
+    });
+    let metallic_texture = metallic.map(|image| {
+        let layer = images.len() as u32;
+        images.push(image);
+        MaterialTextureRef {
+            image: layer,
+            uv_set: 0,
+            wrap,
+            transform,
+        }
+    });
+    let material = Material {
+        name: "textured".to_owned(),
+        base_color: [1.0, 1.0, 1.0],
+        base_color_alpha: 1.0,
+        metallic: metallic_factor,
+        roughness: 1.0,
+        emissive: [0.0; 3],
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        base_color_texture: base_texture,
+        metallic_roughness_texture: metallic_texture,
+    };
+    Scene {
+        meshes: vec![floor_mesh(), ceiling_mesh(1)],
+        materials: vec![white_material(), material],
+        images,
+        triangle_count: 4,
+    }
+}
+
+fn furnace_bake(samples: u32, bounces: u32) -> BakeDescription {
+    BakeDescription {
+        schema_version: tandoor_core::bake::SCHEMA_VERSION,
+        scene: SceneRef {
+            file: "textured.glb".to_owned(),
+            unit_scale: 1.0,
+        },
+        pages: vec![page(32, 32)],
+        lights: vec![Light {
+            name: "sun".to_owned(),
+            kind: LightKind::Sun,
+            group: Some("bake".to_owned()),
+            mode: None,
+            position: None,
+            target: None,
+            direction: Some([0.0, 1.0, 0.0]),
+            color: [1.0, 0.5, 0.25],
+            watts: 4.0,
+            radius: 0.0,
+            spot_size_deg: None,
+            spot_blend: None,
+            range: None,
+            cast_shadows: false,
+            area: None,
+        }],
+        groups: vec![LightGroup {
+            name: "bake".to_owned(),
+            mode: LightMode::Indirect,
+        }],
+        direction: None,
+        settings: Settings {
+            samples,
+            bounces,
+            diffuse_bounces: bounces,
+            indirect_clamp: 0.0,
+            seed: 0,
+            gain: 1.0,
+            denoise: false,
+        },
+        sources: BTreeMap::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bake: &BakeDescription,
+    scene: &Scene,
+    raster: &Rasterised,
+    samples: u32,
+    software: bool,
+    uploaded: Option<&tandoor_gpu::UploadedScene>,
+) -> TraceReport {
+    let inputs = TraceInputs {
+        uploaded,
+        scene,
+        raster,
+        bake,
+    };
+    trace_page(device, queue, &inputs, samples, software, |_, _| true).expect("trace")
+}
+
+fn constant_image(value: u8) -> TextureImage {
+    TextureImage {
+        name: format!("constant-{value}"),
+        width: 2,
+        height: 2,
+        rgba: [value, value, value, 255].repeat(4),
+    }
+}
+
+fn constant_metallic(value: u8) -> TextureImage {
+    // Roughness in green, metallic in blue.
+    TextureImage {
+        name: format!("metallic-{value}"),
+        width: 2,
+        height: 2,
+        rgba: [0, 255, value, 255].repeat(4),
+    }
+}
+
+/// A smooth vertical gradient, so a spatial shift is visible but small UV
+/// differences stay small.
+fn gradient_image(width: u32, height: u32) -> TextureImage {
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let value = (y * 255 / (height - 1).max(1)) as u8;
+        for x in 0..width {
+            rgba.extend([value, value.wrapping_add((x * 7) as u8), value, 255]);
+        }
+    }
+    TextureImage {
+        name: format!("gradient-{width}x{height}"),
+        width,
+        height,
+        rgba,
+    }
+}
+
+/// A four-by-four image whose texels span the sRGB range.
+fn varied_image() -> TextureImage {
+    let mut rgba = Vec::new();
+    for y in 0..4_u8 {
+        for x in 0..4_u8 {
+            rgba.extend([
+                x.wrapping_mul(60).wrapping_add(10),
+                y.wrapping_mul(55).wrapping_add(20),
+                x.wrapping_add(y).wrapping_mul(28),
+                255,
+            ]);
+        }
+    }
+    TextureImage {
+        name: "varied".to_owned(),
+        width: 4,
+        height: 4,
+        rgba,
+    }
+}
+
+fn texel_point(
+    raster: &Rasterised,
+    material_uvs: &[[[f32; 2]; 3]],
+    index: usize,
+) -> ([f32; 3], [f32; 3], [f32; 2]) {
+    let texel = raster.texels[index];
+    let triangle = raster.triangles[texel.triangle as usize];
+    let page_x = texel.page % raster.width;
+    let page_y = texel.page / raster.width;
+    let centre = [
+        (page_x as f32 + 0.5) / raster.width as f32,
+        (page_y as f32 + 0.5) / raster.height as f32,
+    ];
+    let weights = chart_weights(centre, triangle.uvs).unwrap_or_else(|| {
+        let l1 = f32::from((texel.bary & 0xFFFF) as u16) / 65535.0;
+        let l2 = f32::from((texel.bary >> 16) as u16) / 65535.0;
+        [1.0 - l1 - l2, l1, l2]
+    });
+    let point = std::array::from_fn(|axis| {
+        triangle.positions[0][axis] * weights[0]
+            + triangle.positions[1][axis] * weights[1]
+            + triangle.positions[2][axis] * weights[2]
+    });
+    let normal = std::array::from_fn(|axis| {
+        triangle.normals[0][axis] * weights[0]
+            + triangle.normals[1][axis] * weights[1]
+            + triangle.normals[2][axis] * weights[2]
+    });
+    let uv = material_uvs[texel.triangle as usize];
+    let material_uv = [
+        uv[0][0] * weights[0] + uv[1][0] * weights[1] + uv[2][0] * weights[2],
+        uv[0][1] * weights[0] + uv[1][1] * weights[1] + uv[2][1] * weights[2],
+    ];
+    (point, normal, material_uv)
+}
+
+fn chart_weights(point: [f32; 2], uvs: [[f32; 2]; 3]) -> Option<[f32; 3]> {
+    let first = [uvs[1][0] - uvs[0][0], uvs[1][1] - uvs[0][1]];
+    let second = [uvs[2][0] - uvs[0][0], uvs[2][1] - uvs[0][1]];
+    let offset = [point[0] - uvs[0][0], point[1] - uvs[0][1]];
+    let denominator = first[0] * second[1] - second[0] * first[1];
+    if denominator.abs() < 1e-20 {
+        return None;
+    }
+    let l1 = (offset[0] * second[1] - second[0] * offset[1]) / denominator;
+    let l2 = (first[0] * offset[1] - offset[0] * first[1]) / denominator;
+    let weights = [1.0 - l1 - l2, l1, l2];
+    if weights.iter().any(|weight| *weight < -1e-6) {
+        None
+    } else {
+        let sum: f32 = weights.iter().sum();
+        Some(weights.map(|weight| weight / sum))
+    }
+}
+
+/// The CPU mirror of the kernel's one-bounce diffuse path.
+///
+/// It walks the same hierarchy with the same random sequence, samples the same
+/// material images with the core sampler and adds the same sun contribution.
+struct Mirror<'a> {
+    scene: &'a Scene,
+    triangles: Vec<[[f32; 3]; 3]>,
+    masks: Vec<u32>,
+    material_uvs: Vec<[[f32; 2]; 3]>,
+    triangle_materials: Vec<u32>,
+    bvh: Bvh,
+    set: LightSet,
+    seed: u32,
+}
+
+impl<'a> Mirror<'a> {
+    fn new(scene: &'a Scene, raster: &Rasterised, bake: &BakeDescription) -> Self {
+        let triangles: Vec<[[f32; 3]; 3]> = raster
+            .triangles
+            .iter()
+            .map(|triangle| triangle.positions)
+            .collect();
+        let masks: Vec<u32> = raster
+            .triangles
+            .iter()
+            .map(|triangle| {
+                if scene.meshes[triangle.mesh as usize].casts_shadow {
+                    SHADOW_MASK
+                } else {
+                    NO_SHADOW_MASK
+                }
+            })
+            .collect();
+        let material_uvs = corner_uvs(scene);
+        assert_eq!(material_uvs.len(), triangles.len());
+        let triangle_materials = raster
+            .triangles
+            .iter()
+            .map(|triangle| triangle.material)
+            .collect();
+        let bvh = Bvh::build(&triangles);
+        let set = LightSet::build(bake, [0.0; 3]);
+        assert!(
+            set.lights
+                .iter()
+                .all(|light| light.mode != LightMode::DirectIndirect),
+            "the mirror covers the indirect path only"
+        );
+        Self {
+            scene,
+            triangles,
+            masks,
+            material_uvs,
+            triangle_materials,
+            bvh,
+            set,
+            seed: bake.settings.seed,
+        }
+    }
+
+    /// The expected radiance at a page texel after `bounces` diffuse bounces.
+    fn radiance(&self, raster: &Rasterised, index: usize, samples: u32, bounces: u32) -> [f32; 3] {
+        let texel = raster.texels[index];
+        let (point, normal, primary_uv) = texel_point(raster, &self.material_uvs, index);
+        let primary_material =
+            &self.scene.materials[raster.triangles[texel.triangle as usize].material as usize];
+        let primary_alpha = primary_material.alpha_at(primary_uv, &self.scene.images);
+        let used = &self.set.used_kinds;
+        assert_eq!(used.len(), 1, "the mirror handles one light kind");
+
+        let mut rng = Random::new(self.seed ^ texel.page.wrapping_mul(747_796_405).wrapping_add(1));
+        let mut sums = [[0.0_f32; 3]; 4];
+        let mut counts = [0_u32; 4];
+        for path in 0..samples {
+            let kind = used[path as usize % used.len()];
+            let mut origin = point;
+            let mut shading_normal = normal;
+            let mut throughput = [1.0_f32; 3];
+            let mut ended = false;
+            for _ in 0..bounces {
+                let direction = cosine_hemisphere(shading_normal, rng.uniform(), rng.uniform());
+                let mut ray_origin = add(origin, mul(shading_normal, 1e-4));
+                let mut transparent_hits = 0_u32;
+                loop {
+                    let ray = Ray {
+                        origin: ray_origin,
+                        direction,
+                        t_min: 1e-4,
+                        t_max: 1e30,
+                    };
+                    let Some(hit) =
+                        self.bvh
+                            .intersect(&self.triangles, &self.masks, &ray, GATHER_CULL)
+                    else {
+                        ended = true;
+                        break;
+                    };
+                    let triangle = &raster.triangles[hit.triangle as usize];
+                    let h1 = hit.bary[0];
+                    let h2 = hit.bary[1];
+                    let h0 = 1.0 - h1 - h2;
+                    let hit_point = std::array::from_fn(|axis| {
+                        triangle.positions[0][axis] * h0
+                            + triangle.positions[1][axis] * h1
+                            + triangle.positions[2][axis] * h2
+                    });
+                    let mut hit_normal = normalize(std::array::from_fn(|axis| {
+                        triangle.normals[0][axis] * h0
+                            + triangle.normals[1][axis] * h1
+                            + triangle.normals[2][axis] * h2
+                    }));
+                    if dot(hit_normal, direction) > 0.0 {
+                        hit_normal = mul(hit_normal, -1.0);
+                    }
+                    let uv = self.material_uvs[hit.triangle as usize];
+                    let material_uv = [
+                        uv[0][0] * h0 + uv[1][0] * h1 + uv[2][0] * h2,
+                        uv[0][1] * h0 + uv[1][1] * h1 + uv[2][1] * h2,
+                    ];
+                    let material = &self.scene.materials[triangle.material as usize];
+                    let alpha = material.alpha_at(material_uv, &self.scene.images);
+                    let mut surface = alpha >= 1.0;
+                    if alpha > 0.0 && alpha < 1.0 {
+                        surface = rng.uniform() < alpha;
+                    }
+                    if !surface {
+                        if transparent_hits >= 16 {
+                            ended = true;
+                            break;
+                        }
+                        transparent_hits += 1;
+                        ray_origin = add(hit_point, mul(direction, 1e-4));
+                        continue;
+                    }
+                    throughput = cmul(
+                        throughput,
+                        albedo(material, material_uv, &self.scene.images),
+                    );
+
+                    let choice = self
+                        .set
+                        .choose_in_kind_at(kind, hit_point, rng.uniform())
+                        .expect("a light that reaches the hit");
+                    let light = &self.set.lights[choice.0];
+                    let emitter = light.sample_emitter(rng.uniform(), rng.uniform());
+                    let mut value = mul(
+                        light.contribution_over_pi(hit_point, hit_normal, emitter),
+                        choice.1,
+                    );
+                    value = cmul(throughput, value);
+                    if light.cast_shadows && value.iter().any(|channel| *channel > 0.0) {
+                        value = mul(
+                            value,
+                            self.shadow_transmission(hit_point, hit_normal, light, emitter),
+                        );
+                    }
+                    let sums = &mut sums[kind as usize];
+                    for (sum, value) in sums.iter_mut().zip(value.iter()) {
+                        *sum += value;
+                    }
+                    origin = hit_point;
+                    shading_normal = hit_normal;
+                    break;
+                }
+                if ended {
+                    break;
+                }
+            }
+            counts[kind as usize] += 1;
+        }
+
+        let mut total = [0.0_f32; 3];
+        for kind in used {
+            if counts[*kind as usize] > 0 {
+                let mean = mul(sums[*kind as usize], 1.0 / counts[*kind as usize] as f32);
+                total = add(total, mean);
+            }
+        }
+        mul(total, primary_alpha)
+    }
+
+    fn shadow_transmission(
+        &self,
+        point: [f32; 3],
+        normal: [f32; 3],
+        light: &LightRecord,
+        emitter: [f32; 3],
+    ) -> f32 {
+        let (mut direction, mut t_max) = if light.kind == LightKind::Sun {
+            (light.direction, 1e30)
+        } else {
+            let delta = sub(emitter, point);
+            let distance = length(delta);
+            (div(delta, distance), distance - 1e-4)
+        };
+        let mut origin = add(point, mul(normal, 1e-4));
+        let mut transmission = 1.0_f32;
+        let mut transparent_hits = 0_u32;
+        loop {
+            let ray = Ray {
+                origin,
+                direction,
+                t_min: 1e-4,
+                t_max,
+            };
+            let Some(hit) = self
+                .bvh
+                .intersect(&self.triangles, &self.masks, &ray, SHADOW_CULL)
+            else {
+                return transmission;
+            };
+            let triangle = &self.triangles[hit.triangle as usize];
+            let h1 = hit.bary[0];
+            let h2 = hit.bary[1];
+            let h0 = 1.0 - h1 - h2;
+            let hit_point = std::array::from_fn(|axis| {
+                triangle[0][axis] * h0 + triangle[1][axis] * h1 + triangle[2][axis] * h2
+            });
+            let uv = self.material_uvs[hit.triangle as usize];
+            let material_uv = [
+                uv[0][0] * h0 + uv[1][0] * h1 + uv[2][0] * h2,
+                uv[0][1] * h0 + uv[1][1] * h1 + uv[2][1] * h2,
+            ];
+            let material =
+                &self.scene.materials[self.triangle_materials[hit.triangle as usize] as usize];
+            let alpha = material.alpha_at(material_uv, &self.scene.images);
+            if alpha >= 1.0 {
+                return 0.0;
+            }
+            if transparent_hits >= 16 {
+                return 0.0;
+            }
+            transparent_hits += 1;
+            transmission *= 1.0 - alpha;
+            if transmission <= 1e-4 {
+                return 0.0;
+            }
+            origin = add(hit_point, mul(direction, 1e-4));
+            if light.kind != LightKind::Sun {
+                let delta = sub(emitter, origin);
+                let distance = length(delta);
+                direction = div(delta, distance);
+                t_max = distance - 1e-4;
+            }
+        }
+    }
+}
+
+/// The flat material order that the rasteriser builds, with set-zero
+/// coordinates.
+fn corner_uvs(scene: &Scene) -> Vec<[[f32; 2]; 3]> {
+    let mut corners = Vec::new();
+    for mesh in &scene.meshes {
+        for triangle in mesh.indices.as_chunks::<3>().0 {
+            let corner = |index: u32| {
+                mesh.material_uvs
+                    .get(index as usize)
+                    .copied()
+                    .unwrap_or([0.0, 0.0])
+            };
+            corners.push([
+                corner(triangle[0]),
+                corner(triangle[1]),
+                corner(triangle[2]),
+            ]);
+        }
+    }
+    corners
+}
+
+/// The material's diffuse albedo, mirroring `material_albedo` in the kernel.
+fn albedo(material: &Material, uv: [f32; 2], images: &[TextureImage]) -> [f32; 3] {
+    let mut base = material.base_color;
+    let mut metallic = material.metallic;
+    if let Some(texture) = material.base_color_texture {
+        let sample =
+            images[texture.image as usize].sample_base(uv, texture.wrap, &texture.transform);
+        base = cmul(base, sample);
+    }
+    if let Some(texture) = material.metallic_roughness_texture {
+        let sample =
+            images[texture.image as usize].sample_linear(uv, texture.wrap, &texture.transform);
+        metallic *= sample[1];
+    }
+    mul(base, 1.0 - metallic.clamp(0.0, 1.0))
+}
+
+fn open() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    match open_device(false) {
+        Ok(parts) => Some(parts),
+        Err(_) => {
+            tandoor_gpu::skip_without_adapter("the texture tests: no GPU adapter is available");
+            None
+        }
+    }
+}
+
+fn open_hardware() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    match open_device(true) {
+        Ok(parts) => Some(parts),
+        Err(_) => {
+            tandoor_gpu::skip_without_ray_query_device(
+                "the texture tests: no adapter with ray queries is available",
+            );
+            None
+        }
+    }
+}
+
+fn relative_error(actual: &[f32], expected: &[f32]) -> f32 {
+    actual
+        .iter()
+        .zip(expected.iter())
+        .take(3)
+        .map(|(actual, expected)| (actual - expected).abs() / expected.abs().max(1e-4))
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn a_constant_srgb_texture_decodes_to_linear_light() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let scene = textured_scene(
+        Some(constant_image(128)),
+        None,
+        0.0,
+        TextureTransform::default(),
+        [WrapMode::Repeat; 2],
+    );
+    let bake = furnace_bake(512, 1);
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let report = trace(&device, &queue, &bake, &scene, &raster, 512, true, None);
+
+    // Every path hits the huge ceiling, whose sun contribution is constant, so
+    // the expectation is the decoded albedo times that contribution.
+    let set = LightSet::build(&bake, [0.0; 3]);
+    let contribution =
+        set.lights[0].contribution_over_pi([0.0, 2.0, 0.0], [0.0, -1.0, 0.0], [0.0, 2.0, 0.0]);
+    let linear = tandoor_core::texture::srgb_to_linear(128.0 / 255.0);
+    let expected = mul(contribution, linear);
+    assert!(
+        linear < 0.25,
+        "sRGB byte 128 is {linear}, well below its linear byte value"
+    );
+
+    for index in [0_usize, 377, raster.texels.len() - 1] {
+        let actual = report.radiance[raster.texels[index].page as usize];
+        let error = relative_error(&actual[..3], &expected[..3]);
+        assert!(
+            error < 5e-3,
+            "texel {index}: {actual:?} against {expected:?} ({error})"
+        );
+    }
+}
+
+#[test]
+fn a_metal_texture_removes_the_diffuse_share() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = furnace_bake(512, 1);
+    let set = LightSet::build(&bake, [0.0; 3]);
+    let contribution =
+        set.lights[0].contribution_over_pi([0.0, 2.0, 0.0], [0.0, -1.0, 0.0], [0.0, 2.0, 0.0]);
+
+    // A white base and a metalness of one leave no diffuse response.
+    let metal = textured_scene(
+        Some(constant_image(255)),
+        Some(constant_metallic(255)),
+        1.0,
+        TextureTransform::default(),
+        [WrapMode::Repeat; 2],
+    );
+    let raster = rasterise(&metal, &bake.pages[0]).expect("raster");
+    let report = trace(&device, &queue, &bake, &metal, &raster, 512, true, None);
+    for texel in &raster.texels {
+        let value = report.radiance[texel.page as usize];
+        assert!(
+            value[..3].iter().all(|channel| *channel == 0.0),
+            "a full metal must keep no diffuse light: {value:?}"
+        );
+    }
+
+    // Half metal keeps half the diffuse lobe.
+    let half = textured_scene(
+        Some(constant_image(255)),
+        Some(constant_metallic(128)),
+        1.0,
+        TextureTransform::default(),
+        [WrapMode::Repeat; 2],
+    );
+    let raster = rasterise(&half, &bake.pages[0]).expect("raster");
+    let report = trace(&device, &queue, &bake, &half, &raster, 512, true, None);
+    let expected = mul(contribution, 1.0 - 128.0 / 255.0);
+    for index in [0_usize, 511, raster.texels.len() - 1] {
+        let actual = report.radiance[raster.texels[index].page as usize];
+        let error = relative_error(&actual[..3], &expected[..3]);
+        assert!(
+            error < 5e-3,
+            "texel {index}: {actual:?} against {expected:?} ({error})"
+        );
+    }
+}
+
+/// Trace a furnace scene on both paths and compare a sample of texels with the
+/// CPU mirror and with each other.
+fn compare_with_mirror(scene: &Scene, bake: &BakeDescription, samples: u32, label: &str) {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let raster = rasterise(scene, &bake.pages[0]).expect("raster");
+    let mirror = Mirror::new(scene, &raster, bake);
+    let software = trace(&device, &queue, bake, scene, &raster, samples, true, None);
+
+    let mut checked = 0;
+    let stride = (raster.texels.len() / 12).max(1);
+    for index in (0..raster.texels.len()).step_by(stride).take(12) {
+        let expected = mirror.radiance(&raster, index, samples, 1);
+        let actual = software.radiance[raster.texels[index].page as usize];
+        let error = relative_error(&actual[..3], &expected[..3]);
+        assert!(
+            error < 2e-2,
+            "{label} texel {index}: software {actual:?} against the mirror {expected:?} ({error})"
+        );
+        checked += 1;
+    }
+    assert!(checked >= 10, "{label}: too few texels were checked");
+
+    if let Some((_adapter, hardware_device, hardware_queue)) = open_hardware() {
+        let uploaded = tandoor_gpu::upload_scene(&hardware_device, &hardware_queue, scene)
+            .expect("structures");
+        let hardware = trace(
+            &hardware_device,
+            &hardware_queue,
+            bake,
+            scene,
+            &raster,
+            samples,
+            false,
+            Some(&uploaded),
+        );
+        for index in (0..raster.texels.len()).step_by(stride).take(12) {
+            let software_value = software.radiance[raster.texels[index].page as usize];
+            let hardware_value = hardware.radiance[raster.texels[index].page as usize];
+            let error = relative_error(&hardware_value[..3], &software_value[..3]);
+            assert!(
+                error < 2e-2,
+                "{label} texel {index}: hardware {hardware_value:?} against software \
+                 {software_value:?} ({error})"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_textured_bounce_matches_the_cpu_reference() {
+    // A varying image, both wrap modes and a transform that pushes many
+    // coordinates outside the unit interval.
+    let transform = TextureTransform {
+        offset: [0.183, 0.317],
+        rotation: 0.37,
+        scale: [1.9, 1.1],
+    };
+    let scene = textured_scene(
+        Some(varied_image()),
+        Some(constant_metallic(80)),
+        0.8,
+        transform,
+        [WrapMode::Repeat, WrapMode::MirroredRepeat],
+    );
+    compare_with_mirror(&scene, &furnace_bake(384, 1), 384, "repeat and mirror");
+}
+
+#[test]
+fn a_non_square_texture_matches_the_cpu_reference() {
+    // The layer is square and the image sits in a sub-rectangle of it. A
+    // four-by-two black-and-white image exercises the shorter-axis border; a
+    // 512 by 256 gradient exercises a large rectangle that a square resample
+    // would distort.
+    let two_row = TextureImage {
+        name: "two-row".to_owned(),
+        width: 4,
+        height: 2,
+        rgba: [
+            [0_u8, 0, 0, 255].repeat(4),
+            [255_u8, 255, 255, 255].repeat(4),
+        ]
+        .concat(),
+    };
+    for (image, samples) in [(two_row, 512_u32), (gradient_image(512, 256), 192)] {
+        let label = format!("{} by {}", image.width, image.height);
+        let scene = textured_scene(
+            Some(image),
+            None,
+            0.0,
+            TextureTransform::default(),
+            [WrapMode::Repeat; 2],
+        );
+        let bake = furnace_bake(samples, 1);
+        compare_with_mirror(&scene, &bake, samples, &label);
+    }
+}
+
+#[test]
+fn a_clamped_texture_matches_the_cpu_reference() {
+    // A transform that pushes most coordinates outside the unit interval, so
+    // the clamp path carries most of the albedo.
+    let transform = TextureTransform {
+        offset: [1.4, -0.7],
+        rotation: 0.0,
+        scale: [2.5, 2.5],
+    };
+    let scene = textured_scene(
+        Some(varied_image()),
+        None,
+        0.0,
+        transform,
+        [WrapMode::ClampToEdge; 2],
+    );
+    compare_with_mirror(&scene, &furnace_bake(384, 1), 384, "clamped");
+}
+
+#[test]
+fn direct_light_does_not_read_the_albedo() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let mut bake = furnace_bake(1, 0);
+    bake.groups[0].mode = LightMode::DirectIndirect;
+    // A point light under the floor's normal; the furnace sun is replaced so
+    // the direct pass owns one light.
+    bake.lights[0].kind = LightKind::Point;
+    bake.lights[0].direction = None;
+    bake.lights[0].position = Some([0.8, 1.5, -0.8]);
+    bake.lights[0].cast_shadows = false;
+
+    // The same scene with and without a black base colour image: the direct
+    // light must not change, because the engine applies the albedo later.
+    let black = TextureImage {
+        name: "black".to_owned(),
+        width: 2,
+        height: 2,
+        rgba: [0, 0, 0, 255].repeat(4),
+    };
+    let textured = textured_scene(
+        Some(black),
+        None,
+        0.0,
+        TextureTransform::default(),
+        [WrapMode::Repeat; 2],
+    );
+    let plain = textured_scene(
+        None,
+        None,
+        0.0,
+        TextureTransform::default(),
+        [WrapMode::Repeat; 2],
+    );
+    let textured_raster = rasterise(&textured, &bake.pages[0]).expect("raster");
+    let plain_raster = rasterise(&plain, &bake.pages[0]).expect("raster");
+    let textured_report = trace(
+        &device,
+        &queue,
+        &bake,
+        &textured,
+        &textured_raster,
+        1,
+        true,
+        None,
+    );
+    let plain_report = trace(&device, &queue, &bake, &plain, &plain_raster, 1, true, None);
+    assert_eq!(
+        textured_report.radiance, plain_report.radiance,
+        "the direct pass read the albedo"
+    );
+    assert!(textured_report.radiance.iter().any(|value| value[0] > 0.0));
+}
+
+#[test]
+fn the_demo_page_draws_a_textured_bounce() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
+    let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake.pages[0]).expect("scene");
+    let memory = texture_memory(&scene);
+    assert_eq!(memory.base.layers, 4, "wood, label, marble and cloth");
+    assert_eq!(memory.base.side, 256);
+    assert_eq!(memory.metallic.layers, 1, "steel's packed image");
+    assert_eq!(memory.bytes(), 4 * 256 * 256 * 4 + 256 * 256 * 4);
+
+    let mut bake = bake;
+    bake.pages[0].width = 128;
+    bake.pages[0].height = 128;
+    bake.settings.bounces = 1;
+    bake.settings.diffuse_bounces = 1;
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let started = Instant::now();
+    let textured = trace(&device, &queue, &bake, &scene, &raster, 8, true, None);
+    let textured_seconds = started.elapsed().as_secs_f64();
+
+    // The same scene with factor-only materials: the indirect light is brighter
+    // because every albedo is white.
+    let mut plain = scene.clone();
+    for material in &mut plain.materials {
+        material.base_color_texture = None;
+        material.metallic_roughness_texture = None;
+    }
+    let plain_started = Instant::now();
+    let factor_only = trace(&device, &queue, &bake, &plain, &raster, 8, true, None);
+    let plain_seconds = plain_started.elapsed().as_secs_f64();
+
+    let mean = |radiance: &[[f32; 4]]| {
+        let mut sum = 0.0_f64;
+        for texel in &raster.texels {
+            sum += f64::from(radiance[texel.page as usize][0]);
+        }
+        sum / raster.texels.len() as f64
+    };
+    let textured_mean = mean(&textured.radiance);
+    let plain_mean = mean(&factor_only.radiance);
+    assert!(textured_mean > 0.0, "the textured page is dark");
+    assert!(
+        textured_mean < plain_mean * 0.95,
+        "textures changed nothing: {textured_mean} against {plain_mean}"
+    );
+    eprintln!(
+        "demo textured bounce: {} texels, {} samples, 1 bounce, software; \
+         textured mean {textured_mean:.6} in {textured_seconds:.3} s and {} rays, \
+         factor-only mean {plain_mean:.6} in {plain_seconds:.3} s; \
+         textures {} bytes ({} base layers and {} metallic layers at {} texels)",
+        raster.texels.len(),
+        8,
+        textured.rays,
+        memory.bytes(),
+        memory.base.layers,
+        memory.metallic.layers,
+        memory.base.side,
+    );
+
+    // The whole textured page must agree between the two intersection paths.
+    if let Some((_adapter, hardware_device, hardware_queue)) = open_hardware() {
+        let uploaded = tandoor_gpu::upload_scene(&hardware_device, &hardware_queue, &scene)
+            .expect("structures");
+        let hardware = trace(
+            &hardware_device,
+            &hardware_queue,
+            &bake,
+            &scene,
+            &raster,
+            8,
+            false,
+            Some(&uploaded),
+        );
+        let (software_mean, hardware_mean, mean_difference, within_five, p99) =
+            compare_pages(&textured.radiance, &hardware.radiance, &raster);
+        let ratio = hardware_mean / software_mean;
+        assert!(
+            (ratio - 1.0).abs() < 0.01,
+            "the paths differ in the mean: {ratio}"
+        );
+        assert!(
+            within_five >= 0.95,
+            "only {within_five} of texels are within 5%"
+        );
+        assert!(
+            p99 < 1e-4,
+            "the textured page's tail differs: 99th percentile {p99:.3e}"
+        );
+        eprintln!(
+            "demo textured page 128 x 128: hardware against software, luminance mean \
+             {software_mean:.6} against {hardware_mean:.6} (ratio {ratio:.5}), mean \
+             |difference| {mean_difference:.3e}, {within_five:.4} of texels within 5%, \
+             99th percentile relative difference {p99:.3e}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Alpha transport
+// ---------------------------------------------------------------------------
+
+/// A material whose diffuse colour is white, for the alpha tests.
+fn alpha_material(
+    name: &str,
+    mode: AlphaMode,
+    base_color_alpha: f32,
+    image: Option<u32>,
+) -> Material {
+    Material {
+        name: name.to_owned(),
+        base_color: [1.0; 3],
+        base_color_alpha,
+        metallic: 0.0,
+        roughness: 1.0,
+        emissive: [0.0; 3],
+        alpha_mode: mode,
+        alpha_cutoff: 0.5,
+        base_color_texture: image.map(|image| MaterialTextureRef {
+            image,
+            uv_set: 0,
+            wrap: [WrapMode::Repeat; 2],
+            transform: TextureTransform::default(),
+        }),
+        metallic_roughness_texture: None,
+    }
+}
+
+/// A direct-only bake with one point light above the floor and no bounces.
+fn direct_bake() -> BakeDescription {
+    BakeDescription {
+        schema_version: tandoor_core::bake::SCHEMA_VERSION,
+        scene: SceneRef {
+            file: "alpha.glb".to_owned(),
+            unit_scale: 1.0,
+        },
+        pages: vec![Page {
+            name: "alpha".to_owned(),
+            width: 8,
+            height: 8,
+            uv_set: 1,
+            sampled_sizes: Vec::new(),
+            targets: vec!["floor".to_owned()],
+            blockers: Vec::new(),
+            no_shadow_cast: Vec::new(),
+        }],
+        lights: vec![Light {
+            name: "key".to_owned(),
+            kind: LightKind::Point,
+            group: Some("bake".to_owned()),
+            mode: None,
+            position: Some([0.0, 2.0, 0.0]),
+            target: None,
+            direction: None,
+            color: [1.0; 3],
+            watts: 200.0,
+            radius: 0.0,
+            spot_size_deg: None,
+            spot_blend: None,
+            range: None,
+            cast_shadows: true,
+            area: None,
+        }],
+        groups: vec![LightGroup {
+            name: "bake".to_owned(),
+            mode: LightMode::DirectIndirect,
+        }],
+        direction: None,
+        settings: Settings {
+            samples: 1,
+            bounces: 0,
+            diffuse_bounces: 0,
+            indirect_clamp: 0.0,
+            seed: 0,
+            gain: 1.0,
+            denoise: false,
+        },
+        sources: BTreeMap::new(),
+    }
+}
+
+/// A horizontal plane over the floor, carrying one material.
+fn plane_mesh(y: f32, material: usize) -> Mesh {
+    // A small offset moves the triangles' shared diagonal off the test rays,
+    // which otherwise cross it exactly and lose the hit at the edge.
+    let corners = [
+        [-2.0, y, 2.013],
+        [2.0, y, 2.013],
+        [-2.0, y, -1.987],
+        [2.0, y, -1.987],
+    ];
+    let material_uvs = corners
+        .iter()
+        .map(|corner| [(corner[0] + 2.0) / 4.0, (corner[2] + 2.0) / 4.0])
+        .collect();
+    Mesh {
+        name: format!("plane-{y:.3}"),
+        positions: corners.to_vec(),
+        normals: vec![[0.0, 1.0, 0.0]; 4],
+        light_uvs: Vec::new(),
+        material_uvs,
+        indices: vec![0, 2, 3, 0, 3, 1],
+        material,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+    }
+}
+
+/// The floor target with an optional stack of transparent planes above it.
+fn floor_with_planes(
+    materials: Vec<Material>,
+    images: Vec<TextureImage>,
+    planes: &[(f32, usize)],
+) -> Scene {
+    let mut meshes = vec![floor_mesh()];
+    meshes.extend(planes.iter().map(|(y, material)| plane_mesh(*y, *material)));
+    Scene {
+        meshes,
+        materials,
+        images,
+        triangle_count: 1 + 2 * planes.len() as u64,
+    }
+}
+
+fn software_report(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &Scene,
+    bake: &BakeDescription,
+    samples: u32,
+) -> (TraceReport, Rasterised) {
+    let raster = rasterise(scene, &bake.pages[0]).expect("raster");
+    (
+        trace(device, queue, bake, scene, &raster, samples, true, None),
+        raster,
+    )
+}
+
+fn hardware_report(
+    scene: &Scene,
+    bake: &BakeDescription,
+    samples: u32,
+    raster: &Rasterised,
+) -> Option<TraceReport> {
+    let (_adapter, device, queue) = open_hardware()?;
+    let uploaded = tandoor_gpu::upload_scene(&device, &queue, scene).expect("structures");
+    Some(trace(
+        &device,
+        &queue,
+        bake,
+        scene,
+        raster,
+        samples,
+        false,
+        Some(&uploaded),
+    ))
+}
+
+fn assert_scaled(
+    base: &TraceReport,
+    scaled: &TraceReport,
+    texels: impl Iterator<Item = u32>,
+    factor: f32,
+    label: &str,
+) {
+    for page in texels {
+        let expected = base.radiance[page as usize];
+        let actual = scaled.radiance[page as usize];
+        for channel in 0..3 {
+            let wanted = expected[channel] * factor;
+            let allowance = 1e-6 * wanted.abs().max(1e-4);
+            assert!(
+                (actual[channel] - wanted).abs() <= allowance,
+                "{label} texel {page} channel {channel}: {actual:?} against {wanted}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_transparent_plane_scales_the_direct_light() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = direct_bake();
+    let floor = alpha_material("floor", AlphaMode::Opaque, 1.0, None);
+    let blend = alpha_material("blend", AlphaMode::Blend, 0.5, None);
+    let base = floor_with_planes(vec![floor.clone()], Vec::new(), &[]);
+    let one = floor_with_planes(vec![floor.clone(), blend.clone()], Vec::new(), &[(1.0, 1)]);
+    let two = floor_with_planes(vec![floor, blend], Vec::new(), &[(1.0, 1), (1.4, 1)]);
+
+    let (base_report, base_raster) = software_report(&device, &queue, &base, &bake, 1);
+    let pages = base_raster.texels.iter().map(|texel| texel.page);
+
+    for (scene, factor, label) in [(&one, 0.5_f32, "one plane"), (&two, 0.25, "two planes")] {
+        let raster = rasterise(scene, &bake.pages[0]).expect("raster");
+        let report = trace(&device, &queue, &bake, scene, &raster, 1, true, None);
+        assert_scaled(&base_report, &report, pages.clone(), factor, label);
+
+        if let Some(hardware) = hardware_report(scene, &bake, 1, &raster) {
+            assert_scaled(&base_report, &hardware, pages.clone(), factor, label);
+        }
+    }
+}
+
+#[test]
+fn a_transparent_target_stores_its_alpha_share() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = direct_bake();
+    let opaque = floor_with_planes(
+        vec![alpha_material("floor", AlphaMode::Opaque, 1.0, None)],
+        Vec::new(),
+        &[],
+    );
+    let blend = floor_with_planes(
+        vec![alpha_material("floor", AlphaMode::Blend, 0.5, None)],
+        Vec::new(),
+        &[],
+    );
+    // Both scenes hold the same floor, so one raster serves both.
+    let (opaque_report, raster) = software_report(&device, &queue, &opaque, &bake, 1);
+    let blend_report = trace(&device, &queue, &bake, &blend, &raster, 1, true, None);
+    let pages = raster.texels.iter().map(|texel| texel.page);
+    assert_scaled(
+        &opaque_report,
+        &blend_report,
+        pages.clone(),
+        0.5,
+        "primary alpha",
+    );
+
+    if let Some(hardware) = hardware_report(&blend, &bake, 1, &raster) {
+        assert_scaled(
+            &opaque_report,
+            &hardware,
+            pages,
+            0.5,
+            "primary alpha hardware",
+        );
+    }
+
+    // A zero primary alpha stores zero, even though the light is still traced.
+    let clear = floor_with_planes(
+        vec![alpha_material("floor", AlphaMode::Blend, 0.0, None)],
+        Vec::new(),
+        &[],
+    );
+    let clear_report = trace(&device, &queue, &bake, &clear, &raster, 1, true, None);
+    for texel in &raster.texels {
+        let value = clear_report.radiance[texel.page as usize];
+        assert!(
+            value[..3].iter().all(|channel| *channel == 0.0),
+            "a zero-alpha target stored light: {value:?}"
+        );
+    }
+}
+
+#[test]
+fn a_mask_cuts_at_its_threshold() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = direct_bake();
+    let opaque = floor_with_planes(
+        vec![alpha_material("floor", AlphaMode::Opaque, 1.0, None)],
+        Vec::new(),
+        &[],
+    );
+    // The left texel is below the cutoff and the right texel above it.
+    let image = TextureImage {
+        name: "mask".to_owned(),
+        width: 2,
+        height: 1,
+        rgba: vec![
+            255, 255, 255, 64, // alpha 0.25
+            255, 255, 255, 191, // alpha 0.75
+        ],
+    };
+    let mask = floor_with_planes(
+        vec![alpha_material("floor", AlphaMode::Mask, 1.0, Some(0))],
+        vec![image],
+        &[],
+    );
+    let (opaque_report, raster) = software_report(&device, &queue, &opaque, &bake, 1);
+    let mask_report = trace(&device, &queue, &bake, &mask, &raster, 1, true, None);
+
+    // The cutoff itself takes the opaque side: the comparison is >=.
+    let at_cutoff = floor_with_planes(
+        vec![alpha_material("floor", AlphaMode::Mask, 0.5, None)],
+        Vec::new(),
+        &[],
+    );
+    let cutoff_report = trace(&device, &queue, &bake, &at_cutoff, &raster, 1, true, None);
+    for texel in &raster.texels {
+        assert_eq!(
+            cutoff_report.radiance[texel.page as usize],
+            opaque_report.radiance[texel.page as usize],
+            "a mask at exactly the cutoff must stay opaque"
+        );
+    }
+    for texel in &raster.texels {
+        let column = texel.page % 8;
+        let expected = if column >= 4 {
+            opaque_report.radiance[texel.page as usize]
+        } else {
+            [0.0; 4]
+        };
+        let actual = mask_report.radiance[texel.page as usize];
+        for channel in 0..3 {
+            assert!(
+                (actual[channel] - expected[channel]).abs()
+                    <= 1e-6 * expected[channel].abs().max(1e-4),
+                "mask texel {} column {column}: {actual:?} against {expected:?}",
+                texel.page
+            );
+        }
+    }
+
+    // A mask plane blocks above the cutoff and passes below it.
+    let base = floor_with_planes(
+        vec![alpha_material("floor", AlphaMode::Opaque, 1.0, None)],
+        Vec::new(),
+        &[],
+    );
+    let (base_report, base_raster) = software_report(&device, &queue, &base, &bake, 1);
+    let pages = base_raster.texels.iter().map(|texel| texel.page);
+    for (factor, expected_share) in [(0.6_f32, 0.0_f32), (0.5, 0.0), (0.4, 1.0)] {
+        let block = floor_with_planes(
+            vec![
+                alpha_material("floor", AlphaMode::Opaque, 1.0, None),
+                alpha_material("mask", AlphaMode::Mask, factor, None),
+            ],
+            Vec::new(),
+            &[(1.0, 1)],
+        );
+        let raster = rasterise(&block, &bake.pages[0]).expect("raster");
+        let report = trace(&device, &queue, &bake, &block, &raster, 1, true, None);
+        assert_scaled(
+            &base_report,
+            &report,
+            pages.clone(),
+            expected_share,
+            &format!("mask plane at {factor}"),
+        );
+    }
+}
+
+#[test]
+fn an_opaque_surface_ignores_the_texture_alpha() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = direct_bake();
+    let clear = TextureImage {
+        name: "clear-alpha".to_owned(),
+        width: 1,
+        height: 1,
+        rgba: vec![255, 255, 255, 0],
+    };
+    let plain = floor_with_planes(
+        vec![alpha_material("floor", AlphaMode::Opaque, 1.0, None)],
+        Vec::new(),
+        &[],
+    );
+    let textured = floor_with_planes(
+        vec![alpha_material("floor", AlphaMode::Opaque, 1.0, Some(0))],
+        vec![clear.clone()],
+        &[],
+    );
+    let (plain_report, raster) = software_report(&device, &queue, &plain, &bake, 1);
+    let textured_report = trace(&device, &queue, &bake, &textured, &raster, 1, true, None);
+    for texel in &raster.texels {
+        assert_eq!(
+            plain_report.radiance[texel.page as usize],
+            textured_report.radiance[texel.page as usize],
+            "an opaque material read the image's alpha"
+        );
+    }
+
+    // An opaque plane still blocks the light, whatever its alpha image says.
+    let blocker = floor_with_planes(
+        vec![
+            alpha_material("floor", AlphaMode::Opaque, 1.0, None),
+            alpha_material("plane", AlphaMode::Opaque, 1.0, Some(0)),
+        ],
+        vec![clear],
+        &[(1.0, 1)],
+    );
+    let blocker_raster = rasterise(&blocker, &bake.pages[0]).expect("raster");
+    let blocker_report = trace(
+        &device,
+        &queue,
+        &bake,
+        &blocker,
+        &blocker_raster,
+        1,
+        true,
+        None,
+    );
+    for texel in &blocker_raster.texels {
+        let value = blocker_report.radiance[texel.page as usize];
+        assert!(
+            value[..3].iter().all(|channel| *channel == 0.0),
+            "an opaque plane let light through: {value:?}"
+        );
+    }
+}
+
+/// A floor under a textured ceiling with a half-alpha textured plane between
+/// them, so indirect paths meet both the blend surface and the pass-through.
+fn blend_label_scene() -> Scene {
+    let label_image = TextureImage {
+        name: "half-alpha".to_owned(),
+        width: 2,
+        height: 2,
+        rgba: [255, 255, 255, 128].repeat(4),
+    };
+    Scene {
+        meshes: vec![floor_mesh(), ceiling_mesh(1), plane_mesh(1.0, 2)],
+        materials: vec![
+            white_material(),
+            alpha_material("ceiling", AlphaMode::Opaque, 1.0, Some(0)),
+            alpha_material("label", AlphaMode::Blend, 1.0, Some(1)),
+        ],
+        images: vec![varied_image(), label_image],
+        triangle_count: 5,
+    }
+}
+
+#[test]
+fn a_textured_bounce_passes_through_a_blend_label() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let scene = blend_label_scene();
+    let bake = furnace_bake(384, 1);
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let mirror = Mirror::new(&scene, &raster, &bake);
+    let software = trace(&device, &queue, &bake, &scene, &raster, 384, true, None);
+    let stride = (raster.texels.len() / 12).max(1);
+    for index in (0..raster.texels.len()).step_by(stride).take(12) {
+        let expected = mirror.radiance(&raster, index, 384, 1);
+        let actual = software.radiance[raster.texels[index].page as usize];
+        let error = relative_error(&actual[..3], &expected[..3]);
+        assert!(
+            error < 2e-2,
+            "texel {index}: software {actual:?} against the mirror {expected:?} ({error})"
+        );
+    }
+
+    if let Some(hardware) = hardware_report(&scene, &bake, 384, &raster) {
+        for index in (0..raster.texels.len()).step_by(stride).take(12) {
+            let software_value = software.radiance[raster.texels[index].page as usize];
+            let hardware_value = hardware.radiance[raster.texels[index].page as usize];
+            let error = relative_error(&hardware_value[..3], &software_value[..3]);
+            assert!(
+                error < 2e-2,
+                "texel {index}: hardware {hardware_value:?} against software \
+                 {software_value:?} ({error})"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_clear_surface_costs_a_traversal_and_passes_everything_else() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    // The same furnace with and without a fully transparent plane. The plane
+    // cannot contribute light, so the radiance is unchanged; it still adds one
+    // traversal to the rays that cross it.
+    let with_plane = Scene {
+        meshes: vec![floor_mesh(), ceiling_mesh(1), plane_mesh(1.0, 2)],
+        materials: vec![
+            white_material(),
+            alpha_material("ceiling", AlphaMode::Opaque, 1.0, Some(0)),
+            alpha_material("clear", AlphaMode::Blend, 0.0, None),
+        ],
+        images: vec![varied_image()],
+        triangle_count: 5,
+    };
+    let without = Scene {
+        meshes: vec![floor_mesh(), ceiling_mesh(1)],
+        materials: vec![
+            white_material(),
+            alpha_material("ceiling", AlphaMode::Opaque, 1.0, Some(0)),
+        ],
+        images: vec![varied_image()],
+        triangle_count: 4,
+    };
+    let bake = furnace_bake(256, 1);
+    let plane_raster = rasterise(&with_plane, &bake.pages[0]).expect("raster");
+    let plain_raster = rasterise(&without, &bake.pages[0]).expect("raster");
+    let with_report = trace(
+        &device,
+        &queue,
+        &bake,
+        &with_plane,
+        &plane_raster,
+        256,
+        true,
+        None,
+    );
+    let without_report = trace(
+        &device,
+        &queue,
+        &bake,
+        &without,
+        &plain_raster,
+        256,
+        true,
+        None,
+    );
+    // A few samples land on the plane's shared triangle edge, where the
+    // intersection may take or miss the plane and the re-traced line shifts a
+    // barycentric one step; the light is otherwise identical. The measured
+    // worst is 0.42 per cent, so a one per cent bound leaves headroom and still
+    // rejects a small real light change.
+    let mut worst = 0.0_f32;
+    for texel in &plane_raster.texels {
+        let with_value = with_report.radiance[texel.page as usize];
+        let without_value = without_report.radiance[texel.page as usize];
+        for channel in 0..3 {
+            let difference = (with_value[channel] - without_value[channel]).abs();
+            worst = worst.max(difference / without_value[channel].abs().max(1e-4));
+        }
+    }
+    assert!(worst < 1e-2, "the clear plane changed the light: {worst}");
+    assert!(
+        with_report.rays > without_report.rays,
+        "the clear plane cost no traversal: {} against {}",
+        with_report.rays,
+        without_report.rays
+    );
+}
+
+#[test]
+fn the_transparent_hit_cap_bounds_a_stack() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = direct_bake();
+    let base = floor_with_planes(
+        vec![alpha_material("floor", AlphaMode::Opaque, 1.0, None)],
+        Vec::new(),
+        &[],
+    );
+    let (base_report, base_raster) = software_report(&device, &queue, &base, &bake, 1);
+    let pages = base_raster.texels.iter().map(|texel| texel.page);
+
+    // Sixteen crossings are allowed: the transmission is the sixteen-fold
+    // product. The seventeenth surface reaches the cap and blocks the ray.
+    for (count, factor) in [(16_usize, 0.9_f32.powi(16)), (17, 0.0)] {
+        let mut materials = vec![alpha_material("floor", AlphaMode::Opaque, 1.0, None)];
+        materials.push(alpha_material("stack", AlphaMode::Blend, 0.1, None));
+        let planes: Vec<(f32, usize)> = (0..count)
+            .map(|index| (0.3 + index as f32 * 0.04, 1))
+            .collect();
+        let scene = floor_with_planes(materials, Vec::new(), &planes);
+        let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+
+        let report = trace(&device, &queue, &bake, &scene, &raster, 1, true, None);
+        for page in pages.clone() {
+            let expected = base_report.radiance[page as usize];
+            let actual = report.radiance[page as usize];
+            for channel in 0..3 {
+                let wanted = expected[channel] * factor;
+                assert!(
+                    (actual[channel] - wanted).abs() <= 1e-5 * expected[channel].abs().max(1e-4),
+                    "{count} planes texel {page} channel {channel}: {actual:?} against {wanted}"
+                );
+            }
+        }
+        if let Some(hardware) = hardware_report(&scene, &bake, 1, &raster) {
+            for page in pages.clone() {
+                let expected = base_report.radiance[page as usize];
+                let actual = hardware.radiance[page as usize];
+                for channel in 0..3 {
+                    let wanted = expected[channel] * factor;
+                    assert!(
+                        (actual[channel] - wanted).abs()
+                            <= 1e-5 * expected[channel].abs().max(1e-4),
+                        "{count} planes hardware texel {page} channel {channel}: \
+                         {actual:?} against {wanted}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A sun-lit floor whose material alpha probes a texture at each page texel.
+fn probe_bake() -> BakeDescription {
+    let mut bake = direct_bake();
+    bake.pages[0].width = 4;
+    bake.pages[0].height = 4;
+    bake.lights[0].kind = LightKind::Sun;
+    bake.lights[0].position = None;
+    bake.lights[0].direction = Some([0.0, -1.0, 0.0]);
+    bake.lights[0].watts = 4.0;
+    bake.lights[0].cast_shadows = false;
+    bake
+}
+
+/// A floor whose material samples a two-by-two alpha image at the page texel
+/// centres, with a four-by-four filler image forcing the array's side.
+fn probe_scene(wrap: [WrapMode; 2]) -> Scene {
+    let probe = TextureImage {
+        name: "probe".to_owned(),
+        width: 2,
+        height: 2,
+        rgba: [
+            [255, 255, 255, 51],
+            [255, 255, 255, 102],
+            [255, 255, 255, 153],
+            [255, 255, 255, 204],
+        ]
+        .concat(),
+    };
+    let filler = TextureImage {
+        name: "filler".to_owned(),
+        width: 4,
+        height: 4,
+        rgba: vec![255; 4 * 4 * 4],
+    };
+    let mut material = alpha_material("probe", AlphaMode::Blend, 1.0, Some(0));
+    if let Some(texture) = &mut material.base_color_texture {
+        texture.wrap = wrap;
+        texture.transform = TextureTransform {
+            offset: [-1.0 / 6.0, -1.0 / 6.0],
+            rotation: 0.0,
+            scale: [4.0 / 3.0, 4.0 / 3.0],
+        };
+    }
+    let filler_mesh = Mesh {
+        name: "filler".to_owned(),
+        positions: vec![
+            [-10.0, -10.0, -10.0],
+            [-9.0, -10.0, -10.0],
+            [-10.0, -9.0, -10.0],
+        ],
+        normals: vec![[0.0, 0.0, 1.0]; 3],
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices: vec![0, 1, 2],
+        material: 1,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+    };
+    Scene {
+        meshes: vec![floor_mesh(), filler_mesh],
+        materials: vec![
+            material,
+            alpha_material("filler", AlphaMode::Opaque, 1.0, Some(1)),
+        ],
+        images: vec![probe, filler],
+        triangle_count: 3,
+    }
+}
+
+#[test]
+fn the_texture_rectangle_edges_sample_exactly() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = probe_bake();
+    let set = LightSet::build(&bake, [0.0; 3]);
+    let contribution =
+        set.lights[0].contribution_over_pi([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]);
+
+    for wrap in [
+        [WrapMode::Repeat; 2],
+        [WrapMode::MirroredRepeat; 2],
+        [WrapMode::ClampToEdge; 2],
+    ] {
+        let scene = probe_scene(wrap);
+        let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+        let report = trace(&device, &queue, &bake, &scene, &raster, 1, true, None);
+        let material = &scene.materials[0];
+        for texel in &raster.texels {
+            let column = texel.page % 4;
+            let row = texel.page / 4;
+            let uv = [(column as f32 + 0.5) / 4.0, (row as f32 + 0.5) / 4.0];
+            let alpha = material.alpha_at(uv, &scene.images);
+            let actual = report.radiance[texel.page as usize];
+            for channel in 0..3 {
+                let wanted = contribution[channel] * alpha;
+                assert!(
+                    (actual[channel] - wanted).abs() <= 1e-2 * wanted.abs().max(1e-4),
+                    "wrap {wrap:?} texel {} at {uv:?}: {actual:?} against {wanted}",
+                    texel.page
+                );
+            }
+        }
+        if let Some(hardware) = hardware_report(&scene, &bake, 1, &raster) {
+            for texel in &raster.texels {
+                let software_value = report.radiance[texel.page as usize];
+                let hardware_value = hardware.radiance[texel.page as usize];
+                let error = relative_error(&hardware_value[..3], &software_value[..3]);
+                assert!(
+                    error < 2e-2,
+                    "wrap {wrap:?} texel {}: hardware {hardware_value:?} against \
+                     software {software_value:?} ({error})",
+                    texel.page
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_large_page_with_a_non_square_texture_agrees_between_paths() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let scene = textured_scene(
+        Some(gradient_image(512, 256)),
+        None,
+        0.0,
+        TextureTransform::default(),
+        [WrapMode::Repeat; 2],
+    );
+    let mut bake = furnace_bake(8, 1);
+    bake.pages[0].width = 128;
+    bake.pages[0].height = 128;
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let software = trace(&device, &queue, &bake, &scene, &raster, 8, true, None);
+    let Some(hardware) = hardware_report(&scene, &bake, 8, &raster) else {
+        return;
+    };
+    let (software_mean, hardware_mean, _mean_difference, within_five, p99) =
+        compare_pages(&software.radiance, &hardware.radiance, &raster);
+    let ratio = hardware_mean / software_mean;
+    assert!(
+        (ratio - 1.0).abs() < 0.01,
+        "the paths differ in the mean: {ratio}"
+    );
+    assert!(
+        within_five >= 0.95,
+        "only {within_five} of texels are within 5%"
+    );
+    assert!(
+        p99 < 1e-3,
+        "the non-square page's tail differs: p99 {p99:.3e}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Alpha extremes, closed forms and determinism
+// ---------------------------------------------------------------------------
+
+/// A huge horizontal plane facing down, so nearly every upward ray meets it.
+fn huge_plane_mesh(y: f32, material: usize) -> Mesh {
+    let half = 1000.0_f32;
+    let corners = [
+        [-half, y, half],
+        [half, y, half],
+        [-half, y, -half],
+        [half, y, -half],
+    ];
+    let material_uvs = corners
+        .iter()
+        .map(|corner| {
+            [
+                (corner[0] + half) / (2.0 * half),
+                (corner[2] + half) / (2.0 * half),
+            ]
+        })
+        .collect();
+    Mesh {
+        name: format!("huge-plane-{y:.3}"),
+        positions: corners.to_vec(),
+        normals: vec![[0.0, -1.0, 0.0]; 4],
+        light_uvs: Vec::new(),
+        material_uvs,
+        indices: vec![0, 2, 3, 0, 3, 1],
+        material,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+    }
+}
+
+/// A sun-lit furnace with `planes` huge half-alpha planes under a plain
+/// ceiling. One diffuse bounce makes the branch contributions separable.
+fn layered_furnace(alpha: f32, planes: usize, ceiling_albedo: f32) -> (Scene, BakeDescription) {
+    let materials = vec![
+        alpha_material("floor", AlphaMode::Opaque, 1.0, None),
+        Material {
+            base_color: [ceiling_albedo; 3],
+            ..alpha_material("ceiling", AlphaMode::Opaque, 1.0, None)
+        },
+        alpha_material("plane", AlphaMode::Blend, alpha, None),
+    ];
+    let mut meshes = vec![floor_mesh(), ceiling_mesh(1)];
+    meshes.extend((0..planes).map(|index| huge_plane_mesh(0.2 + index as f32 * 0.04, 2)));
+    let mut bake = furnace_bake(16_384, 1);
+    bake.pages[0].width = 8;
+    bake.pages[0].height = 8;
+    (
+        Scene {
+            meshes,
+            materials,
+            images: Vec::new(),
+            triangle_count: 2 + 2 * planes as u64,
+        },
+        bake,
+    )
+}
+
+/// The closed-form share of a sun-lit surface's contribution that reaches the
+/// floor, with the surface albedo one for the planes and `ceiling_albedo` for
+/// the ceiling.
+///
+/// A path reaches plane `i` after `i - 1` pass-throughs, takes its surface
+/// branch with probability alpha, and otherwise passes through. The cap bounds
+/// pass-through crossings, not surfaces: planes 1 to 17 can each be shaded, and
+/// only the light beyond a 17th crossing is dropped. The surface shares
+/// therefore stop at `1 - q^17` for a deeper stack, and the ceiling is
+/// unreachable once reaching it would need more than 16 pass-throughs.
+fn closed_form_share(alpha: f32, planes: usize, ceiling_albedo: f32) -> f32 {
+    let q = 1.0 - alpha;
+    let reachable = planes.min(17);
+    let surface = 1.0 - q.powi(reachable as i32);
+    let ceiling = if planes > 16 {
+        0.0
+    } else {
+        q.powi(planes as i32)
+    };
+    surface + ceiling * ceiling_albedo
+}
+
+fn sun_contribution(bake: &BakeDescription) -> [f32; 3] {
+    let set = LightSet::build(bake, [0.0; 3]);
+    set.lights[0].contribution_over_pi([0.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 0.0])
+}
+
+/// The page-mean allowance. The measured worst mean error is 0.14 per cent at
+/// this sample count, while the estimator errors these tests guard against
+/// shift the mean by about one per cent; half a per cent leaves a 3.6-fold
+/// margin over the noise and still rejects a branch probability off by two
+/// points.
+const CLOSED_FORM_MEAN_ALLOWANCE: f32 = 5e-3;
+/// A per-texel sanity bound for local errors. The measured 16,384-sample tail
+/// reaches 1.10 per cent, above a one per cent bound, so the mean is the
+/// discriminator and this bound stays a loose local check.
+const CLOSED_FORM_TEXEL_ALLOWANCE: f32 = 2e-2;
+
+fn check_against_share(
+    report: &TraceReport,
+    raster: &Rasterised,
+    contribution: [f32; 3],
+    share: f32,
+    label: &str,
+) -> (f32, f32) {
+    let mut worst = 0.0_f32;
+    let mut sums = [0.0_f64; 3];
+    for texel in &raster.texels {
+        let actual = report.radiance[texel.page as usize];
+        for channel in 0..3 {
+            let expected = contribution[channel] * share;
+            let error = (actual[channel] - expected).abs() / expected.abs().max(1e-4);
+            worst = worst.max(error);
+            assert!(
+                error <= CLOSED_FORM_TEXEL_ALLOWANCE,
+                "{label} texel {} channel {channel}: {actual:?} against {expected} ({error})",
+                texel.page
+            );
+            sums[channel] += f64::from(actual[channel]);
+        }
+    }
+    let count = raster.texels.len().max(1) as f64;
+    let mut mean_error = 0.0_f32;
+    for (channel, sum) in sums.iter().enumerate() {
+        let mean = (sum / count) as f32;
+        let expected = contribution[channel] * share;
+        mean_error = mean_error.max((mean - expected).abs() / expected.abs().max(1e-4));
+    }
+    assert!(
+        mean_error <= CLOSED_FORM_MEAN_ALLOWANCE,
+        "{label}: page mean differs by {mean_error}"
+    );
+    (worst, mean_error)
+}
+
+#[test]
+fn the_indirect_branch_matches_a_closed_form() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    // One half-alpha plane: the floor stores alpha times the plane's sun
+    // contribution plus one minus alpha times the ceiling's, which is separable
+    // without a mirror. The extremes test the branch's two ends.
+    for alpha in [0.0001_f32, 0.5, 0.9999] {
+        let (scene, mut bake) = layered_furnace(alpha, 1, 0.5);
+        let contribution = sun_contribution(&bake);
+        let share = closed_form_share(alpha, 1, 0.5);
+        for seed in [0_u32, 7] {
+            bake.settings.seed = seed;
+            let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+            let software = trace(&device, &queue, &bake, &scene, &raster, 16_384, true, None);
+            let (worst, mean_error) = check_against_share(
+                &software,
+                &raster,
+                contribution,
+                share,
+                &format!("alpha {alpha} seed {seed}"),
+            );
+            eprintln!("alpha {alpha} seed {seed}: worst texel {worst:.3e}, mean {mean_error:.3e}");
+            if seed == 0
+                && let Some(hardware) = hardware_report(&scene, &bake, 16_384, &raster)
+            {
+                let (worst, mean_error) = check_against_share(
+                    &hardware,
+                    &raster,
+                    contribution,
+                    share,
+                    &format!("alpha {alpha} hardware"),
+                );
+                eprintln!("alpha {alpha} hardware: worst texel {worst:.3e}, mean {mean_error:.3e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_indirect_transparent_cap_bounds_a_stack() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    // Sixteen pass-throughs reach the ceiling. With seventeen planes the 17th
+    // surface is still shaded when its branch is chosen; only the pass beyond
+    // it is dropped, so the ceiling's share disappears and the closed form
+    // changes.
+    for planes in [16_usize, 17] {
+        let (scene, bake) = layered_furnace(0.1, planes, 0.5);
+        let contribution = sun_contribution(&bake);
+        let share = closed_form_share(0.1, planes, 0.5);
+        let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+        let software = trace(&device, &queue, &bake, &scene, &raster, 16_384, true, None);
+        let (worst, mean_error) = check_against_share(
+            &software,
+            &raster,
+            contribution,
+            share,
+            &format!("{planes} planes"),
+        );
+        eprintln!("{planes} planes software: worst texel {worst:.3e}, mean {mean_error:.3e}");
+        if let Some(hardware) = hardware_report(&scene, &bake, 16_384, &raster) {
+            let (worst, mean_error) = check_against_share(
+                &hardware,
+                &raster,
+                contribution,
+                share,
+                &format!("{planes} planes hardware"),
+            );
+            eprintln!("{planes} planes hardware: worst texel {worst:.3e}, mean {mean_error:.3e}");
+        }
+    }
+}
+
+#[test]
+fn the_shadow_march_handles_the_alpha_extremes() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = direct_bake();
+    let floor = alpha_material("floor", AlphaMode::Opaque, 1.0, None);
+    let base = floor_with_planes(vec![floor.clone()], Vec::new(), &[]);
+    let (base_report, base_raster) = software_report(&device, &queue, &base, &bake, 1);
+    let pages: Vec<u32> = base_raster.texels.iter().map(|texel| texel.page).collect();
+
+    // A hair above zero passes almost everything; a hair below one passes
+    // almost nothing; the transmission floor blocks the rest. No f32 alpha
+    // gives a transmission of exactly 1e-4, so the two adjacent values pin the
+    // defined `<=` side: 1.00017e-4 passes and the next f32 up (9.9957e-5) is
+    // at or below the floor and blocks.
+    let boundary = 1.0_f32 - 1e-4_f32;
+    let boundary_below = f32::from_bits(boundary.to_bits() + 1);
+    for alpha in [0.0001_f32, 0.9998, boundary, boundary_below, 0.99995] {
+        let blend = alpha_material("blend", AlphaMode::Blend, alpha, None);
+        let scene = floor_with_planes(vec![floor.clone(), blend], Vec::new(), &[(1.0, 1)]);
+        let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+        let report = trace(&device, &queue, &bake, &scene, &raster, 1, true, None);
+        let transmission = 1.0 - alpha;
+        let factor = if transmission <= 1e-4 {
+            0.0
+        } else {
+            transmission
+        };
+        for &page in &pages {
+            let expected = base_report.radiance[page as usize];
+            let actual = report.radiance[page as usize];
+            for channel in 0..3 {
+                let wanted = expected[channel] * factor;
+                assert!(
+                    (actual[channel] - wanted).abs() <= 1e-5 * expected[channel].abs().max(1e-4),
+                    "alpha {alpha} texel {page} channel {channel}: {actual:?} against {wanted}"
+                );
+            }
+        }
+        if let Some(hardware) = hardware_report(&scene, &bake, 1, &raster) {
+            for &page in &pages {
+                let expected = base_report.radiance[page as usize];
+                let actual = hardware.radiance[page as usize];
+                for channel in 0..3 {
+                    let wanted = expected[channel] * factor;
+                    assert!(
+                        (actual[channel] - wanted).abs()
+                            <= 1e-5 * expected[channel].abs().max(1e-4),
+                        "alpha {alpha} hardware texel {page} channel {channel}: \
+                         {actual:?} against {wanted}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_partial_alpha_scene_writes_the_same_exr_twice() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let scene = blend_label_scene();
+    let bake = furnace_bake(64, 1);
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let first = trace(&device, &queue, &bake, &scene, &raster, 64, true, None);
+    let second = trace(&device, &queue, &bake, &scene, &raster, 64, true, None);
+    assert_eq!(first.radiance, second.radiance, "two alpha runs differ");
+
+    let stem = format!("tandoor-alpha-determinism-{}", std::process::id());
+    let first_path = std::env::temp_dir().join(format!("{stem}-a.exr"));
+    let second_path = std::env::temp_dir().join(format!("{stem}-b.exr"));
+    tandoor_core::exr::write_radiance(
+        &first_path,
+        first.width as usize,
+        first.height as usize,
+        &first.radiance,
+    )
+    .expect("first exr");
+    tandoor_core::exr::write_radiance(
+        &second_path,
+        second.width as usize,
+        second.height as usize,
+        &second.radiance,
+    )
+    .expect("second exr");
+    let first_bytes = std::fs::read(&first_path).expect("first bytes");
+    let second_bytes = std::fs::read(&second_path).expect("second bytes");
+    let _ = std::fs::remove_file(&first_path);
+    let _ = std::fs::remove_file(&second_path);
+    assert_eq!(
+        first_bytes, second_bytes,
+        "the same alpha scene and seed wrote different EXRs"
+    );
+}
+
+/// The production measurement. Run it explicitly:
+///
+/// ```sh
+/// cargo test -p tandoor-gpu --release --test textures -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "measures the demo page at its production sizes"]
+fn measure_the_demo_page_in_both_paths() {
+    let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
+    let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake.pages[0]).expect("scene");
+    let memory = texture_memory(&scene);
+    eprintln!(
+        "textures: base {} layers at {} texels ({} bytes), metallic {} layers at {} texels \
+         ({} bytes), total {} bytes",
+        memory.base.layers,
+        memory.base.side,
+        memory.base.bytes,
+        memory.metallic.layers,
+        memory.metallic.side,
+        memory.metallic.bytes,
+        memory.bytes(),
+    );
+
+    for size in [256_u32, 4096] {
+        for bounces in [1_u32, 8] {
+            let mut bake = bake.clone();
+            bake.pages[0].width = size;
+            bake.pages[0].height = size;
+            bake.settings.bounces = bounces;
+            bake.settings.diffuse_bounces = bounces;
+            let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+
+            // The software path opens a device without ray queries and builds
+            // no acceleration structure.
+            let (adapter, device, queue) = open_device(false).expect("software device");
+            assert!(
+                !device
+                    .features()
+                    .contains(tandoor_gpu::Features::EXPERIMENTAL_RAY_QUERY),
+                "the software device requested ray queries"
+            );
+            let started = Instant::now();
+            let software = trace(&device, &queue, &bake, &scene, &raster, 64, true, None);
+            let software_seconds = started.elapsed().as_secs_f64();
+            assert!(
+                software.bvh_nodes > 0,
+                "the software path walked no hierarchy"
+            );
+            eprintln!(
+                "{size} x {size}, {bounces} bounce(s), software: {} valid texels, {} rays, \
+                 {software_seconds:.2} s, adapter {}",
+                raster.texels.len(),
+                software.rays,
+                adapter.get_info().name
+            );
+
+            let (adapter, device, queue) = open_device(true).expect("hardware device");
+            let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("structures");
+            let started = Instant::now();
+            let hardware = trace(
+                &device,
+                &queue,
+                &bake,
+                &scene,
+                &raster,
+                64,
+                false,
+                Some(&uploaded),
+            );
+            let hardware_seconds = started.elapsed().as_secs_f64();
+            let (software_mean, hardware_mean, mean_difference, within_five, p99) =
+                compare_pages(&software.radiance, &hardware.radiance, &raster);
+            eprintln!(
+                "{size} x {size}, {bounces} bounce(s), hardware: {} rays, \
+                 {hardware_seconds:.2} s, adapter {}; luminance mean software \
+                 {software_mean:.6} and hardware {hardware_mean:.6} (ratio {:.5}), \
+                 mean |difference| {mean_difference:.3e}, {within_five:.4} of texels \
+                 within 5%, 99th percentile relative difference {p99:.3e}",
+                hardware.rays,
+                adapter.get_info().name,
+                hardware_mean / software_mean,
+            );
+
+            // The cost of transparent hits: the same page with every material
+            // forced opaque. The ray difference is the extra traversals the
+            // alpha pass-throughs add.
+            let mut opaque = scene.clone();
+            for material in &mut opaque.materials {
+                material.alpha_mode = AlphaMode::Opaque;
+            }
+            let opaque_started = Instant::now();
+            let opaque_software = trace(&device, &queue, &bake, &opaque, &raster, 64, true, None);
+            let opaque_software_seconds = opaque_started.elapsed().as_secs_f64();
+            let opaque_uploaded =
+                tandoor_gpu::upload_scene(&device, &queue, &opaque).expect("structures");
+            let opaque_started = Instant::now();
+            let opaque_hardware = trace(
+                &device,
+                &queue,
+                &bake,
+                &opaque,
+                &raster,
+                64,
+                false,
+                Some(&opaque_uploaded),
+            );
+            let opaque_hardware_seconds = opaque_started.elapsed().as_secs_f64();
+            eprintln!(
+                "{size} x {size}, {bounces} bounce(s), transparent-hit cost: software \
+                 {} rays and {software_seconds:.2} s against {} rays and \
+                 {opaque_software_seconds:.2} s opaque, hardware {} rays and \
+                 {hardware_seconds:.2} s against {} rays and {opaque_hardware_seconds:.2} s",
+                software.rays, opaque_software.rays, hardware.rays, opaque_hardware.rays,
+            );
+        }
+    }
+}
+
+/// Luminance means and the spread of the two paths' results over the chart.
+fn compare_pages(
+    software: &[[f32; 4]],
+    hardware: &[[f32; 4]],
+    raster: &Rasterised,
+) -> (f64, f64, f64, f64, f32) {
+    let luminance = |value: [f32; 4]| {
+        0.2126 * f64::from(value[0]) + 0.7152 * f64::from(value[1]) + 0.0722 * f64::from(value[2])
+    };
+    let mut software_sum = 0.0_f64;
+    let mut hardware_sum = 0.0_f64;
+    let mut difference_sum = 0.0_f64;
+    let mut within_five = 0_usize;
+    let mut relative = Vec::with_capacity(raster.texels.len());
+    for texel in &raster.texels {
+        let software_value = software[texel.page as usize];
+        let hardware_value = hardware[texel.page as usize];
+        let software_luminance = luminance(software_value);
+        let hardware_luminance = luminance(hardware_value);
+        software_sum += software_luminance;
+        hardware_sum += hardware_luminance;
+        difference_sum += (hardware_luminance - software_luminance).abs();
+        let scale = software_luminance
+            .abs()
+            .max(hardware_luminance.abs())
+            .max(1e-3);
+        let relative_difference = ((hardware_luminance - software_luminance).abs() / scale) as f32;
+        if relative_difference <= 0.05 {
+            within_five += 1;
+        }
+        relative.push(relative_difference);
+    }
+    if relative.is_empty() {
+        return (0.0, 0.0, 0.0, 1.0, 0.0);
+    }
+    relative.sort_by(f32::total_cmp);
+    let count = relative.len().max(1);
+    let p99 = relative[(count * 99 / 100).min(count - 1)];
+    let count = count as f64;
+    (
+        software_sum / count,
+        hardware_sum / count,
+        difference_sum / count,
+        within_five as f64 / count,
+        p99,
+    )
+}
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn mul(value: [f32; 3], factor: f32) -> [f32; 3] {
+    [value[0] * factor, value[1] * factor, value[2] * factor]
+}
+
+fn cmul(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
+}
+
+fn div(value: [f32; 3], divisor: f32) -> [f32; 3] {
+    [value[0] / divisor, value[1] / divisor, value[2] / divisor]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn length(value: [f32; 3]) -> f32 {
+    dot(value, value).sqrt()
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize(value: [f32; 3]) -> [f32; 3] {
+    let magnitude = length(value);
+    if magnitude < 1e-12 {
+        [0.0, 1.0, 0.0]
+    } else {
+        div(value, magnitude)
+    }
+}
+
+/// Cosine-weighted hemisphere sample, mirroring the kernel.
+fn cosine_hemisphere(normal: [f32; 3], u1: f32, u2: f32) -> [f32; 3] {
+    let radius = u1.sqrt();
+    let phi = 2.0 * std::f32::consts::PI * u2;
+    let x = radius * phi.cos();
+    let y = radius * phi.sin();
+    let z = (1.0 - u1).max(0.0).sqrt();
+    let helper = if normal[0].abs() > 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let tangent = normalize(cross(helper, normal));
+    let bitangent = cross(normal, tangent);
+    normalize(add(add(mul(tangent, x), mul(bitangent, y)), mul(normal, z)))
+}

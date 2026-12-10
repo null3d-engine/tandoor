@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::bake::Page;
+use crate::texture::{MaterialTextureRef, TextureImage, TextureTransform, WrapMode};
 
 /// One texture slot that a material reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +49,38 @@ impl std::fmt::Display for TextureKind {
     }
 }
 
+/// How a material's base-colour alpha decides coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlphaMode {
+    /// The surface is fully opaque.
+    Opaque,
+    /// The surface is opaque where alpha reaches the cutoff and absent below
+    /// it.
+    Mask,
+    /// The surface's diffuse response is weighted by its alpha.
+    Blend,
+}
+
+impl AlphaMode {
+    /// The glTF material's mode.
+    pub fn from_gltf(mode: gltf::material::AlphaMode) -> Self {
+        match mode {
+            gltf::material::AlphaMode::Opaque => Self::Opaque,
+            gltf::material::AlphaMode::Mask => Self::Mask,
+            gltf::material::AlphaMode::Blend => Self::Blend,
+        }
+    }
+
+    /// The code the kernel reads.
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Opaque => 0,
+            Self::Mask => 1,
+            Self::Blend => 2,
+        }
+    }
+}
+
 /// A material texture and the coordinate set it reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterialTexture {
@@ -56,13 +89,53 @@ pub struct MaterialTexture {
 }
 
 /// A material's diffuse response and its fixed colour.
+///
+/// A texture slot multiplies its factor; a slot with no texture leaves the
+/// factor in charge. Normals stay geometric and emission is not traced, so the
+/// bake reads only the base colour and the metallic-roughness images.
 #[derive(Debug, Clone)]
 pub struct Material {
     pub name: String,
     pub base_color: [f32; 3],
+    /// The base colour factor's alpha; the image's alpha multiplies it.
+    pub base_color_alpha: f32,
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: [f32; 3],
+    pub alpha_mode: AlphaMode,
+    /// The coverage cutoff for [`AlphaMode::Mask`].
+    pub alpha_cutoff: f32,
+    pub base_color_texture: Option<MaterialTextureRef>,
+    pub metallic_roughness_texture: Option<MaterialTextureRef>,
+}
+
+impl Material {
+    /// True when the bake samples an image for this material.
+    pub fn has_sampled_texture(&self) -> bool {
+        self.base_color_texture.is_some() || self.metallic_roughness_texture.is_some()
+    }
+
+    /// The surface's alpha at a point.
+    ///
+    /// An opaque material is always one and reads no image. A mask is one at or
+    /// above the cutoff and zero below it. A blend keeps the factor times the
+    /// image alpha, so a partly transparent surface carries a proportional
+    /// share of the diffuse lobe.
+    pub fn alpha_at(&self, uv: [f32; 2], images: &[TextureImage]) -> f32 {
+        if self.alpha_mode == AlphaMode::Opaque {
+            return 1.0;
+        }
+        let mut alpha = self.base_color_alpha;
+        if let Some(texture) = self.base_color_texture {
+            alpha *=
+                images[texture.image as usize].sample_alpha(uv, texture.wrap, &texture.transform);
+        }
+        if self.alpha_mode == AlphaMode::Mask {
+            if alpha >= self.alpha_cutoff { 1.0 } else { 0.0 }
+        } else {
+            alpha.clamp(0.0, 1.0)
+        }
+    }
 }
 
 /// One mesh's triangles, in world space.
@@ -72,6 +145,9 @@ pub struct Mesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub light_uvs: Vec<[f32; 2]>,
+    /// The texture coordinate set that material images read, when the material
+    /// samples one. Empty for a factors-only material.
+    pub material_uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
     pub material: usize,
     pub target: bool,
@@ -84,6 +160,8 @@ pub struct Mesh {
 pub struct Scene {
     pub meshes: Vec<Mesh>,
     pub materials: Vec<Material>,
+    /// The images that the sampled material slots read.
+    pub images: Vec<TextureImage>,
     pub triangle_count: u64,
 }
 
@@ -112,6 +190,31 @@ pub enum SceneError {
         uv_set: u32,
         triangle: u32,
     },
+    #[error(
+        "material {material} ({name}) reads texture coordinate set {uv_set} in its {texture} texture; the bake samples material textures at set 0"
+    )]
+    UnsupportedTextureUvSet {
+        material: u32,
+        name: String,
+        texture: TextureKind,
+        uv_set: u32,
+    },
+    #[error(
+        "mesh {mesh} reads texture set 0 through material {material}, but it has no TEXCOORD_0"
+    )]
+    MissingMaterialUv { mesh: String, material: u32 },
+    #[error("image {name} has {pixels} bytes, but its {width} by {height} size needs {expected}")]
+    TextureSize {
+        name: String,
+        width: u32,
+        height: u32,
+        pixels: usize,
+        expected: usize,
+    },
+    #[error("material {name} reads image {image}, which the glTF did not decode")]
+    MissingImage { name: String, image: usize },
+    #[error("texture {name} has no image source; the bake samples core glTF textures only")]
+    TextureWithoutSource { name: String },
 }
 
 impl Scene {
@@ -122,27 +225,45 @@ impl Scene {
     /// light-map coordinates.
     pub fn load(path: impl AsRef<Path>, page: &Page) -> Result<Self, SceneError> {
         let path = path.as_ref();
-        let (document, buffers, _images) =
+        let (document, buffers, mut image_data) =
             gltf::import(path).map_err(|source| SceneError::Gltf {
                 path: path.display().to_string(),
                 source,
             })?;
 
-        let materials: Vec<Material> = document
-            .materials()
-            .map(|material| {
-                let pbr = material.pbr_metallic_roughness();
-                Material {
-                    name: material.name().unwrap_or("material").to_owned(),
-                    base_color: pbr.base_color_factor()[..3]
-                        .try_into()
-                        .expect("three channels"),
-                    metallic: pbr.metallic_factor(),
-                    roughness: pbr.roughness_factor(),
-                    emissive: material.emissive_factor(),
-                }
-            })
-            .collect();
+        // Only the images that a sampled slot reads are decoded into the scene.
+        // Normal and emissive images stay out: the bake keeps geometric normals
+        // and traces no emission, so they would cost memory and nothing else.
+        let mut images = Vec::new();
+        let mut image_layers: HashMap<usize, u32> = HashMap::new();
+        let mut materials = Vec::with_capacity(document.materials().len());
+        for material in document.materials() {
+            let pbr = material.pbr_metallic_roughness();
+            materials.push(Material {
+                name: material.name().unwrap_or("material").to_owned(),
+                base_color: pbr.base_color_factor()[..3]
+                    .try_into()
+                    .expect("three channels"),
+                base_color_alpha: pbr.base_color_factor()[3],
+                metallic: pbr.metallic_factor(),
+                roughness: pbr.roughness_factor(),
+                emissive: material.emissive_factor(),
+                alpha_mode: AlphaMode::from_gltf(material.alpha_mode()),
+                alpha_cutoff: material.alpha_cutoff().unwrap_or(0.5),
+                base_color_texture: load_texture_ref(
+                    pbr.base_color_texture(),
+                    &mut image_data,
+                    &mut images,
+                    &mut image_layers,
+                )?,
+                metallic_roughness_texture: load_texture_ref(
+                    pbr.metallic_roughness_texture(),
+                    &mut image_data,
+                    &mut images,
+                    &mut image_layers,
+                )?,
+            });
+        }
         let material_textures: Vec<Vec<MaterialTexture>> = document
             .materials()
             .map(|material| {
@@ -267,6 +388,15 @@ impl Scene {
                     .index()
                     .ok_or_else(|| SceneError::NoMaterial { mesh: name.clone() })?;
 
+                let material_uvs: Vec<[f32; 2]> = if materials[material].has_sampled_texture() {
+                    reader
+                        .read_tex_coords(0)
+                        .map(|values| values.into_f32().collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
                 if is_target {
                     target_material_triangle
                         .entry(material)
@@ -284,6 +414,7 @@ impl Scene {
                     positions,
                     normals,
                     light_uvs,
+                    material_uvs,
                     indices,
                     material,
                     target: is_target,
@@ -315,9 +446,39 @@ impl Scene {
             }
         }
 
+        // Every traced surface may be sampled at an indirect hit, so every
+        // material texture must read set 0 and every such mesh must carry it.
+        for mesh in &meshes {
+            let material = &materials[mesh.material];
+            for (kind, texture) in [
+                (TextureKind::BaseColor, material.base_color_texture),
+                (
+                    TextureKind::MetallicRoughness,
+                    material.metallic_roughness_texture,
+                ),
+            ] {
+                let Some(texture) = texture else { continue };
+                if texture.uv_set != 0 {
+                    return Err(SceneError::UnsupportedTextureUvSet {
+                        material: mesh.material as u32,
+                        name: material.name.clone(),
+                        texture: kind,
+                        uv_set: texture.uv_set,
+                    });
+                }
+                if mesh.material_uvs.is_empty() {
+                    return Err(SceneError::MissingMaterialUv {
+                        mesh: mesh.name.clone(),
+                        material: mesh.material as u32,
+                    });
+                }
+            }
+        }
+
         Ok(Self {
             meshes,
             materials,
+            images,
             triangle_count,
         })
     }
@@ -386,10 +547,170 @@ fn compute_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
         .collect()
 }
 
+/// Read one sampled material texture: its image, wrap modes and transform.
+///
+/// The image is decoded once and shared by every slot that reads it.
+fn load_texture_ref(
+    info: Option<gltf::texture::Info<'_>>,
+    decoded: &mut [gltf::image::Data],
+    images: &mut Vec<TextureImage>,
+    layers: &mut HashMap<usize, u32>,
+) -> Result<Option<MaterialTextureRef>, SceneError> {
+    let Some(info) = info else {
+        return Ok(None);
+    };
+    let texture = info.texture();
+    let Some(image) = texture.source() else {
+        return Err(SceneError::TextureWithoutSource {
+            name: texture
+                .name()
+                .map_or_else(|| format!("texture-{}", texture.index()), str::to_owned),
+        });
+    };
+    let sampler = texture.sampler();
+    let mut uv_set = info.tex_coord();
+    let mut transform = TextureTransform::default();
+    if let Some(extension) = info.texture_transform() {
+        transform = TextureTransform {
+            offset: extension.offset(),
+            rotation: extension.rotation(),
+            scale: extension.scale(),
+        };
+        if let Some(set) = extension.tex_coord() {
+            uv_set = set;
+        }
+    }
+    let wrap = [
+        WrapMode::from_gltf(sampler.wrap_s()),
+        WrapMode::from_gltf(sampler.wrap_t()),
+    ];
+
+    let index = image.index();
+    let layer = match layers.get(&index) {
+        Some(&layer) => layer,
+        None => {
+            let name = image.name().unwrap_or("image").to_owned();
+            let data = decoded
+                .get_mut(index)
+                .ok_or_else(|| SceneError::MissingImage {
+                    name: name.clone(),
+                    image: index,
+                })?;
+            let texture_image = decode_image(&name, data)?;
+            let layer = images.len() as u32;
+            images.push(texture_image);
+            layers.insert(index, layer);
+            layer
+        }
+    };
+
+    Ok(Some(MaterialTextureRef {
+        image: layer,
+        uv_set,
+        wrap,
+        transform,
+    }))
+}
+
+/// Decode one glTF image into straight eight-bit RGBA.
+///
+/// The store is eight bits a channel: a 16-bit PNG or TIFF, or a float image,
+/// is quantized here and uploaded as eight-bit RGBA. The public docs record the
+/// exclusion; a higher-precision base colour or metallic-roughness source is
+/// outside a bit-exact match.
+fn decode_image(name: &str, data: &mut gltf::image::Data) -> Result<TextureImage, SceneError> {
+    use gltf::image::Format;
+
+    // The decoded buffer moves into the scene, so the load holds one copy.
+    let pixels = std::mem::take(&mut data.pixels);
+    let (width, height, format) = (data.width, data.height, data.format);
+    let texels = width as usize * height as usize;
+    let channels = match format {
+        Format::R8 => 1,
+        Format::R8G8 => 2,
+        Format::R8G8B8 => 3,
+        Format::R8G8B8A8 => 4,
+        Format::R16 => 2,
+        Format::R16G16 => 4,
+        Format::R16G16B16 => 6,
+        Format::R16G16B16A16 => 8,
+        Format::R32G32B32FLOAT => 12,
+        Format::R32G32B32A32FLOAT => 16,
+    };
+    let expected = texels * channels;
+    if pixels.len() != expected {
+        return Err(SceneError::TextureSize {
+            name: name.to_owned(),
+            width,
+            height,
+            pixels: pixels.len(),
+            expected,
+        });
+    }
+
+    // The common case keeps the stored bytes exactly, so a base colour image's
+    // sRGB values reach the sampler untouched.
+    let rgba = if format == Format::R8G8B8A8 {
+        pixels
+    } else {
+        let mut rgba = vec![0_u8; texels * 4];
+        for texel in 0..texels {
+            for channel in 0..4 {
+                let value = if channel < channels {
+                    channel_value(format, &pixels, texel, channel, channels)
+                } else if channel == 3 {
+                    1.0
+                } else {
+                    0.0
+                };
+                rgba[texel * 4 + channel] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+        rgba
+    };
+
+    Ok(TextureImage {
+        name: name.to_owned(),
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// One channel of one texel, in the unit interval.
+fn channel_value(
+    format: gltf::image::Format,
+    pixels: &[u8],
+    texel: usize,
+    channel: usize,
+    channels: usize,
+) -> f32 {
+    use gltf::image::Format;
+
+    match format {
+        Format::R8 | Format::R8G8 | Format::R8G8B8 | Format::R8G8B8A8 => {
+            f32::from(pixels[texel * channels + channel]) / 255.0
+        }
+        Format::R16 | Format::R16G16 | Format::R16G16B16 | Format::R16G16B16A16 => {
+            let at = (texel * channels + channel) * 2;
+            f32::from(u16::from_le_bytes([pixels[at], pixels[at + 1]])) / 65_535.0
+        }
+        Format::R32G32B32FLOAT | Format::R32G32B32A32FLOAT => {
+            let at = (texel * channels + channel) * 4;
+            f32::from_le_bytes([pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]])
+        }
+    }
+}
+
 /// The coordinate set a texture info reads, including the override that
 /// `KHR_texture_transform` can carry.
 fn info_uv(info: &gltf::texture::Info<'_>) -> u32 {
-    wrapper_uv(info.tex_coord(), info.extensions())
+    // The crate parses `KHR_texture_transform` into its own field, so its
+    // override is read there; the JSON walk covers an extension the crate left
+    // opaque.
+    info.texture_transform()
+        .and_then(|transform| transform.tex_coord())
+        .unwrap_or_else(|| wrapper_uv(info.tex_coord(), info.extensions()))
 }
 
 fn wrapper_uv(base: u32, extensions: Option<&Map<String, Value>>) -> u32 {
@@ -579,6 +900,71 @@ mod tests {
     }
 
     #[test]
+    fn the_demo_materials_load_their_textures() {
+        let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
+        let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake.pages[0]).expect("scene");
+
+        let oak = scene
+            .materials
+            .iter()
+            .find(|material| material.name == "oak")
+            .expect("oak");
+        let texture = oak
+            .base_color_texture
+            .expect("oak reads a base colour image");
+        assert_eq!(texture.uv_set, 0);
+        assert_eq!(texture.wrap, [WrapMode::Repeat; 2]);
+        assert_eq!(texture.transform, TextureTransform::default());
+        let image = &scene.images[texture.image as usize];
+        assert_eq!(image.name, "wood");
+        assert_eq!((image.width, image.height), (256, 256));
+        assert_eq!(image.rgba.len(), 256 * 256 * 4);
+
+        // Two materials may share one image; the shared slot holds one layer.
+        let varnish = scene
+            .materials
+            .iter()
+            .find(|material| material.name == "varnish")
+            .expect("varnish");
+        assert_eq!(
+            varnish.base_color_texture.expect("varnish texture").image,
+            texture.image
+        );
+
+        let steel = scene
+            .materials
+            .iter()
+            .find(|material| material.name == "steel")
+            .expect("steel");
+        assert!(steel.base_color_texture.is_none());
+        let metallic = steel
+            .metallic_roughness_texture
+            .expect("steel reads the packed metallic-roughness image");
+        assert_eq!(scene.images[metallic.image as usize].name, "metal_orm");
+
+        let ceiling = scene
+            .materials
+            .iter()
+            .find(|material| material.name == "ceiling")
+            .expect("ceiling");
+        assert!(!ceiling.has_sampled_texture());
+
+        // Normal maps and emissive images cost no layer.
+        assert_eq!(scene.images.len(), 5);
+
+        for mesh in &scene.meshes {
+            if scene.materials[mesh.material].has_sampled_texture() {
+                assert_eq!(
+                    mesh.material_uvs.len(),
+                    mesh.positions.len(),
+                    "{} has no texture coordinates",
+                    mesh.name
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_texture_on_the_light_map_set_is_refused() {
         let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
         let mut page = bake.pages[0].clone();
@@ -597,6 +983,41 @@ mod tests {
             }
             other => panic!("expected a texture UV set conflict, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_material_texture_loads_its_transform_and_wrap() {
+        let (dir, result) = texture_scene(1, |value| {
+            value["samplers"] = serde_json::json!([{ "wrapS": 33071, "wrapT": 33648 }]);
+            value["textures"] = serde_json::json!([{ "source": 0, "sampler": 0 }]);
+            value["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = serde_json::json!({
+                "index": 0,
+                "extensions": {
+                    "KHR_texture_transform": {
+                        "offset": [0.1, 0.2],
+                        "rotation": 0.3,
+                        "scale": [2.0, 3.0]
+                    }
+                }
+            });
+        });
+        let scene = result.expect("the material texture loads");
+        let texture = scene.materials[0]
+            .base_color_texture
+            .expect("the base colour slot");
+        assert_eq!(texture.uv_set, 0);
+        assert_eq!(
+            texture.wrap,
+            [WrapMode::ClampToEdge, WrapMode::MirroredRepeat]
+        );
+        assert!((texture.transform.offset[0] - 0.1).abs() < 1e-6);
+        assert!((texture.transform.offset[1] - 0.2).abs() < 1e-6);
+        assert!((texture.transform.rotation - 0.3).abs() < 1e-6);
+        assert_eq!(texture.transform.scale, [2.0, 3.0]);
+        let image = &scene.images[texture.image as usize];
+        assert_eq!((image.width, image.height), (256, 256));
+        assert_eq!(image.rgba.len(), 256 * 256 * 4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn analytic_dir() -> PathBuf {
@@ -718,7 +1139,10 @@ mod tests {
             });
         });
         let error = result.expect_err("the base colour transform points at set 1");
-        assert!(matches!(error, SceneError::TextureUvSet { uv_set: 1, .. }));
+        assert!(
+            matches!(error, SceneError::TextureUvSet { uv_set: 1, .. }),
+            "{error:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

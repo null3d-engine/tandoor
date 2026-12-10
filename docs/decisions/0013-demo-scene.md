@@ -15,5 +15,5 @@ The repository is public, and the tests must run without a private checkout. The
 demo scene has 36 targets, four blockers, 197,788 triangles, 13 lights and a
 second UV set, so it exercises the same parts of the baker. Its 15 materials and
 seven textures cover matte, textured, metallic, glass, clearcoat, emissive and
-alpha-masked cases, and its lights cover point, spot, sun, area, range and
+alpha-blended cases, and its lights cover point, spot, sun, area, range and
 shadowless cases.

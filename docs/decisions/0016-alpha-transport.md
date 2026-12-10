@@ -1,0 +1,56 @@
+# D-0016: Alpha transport and texture limits
+
+- Date: 2026-12-10
+- Status: accepted
+
+## Decision
+
+The bake transports alpha as a coverage weight:
+
+- `OPAQUE` surfaces are fully present.
+- `MASK` surfaces are present where alpha reaches `alphaCutoff` (default 0.5).
+- `BLEND` surfaces carry alpha as their weight.
+
+The primary diffuse light is multiplied by alpha. An indirect ray takes the
+surface with probability alpha and passes through otherwise, with no inverse
+weight. A shadow ray crosses at most 16 transparent surfaces, multiplying the
+transmission by one minus alpha at each, and stops at the first opaque hit; the
+17th transparent hit is treated as blocked. An indirect ray bounds pass-through
+crossings, not surface hits: all surfaces up to and including the 17th keep
+their probabilities, the 17th surface is still shaded if chosen, and only the
+pass beyond the 17th crossing is dropped.
+
+Material textures are eight-bit RGBA. They read texture coordinate set 0 at mip
+level 0 with bilinear filtering, the glTF wrap modes and
+`KHR_texture_transform`. Base colour is decoded from sRGB; metallic-roughness is
+linear. Only the base-colour and metallic-roughness images affect the bake.
+
+## Reason
+
+The branch estimator is unbiased: its mean is alpha times the surface
+contribution plus one minus alpha times the pass-through contribution. It
+matches a consumer's `DIFFUSE` pass, which stores alpha times the opaque result.
+The shadow march composes transmission through a stack of transparent surfaces.
+The cap bounds the loop on a deep stack, where the remaining transmission is
+small.
+
+A bake has no ray differentials, so a mip would blur the albedo by the light-map
+density rather than the surface. Eight bits match the glTF images the engine
+reads; a higher-precision source gains no precision after the engine's
+eight-bit map.
+
+## Consequence
+
+A stack deeper than the pass-through bound is truncated: the estimator keeps the
+probabilities of every surface up to and including the 17th, and drops only the
+light beyond the 17th crossing, so the estimator is unbiased for the truncated
+path. The shadow march is conservative and blocks the 17th transparent hit. A
+16-bit or floating-point source is quantized to eight bits, so fine gradients
+lose precision. Emission textures and normal maps are not read, and the bake
+does not add an emissive material's own light.
+
+A consumer whose post-process zero-fills near-black texels must run both sides
+through that post-process or exclude those texels. The parity harness accepts an
+exclusion mask for this. The mask must be consumer-owned and fixed before the
+comparison, and the harness caps the excluded share. A mask chosen after seeing
+the result is not valid evidence.
