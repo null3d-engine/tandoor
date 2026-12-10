@@ -1,6 +1,6 @@
 //! The command line's own commands, run as a child process.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -667,6 +667,218 @@ fn bake_names_a_page_index_out_of_range() {
     );
 }
 
+/// The analytic description with a direction request.
+fn direction_description(tag: &str) -> (PathBuf, PathBuf) {
+    let folder = temp_folder(tag);
+    std::fs::create_dir_all(&folder).expect("the temp folder");
+    let mut description: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(analytic().join("analytic.bake.json")).expect("the fixture"),
+    )
+    .expect("the fixture is JSON");
+    description["scene"]["file"] =
+        serde_json::json!(analytic().join("analytic.gltf").display().to_string());
+    description["direction"] = serde_json::json!({
+        "lights": ["lamp"],
+        "weighting": "luminance",
+        "size": 8,
+        "rangeCut": true
+    });
+    let path = folder.join("direction.bake.json");
+    std::fs::write(&path, serde_json::to_string(&description).expect("JSON"))
+        .expect("write the description");
+    (folder, path)
+}
+
+/// The manifest that a direction run wrote.
+fn direction_manifest(output_folder: &Path) -> serde_json::Value {
+    let manifest = std::fs::read_to_string(output_folder.join("manifest.json"))
+        .expect("the manifest is written");
+    serde_json::from_str(&manifest).expect("the manifest is JSON")
+}
+
+#[test]
+fn bake_writes_a_default_direction_map_beside_the_radiance() {
+    let (description_folder, description) = direction_description("dir-default");
+    let output_folder = temp_folder("dir-default-out");
+    let (status, stdout, stderr) = output(
+        tandoor()
+            .arg("bake")
+            .arg(analytic().join("analytic.gltf"))
+            .arg(&description)
+            .args(["--samples", "1", "--software", "--direction"])
+            .arg("--out")
+            .arg(&output_folder),
+    );
+    if !status.success() {
+        if skipped_for_no_device(&stderr, "the default direction bake") {
+            let _ = std::fs::remove_dir_all(&description_folder);
+            return;
+        }
+        panic!("the default direction bake failed: {stderr}");
+    }
+
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    let direction_file = output_folder.join("analytic-direction.exr");
+    assert!(direction_file.is_file(), "{stdout}");
+    assert!(stdout.contains("direction:"), "{stdout}");
+    assert!(
+        stdout.contains(&direction_file.display().to_string()),
+        "the summary names the direction file:\n{stdout}"
+    );
+    let value = direction_manifest(&output_folder);
+    assert_eq!(value["direction"]["file"], "analytic-direction.exr");
+    assert_eq!(value["direction"]["size"], 8);
+    assert_eq!(value["direction"]["lights"], serde_json::json!(["lamp"]));
+    assert!(
+        value["outputs"]
+            .as_array()
+            .expect("the outputs")
+            .iter()
+            .any(|output| output["kind"] == "direction"
+                && output["file"] == "analytic-direction.exr"),
+        "{value}"
+    );
+
+    let _ = std::fs::remove_dir_all(&description_folder);
+    let _ = std::fs::remove_dir_all(&output_folder);
+}
+
+#[test]
+fn bake_writes_a_named_direction_file() {
+    let (description_folder, description) = direction_description("dir-named");
+    let output_folder = temp_folder("dir-named-out");
+    let named = output_folder.join("custom-direction.exr");
+    let (status, stdout, stderr) = output(
+        tandoor()
+            .arg("bake")
+            .arg(analytic().join("analytic.gltf"))
+            .arg(&description)
+            .args(["--samples", "1", "--software"])
+            .arg("--direction")
+            .arg(&named)
+            .arg("--out")
+            .arg(&output_folder),
+    );
+    if !status.success() {
+        if skipped_for_no_device(&stderr, "the named direction bake") {
+            let _ = std::fs::remove_dir_all(&description_folder);
+            return;
+        }
+        panic!("the named direction bake failed: {stderr}");
+    }
+
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert!(named.is_file(), "{stdout}");
+    assert!(
+        !output_folder.join("analytic-direction.exr").exists(),
+        "a named file is not also written under the default name"
+    );
+    assert!(stdout.contains(&named.display().to_string()), "{stdout}");
+    let value = direction_manifest(&output_folder);
+    assert_eq!(value["direction"]["file"], "custom-direction.exr");
+
+    let _ = std::fs::remove_dir_all(&description_folder);
+    let _ = std::fs::remove_dir_all(&output_folder);
+}
+
+#[test]
+fn bake_writes_the_description_direction_map_without_the_flag() {
+    let (description_folder, description) = direction_description("dir-description");
+    let output_folder = temp_folder("dir-description-out");
+    let (status, stdout, stderr) = output(
+        tandoor()
+            .arg("bake")
+            .arg(analytic().join("analytic.gltf"))
+            .arg(&description)
+            .args(["--samples", "1", "--software"])
+            .arg("--out")
+            .arg(&output_folder),
+    );
+    if !status.success() {
+        if skipped_for_no_device(&stderr, "the description direction bake") {
+            let _ = std::fs::remove_dir_all(&description_folder);
+            return;
+        }
+        panic!("the description direction bake failed: {stderr}");
+    }
+
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert!(
+        output_folder.join("analytic-direction.exr").is_file(),
+        "{stdout}"
+    );
+    assert!(stdout.contains("direction:"), "{stdout}");
+    let value = direction_manifest(&output_folder);
+    assert_eq!(value["direction"]["file"], "analytic-direction.exr");
+
+    let _ = std::fs::remove_dir_all(&description_folder);
+    let _ = std::fs::remove_dir_all(&output_folder);
+}
+
+#[test]
+fn probe_writes_a_default_direction_map_and_reports_it() {
+    let (description_folder, description) = direction_description("probe-dir");
+    let output_folder = temp_folder("probe-dir-out");
+    let (status, stdout, stderr) = output(
+        tandoor()
+            .arg("probe")
+            .arg(analytic().join("analytic.gltf"))
+            .arg(&description)
+            .args(["--samples", "1", "--software", "--direction"])
+            .arg("--out")
+            .arg(&output_folder),
+    );
+    if !status.success() {
+        if skipped_for_no_device(&stderr, "the direction probe") {
+            let _ = std::fs::remove_dir_all(&description_folder);
+            return;
+        }
+        panic!("the direction probe failed: {stderr}");
+    }
+
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    let direction_file = output_folder.join("analytic-direction.exr");
+    assert!(direction_file.is_file(), "{stdout}");
+    assert!(stdout.contains("direction:"), "{stdout}");
+    assert!(
+        stdout.contains(&direction_file.display().to_string()),
+        "the report names the direction file:\n{stdout}"
+    );
+    let value = direction_manifest(&output_folder);
+    assert_eq!(value["direction"]["file"], "analytic-direction.exr");
+
+    let _ = std::fs::remove_dir_all(&description_folder);
+    let _ = std::fs::remove_dir_all(&output_folder);
+}
+
+#[test]
+fn probe_reports_the_hardware_structures_when_available() {
+    let analytic = fixtures().join("analytic");
+    let (status, stdout, stderr) = output(
+        tandoor()
+            .arg("probe")
+            .arg(analytic.join("analytic.gltf"))
+            .arg(analytic.join("analytic.bake.json"))
+            .args(["--samples", "1"]),
+    );
+    if !status.success() {
+        assert!(
+            no_device(&stderr) || stderr.contains("ray queries"),
+            "the hardware probe failed for another reason: {stderr}"
+        );
+        let ray_query_missing = stderr.contains("ray queries");
+        assert!(
+            ray_query_missing || !gpu_required(),
+            "TANDOOR_GPU_REQUIRED=1 but the hardware probe has no device: {stderr}"
+        );
+        eprintln!("skipping the hardware probe: no adapter with ray queries");
+        return;
+    }
+
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert!(stdout.contains("structures:"), "{stdout}");
+}
+
 #[test]
 fn bake_refuses_a_direction_choice_without_a_request() {
     let folder = temp_folder("direction");
@@ -687,6 +899,22 @@ fn bake_refuses_a_direction_choice_without_a_request() {
             .arg(analytic().join("analytic.gltf"))
             .arg(&bake)
             .args(["--samples", "1", "--software", "--direction"]),
+    );
+    assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
+    assert!(
+        stderr.contains("no direction light set"),
+        "the error is {stderr:?}"
+    );
+
+    // A named path asks for a map just as the bare flag does.
+    let (status, _stdout, stderr) = output(
+        tandoor()
+            .arg("bake")
+            .arg(analytic().join("analytic.gltf"))
+            .arg(&bake)
+            .args(["--samples", "1", "--software"])
+            .arg("--direction")
+            .arg("custom-direction.exr"),
     );
     assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
     assert!(
