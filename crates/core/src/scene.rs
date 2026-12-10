@@ -109,6 +109,46 @@ pub struct Material {
     pub metallic_roughness_texture: Option<MaterialTextureRef>,
 }
 
+/// The Principled diffuse energy share at one roughness.
+///
+/// The game measured the values on uniform CPU panels: base colour one,
+/// metallic zero, IOR 1.5, Specular IOR Level 0.5, no coat, sheen or
+/// transmission, at 0.05 roughness steps. The remaining energy goes to the
+/// specular lobe, so a bounce's diffuse albedo is base colour times one minus
+/// metallic times this share. The table is linear between the measured points.
+pub fn specular_energy_weight(roughness: f32) -> f32 {
+    const POINTS: [f32; 21] = [
+        0.960_000_0,
+        0.960_000_3,
+        0.960_002_7,
+        0.960_013_4,
+        0.960_043_2,
+        0.960_112_2,
+        0.960_250_7,
+        0.960_500_2,
+        0.960_934_1,
+        0.961_599_6,
+        0.962_614_7,
+        0.963_982_8,
+        0.965_790_7,
+        0.967_964_4,
+        0.970_472_8,
+        0.973_191_4,
+        0.976_009_0,
+        0.978_800_9,
+        0.981_480_2,
+        0.983_952_8,
+        0.986_211_2,
+    ];
+    let scaled = roughness.clamp(0.0, 1.0) * 20.0;
+    let index = scaled.floor() as usize;
+    if index >= POINTS.len() - 1 {
+        return POINTS[POINTS.len() - 1];
+    }
+    let fraction = scaled - index as f32;
+    POINTS[index] + (POINTS[index + 1] - POINTS[index]) * fraction
+}
+
 impl Material {
     /// True when the bake samples an image for this material.
     pub fn has_sampled_texture(&self) -> bool {
@@ -1412,5 +1452,43 @@ mod tests {
         assert_eq!(scene.meshes[3].group, 2);
         assert_eq!(scene.meshes[4].group, 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_measured_specular_weights_interpolate() {
+        const MEASURED: [f32; 21] = [
+            0.960_000_0,
+            0.960_000_3,
+            0.960_002_7,
+            0.960_013_4,
+            0.960_043_2,
+            0.960_112_2,
+            0.960_250_7,
+            0.960_500_2,
+            0.960_934_1,
+            0.961_599_6,
+            0.962_614_7,
+            0.963_982_8,
+            0.965_790_7,
+            0.967_964_4,
+            0.970_472_8,
+            0.973_191_4,
+            0.976_009_0,
+            0.978_800_9,
+            0.981_480_2,
+            0.983_952_8,
+            0.986_211_2,
+        ];
+        for (index, expected) in MEASURED.iter().enumerate() {
+            let roughness = index as f32 / 20.0;
+            let actual = specular_energy_weight(roughness);
+            assert!(
+                (actual - expected).abs() <= 1e-6,
+                "roughness {roughness}: {actual} against {expected}"
+            );
+        }
+        let middle = (MEASURED[0] + MEASURED[1]) * 0.5;
+        assert!((specular_energy_weight(0.025) - middle).abs() <= 1e-6);
+        assert_eq!(specular_energy_weight(1.5), MEASURED[20]);
     }
 }

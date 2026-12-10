@@ -17,7 +17,7 @@ use tandoor_core::bake::{
 use tandoor_core::bvh::{Bvh, Ray};
 use tandoor_core::light::{LightRecord, LightSet, Random};
 use tandoor_core::raster::{Rasterised, rasterise};
-use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
+use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene, specular_energy_weight};
 use tandoor_core::texture::{MaterialTextureRef, TextureImage, TextureTransform, WrapMode};
 use tandoor_gpu::{TraceInputs, TraceReport, open_device, texture_memory, trace_page};
 
@@ -626,6 +626,7 @@ fn corner_uvs(scene: &Scene) -> Vec<[[f32; 2]; 3]> {
 fn albedo(material: &Material, uv: [f32; 2], images: &[TextureImage]) -> [f32; 3] {
     let mut base = material.base_color;
     let mut metallic = material.metallic;
+    let mut roughness = material.roughness;
     if let Some(texture) = material.base_color_texture {
         let sample =
             images[texture.image as usize].sample_base(uv, texture.wrap, &texture.transform);
@@ -635,8 +636,10 @@ fn albedo(material: &Material, uv: [f32; 2], images: &[TextureImage]) -> [f32; 3
         let sample =
             images[texture.image as usize].sample_linear(uv, texture.wrap, &texture.transform);
         metallic *= sample[1];
+        roughness *= sample[0];
     }
-    mul(base, 1.0 - metallic.clamp(0.0, 1.0))
+    let diffuse = (1.0 - metallic.clamp(0.0, 1.0)) * specular_energy_weight(roughness);
+    mul(base, diffuse)
 }
 
 fn open() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
@@ -692,7 +695,8 @@ fn a_constant_srgb_texture_decodes_to_linear_light() {
     let contribution =
         set.lights[0].contribution_over_pi([0.0, 2.0, 0.0], [0.0, -1.0, 0.0], [0.0, 2.0, 0.0]);
     let linear = tandoor_core::texture::srgb_to_linear(128.0 / 255.0);
-    let expected = mul(contribution, linear);
+    // The ceiling's roughness is one, so its diffuse share carries the weight.
+    let expected = mul(contribution, linear * specular_energy_weight(1.0));
     assert!(
         linear < 0.25,
         "sRGB byte 128 is {linear}, well below its linear byte value"
@@ -746,13 +750,131 @@ fn a_metal_texture_removes_the_diffuse_share() {
     );
     let raster = rasterise(&half, &bake.pages[0]).expect("raster");
     let report = trace(&device, &queue, &bake, &half, &raster, 512, true, None);
-    let expected = mul(contribution, 1.0 - 128.0 / 255.0);
+    let expected = mul(
+        contribution,
+        (1.0 - 128.0 / 255.0) * specular_energy_weight(1.0),
+    );
     for index in [0_usize, 511, raster.texels.len() - 1] {
         let actual = report.radiance[raster.texels[index].page as usize];
         let error = relative_error(&actual[..3], &expected[..3]);
         assert!(
             error < 5e-3,
             "texel {index}: {actual:?} against {expected:?} ({error})"
+        );
+    }
+}
+
+/// A white ceiling at one roughness and metallic factor over the white floor.
+fn roughness_furnace(roughness: f32, metallic: f32) -> Scene {
+    let mut ceiling = white_material();
+    ceiling.roughness = roughness;
+    ceiling.metallic = metallic;
+    Scene {
+        meshes: vec![floor_mesh(), ceiling_mesh(1)],
+        materials: vec![white_material(), ceiling],
+        images: Vec::new(),
+        triangle_count: 4,
+    }
+}
+
+#[test]
+fn the_bounce_albedo_carries_the_measured_specular_weight() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = furnace_bake(384, 1);
+    let mut reports = Vec::new();
+    for roughness in [0.0_f32, 0.5, 1.0] {
+        let scene = roughness_furnace(roughness, 0.0);
+        let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+        let mirror = Mirror::new(&scene, &raster, &bake);
+        let software = trace(&device, &queue, &bake, &scene, &raster, 384, true, None);
+        let stride = (raster.texels.len() / 12).max(1);
+        for index in (0..raster.texels.len()).step_by(stride).take(12) {
+            let expected = mirror.radiance(&raster, index, 384, 1);
+            let actual = software.radiance[raster.texels[index].page as usize];
+            let error = relative_error(&actual[..3], &expected[..3]);
+            assert!(
+                error < 2e-2,
+                "roughness {roughness} texel {index}: software {actual:?} against \
+                 the mirror {expected:?} ({error})"
+            );
+        }
+        if let Some(hardware) = hardware_report(&scene, &bake, 384, &raster) {
+            for index in (0..raster.texels.len()).step_by(stride).take(12) {
+                let software_value = software.radiance[raster.texels[index].page as usize];
+                let hardware_value = hardware.radiance[raster.texels[index].page as usize];
+                let error = relative_error(&hardware_value[..3], &software_value[..3]);
+                assert!(
+                    error < 2e-2,
+                    "roughness {roughness} texel {index}: hardware {hardware_value:?} \
+                     against software {software_value:?} ({error})"
+                );
+            }
+        }
+        reports.push(software);
+    }
+
+    // The geometry and the seed are the same at both ends, so every path sees
+    // the same light and the stored radiance ratio is the weight ratio.
+    let low = specular_energy_weight(0.0);
+    let high = specular_energy_weight(1.0);
+    let expected = f64::from(high / low);
+    let raster = rasterise(&roughness_furnace(0.0, 0.0), &bake.pages[0]).expect("raster");
+    for texel in &raster.texels {
+        let page = texel.page as usize;
+        let smooth = f64::from(reports[0].radiance[page][0]);
+        let rough = f64::from(reports[2].radiance[page][0]);
+        if smooth <= 0.0 {
+            continue;
+        }
+        let actual = rough / smooth;
+        assert!(
+            (actual - expected).abs() <= 1e-4 * expected,
+            "texel {page}: roughness 1 against 0 stores {actual}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn the_weight_scales_the_metal_share() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = furnace_bake(384, 1);
+    let dielectric = roughness_furnace(1.0, 0.0);
+    let half = roughness_furnace(1.0, 0.5);
+    let full = roughness_furnace(1.0, 1.0);
+    let dielectric_raster = rasterise(&dielectric, &bake.pages[0]).expect("raster");
+    let half_raster = rasterise(&half, &bake.pages[0]).expect("raster");
+    let full_raster = rasterise(&full, &bake.pages[0]).expect("raster");
+    let dielectric_report = trace(
+        &device,
+        &queue,
+        &bake,
+        &dielectric,
+        &dielectric_raster,
+        384,
+        true,
+        None,
+    );
+    let half_report = trace(&device, &queue, &bake, &half, &half_raster, 384, true, None);
+    let full_report = trace(&device, &queue, &bake, &full, &full_raster, 384, true, None);
+    for texel in &dielectric_raster.texels {
+        let page = texel.page as usize;
+        let base = dielectric_report.radiance[page][0];
+        let half_value = half_report.radiance[page][0];
+        let expected = base * 0.5;
+        assert!(
+            (half_value - expected).abs() <= 1e-4 * expected.abs().max(1e-4),
+            "texel {page}: a half metal stores {half_value}, expected {expected}"
+        );
+        assert!(
+            full_report.radiance[page][..3]
+                .iter()
+                .all(|channel| *channel == 0.0),
+            "texel {page}: a full metal stores {}",
+            full_report.radiance[page][0]
         );
     }
 }
@@ -2095,7 +2217,9 @@ fn closed_form_share(alpha: f32, planes: usize, ceiling_albedo: f32) -> f32 {
     } else {
         q.powi(planes as i32)
     };
-    surface + ceiling * ceiling_albedo
+    // The planes and the ceiling have roughness one, so every bounce surface
+    // carries the measured diffuse share.
+    (surface + ceiling * ceiling_albedo) * specular_energy_weight(1.0)
 }
 
 fn sun_contribution(bake: &BakeDescription) -> [f32; 3] {

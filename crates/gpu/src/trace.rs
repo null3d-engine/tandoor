@@ -250,7 +250,8 @@ const NO_TEXTURE: u32 = u32::MAX;
 struct GpuMaterial {
     /// The base colour factor's rgb and the metallic factor.
     base: [f32; 4],
-    /// The roughness and the emissive factor, which the bake does not trace.
+    /// The roughness factor and the emissive factor; the emissive is not
+    /// traced.
     params: [f32; 4],
     /// The base layer, the metallic-roughness layer and each slot's packed wrap
     /// modes. [`NO_TEXTURE`] marks a slot that reads the factor alone.

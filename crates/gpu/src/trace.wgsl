@@ -30,7 +30,7 @@ struct Triangle {
 struct Material {
     // rgb base colour factor, a metallic factor.
     base: vec4f,
-    // x roughness, yzw emissive factor (not traced).
+    // x roughness factor, yzw emissive factor (the emissive is not traced).
     params: vec4f,
     // x base colour layer, y metallic-roughness layer, z/w their packed wrap
     // modes. NO_TEXTURE marks a slot that reads its factor alone.
@@ -608,15 +608,40 @@ fn sample_metallic(bucket: u32, coordinate: vec2f, layer: i32) -> vec4f {
     return vec4f(1.0);
 }
 
+/// The Principled diffuse energy share at one roughness.
+///
+/// The game measured the values on uniform CPU panels: base colour one,
+/// metallic zero, IOR 1.5, Specular IOR Level 0.5, no coat, sheen or
+/// transmission, at 0.05 roughness steps. The share is linear between the
+/// measured points.
+fn specular_energy_weight(roughness: f32) -> f32 {
+    let points = array<f32, 21>(
+        0.9600000, 0.9600003, 0.9600027, 0.9600134, 0.9600432,
+        0.9601122, 0.9602507, 0.9605002, 0.9609341, 0.9615996,
+        0.9626147, 0.9639828, 0.9657907, 0.9679644, 0.9704728,
+        0.9731914, 0.9760090, 0.9788009, 0.9814802, 0.9839528,
+        0.9862112,
+    );
+    let scaled = clamp(roughness, 0.0, 1.0) * 20.0;
+    let index = min(u32(floor(scaled)), 20u);
+    if index >= 20u {
+        return points[20];
+    }
+    let fraction = scaled - f32(index);
+    return points[index] + (points[index + 1u] - points[index]) * fraction;
+}
+
 /// A surface's diffuse albedo: its textured base colour times the diffuse share.
 ///
-/// The metallic-roughness image packs metallic in blue. Principled's diffuse
-/// lobe is weighted by one minus the metalness, so a full metal reflects no
-/// diffuse light and a dielectric keeps the whole albedo.
+/// The metallic-roughness image packs metallic in blue and roughness in green.
+/// Principled's diffuse lobe is weighted by one minus the metalness and by the
+/// measured specular energy share at the surface's roughness, so a full metal
+/// reflects no diffuse light and a dielectric keeps its share of the albedo.
 fn material_albedo(material: Material, uv: vec2f) -> vec3f {
     // The base colour image's alpha is read by `material_alpha`, not here.
     var base = material.base.rgb;
     var metallic = material.base.a;
+    var roughness = material.params.x;
     if material.texture.x != NO_TEXTURE {
         let coordinate = texture_coordinate(
             uv,
@@ -636,10 +661,11 @@ fn material_albedo(material: Material, uv: vec2f) -> vec3f {
             material.metallic_scale,
             material.metallic_rect,
         );
-        metallic = metallic
-            * sample_metallic(material.buckets.y, coordinate, i32(material.texture.y)).b;
+        let sample = sample_metallic(material.buckets.y, coordinate, i32(material.texture.y));
+        metallic = metallic * sample.b;
+        roughness = roughness * sample.g;
     }
-    return base * (1.0 - clamp(metallic, 0.0, 1.0));
+    return base * (1.0 - clamp(metallic, 0.0, 1.0)) * specular_energy_weight(roughness);
 }
 
 /// A surface's alpha at a point.
