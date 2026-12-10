@@ -393,6 +393,7 @@ fn a_bright_candidate_in_a_near_black_reference_is_reported() {
         &candidate,
         &mask,
         CompareOptions::default().epsilon,
+        0.0,
     )
     .expect("write the leak heatmap");
     let bytes = std::fs::read(&heatmap_file.path).expect("read the heatmap");
@@ -712,6 +713,7 @@ fn the_heatmap_uses_the_fixed_scale_and_fails_on_non_finite() {
         &candidate,
         &mask,
         CompareOptions::default().epsilon,
+        0.0,
     )
     .expect("write the heatmap");
 
@@ -726,7 +728,7 @@ fn the_heatmap_uses_the_fixed_scale_and_fails_on_non_finite() {
     assert_eq!(&pixels[9..12], &UNCOVERED[..]);
     assert_eq!(&pixels[12..15], &BELOW_EPSILON[..]);
 
-    let text = legend(5, 1, CompareOptions::default().epsilon);
+    let text = legend(5, 1, CompareOptions::default().epsilon, 0.0);
     assert!(text.contains("+10%"));
     assert!(text.contains("magenta"));
     assert!(text.contains("orange to white"));
@@ -740,6 +742,7 @@ fn the_heatmap_uses_the_fixed_scale_and_fails_on_non_finite() {
         &candidate,
         &mask,
         CompareOptions::default().epsilon,
+        0.0,
     )
     .expect_err("a non-finite image fails the heatmap");
     assert!(matches!(
@@ -861,6 +864,8 @@ fn the_cli_requires_one_mask_source() {
         "0.9",
         "--max-exclusion-share",
         "0.25",
+        "--floor",
+        "0.05",
     ])
     .expect("the whole-page form parses");
     match whole.command {
@@ -868,6 +873,7 @@ fn the_cli_requires_one_mask_source() {
             assert!(args.whole_page);
             assert_eq!(args.min_comparable_share, 0.9);
             assert_eq!(args.max_exclusion_share, 0.25);
+            assert_eq!(args.floor, 0.05);
         }
     }
 
@@ -1039,8 +1045,15 @@ fn the_leak_scale_hits_orange_just_above_epsilon_and_white_at_one() {
     let mask = Mask::whole(2, 1);
     let heatmap_file = TempPath::new("ppm");
 
-    write_heatmap(&heatmap_file.path, &reference, &candidate, &mask, epsilon)
-        .expect("write the endpoint heatmap");
+    write_heatmap(
+        &heatmap_file.path,
+        &reference,
+        &candidate,
+        &mask,
+        epsilon,
+        0.0,
+    )
+    .expect("write the endpoint heatmap");
 
     let bytes = std::fs::read(&heatmap_file.path).expect("read the heatmap");
     let pixels = &bytes[b"P6\n2 1\n255\n".len()..];
@@ -1323,4 +1336,189 @@ fn the_summary_arithmetic_is_consistent_with_an_exclusion() {
         (sum - 1.0).abs() < 1e-12,
         "the pre-exclusion shares sum to {sum}"
     );
+}
+
+#[test]
+fn the_floor_raises_below_floor_values_before_the_statistics() {
+    let reference_file = TempPath::new("exr");
+    let candidate_file = TempPath::new("exr");
+    write_rgb(&reference_file.path, 4, 1, |x, _| match x {
+        0 => [0.01; 3],
+        1 => [0.5; 3],
+        2 => [1.0; 3],
+        _ => [2.0; 3],
+    });
+    write_rgb(&candidate_file.path, 4, 1, |x, _| match x {
+        0 => [0.09; 3],
+        1 => [0.55; 3],
+        2 => [1.0; 3],
+        _ => [2.0; 3],
+    });
+    let (reference, candidate) = read_pair(&reference_file.path, &candidate_file.path);
+    let mask = Mask::whole(4, 1);
+
+    let raw = compare(&reference, &candidate, &mask, &CompareOptions::default())
+        .expect("the raw page compares");
+    let raw_ratio = raw.channel_mean_ratio[0].expect("a ratio");
+    assert!((raw_ratio - 3.025).abs() < 1e-6, "raw ratio {raw_ratio}");
+    assert_eq!(raw.below_floor.reference, 0);
+    assert!((raw.worst_texel.relative_error - 8.0).abs() < 1e-5);
+
+    // Zero is the identity: an explicit floor of zero gives the raw report.
+    let identity = compare(
+        &reference,
+        &candidate,
+        &mask,
+        &CompareOptions {
+            floor: 0.0,
+            ..CompareOptions::default()
+        },
+    )
+    .expect("a zero floor compares");
+    assert_eq!(identity.channel_mean_ratio, raw.channel_mean_ratio);
+    assert_eq!(identity.below_floor.reference, 0);
+    assert_eq!(identity.below_floor.either, 0);
+
+    let options = CompareOptions {
+        floor: 0.1,
+        ..CompareOptions::default()
+    };
+    let report =
+        compare(&reference, &candidate, &mask, &options).expect("the floored page compares");
+
+    assert_eq!(report.floor, 0.1);
+    let ratio = report.channel_mean_ratio[0].expect("a ratio");
+    assert!((ratio - 1.025).abs() < 1e-6, "floored ratio {ratio}");
+    // The above-floor texel keeps its 10 per cent error; the sub-floor texel
+    // becomes the floor on both sides.
+    assert!((report.worst_texel.relative_error - 0.1).abs() < 1e-6);
+    assert_eq!((report.worst_texel.x, report.worst_texel.y), (1, 0));
+    assert_eq!(report.below_floor.reference, 1);
+    assert_eq!(report.below_floor.candidate, 1);
+    assert_eq!(report.below_floor.both, 1);
+    assert_eq!(report.below_floor.either, 1);
+    assert!((report.below_floor.reference_share - 0.25).abs() < 1e-12);
+    assert!((report.below_floor.either_share - 0.25).abs() < 1e-12);
+}
+
+#[test]
+fn a_sub_floor_difference_is_hidden_but_the_counts_report_it() {
+    let reference_file = TempPath::new("exr");
+    let candidate_file = TempPath::new("exr");
+    write_rgb(&reference_file.path, 2, 1, |x, _| {
+        if x == 0 { [0.01; 3] } else { [1.0; 3] }
+    });
+    write_rgb(&candidate_file.path, 2, 1, |x, _| {
+        if x == 0 { [0.09; 3] } else { [1.0; 3] }
+    });
+    let (reference, candidate) = read_pair(&reference_file.path, &candidate_file.path);
+    let mask = Mask::whole(2, 1);
+
+    let raw = compare(&reference, &candidate, &mask, &CompareOptions::default())
+        .expect("the raw page compares");
+    assert!((raw.worst_texel.relative_error - 8.0).abs() < 1e-5);
+    assert_eq!(raw.below_floor.reference, 0);
+
+    let options = CompareOptions {
+        floor: 0.1,
+        ..CompareOptions::default()
+    };
+    let report =
+        compare(&reference, &candidate, &mask, &options).expect("the floored page compares");
+
+    assert_eq!(report.channel_mean_ratio[0], Some(1.0));
+    assert_eq!(report.luminance_error.median, 0.0);
+    assert_eq!(report.luminance_error.p99_absolute, 0.0);
+    assert_eq!(report.worst_texel.relative_error, 0.0);
+    // The report stores the floored values that were compared.
+    assert_eq!(report.worst_texel.reference, [0.1; 3]);
+    assert_eq!(report.worst_texel.candidate, [0.1; 3]);
+    // The counts still show the sub-floor region on both sides.
+    assert_eq!(report.below_floor.reference, 1);
+    assert_eq!(report.below_floor.candidate, 1);
+    assert_eq!(report.below_floor.both, 1);
+    assert_eq!(report.below_floor.either, 1);
+    assert!((report.below_floor.both_share - 0.5).abs() < 1e-12);
+
+    // The heatmap agrees: the sub-floor difference is grey once floored, and
+    // red when the floor is not applied.
+    let floored_heatmap = TempPath::new("ppm");
+    write_heatmap(
+        &floored_heatmap.path,
+        &reference,
+        &candidate,
+        &mask,
+        options.epsilon,
+        options.floor,
+    )
+    .expect("write the floored heatmap");
+    let bytes = std::fs::read(&floored_heatmap.path).expect("read the heatmap");
+    let pixels = &bytes[b"P6\n2 1\n255\n".len()..];
+    assert_eq!(&pixels[0..3], &NO_CHANGE[..]);
+
+    let raw_heatmap = TempPath::new("ppm");
+    write_heatmap(
+        &raw_heatmap.path,
+        &reference,
+        &candidate,
+        &mask,
+        options.epsilon,
+        0.0,
+    )
+    .expect("write the raw heatmap");
+    let bytes = std::fs::read(&raw_heatmap.path).expect("read the heatmap");
+    let pixels = &bytes[b"P6\n2 1\n255\n".len()..];
+    assert_eq!(&pixels[0..3], &[255, 0, 0][..]);
+}
+
+#[test]
+fn a_negative_or_non_finite_floor_is_rejected() {
+    let reference_file = TempPath::new("exr");
+    let candidate_file = TempPath::new("exr");
+    write_rgb(&reference_file.path, 2, 2, |_, _| [1.0; 3]);
+    write_rgb(&candidate_file.path, 2, 2, |_, _| [1.0; 3]);
+    let (reference, candidate) = read_pair(&reference_file.path, &candidate_file.path);
+    let mask = Mask::whole(2, 2);
+
+    for floor in [-0.1, f64::NAN, f64::INFINITY, f64::MAX] {
+        let options = CompareOptions {
+            floor,
+            ..CompareOptions::default()
+        };
+        let error =
+            compare(&reference, &candidate, &mask, &options).expect_err("an invalid floor fails");
+        assert!(
+            matches!(error, ParityError::InvalidFloor { .. }),
+            "floor {floor} gave {error:?}"
+        );
+    }
+}
+
+#[test]
+fn the_floor_skips_excluded_texels() {
+    let reference_file = TempPath::new("exr");
+    let candidate_file = TempPath::new("exr");
+    write_rgb(&reference_file.path, 4, 1, |x, _| {
+        if x == 0 { [0.01; 3] } else { [1.0; 3] }
+    });
+    write_rgb(&candidate_file.path, 4, 1, |x, _| {
+        if x == 0 { [0.09; 3] } else { [1.0; 3] }
+    });
+    let (reference, candidate) = read_pair(&reference_file.path, &candidate_file.path);
+    let mask = Mask::whole(4, 1);
+    let exclude = Mask::from_chart(4, 1, vec![true, false, false, false]);
+    let options = CompareOptions {
+        floor: 0.1,
+        max_exclusion_share: 1.0,
+        ..CompareOptions::default()
+    };
+
+    let report = compare_with(&reference, &candidate, &mask, Some(&exclude), &options)
+        .expect("the floored exclusion compares");
+
+    assert_eq!(report.chart_texels, 3);
+    assert_eq!(report.comparable_texels, 3);
+    assert_eq!(report.below_floor.reference, 0);
+    assert_eq!(report.below_floor.either, 0);
+    assert_eq!(report.channel_mean_ratio[0], Some(1.0));
 }

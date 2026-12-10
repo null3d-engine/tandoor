@@ -86,6 +86,8 @@ pub enum BakeError {
     InvalidSize { field: &'static str },
     #[error("the bake description has no lights")]
     NoLights,
+    #[error("page {page} selects no lights; check its lightGroups")]
+    PageHasNoLights { page: String },
     #[error("page {page} has no valid texels; check its targets and UV set")]
     EmptyPage { page: String },
     #[error("page {page} failed the input audit: {message}")]

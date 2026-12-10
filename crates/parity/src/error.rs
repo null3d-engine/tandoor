@@ -82,6 +82,8 @@ pub enum ParityError {
     InvalidMinimumShare { share: f64 },
     #[error("the maximum exclusion share is {share}, but it must be between 0 and 1")]
     InvalidMaximumExclusionShare { share: f64 },
+    #[error("the floor is {floor}, but it must be finite, non-negative and representable as f32")]
+    InvalidFloor { floor: f64 },
     #[error(
         "the exclusion removes {removed} of {chart} chart texels ({share_percent:.2}%), above the maximum of {maximum_percent:.2}%"
     )]

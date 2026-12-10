@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
-use tandoor_core::bake::{BakeDescription, LightMode};
+use tandoor_core::bake::{BakeDescription, LightMode, PageLights};
 use tandoor_core::bvh::Bvh;
 use tandoor_core::light::{Extent, LightSet, kind_index};
 use tandoor_core::raster::Rasterised;
@@ -280,7 +280,9 @@ struct GpuLight {
     params: [f32; 4],
     /// The shadow flag, the range, and the area's width and height.
     params2: [f32; 4],
-    /// The selection weight, the direct mode and the emitter extent.
+    /// The selection weight, a spare word, the emitter extent and a spare
+    /// word. The direct/indirect split lives in the direct table and the kind
+    /// order, not in this record.
     params3: [f32; 4],
 }
 
@@ -336,6 +338,9 @@ pub struct TraceInputs<'a> {
     pub scene: &'a Scene,
     pub raster: &'a Rasterised,
     pub bake: &'a BakeDescription,
+    /// The page's resolved lights, after its group filter and each light's
+    /// mode. The kernel uploads exactly these records.
+    pub lights: &'a PageLights<'a>,
 }
 
 /// One band's timing.
@@ -395,6 +400,9 @@ pub fn trace_page(
     }
     if inputs.bake.lights.is_empty() {
         anyhow::bail!("the bake description has no lights");
+    }
+    if inputs.lights.is_empty() {
+        anyhow::bail!("the page selects no lights");
     }
 
     let trace = GpuTrace::new(device, queue, inputs, software)?;
@@ -657,7 +665,11 @@ impl GpuTrace {
         let triangles = triangle_records(inputs.scene, inputs.raster)?;
         let textures = upload_textures(device, queue, inputs.scene)?;
         let materials = material_records(inputs.scene, &textures);
-        let tables = light_records(inputs.bake, reference_point(inputs.raster));
+        let tables = light_records(
+            inputs.lights,
+            inputs.bake.settings.gain,
+            reference_point(inputs.raster),
+        );
         let triangle_starts: Vec<u32> = if software {
             Vec::new()
         } else {
@@ -1041,9 +1053,9 @@ struct LightTables {
     direct_lights: Vec<u32>,
 }
 
-/// Build the GPU's light records from the shared model.
-fn light_records(bake: &BakeDescription, reference: [f32; 3]) -> LightTables {
-    let set = LightSet::build(bake, reference);
+/// Build the GPU's light records from the page's resolved lights.
+fn light_records(selection: &PageLights<'_>, gain: f32, reference: [f32; 3]) -> LightTables {
+    let set = LightSet::build_selected(selection, gain, reference);
     let records: Vec<GpuLight> = set
         .lights
         .iter()
@@ -1075,11 +1087,7 @@ fn light_records(bake: &BakeDescription, reference: [f32; 3]) -> LightTables {
             ],
             params3: [
                 light.selection,
-                if light.mode == LightMode::DirectIndirect {
-                    1.0
-                } else {
-                    0.0
-                },
+                0.0,
                 match light.extent {
                     Extent::Delta => 0.0,
                     Extent::Sphere => 1.0,

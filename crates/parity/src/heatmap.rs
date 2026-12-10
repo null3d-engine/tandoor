@@ -36,7 +36,11 @@ pub fn write_heatmap(
     candidate: &Image,
     mask: &Mask,
     epsilon: f64,
+    floor: f64,
 ) -> Result<(), ParityError> {
+    if !(floor.is_finite() && floor >= 0.0 && floor <= f64::from(f32::MAX)) {
+        return Err(ParityError::InvalidFloor { floor });
+    }
     crate::stats::check_size(
         "the candidate",
         candidate.width,
@@ -55,8 +59,10 @@ pub fn write_heatmap(
         let colour = if !mask.chart[index] {
             UNCOVERED
         } else {
-            let reference_luminance = luminance(reference.pixels[index]);
-            let candidate_luminance = luminance(candidate.pixels[index]);
+            let reference_pixel = crate::stats::floored(reference.pixels[index], floor);
+            let candidate_pixel = crate::stats::floored(candidate.pixels[index], floor);
+            let reference_luminance = luminance(reference_pixel);
+            let candidate_luminance = luminance(candidate_pixel);
             if reference_luminance <= epsilon {
                 if candidate_luminance <= epsilon {
                     BELOW_EPSILON
@@ -78,9 +84,14 @@ pub fn write_heatmap(
 }
 
 /// The legend printed beside a heatmap.
-pub fn legend(width: usize, height: usize, epsilon: f64) -> String {
+pub fn legend(width: usize, height: usize, epsilon: f64, floor: f64) -> String {
+    let floor_line = if floor > 0.0 {
+        format!("\n  floor {floor}: values below it are raised before the difference")
+    } else {
+        String::new()
+    };
     format!(
-        "heatmap: {width} x {height} PPM, luminance relative error, grey 0, full red +{limit:.0}%, full blue -{limit:.0}%\n  black = not a chart texel or excluded by --exclude\n  magenta = chart texel with reference and candidate luminance at or below {epsilon:.0e}\n  orange to white = chart texel with reference at or below {epsilon:.0e} and a bright candidate, scaled logarithmically by candidate luminance from just above {epsilon:.0e} (orange) to {white:.1} (white)",
+        "heatmap: {width} x {height} PPM, luminance relative error, grey 0, full red +{limit:.0}%, full blue -{limit:.0}%\n  black = not a chart texel or excluded by --exclude\n  magenta = chart texel with reference and candidate luminance at or below {epsilon:.0e}\n  orange to white = chart texel with reference at or below {epsilon:.0e} and a bright candidate, scaled logarithmically by candidate luminance from just above {epsilon:.0e} (orange) to {white:.1} (white){floor_line}",
         limit = HEATMAP_LIMIT * 100.0,
         white = LEAK_LIMIT,
     )

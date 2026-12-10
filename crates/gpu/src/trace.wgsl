@@ -64,7 +64,7 @@ struct Light {
     params: vec4f,
     // x casts shadows, y range, z area width, w area height.
     params2: vec4f,
-    // x selection weight, y direct mode, z extent (0 delta, 1 sphere, 2 rect).
+    // x selection weight, y spare, z extent (0 delta, 1 sphere, 2 rect).
     params3: vec4f,
 };
 

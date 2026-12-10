@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tandoor::{BakeError, BakeOptions, CancellationToken, Progress, TraceMode, bake, devices};
-use tandoor_core::bake::{BakeDescription, DirectionSpec};
+use tandoor_core::bake::{BakeDescription, DirectionSpec, LightGroup, LightMode};
 
 fn demo_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo")
@@ -246,6 +246,24 @@ fn a_description_without_lights_is_refused() {
 }
 
 #[test]
+fn a_page_that_selects_no_lights_is_refused() {
+    let mut description = BakeDescription::load(description_path()).expect("bake");
+    description.groups.push(LightGroup {
+        name: "empty".to_owned(),
+        mode: LightMode::Indirect,
+    });
+    description.pages[0].light_groups = vec!["empty".to_owned()];
+    let path = write_description(&description, "emptygroups");
+    let mut options = options();
+    options.bake = path.clone();
+
+    let result = bake(&options, &CancellationToken::new(), |_| {});
+    assert!(matches!(result, Err(BakeError::PageHasNoLights { .. })));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn a_scene_that_the_description_does_not_name_is_refused() {
     let mut options = options();
     options.scene = description_path();
@@ -314,6 +332,31 @@ fn a_gpu_bake_reports_the_traced_settings() {
     assert_eq!(value["page"]["name"], "demo");
     assert_eq!(value["page"]["uvSet"], 1);
     assert_eq!(value["page"]["width"], 512);
+    assert_eq!(
+        value["page"]["lightRig"]["groups"],
+        serde_json::json!([
+            { "name": "room", "mode": "indirect" },
+            { "name": "spill", "mode": "direct-indirect" }
+        ])
+    );
+    assert_eq!(value["page"]["lightRig"]["lightCount"], 13);
+    assert_eq!(
+        value["page"]["lightRig"]["lights"]
+            .as_array()
+            .expect("rig lights")
+            .len(),
+        13
+    );
+    assert_eq!(
+        value["page"]["lightRig"]["lights"][12],
+        serde_json::json!({ "name": "spill", "group": "spill", "mode": "direct-indirect" })
+    );
+    assert_eq!(value["page"]["lightRig"]["directIndirect"], 1);
+    assert_eq!(value["page"]["lightRig"]["indirect"], 12);
+    assert_eq!(
+        value["page"]["lightRig"]["excludedUngrouped"],
+        serde_json::json!([])
+    );
     assert!(report.texels.charts > 0);
     assert_eq!(value["audit"]["shippedSize"], 2048);
     assert_eq!(value["audit"]["bakeSize"], 512);
@@ -435,6 +478,46 @@ fn a_software_bake_needs_no_ray_queries() {
 
     let _ = std::fs::remove_dir_all(&output);
     let _ = std::fs::remove_file(&description);
+}
+
+#[test]
+fn a_page_subset_bakes_and_records_its_rig() {
+    if devices().is_empty() {
+        tandoor_gpu::skip_without_adapter("the page subset: no GPU adapter is available");
+        return;
+    }
+
+    let base = small_description();
+    let mut description = BakeDescription::load(&base).expect("bake");
+    description.pages[0].light_groups = vec!["spill".to_owned()];
+    let path = write_description(&description, "subset");
+    let _ = std::fs::remove_file(&base);
+
+    let mut options = options();
+    options.bake = path.clone();
+    options.software = true;
+    options.samples = Some(1);
+    let output = path.with_extension("out");
+    options.output = Some(output.clone());
+
+    bake(&options, &CancellationToken::new(), |_| {}).expect("subset bake");
+
+    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
+    assert_eq!(
+        value["page"]["lightRig"]["groups"],
+        serde_json::json!([{ "name": "spill", "mode": "direct-indirect" }])
+    );
+    assert_eq!(value["page"]["lightRig"]["lightCount"], 1);
+    assert_eq!(
+        value["page"]["lightRig"]["lights"],
+        serde_json::json!([{ "name": "spill", "group": "spill", "mode": "direct-indirect" }])
+    );
+    assert_eq!(value["page"]["lightRig"]["directIndirect"], 1);
+    assert_eq!(value["page"]["lightRig"]["indirect"], 0);
+
+    let _ = std::fs::remove_dir_all(&output);
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

@@ -212,6 +212,7 @@ proptest! {
             targets: vec!["panel".to_owned()],
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
+            light_groups: Vec::new(),
         };
         let raster = rasterise(&scene, &page).expect("raster");
         prop_assume!(!raster.texels.is_empty());

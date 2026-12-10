@@ -21,7 +21,7 @@ Schema version 0 is a draft.
 | `inputs` | The scene and bake-description SHA-256 hashes, plus the description's `sources` entries. |
 | `settings` | The settings the tracer ran with: `mode`, `samples`, `diffuseBounces`, `seed`, `indirectClamp`, `gain` and `denoise`. |
 | `trace` | The actual path and counts: `mode` (`hardware` or `software`), `diffuseBounces`, `samples` and `bvhNodes` (0 on the hardware path). |
-| `page` | The page's `name`, `width`, `height` and `uvSet`. |
+| `page` | The page's `name`, `width`, `height`, `uvSet` and the light rig it traced, below. |
 | `audit` | The input audit's counts, shipped size and per-model densities, below. |
 | `calibration` | The radiance convention and intensity convention, below. |
 | `outputs` | The files written, with each output's kind. |
@@ -29,6 +29,15 @@ Schema version 0 is a draft.
 | `texels` | `pageTexels`, `validTexels`, `mirroredTriangles` and `degenerateTriangles`. `backFacing` and `outsideChart` are 0 until those measurements land. |
 | `footprint` | The secondary-hit test. `status` is `notChecked` today, with zero counts. |
 | `warnings` | Anything the bake wants the reader to know. |
+
+The light rig records what the page actually baked after its `lightGroups`
+filter. `groups` lists each resolved group and its mode, in declaration order; a
+page that names no groups records every declared group. `lights` lists each
+selected light with its name, group and resolved mode, in description order;
+`lightCount` is that list's length. `directIndirect` and `indirect` count the
+selected lights by mode. The direct pass samples the direct-indirect lights with
+positive power; every selected light takes the bounces. `excludedUngrouped`
+names the lights a named page left out because they belong to no group.
 
 ## The audit
 
@@ -70,7 +79,27 @@ sampled size; the per-model density uses the shipped size.
   "format": "tandoor.manifest",
   "schemaVersion": 0,
   "trace": { "mode": "hardware", "diffuseBounces": 1, "samples": 64, "bvhNodes": 0 },
-  "page": { "name": "demo", "width": 4096, "height": 4096, "uvSet": 1 },
+  "page": {
+    "name": "demo",
+    "width": 4096,
+    "height": 4096,
+    "uvSet": 1,
+    "lightRig": {
+      "groups": [
+        { "name": "room", "mode": "indirect" },
+        { "name": "spill", "mode": "direct-indirect" }
+      ],
+      "lights": [
+        { "name": "key", "group": "room", "mode": "indirect" },
+        { "name": "fill", "group": "room", "mode": "indirect" },
+        { "name": "spill", "group": "spill", "mode": "direct-indirect" }
+      ],
+      "lightCount": 13,
+      "directIndirect": 1,
+      "indirect": 12,
+      "excludedUngrouped": []
+    }
+  },
   "audit": {
     "shippedSize": 4096,
     "bakeSize": 4096,
@@ -109,6 +138,14 @@ sampled size; the per-model density uses the shipped size.
   "footprint": { "status": "notChecked", "checkedTexels": 0, "outsideChartTexels": 0 }
 }
 ```
+
+The example shortens the 13-light `lights` list to three entries; a real
+manifest lists every selected light.
+
+When a named page leaves ungrouped lights out, the manifest's `warnings` gains
+one line: "A page that names groups leaves every ungrouped light out. The
+`lightRig` record names them in `excludedUngrouped`, and the manifest warning
+repeats their names."
 
 The values above come from the demo's 4096 page at 64 samples and one diffuse
 bounce, with the shipped size as the only sampled size. They describe that run;

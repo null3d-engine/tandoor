@@ -11,7 +11,7 @@
 //! estimator averages the contribution over emitter samples, so a sized light
 //! gives the soft shadow that Cycles gives.
 
-use crate::bake::{BakeDescription, Light, LightKind, LightMode, spot_cosines};
+use crate::bake::{BakeDescription, Light, LightKind, LightMode, PageLights, spot_cosines};
 
 /// The circle constant that every light formula uses.
 pub const PI: f32 = std::f32::consts::PI;
@@ -276,20 +276,37 @@ pub struct LightSet {
 }
 
 impl LightSet {
-    /// Build the set from a bake description and a reference point.
+    /// Build the set from every light in a bake description.
+    ///
+    /// This ignores page selection. A page bake uses
+    /// [`build_selected`](Self::build_selected) with the page's
+    /// [`lights_for_page`](BakeDescription::lights_for_page) selection; this
+    /// method serves tests and whole-rig comparisons.
     pub fn build(bake: &BakeDescription, reference: [f32; 3]) -> Self {
-        let gain = bake.settings.gain;
-        let mut lights = Vec::with_capacity(bake.lights.len());
-        for light in &bake.lights {
-            let group_mode = light.group.as_ref().and_then(|name| {
-                bake.groups
-                    .iter()
-                    .find(|group| &group.name == name)
-                    .map(|group| group.mode)
-            });
-            lights.push(record(light, gain, group_mode));
-        }
+        let lights: Vec<LightRecord> = bake
+            .lights
+            .iter()
+            .map(|light| record(light, bake.settings.gain, bake.resolved_mode(light)))
+            .collect();
+        Self::from_records(lights, reference)
+    }
 
+    /// Build the set from one page's selected lights.
+    ///
+    /// The selection has already applied the page's group filter and resolved
+    /// each light's mode, so the resulting records hold exactly the page's rig.
+    pub fn build_selected(selection: &PageLights<'_>, gain: f32, reference: [f32; 3]) -> Self {
+        let lights = selection
+            .lights
+            .iter()
+            .zip(&selection.modes)
+            .map(|(light, &mode)| record(light, gain, mode))
+            .collect();
+        Self::from_records(lights, reference)
+    }
+
+    /// Fill the per-kind totals that selection reads.
+    fn from_records(mut lights: Vec<LightRecord>, reference: [f32; 3]) -> Self {
         let mut kind_totals = [0.0_f32; 4];
         for light in &mut lights {
             light.selection = light.selection_weight(reference);
@@ -447,7 +464,7 @@ impl Random {
     }
 }
 
-fn record(light: &Light, gain: f32, group_mode: Option<LightMode>) -> LightRecord {
+fn record(light: &Light, gain: f32, mode: LightMode) -> LightRecord {
     let (cos_outer, _) = light
         .spot_size_deg
         .map(|degrees| spot_cosines(degrees, light.spot_blend.unwrap_or(0.0)))
@@ -497,7 +514,7 @@ fn record(light: &Light, gain: f32, group_mode: Option<LightMode>) -> LightRecor
     LightRecord {
         name: light.name.clone(),
         kind: light.kind,
-        mode: light.mode.or(group_mode).unwrap_or(LightMode::Indirect),
+        mode,
         position,
         direction,
         color: light.color,
@@ -1142,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn a_group_decides_the_mode_unless_the_light_does() {
+    fn a_group_decides_the_mode_of_every_light_it_holds() {
         let groups = vec![LightGroup {
             name: "bake".to_owned(),
             mode: LightMode::DirectIndirect,
@@ -1153,7 +1170,13 @@ mod tests {
         let set = LightSet::build(&bake, [0.0; 3]);
         assert_eq!(set.lights[0].mode, LightMode::DirectIndirect);
 
-        let mut light = point_light("lamp", [0.0, 1.0, 0.0], 100.0, Some(LightMode::Indirect));
+        // A light that agrees with its group keeps the group's answer.
+        let mut light = point_light(
+            "lamp",
+            [0.0, 1.0, 0.0],
+            100.0,
+            Some(LightMode::DirectIndirect),
+        );
         light.group = Some("bake".to_owned());
         let bake = bake_with(
             vec![light],
@@ -1163,8 +1186,10 @@ mod tests {
             }],
         );
         let set = LightSet::build(&bake, [0.0; 3]);
-        assert_eq!(set.lights[0].mode, LightMode::Indirect);
+        assert_eq!(set.lights[0].mode, LightMode::DirectIndirect);
 
+        // A light outside every group reads its own mode, which defaults to
+        // indirect when it has none.
         let bake = bake_with(
             vec![point_light("lamp", [0.0, 1.0, 0.0], 100.0, None)],
             Vec::new(),

@@ -9,8 +9,8 @@ use crate::error::ParityError;
 use crate::heatmap::{self, write_heatmap};
 use crate::image::{Image, Mask};
 use crate::stats::{
-    CompareOptions, DEFAULT_BLOCK, DEFAULT_MAX_EXCLUSION_SHARE, DEFAULT_MIN_COMPARABLE_SHARE,
-    Report, compare_with,
+    CompareOptions, DEFAULT_BLOCK, DEFAULT_FLOOR, DEFAULT_MAX_EXCLUSION_SHARE,
+    DEFAULT_MIN_COMPARABLE_SHARE, Report, compare_with,
 };
 
 const CHANNELS: [&str; 3] = ["R", "G", "B"];
@@ -77,6 +77,10 @@ pub struct CompareArgs {
     /// chart before exclusion.
     #[arg(long, default_value_t = DEFAULT_MAX_EXCLUSION_SHARE)]
     pub max_exclusion_share: f64,
+    /// A runtime radiance floor applied per channel to both sides before every
+    /// statistic. Zero is the identity.
+    #[arg(long, default_value_t = DEFAULT_FLOOR)]
+    pub floor: f64,
     /// Write the difference heatmap as a binary PPM.
     #[arg(long)]
     pub heatmap: Option<PathBuf>,
@@ -112,6 +116,7 @@ fn compare_command(args: CompareArgs) -> Result<()> {
         epsilon: crate::stats::DEFAULT_EPSILON,
         min_comparable_share: args.min_comparable_share,
         max_exclusion_share: args.max_exclusion_share,
+        floor: args.floor,
     };
     let report = compare_with(&reference, &candidate, &mask, exclude.as_ref(), &options)?;
     println!(
@@ -124,10 +129,17 @@ fn compare_command(args: CompareArgs) -> Result<()> {
             Some(exclude) => mask.without(exclude)?,
             None => mask.clone(),
         };
-        write_heatmap(path, &reference, &candidate, &heatmap_mask, options.epsilon)?;
+        write_heatmap(
+            path,
+            &reference,
+            &candidate,
+            &heatmap_mask,
+            options.epsilon,
+            options.floor,
+        )?;
         println!(
             "{}",
-            heatmap::legend(report.width, report.height, options.epsilon)
+            heatmap::legend(report.width, report.height, options.epsilon, options.floor)
         );
     }
     if let Some(path) = &args.json {
@@ -207,6 +219,25 @@ pub fn summary(
             report.chart_texels_before_exclusion as f64
         )
     ));
+    if report.floor > 0.0 {
+        text.push_str(&format!(
+            "floor: {:.6} (values below the floor are raised on both sides before every statistic)\n",
+            report.floor
+        ));
+        text.push_str(&format!(
+            "below floor before flooring: reference {} ({:.2}% of the after chart); candidate {} ({:.2}%); both {} ({:.2}%); either {} ({:.2}%)\n",
+            report.below_floor.reference,
+            report.below_floor.reference_share * 100.0,
+            report.below_floor.candidate,
+            report.below_floor.candidate_share * 100.0,
+            report.below_floor.both,
+            report.below_floor.both_share * 100.0,
+            report.below_floor.either,
+            report.below_floor.either_share * 100.0
+        ));
+    } else {
+        text.push_str("floor: 0.000000 (identity; no below-floor counts)\n");
+    }
     text.push_str(&format!(
         "comparable texels: {} of {} after exclusion ({:.2}% of the after chart; {:.2}% of the chart before exclusion); minimum {:.2}% of the chart before exclusion\n",
         report.comparable_texels,

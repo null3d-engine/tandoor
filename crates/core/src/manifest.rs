@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bake::LightMode;
+
 /// The manifest's format name.
 pub const FORMAT: &str = "tandoor.manifest";
 
@@ -113,6 +115,49 @@ pub struct PageRecord {
     pub width: u32,
     pub height: u32,
     pub uv_set: u32,
+    /// The light rig the page traced with, when this manifest comes from a
+    /// trace.
+    #[serde(default)]
+    pub light_rig: Option<LightRigRecord>,
+}
+
+/// The lights one page baked, after its group filter and each light's mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LightRigRecord {
+    /// The resolved groups, in declaration order, each with its mode. A page
+    /// that names no groups resolves to every declared group.
+    pub groups: Vec<LightRigGroup>,
+    /// The selected lights, in description order.
+    pub lights: Vec<LightRigLight>,
+    /// The selected light count, which is the length of `lights`.
+    pub light_count: u64,
+    /// How many selected lights bake direct and indirect light. The direct
+    /// pass samples those with positive power.
+    pub direct_indirect: u64,
+    /// How many selected lights bake only indirect light.
+    pub indirect: u64,
+    /// Ungrouped lights a named page left out, in description order.
+    #[serde(default)]
+    pub excluded_ungrouped: Vec<String>,
+}
+
+/// One resolved light group and the mode every light in it bakes with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LightRigGroup {
+    pub name: String,
+    pub mode: LightMode,
+}
+
+/// One selected light and the group and mode the bake resolved for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LightRigLight {
+    pub name: String,
+    /// The light's group, or none for a light outside every group.
+    pub group: Option<String>,
+    pub mode: LightMode,
 }
 
 /// How many texels a page held and how the charts triangulated.

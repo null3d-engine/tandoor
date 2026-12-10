@@ -45,6 +45,9 @@ pub const DEFAULT_MIN_COMPARABLE_SHARE: f64 = 0.5;
 /// chosen after the comparison must not remove a large part of the evidence.
 pub const DEFAULT_MAX_EXCLUSION_SHARE: f64 = 0.10;
 
+/// The identity floor. Zero leaves every value unchanged.
+pub const DEFAULT_FLOOR: f64 = 0.0;
+
 /// Rec. 709 linear-luminance weights.
 pub const LUMINANCE_WEIGHTS: [f64; 3] = [0.2126, 0.7152, 0.0722];
 
@@ -55,6 +58,16 @@ pub fn luminance(pixel: [f32; 3]) -> f64 {
         + LUMINANCE_WEIGHTS[2] * f64::from(pixel[2])
 }
 
+/// Apply a runtime floor per channel. Zero is the identity.
+pub(crate) fn floored(pixel: [f32; 3], floor: f64) -> [f32; 3] {
+    if floor > 0.0 {
+        let floor = floor as f32;
+        pixel.map(|value| value.max(floor))
+    } else {
+        pixel
+    }
+}
+
 /// The settings that shape a comparison.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompareOptions {
@@ -62,6 +75,9 @@ pub struct CompareOptions {
     pub epsilon: f64,
     pub min_comparable_share: f64,
     pub max_exclusion_share: f64,
+    /// A runtime radiance floor applied to both sides before every statistic.
+    /// Zero is the identity.
+    pub floor: f64,
 }
 
 impl Default for CompareOptions {
@@ -71,6 +87,7 @@ impl Default for CompareOptions {
             epsilon: DEFAULT_EPSILON,
             min_comparable_share: DEFAULT_MIN_COMPARABLE_SHARE,
             max_exclusion_share: DEFAULT_MAX_EXCLUSION_SHARE,
+            floor: DEFAULT_FLOOR,
         }
     }
 }
@@ -97,6 +114,11 @@ pub struct Report {
     pub max_exclusion_share: f64,
     /// The consumer exclusion input, when one was supplied.
     pub exclusion: Option<Exclusion>,
+    /// The runtime radiance floor applied to both sides before every
+    /// statistic. Zero is the identity.
+    pub floor: f64,
+    /// Texels with a channel below the floor, counted before flooring.
+    pub below_floor: BelowFloor,
     /// Chart texels with reference luminance above the epsilon.
     pub comparable_texels: u64,
     /// Comparable texels over the chart texels before exclusion.
@@ -132,6 +154,30 @@ pub struct Exclusion {
     pub page_share: f64,
     /// `chart_texels` over the chart texels before exclusion.
     pub chart_share: f64,
+}
+
+/// Texels whose channels fall below the runtime floor, counted before the
+/// floor is applied. A texel is below the floor when any channel is below it.
+/// The floor makes a sub-floor difference invisible to the ratios, so these
+/// counts are the only report of it.
+#[derive(Debug, Clone, Serialize)]
+pub struct BelowFloor {
+    /// Chart texels after exclusion with a reference channel below the floor.
+    pub reference: u64,
+    /// Chart texels after exclusion with a candidate channel below the floor.
+    pub candidate: u64,
+    /// The reference and the candidate both have a channel below the floor.
+    pub both: u64,
+    /// The reference or the candidate has a channel below the floor.
+    pub either: u64,
+    /// The reference count over the chart texels after exclusion.
+    pub reference_share: f64,
+    /// The candidate count over the chart texels after exclusion.
+    pub candidate_share: f64,
+    /// The both count over the chart texels after exclusion.
+    pub both_share: f64,
+    /// The either count over the chart texels after exclusion.
+    pub either_share: f64,
 }
 
 /// The candidate light that a reference-near-black region would otherwise hide.
@@ -257,6 +303,12 @@ pub fn compare_with(
             share: options.max_exclusion_share,
         });
     }
+    if !(options.floor.is_finite() && options.floor >= 0.0 && options.floor <= f64::from(f32::MAX))
+    {
+        return Err(ParityError::InvalidFloor {
+            floor: options.floor,
+        });
+    }
     check_size(
         "the candidate",
         candidate.width,
@@ -315,15 +367,31 @@ pub fn compare_with(
     let mut channel_ratio_count = [0_u64; 3];
     let mut errors: Vec<f64> = Vec::new();
     let mut below = BelowEpsilon::default();
+    let mut below_floor = BelowFloorAccumulator::default();
     let mut leak = NearBlackAccumulator::default();
     let mut worst: Option<(usize, f64)> = None;
+    let floor_applies = options.floor > 0.0;
+    let floor = options.floor as f32;
 
     for index in 0..width * height {
         if !mask.chart[index] || exclude.is_some_and(|exclude| exclude.chart[index]) {
             continue;
         }
-        let reference_pixel = reference.pixels[index];
-        let candidate_pixel = candidate.pixels[index];
+        let raw_reference = reference.pixels[index];
+        let raw_candidate = candidate.pixels[index];
+        if floor_applies {
+            // Count the sub-floor texels before raising the values. A bias
+            // beneath the floor is invisible to every ratio, so these counts
+            // report it.
+            let reference_below = raw_reference.iter().any(|&value| value < floor);
+            let candidate_below = raw_candidate.iter().any(|&value| value < floor);
+            below_floor.reference += u64::from(reference_below);
+            below_floor.candidate += u64::from(candidate_below);
+            below_floor.both += u64::from(reference_below && candidate_below);
+            below_floor.either += u64::from(reference_below || candidate_below);
+        }
+        let reference_pixel = floored(raw_reference, options.floor);
+        let candidate_pixel = floored(raw_candidate, options.floor);
         let reference_luminance = luminance(reference_pixel);
         let candidate_luminance = luminance(candidate_pixel);
 
@@ -398,13 +466,15 @@ pub fn compare_with(
     let p99_absolute = order_statistic(&mut errors, 0.99, |a, b| a.abs().total_cmp(&b.abs())).abs();
 
     let (worst_index, relative_error) = worst.expect("a comparable texel was found");
+    let worst_reference = floored(reference.pixels[worst_index], options.floor);
+    let worst_candidate = floored(candidate.pixels[worst_index], options.floor);
     let worst_texel = WorstTexel {
         x: worst_index % width,
         y: worst_index / width,
-        reference: reference.pixels[worst_index],
-        candidate: candidate.pixels[worst_index],
-        reference_luminance: luminance(reference.pixels[worst_index]),
-        candidate_luminance: luminance(candidate.pixels[worst_index]),
+        reference: worst_reference,
+        candidate: worst_candidate,
+        reference_luminance: luminance(worst_reference),
+        candidate_luminance: luminance(worst_candidate),
         relative_error,
     };
 
@@ -461,13 +531,17 @@ pub fn compare_with(
         candidate_luminance_mean_above_epsilon: (leak.candidate_above_epsilon > 0)
             .then(|| leak.candidate_above_sum / leak.candidate_above_epsilon as f64),
         candidate_luminance_max: leak.max.map(|(value, _)| value),
-        worst: leak.max.map(|(value, index)| NearBlackTexel {
-            x: index % width,
-            y: index / width,
-            reference: reference.pixels[index],
-            candidate: candidate.pixels[index],
-            reference_luminance: luminance(reference.pixels[index]),
-            candidate_luminance: value,
+        worst: leak.max.map(|(value, index)| {
+            let reference_pixel = floored(reference.pixels[index], options.floor);
+            let candidate_pixel = floored(candidate.pixels[index], options.floor);
+            NearBlackTexel {
+                x: index % width,
+                y: index / width,
+                reference: reference_pixel,
+                candidate: candidate_pixel,
+                reference_luminance: luminance(reference_pixel),
+                candidate_luminance: value,
+            }
         }),
     };
 
@@ -493,6 +567,17 @@ pub fn compare_with(
         excluded_share: excluded as f64 / page_texels as f64,
         max_exclusion_share: options.max_exclusion_share,
         exclusion,
+        floor: options.floor,
+        below_floor: BelowFloor {
+            reference: below_floor.reference,
+            candidate: below_floor.candidate,
+            both: below_floor.both,
+            either: below_floor.either,
+            reference_share: below_floor.reference as f64 / chart_texels as f64,
+            candidate_share: below_floor.candidate as f64 / chart_texels as f64,
+            both_share: below_floor.both as f64 / chart_texels as f64,
+            either_share: below_floor.either as f64 / chart_texels as f64,
+        },
         comparable_texels,
         comparable_share,
         reference_below_epsilon: below.reference,
@@ -534,6 +619,14 @@ struct BelowEpsilon {
     candidate: u64,
     both: u64,
     candidate_compared: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BelowFloorAccumulator {
+    reference: u64,
+    candidate: u64,
+    both: u64,
+    either: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

@@ -80,6 +80,15 @@ pub struct Page {
     /// The target node names that cast no shadow.
     #[serde(default)]
     pub no_shadow_cast: Vec<String>,
+    /// The light groups the page bakes. An empty list means every light,
+    /// whether it belongs to a group or not, which keeps a description that
+    /// predates this field using the whole rig.
+    ///
+    /// When the page names groups, a light joins the page only when it names
+    /// one of them. A light outside every group belongs to no group and is not
+    /// selected; the selection records it so the bake can report the loss.
+    #[serde(default)]
+    pub light_groups: Vec<String>,
 }
 
 /// A light, with Blender-equivalent values so a Cycles bake can be reproduced.
@@ -152,6 +161,16 @@ pub enum LightMode {
     DirectIndirect,
 }
 
+impl LightMode {
+    /// The mode's name, as the schema spells it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Indirect => "indirect",
+            Self::DirectIndirect => "direct-indirect",
+        }
+    }
+}
+
 /// The cosines of a spot light's outer and inner half-angles.
 ///
 /// Cycles sets the inner half-angle to the outer one scaled by one minus the
@@ -170,6 +189,69 @@ pub struct LightGroup {
     pub name: String,
     /// Whether the group holds direct light.
     pub mode: LightMode,
+}
+
+/// The lights that one page bakes, after its group list and each light's mode.
+///
+/// The direct pass samples only [`direct_indices`](Self::direct_indices); the
+/// indirect bounces sample every light in `lights`. A light's mode decides
+/// which passes it reaches, and the page's group list decides whether it
+/// reaches the page at all.
+#[derive(Debug, Clone)]
+pub struct PageLights<'a> {
+    /// The selected lights, in bake-description order.
+    pub lights: Vec<&'a Light>,
+    /// The mode each selected light bakes with, parallel to `lights`.
+    pub modes: Vec<LightMode>,
+    /// The group names the page uses, in declaration order. A page that names
+    /// no groups resolves to every declared group.
+    pub groups: Vec<String>,
+    /// The mode of each group in `groups`, parallel to it.
+    pub group_modes: Vec<LightMode>,
+    /// The ungrouped lights a named page left out, in description order. An
+    /// empty-list page selects every light and leaves this empty.
+    pub excluded_ungrouped: Vec<String>,
+}
+
+impl PageLights<'_> {
+    /// The number of selected lights.
+    pub fn len(&self) -> usize {
+        self.lights.len()
+    }
+
+    /// True when the page selects no light.
+    pub fn is_empty(&self) -> bool {
+        self.lights.is_empty()
+    }
+
+    /// The selected light indices that bake direct light.
+    ///
+    /// This is the only set the direct pass samples. An indirect-only light is
+    /// never in this list, but it stays in `lights` for the bounces.
+    pub fn direct_indices(&self) -> Vec<usize> {
+        self.modes
+            .iter()
+            .enumerate()
+            .filter(|(_, mode)| **mode == LightMode::DirectIndirect)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The number of selected lights that bake direct and indirect light.
+    pub fn direct_indirect_count(&self) -> usize {
+        self.modes
+            .iter()
+            .filter(|mode| **mode == LightMode::DirectIndirect)
+            .count()
+    }
+
+    /// The number of selected lights that bake only indirect light.
+    pub fn indirect_count(&self) -> usize {
+        self.modes
+            .iter()
+            .filter(|mode| **mode == LightMode::Indirect)
+            .count()
+    }
 }
 
 /// The lights that build the direction map.
@@ -241,6 +323,8 @@ pub enum BakeError {
     },
     #[error("invalid bake description: {0}")]
     Invalid(String),
+    #[error("page {page} selects no lights; check its lightGroups")]
+    EmptyPageSelection { page: String },
 }
 
 impl BakeDescription {
@@ -257,6 +341,154 @@ impl BakeDescription {
         })?;
         value.validate()?;
         Ok(value)
+    }
+
+    /// The declared mode of a named group, if the group exists.
+    pub fn group_mode(&self, name: &str) -> Option<LightMode> {
+        self.groups
+            .iter()
+            .find(|group| group.name == name)
+            .map(|group| group.mode)
+    }
+
+    /// The mode one light bakes with.
+    ///
+    /// A light that names a group takes the group's mode. A light outside every
+    /// group takes its own mode, defaulting to indirect. The light's own mode
+    /// never overrides a group's; validation refuses a pair that disagrees.
+    pub fn resolved_mode(&self, light: &Light) -> LightMode {
+        if let Some(name) = &light.group
+            && let Some(mode) = self.group_mode(name)
+        {
+            return mode;
+        }
+        light.mode.unwrap_or(LightMode::Indirect)
+    }
+
+    /// Resolve the lights one page bakes.
+    ///
+    /// The page's group list filters the rig, and each selected light's mode
+    /// says which passes it reaches. An absent or empty list selects every
+    /// light, grouped or not. Every group name the page or a light names must
+    /// be declared: a light whose group is missing is an error, never a silent
+    /// drop. A named page records the ungrouped lights it leaves out. A page
+    /// that selects no light is an error, so no caller can trace a silent
+    /// zero-radiance page.
+    pub fn lights_for_page<'a>(&'a self, page: &Page) -> Result<PageLights<'a>, BakeError> {
+        let mut problems = Vec::new();
+        let named = self.page_group_selection(page, &mut problems);
+        for light in &self.lights {
+            self.light_group_problems(light, &mut problems);
+        }
+
+        if !problems.is_empty() {
+            return Err(BakeError::Invalid(problems.join("; ")));
+        }
+
+        let mut lights = Vec::new();
+        let mut modes = Vec::new();
+        let mut excluded_ungrouped = Vec::new();
+        for light in &self.lights {
+            let selected = match &named {
+                None => true,
+                Some(names) => light
+                    .group
+                    .as_deref()
+                    .is_some_and(|group| names.contains(group)),
+            };
+            if selected {
+                lights.push(light);
+                modes.push(self.resolved_mode(light));
+            } else if light.group.is_none() {
+                // A named page cannot reach a light outside every group. Keep
+                // its name so the bake can report the loss.
+                excluded_ungrouped.push(light.name.clone());
+            }
+        }
+
+        if lights.is_empty() {
+            return Err(BakeError::EmptyPageSelection {
+                page: page.name.clone(),
+            });
+        }
+
+        let selected_groups: Vec<&LightGroup> = self
+            .groups
+            .iter()
+            .filter(|group| {
+                named
+                    .as_ref()
+                    .is_none_or(|names| names.contains(group.name.as_str()))
+            })
+            .collect();
+        let groups = selected_groups
+            .iter()
+            .map(|group| group.name.clone())
+            .collect();
+        let group_modes = selected_groups.iter().map(|group| group.mode).collect();
+
+        Ok(PageLights {
+            lights,
+            modes,
+            groups,
+            group_modes,
+            excluded_ungrouped,
+        })
+    }
+
+    /// Collect the problems in a page's group list and return the declared
+    /// names it selects. None means the page names no groups and takes every
+    /// one.
+    fn page_group_selection<'p>(
+        &self,
+        page: &'p Page,
+        problems: &mut Vec<String>,
+    ) -> Option<BTreeSet<&'p str>> {
+        if page.light_groups.is_empty() {
+            return None;
+        }
+        let mut named = BTreeSet::new();
+        for name in &page.light_groups {
+            if name.trim().is_empty() {
+                problems.push(format!("page {} has an empty light group name", page.name));
+            } else if self.group_mode(name).is_none() {
+                problems.push(format!(
+                    "page {} names group {name}, which is not declared",
+                    page.name
+                ));
+            } else if !named.insert(name.as_str()) {
+                problems.push(format!("page {} names group {name} twice", page.name));
+            }
+        }
+        Some(named)
+    }
+
+    /// Collect the problems in a light's group reference and mode.
+    fn light_group_problems(&self, light: &Light, problems: &mut Vec<String>) {
+        let Some(group) = &light.group else {
+            return;
+        };
+        if group.trim().is_empty() {
+            problems.push(format!("light {} has an empty group name", light.name));
+            return;
+        }
+        let Some(group_mode) = self.group_mode(group) else {
+            problems.push(format!(
+                "light {} names group {group}, which is not declared",
+                light.name
+            ));
+            return;
+        };
+        if let Some(own) = light.mode
+            && own != group_mode
+        {
+            problems.push(format!(
+                "light {} has mode {}, but group {group} is {}",
+                light.name,
+                own.label(),
+                group_mode.label()
+            ));
+        }
     }
 
     /// Check the references and the ranges that this schema fixes.
@@ -280,15 +512,21 @@ impl BakeDescription {
         }
 
         let mut names = BTreeSet::new();
-        for light in &self.lights {
-            if !names.insert(light.name.as_str()) {
+        for (index, light) in self.lights.iter().enumerate() {
+            if light.name.trim().is_empty() {
+                problems.push(format!("light {index} has an empty name"));
+            } else if !names.insert(light.name.as_str()) {
                 problems.push(format!("light name {} is repeated", light.name));
             }
         }
 
-        let groups: BTreeSet<&str> = self.groups.iter().map(|g| g.name.as_str()).collect();
-        if groups.len() != self.groups.len() {
-            problems.push("a light group name is repeated".to_owned());
+        let mut group_names = BTreeSet::new();
+        for (index, group) in self.groups.iter().enumerate() {
+            if group.name.trim().is_empty() {
+                problems.push(format!("light group {index} has an empty name"));
+            } else if !group_names.insert(group.name.as_str()) {
+                problems.push(format!("light group name {} is repeated", group.name));
+            }
         }
 
         for page in &self.pages {
@@ -321,6 +559,20 @@ impl BakeDescription {
             if page.targets.iter().any(|name| name.trim().is_empty()) {
                 problems.push(format!("page {} has an empty target name", page.name));
             }
+            if page.blockers.iter().any(|name| name.trim().is_empty()) {
+                problems.push(format!("page {} has an empty blocker name", page.name));
+            }
+            if page
+                .no_shadow_cast
+                .iter()
+                .any(|name| name.trim().is_empty())
+            {
+                problems.push(format!(
+                    "page {} has an empty no-shadow-cast name",
+                    page.name
+                ));
+            }
+            self.page_group_selection(page, &mut problems);
         }
 
         for light in &self.lights {
@@ -377,14 +629,7 @@ impl BakeDescription {
             {
                 problems.push(format!("light {} has an invalid area", light.name));
             }
-            if let Some(group) = &light.group
-                && !groups.contains(group.as_str())
-            {
-                problems.push(format!(
-                    "light {} names group {group}, which is not declared",
-                    light.name
-                ));
-            }
+            self.light_group_problems(light, &mut problems);
             match light.kind {
                 LightKind::Point | LightKind::Spot | LightKind::Area => {
                     if light.position.is_none() {
@@ -418,7 +663,9 @@ impl BakeDescription {
                 problems.push("direction.lights is empty".to_owned());
             }
             for name in &direction.lights {
-                if !names.contains(name.as_str()) {
+                if name.trim().is_empty() {
+                    problems.push("direction has an empty light name".to_owned());
+                } else if !names.contains(name.as_str()) {
                     problems.push(format!(
                         "direction names light {name}, which is not declared"
                     ));
@@ -520,6 +767,7 @@ mod tests {
                 targets: vec!["floor".to_owned()],
                 blockers: Vec::new(),
                 no_shadow_cast: Vec::new(),
+                light_groups: Vec::new(),
             }],
             lights: vec![Light {
                 name: "key".to_owned(),
@@ -555,6 +803,219 @@ mod tests {
     #[test]
     fn a_minimal_description_is_valid() {
         minimal().validate().expect("valid");
+    }
+
+    fn grouped_light(name: &str, group: &str, mode: Option<LightMode>) -> Light {
+        Light {
+            name: name.to_owned(),
+            kind: LightKind::Point,
+            group: Some(group.to_owned()),
+            mode,
+            position: Some([0.0, 1.0, 0.0]),
+            target: None,
+            direction: None,
+            color: white(),
+            watts: 100.0,
+            radius: 0.0,
+            spot_size_deg: None,
+            spot_blend: None,
+            range: None,
+            cast_shadows: true,
+            area: None,
+        }
+    }
+
+    fn two_group_bake() -> BakeDescription {
+        let mut value = minimal();
+        value.groups = vec![
+            LightGroup {
+                name: "room".to_owned(),
+                mode: LightMode::Indirect,
+            },
+            LightGroup {
+                name: "spill".to_owned(),
+                mode: LightMode::DirectIndirect,
+            },
+        ];
+        value.lights = vec![
+            grouped_light("key", "room", None),
+            grouped_light("fill", "room", None),
+            grouped_light("spill", "spill", None),
+        ];
+        value
+    }
+
+    #[test]
+    fn a_page_without_a_group_list_keeps_every_light() {
+        let value = two_group_bake();
+        let selection = value.lights_for_page(&value.pages[0]).expect("selection");
+        assert_eq!(selection.lights.len(), 3);
+        assert_eq!(selection.groups, vec!["room", "spill"]);
+        assert_eq!(
+            selection.group_modes,
+            vec![LightMode::Indirect, LightMode::DirectIndirect]
+        );
+        assert!(selection.excluded_ungrouped.is_empty());
+        assert_eq!(selection.indirect_count(), 2);
+        assert_eq!(selection.direct_indirect_count(), 1);
+    }
+
+    #[test]
+    fn two_pages_with_disjoint_groups_use_disjoint_lights() {
+        let value = two_group_bake();
+        let mut first = value.pages[0].clone();
+        first.light_groups = vec!["room".to_owned()];
+        let mut second = value.pages[0].clone();
+        second.light_groups = vec!["spill".to_owned()];
+
+        let first = value.lights_for_page(&first).expect("room selection");
+        let second = value.lights_for_page(&second).expect("spill selection");
+        let first_names: Vec<&str> = first
+            .lights
+            .iter()
+            .map(|light| light.name.as_str())
+            .collect();
+        let second_names: Vec<&str> = second
+            .lights
+            .iter()
+            .map(|light| light.name.as_str())
+            .collect();
+        assert_eq!(first_names, vec!["key", "fill"]);
+        assert_eq!(second_names, vec!["spill"]);
+        assert!(first_names.iter().all(|name| !second_names.contains(name)));
+        assert_eq!(first.groups, vec!["room"]);
+        assert_eq!(second.groups, vec!["spill"]);
+    }
+
+    #[test]
+    fn a_page_that_names_a_missing_group_is_refused() {
+        let mut value = two_group_bake();
+        value.pages[0].light_groups = vec!["missing".to_owned()];
+        let error = value
+            .validate()
+            .expect_err("the page names a missing group");
+        assert!(
+            error
+                .to_string()
+                .contains("page demo names group missing, which is not declared"),
+            "{error}"
+        );
+
+        let error = value
+            .lights_for_page(&value.pages[0])
+            .expect_err("selection refuses the missing group");
+        assert!(error.to_string().contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn a_light_mode_cannot_disagree_with_its_group() {
+        let mut value = two_group_bake();
+        value.lights[0].mode = Some(LightMode::DirectIndirect);
+        let error = value
+            .validate()
+            .expect_err("the light contradicts its group");
+        assert!(
+            error
+                .to_string()
+                .contains("light key has mode direct-indirect, but group room is indirect"),
+            "{error}"
+        );
+
+        value.lights[0].mode = Some(LightMode::Indirect);
+        value
+            .validate()
+            .expect("a light that agrees with its group is valid");
+    }
+
+    #[test]
+    fn the_direct_pass_never_takes_an_indirect_only_light() {
+        let value = two_group_bake();
+        let selection = value.lights_for_page(&value.pages[0]).expect("selection");
+        assert_eq!(selection.direct_indices(), vec![2]);
+        assert_eq!(selection.lights[2].name, "spill");
+        assert_eq!(selection.modes[0], LightMode::Indirect);
+        assert_eq!(selection.modes[2], LightMode::DirectIndirect);
+    }
+
+    #[test]
+    fn a_page_that_selects_no_lights_is_a_named_error() {
+        let mut value = two_group_bake();
+        value.groups.push(LightGroup {
+            name: "empty".to_owned(),
+            mode: LightMode::Indirect,
+        });
+        value.pages[0].light_groups = vec!["empty".to_owned()];
+        let error = value
+            .lights_for_page(&value.pages[0])
+            .expect_err("the page selects no light");
+        assert!(
+            matches!(&error, BakeError::EmptyPageSelection { page } if page == "demo"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("selects no lights"), "{error}");
+    }
+
+    #[test]
+    fn a_reversed_page_group_list_resolves_in_declaration_order() {
+        let value = two_group_bake();
+        let mut page = value.pages[0].clone();
+        page.light_groups = vec!["spill".to_owned(), "room".to_owned()];
+        let selection = value.lights_for_page(&page).expect("selection");
+        assert_eq!(selection.groups, vec!["room", "spill"]);
+        assert_eq!(
+            selection.group_modes,
+            vec![LightMode::Indirect, LightMode::DirectIndirect]
+        );
+    }
+
+    #[test]
+    fn an_ungrouped_light_uses_its_own_mode_on_an_empty_list_page() {
+        let mut value = two_group_bake();
+        value.lights.push(Light {
+            name: "stray".to_owned(),
+            group: None,
+            mode: Some(LightMode::DirectIndirect),
+            ..grouped_light("stray", "room", None)
+        });
+        let selection = value.lights_for_page(&value.pages[0]).expect("selection");
+        let index = selection
+            .lights
+            .iter()
+            .position(|light| light.name == "stray")
+            .expect("the stray light");
+        assert_eq!(selection.modes[index], LightMode::DirectIndirect);
+        assert!(selection.direct_indices().contains(&index));
+        assert!(selection.excluded_ungrouped.is_empty());
+    }
+
+    #[test]
+    fn a_light_outside_the_named_groups_is_not_selected() {
+        let mut value = two_group_bake();
+        value.lights.push(Light {
+            name: "stray".to_owned(),
+            group: None,
+            mode: Some(LightMode::DirectIndirect),
+            ..grouped_light("stray", "room", None)
+        });
+        value.pages[0].light_groups = vec!["spill".to_owned()];
+        let selection = value.lights_for_page(&value.pages[0]).expect("selection");
+        assert_eq!(selection.lights.len(), 1);
+        assert_eq!(selection.lights[0].name, "spill");
+        assert_eq!(selection.excluded_ungrouped, vec!["stray"]);
+    }
+
+    #[test]
+    fn the_demo_page_resolves_every_group() {
+        let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo");
+        let value = BakeDescription::load(demo.join("demo-room.bake.json")).expect("bake");
+        let selection = value
+            .lights_for_page(&value.pages[0])
+            .expect("the demo page selection");
+        assert_eq!(selection.groups, vec!["room", "spill"]);
+        assert_eq!(selection.lights.len(), value.lights.len());
+        assert_eq!(selection.lights.len(), 13, "the demo rig holds 13 lights");
+        assert_eq!(selection.indirect_count(), 12);
+        assert_eq!(selection.direct_indirect_count(), 1);
     }
 
     #[test]

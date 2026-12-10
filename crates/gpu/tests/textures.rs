@@ -41,6 +41,7 @@ fn page(width: u32, height: u32) -> Page {
         targets: vec!["floor".to_owned()],
         blockers: vec!["ceiling".to_owned()],
         no_shadow_cast: Vec::new(),
+        light_groups: Vec::new(),
     }
 }
 
@@ -218,11 +219,13 @@ fn trace(
     software: bool,
     uploaded: Option<&tandoor_gpu::UploadedScene>,
 ) -> TraceReport {
+    let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
     let inputs = TraceInputs {
         uploaded,
         scene,
         raster,
         bake,
+        lights: &lights,
     };
     trace_page(device, queue, &inputs, samples, software, |_, _| true).expect("trace")
 }
@@ -1066,6 +1069,7 @@ fn direct_bake() -> BakeDescription {
             targets: vec!["floor".to_owned()],
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
+            light_groups: Vec::new(),
         }],
         lights: vec![Light {
             name: "key".to_owned(),

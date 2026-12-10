@@ -81,6 +81,12 @@ The mask must be consumer-owned and fixed before the comparison; the harness
 caps the excluded share. A mask chosen after seeing the result is not valid
 evidence.
 
+A consumer may also apply a runtime radiance floor after decoding and before
+intensity. A parity comparison must apply the same floor to both sides, or
+exclude the below-floor texels with a registered exclusion mask. It must never
+compare a floored texel as if it were lit. The harness reports both below-floor
+shares before flooring, so the gate sees what the floor hid.
+
 ## Next
 
 - [Light maps](light-maps.md)

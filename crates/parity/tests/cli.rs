@@ -86,6 +86,16 @@ fn write_exclusion(
         .expect("write the exclusion mask");
 }
 
+fn write_floor_page(path: &Path, low: f32) {
+    let data: Vec<[f32; 4]> = (0..16)
+        .map(|index| {
+            let value = if index == 0 { low } else { 1.0 };
+            [value, value, value, 1.0]
+        })
+        .collect();
+    tandoor_core::exr::write_radiance(path, 4, 4, &data).expect("write radiance");
+}
+
 fn run(arguments: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_tandoor-parity"))
         .args(arguments)
@@ -319,4 +329,52 @@ fn an_exclusion_over_the_cap_exits_non_zero() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("above the maximum"), "stderr: {stderr}");
     assert!(stderr.contains("4 of 16 chart texels"), "stderr: {stderr}");
+}
+
+#[test]
+fn a_floor_hides_a_sub_floor_difference() {
+    let dir = TempDir::new();
+    let reference = dir.join("reference.exr");
+    let candidate = dir.join("candidate.exr");
+    let report = dir.join("report.json");
+    write_floor_page(&reference, 0.01);
+    write_floor_page(&candidate, 0.09);
+
+    let output = run(&[
+        "compare",
+        "--reference",
+        reference.to_str().expect("a path"),
+        "--candidate",
+        candidate.to_str().expect("a path"),
+        "--whole-page",
+        "--floor",
+        "0.1",
+        "--json",
+        report.to_str().expect("a path"),
+    ]);
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("floor: 0.100000"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("below floor before flooring"),
+        "stdout: {stdout}"
+    );
+
+    let text = std::fs::read_to_string(&report).expect("read the report");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("parse the report");
+    assert_eq!(value["floor"], 0.1);
+    assert_eq!(value["below_floor"]["reference"], 1);
+    assert_eq!(value["below_floor"]["candidate"], 1);
+    assert_eq!(value["below_floor"]["both"], 1);
+    assert_eq!(value["below_floor"]["either"], 1);
+    let ratio = value["channel_mean_ratio"][0]
+        .as_f64()
+        .expect("the red ratio");
+    assert!((ratio - 1.0).abs() < 1e-9, "ratio {ratio}");
+    assert_eq!(value["worst_texel"]["relative_error"], 0.0);
 }

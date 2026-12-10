@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use tandoor_core::bake::{
-    BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SceneRef, Settings,
+    BakeDescription, Light, LightGroup, LightKind, LightMode, Page, PageLights, SceneRef, Settings,
 };
 use tandoor_core::bvh::{Bvh, Ray};
 use tandoor_core::light::{LightRecord, LightSet, Random, clamp_indirect};
@@ -29,6 +29,7 @@ fn fixture_page() -> Page {
         targets: vec!["floor".to_owned()],
         blockers: vec!["ceiling".to_owned()],
         no_shadow_cast: Vec::new(),
+        light_groups: Vec::new(),
     }
 }
 
@@ -222,6 +223,62 @@ fn sun_light(name: &str, colour: [f32; 3], watts: f32) -> Light {
     }
 }
 
+/// A point light in a named group, with no shadow rays.
+fn fixture_point_light(name: &str, group: &str, position: [f32; 3], colour: [f32; 3]) -> Light {
+    Light {
+        name: name.to_owned(),
+        kind: LightKind::Point,
+        group: Some(group.to_owned()),
+        mode: None,
+        position: Some(position),
+        target: None,
+        direction: None,
+        color: colour,
+        watts: 100.0,
+        radius: 0.0,
+        spot_size_deg: None,
+        spot_blend: None,
+        range: None,
+        cast_shadows: false,
+        area: None,
+    }
+}
+
+/// Two groups with two point lights each. Group `a` bakes direct and indirect
+/// light; group `b` bakes only indirect light. The colours make each group's
+/// light visible in the radiance channels.
+fn two_group_bake(bounces: u32) -> BakeDescription {
+    let mut bake = fixture_bake(0.0, 256, bounces, false);
+    bake.lights = vec![
+        fixture_point_light("a_red", "a", [0.6, 1.2, 0.0], [1.0, 0.0, 0.0]),
+        fixture_point_light("a_green", "a", [-0.6, 1.2, 0.0], [0.0, 1.0, 0.0]),
+        fixture_point_light("b_blue", "b", [0.0, 1.2, 0.6], [0.0, 0.0, 1.0]),
+        fixture_point_light("b_cyan", "b", [0.0, 1.2, -0.6], [0.0, 1.0, 1.0]),
+    ];
+    bake.groups = vec![
+        LightGroup {
+            name: "a".to_owned(),
+            mode: LightMode::DirectIndirect,
+        },
+        LightGroup {
+            name: "b".to_owned(),
+            mode: LightMode::Indirect,
+        },
+    ];
+    bake.pages[0].light_groups = vec!["a".to_owned()];
+    bake
+}
+
+fn channel_sums(report: &tandoor_gpu::TraceReport) -> [f64; 3] {
+    let mut sums = [0.0_f64; 3];
+    for pixel in &report.radiance {
+        for (sum, &value) in sums.iter_mut().zip(pixel.iter()) {
+            *sum += f64::from(value);
+        }
+    }
+    sums
+}
+
 /// A narrow spot that cannot reach the furnace ceiling. Its kind is present,
 /// but every ceiling hit is outside its cone.
 fn rejected_spot() -> Light {
@@ -302,11 +359,13 @@ fn trace(
     software: bool,
     uploaded: Option<&tandoor_gpu::UploadedScene>,
 ) -> tandoor_gpu::TraceReport {
+    let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
     let inputs = TraceInputs {
         uploaded,
         scene,
         raster,
         bake,
+        lights: &lights,
     };
     trace_page(device, queue, &inputs, samples, software, |_, _| true).expect("trace")
 }
@@ -396,6 +455,231 @@ fn the_direct_pass_matches_the_core_model() {
 }
 
 #[test]
+fn the_passes_follow_each_lights_mode() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the pass modes: no GPU adapter is available");
+        return;
+    };
+    let scene = fixture_scene();
+    let raster = {
+        let bake = fixture_bake(0.0, 1, 0, false);
+        raster(&bake, &scene)
+    };
+    assert!(!raster.texels.is_empty());
+
+    // An indirect-only light is never part of the direct pass.
+    let mut indirect = fixture_bake(0.0, 1, 0, false);
+    indirect.groups[0].mode = LightMode::Indirect;
+    let report = trace(&device, &queue, &indirect, &scene, &raster, 1, true, None);
+    assert!(
+        report.radiance.iter().all(|pixel| pixel[..3] == [0.0; 3]),
+        "the direct pass took an indirect-only light"
+    );
+
+    // The same light reaches the map through one bounce.
+    let mut bounced = fixture_bake(0.0, 4, 1, false);
+    bounced.groups[0].mode = LightMode::Indirect;
+    let report = trace(&device, &queue, &bounced, &scene, &raster, 4, true, None);
+    assert_eq!(report.bounces, 1);
+    assert!(
+        report.radiance.iter().any(|pixel| pixel[0] > 0.0),
+        "the bounces did not take the indirect-only light"
+    );
+
+    // A direct-and-indirect light reaches the direct pass.
+    let direct = fixture_bake(0.0, 1, 0, false);
+    let report = trace(&device, &queue, &direct, &scene, &raster, 1, true, None);
+    assert!(
+        report.radiance.iter().any(|pixel| pixel[0] > 0.0),
+        "the direct pass skipped a direct-and-indirect light"
+    );
+
+    // The same light also reaches the bounces, so one bounce adds light on top
+    // of the direct pass.
+    let direct_only = trace(
+        &device,
+        &queue,
+        &fixture_bake(0.0, 64, 0, false),
+        &scene,
+        &raster,
+        64,
+        true,
+        None,
+    );
+    let with_bounce = trace(
+        &device,
+        &queue,
+        &fixture_bake(0.0, 64, 1, false),
+        &scene,
+        &raster,
+        64,
+        true,
+        None,
+    );
+    let direct_sum: f64 = direct_only
+        .radiance
+        .iter()
+        .map(|pixel| f64::from(pixel[0]))
+        .sum();
+    let bounce_sum: f64 = with_bounce
+        .radiance
+        .iter()
+        .map(|pixel| f64::from(pixel[0]))
+        .sum();
+    assert!(
+        bounce_sum > direct_sum * 1.000_1,
+        "the bounces skipped a direct-and-indirect light: {direct_sum} then {bounce_sum}"
+    );
+}
+
+#[test]
+fn a_page_subset_selects_lights_in_every_pass() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the page subset: no GPU adapter is available");
+        return;
+    };
+    let scene = fixture_scene();
+    let raster = {
+        let bake = two_group_bake(0);
+        raster(&bake, &scene)
+    };
+
+    // Group a: the direct pass holds exactly its two lights.
+    let direct = two_group_bake(0);
+    let selection = direct.lights_for_page(&direct.pages[0]).expect("selection");
+    let names: Vec<&str> = selection
+        .lights
+        .iter()
+        .map(|light| light.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["a_red", "a_green"]);
+    assert_eq!(selection.direct_indices().len(), 2);
+    let set = LightSet::build_selected(&selection, direct.settings.gain, [0.0; 3]);
+    let report = trace(&device, &queue, &direct, &scene, &raster, 256, true, None);
+    for (index, texel) in raster.texels.iter().enumerate() {
+        let (point, normal) = texel_point(&raster, index);
+        let mut expected = [0.0_f32; 3];
+        for light in &set.lights {
+            if light.mode == LightMode::DirectIndirect {
+                expected = add(
+                    expected,
+                    light.contribution_over_pi(point, normal, light.position),
+                );
+            }
+        }
+        let actual = report.radiance[texel.page as usize];
+        for channel in 0..3 {
+            let tolerance = 1e-4_f32.max(expected[channel] * 1e-3);
+            assert!(
+                (actual[channel] - expected[channel]).abs() <= tolerance,
+                "texel {index} channel {channel}: {} against {}",
+                actual[channel],
+                expected[channel]
+            );
+        }
+        assert_eq!(
+            actual[2], 0.0,
+            "group b leaked into the direct pass at texel {index}"
+        );
+    }
+    let sums = channel_sums(&report);
+    assert!(sums[0] > 0.0 && sums[1] > 0.0);
+
+    // Group b: an indirect-only group takes no direct pass.
+    let mut indirect_only = two_group_bake(0);
+    indirect_only.pages[0].light_groups = vec!["b".to_owned()];
+    let report = trace(
+        &device,
+        &queue,
+        &indirect_only,
+        &scene,
+        &raster,
+        256,
+        true,
+        None,
+    );
+    assert!(
+        report.radiance.iter().all(|pixel| pixel[..3] == [0.0; 3]),
+        "the direct pass took an indirect-only group"
+    );
+
+    // Group a bounces: its red and green lights reach the ceiling, with no
+    // blue from group b.
+    let mut a_bounce = two_group_bake(1);
+    a_bounce.pages[0].light_groups = vec!["a".to_owned()];
+    let sums = channel_sums(&trace(
+        &device, &queue, &a_bounce, &scene, &raster, 256, true, None,
+    ));
+    assert!(
+        sums[0] > 0.0 && sums[1] > 0.0,
+        "group a did not bounce: {sums:?}"
+    );
+    assert_eq!(
+        sums[2], 0.0,
+        "group b leaked into group a's bounces: {sums:?}"
+    );
+
+    // Group b bounces: its blue and cyan lights reach the ceiling, with no red
+    // from group a.
+    let mut b_bounce = two_group_bake(1);
+    b_bounce.pages[0].light_groups = vec!["b".to_owned()];
+    let sums = channel_sums(&trace(
+        &device, &queue, &b_bounce, &scene, &raster, 256, true, None,
+    ));
+    assert!(sums[2] > 0.0, "group b did not bounce: {sums:?}");
+    assert_eq!(
+        sums[0], 0.0,
+        "group a leaked into group b's bounces: {sums:?}"
+    );
+
+    // The full rig: the direct pass still holds only group a, and the bounces
+    // hold both groups.
+    let mut full = two_group_bake(1);
+    full.pages[0].light_groups.clear();
+    let full_selection = full.lights_for_page(&full.pages[0]).expect("selection");
+    assert_eq!(full_selection.lights.len(), 4);
+    assert_eq!(full_selection.direct_indices().len(), 2);
+    let sums = channel_sums(&trace(
+        &device, &queue, &full, &scene, &raster, 256, true, None,
+    ));
+    assert!(
+        sums.iter().all(|&sum| sum > 0.0),
+        "the full rig missed a group: {sums:?}"
+    );
+}
+
+#[test]
+fn an_empty_selection_is_refused_before_tracing() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the empty selection: no GPU adapter is available");
+        return;
+    };
+    let bake = fixture_bake(0.0, 1, 0, false);
+    let scene = fixture_scene();
+    let raster = raster(&bake, &scene);
+    let empty = PageLights {
+        lights: Vec::new(),
+        modes: Vec::new(),
+        groups: Vec::new(),
+        group_modes: Vec::new(),
+        excluded_ungrouped: Vec::new(),
+    };
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        lights: &empty,
+    };
+    let error = trace_page(&device, &queue, &inputs, 1, true, |_, _| true)
+        .expect_err("an empty selection must not trace");
+    assert!(
+        error.to_string().contains("the page selects no lights"),
+        "{error}"
+    );
+}
+
+#[test]
 fn the_progress_finishes_the_page_when_the_last_rows_are_empty() {
     let Ok((_adapter, device, queue)) = open_device(false) else {
         tandoor_gpu::skip_without_adapter("the progress run: no GPU adapter is available");
@@ -412,11 +696,13 @@ fn the_progress_finishes_the_page_when_the_last_rows_are_empty() {
     let raster = raster(&bake, &scene);
     assert!(!raster.texels.is_empty());
 
+    let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
     let inputs = TraceInputs {
         uploaded: None,
         scene: &scene,
         raster: &raster,
         bake: &bake,
+        lights: &lights,
     };
     let mut events = Vec::new();
     let report = trace_page(&device, &queue, &inputs, 1, true, |band, fraction| {

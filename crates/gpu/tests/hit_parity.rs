@@ -37,17 +37,20 @@ fn the_software_path_finds_the_same_hits_as_the_hardware_path() {
         return;
     };
     let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("structures");
+    let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
     let hardware_inputs = TraceInputs {
         uploaded: Some(&uploaded),
         scene: &scene,
         raster: &raster,
         bake: &bake,
+        lights: &lights,
     };
     let software_inputs = TraceInputs {
         uploaded: None,
         scene: &scene,
         raster: &raster,
         bake: &bake,
+        lights: &lights,
     };
 
     let rays = sample_rays(&raster);

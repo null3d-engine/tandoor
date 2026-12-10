@@ -44,6 +44,7 @@ fn minimal() -> BakeDescription {
             targets: vec!["floor".to_owned()],
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
+            light_groups: Vec::new(),
         }],
         lights: vec![point_light("key")],
         groups: Vec::new(),
@@ -111,7 +112,7 @@ fn light_names_and_group_names_are_unique() {
             mode: LightMode::DirectIndirect,
         },
     ];
-    assert_problem(&value, "a light group name is repeated");
+    assert_problem(&value, "light group name bake is repeated");
 }
 
 #[test]
@@ -367,6 +368,102 @@ fn load_names_the_file_it_cannot_read_or_parse() {
 }
 
 #[test]
+fn a_page_may_name_only_declared_groups_once() {
+    let mut value = minimal();
+    value.groups = vec![LightGroup {
+        name: "room".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    value.pages[0].light_groups = vec!["room".to_owned()];
+    value.validate().expect("a declared group is valid");
+
+    let mut value = minimal();
+    value.groups = vec![LightGroup {
+        name: "room".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    value.pages[0].light_groups = vec!["missing".to_owned()];
+    assert_problem(
+        &value,
+        "page demo names group missing, which is not declared",
+    );
+
+    let mut value = minimal();
+    value.groups = vec![LightGroup {
+        name: "room".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    value.pages[0].light_groups = vec!["room".to_owned(), "room".to_owned()];
+    assert_problem(&value, "page demo names group room twice");
+
+    let mut value = minimal();
+    value.groups = vec![LightGroup {
+        name: "room".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    value.pages[0].light_groups = vec![" ".to_owned()];
+    assert_problem(&value, "page demo has an empty light group name");
+}
+
+#[test]
+fn empty_names_are_refused_in_every_name_field() {
+    let mut value = minimal();
+    value.lights[0].name = " ".to_owned();
+    assert_problem(&value, "light 0 has an empty name");
+
+    let mut value = minimal();
+    value.groups = vec![LightGroup {
+        name: " ".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    assert_problem(&value, "light group 0 has an empty name");
+
+    let mut value = minimal();
+    value.groups = vec![LightGroup {
+        name: "room".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    value.lights[0].group = Some(" ".to_owned());
+    assert_problem(&value, "light key has an empty group name");
+
+    let mut value = minimal();
+    value.pages[0].blockers = vec![" ".to_owned()];
+    assert_problem(&value, "page demo has an empty blocker name");
+
+    let mut value = minimal();
+    value.pages[0].no_shadow_cast = vec![" ".to_owned()];
+    assert_problem(&value, "page demo has an empty no-shadow-cast name");
+
+    let mut value = minimal();
+    value.direction = Some(DirectionSpec {
+        lights: vec![" ".to_owned()],
+        weighting: "luminance".to_owned(),
+        size: 128,
+    });
+    assert_problem(&value, "direction has an empty light name");
+}
+
+#[test]
+fn a_light_mode_must_agree_with_its_group() {
+    let mut value = minimal();
+    value.groups = vec![LightGroup {
+        name: "room".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    value.lights[0].group = Some("room".to_owned());
+    value.lights[0].mode = Some(LightMode::DirectIndirect);
+    assert_problem(
+        &value,
+        "light key has mode direct-indirect, but group room is indirect",
+    );
+
+    value.lights[0].mode = Some(LightMode::Indirect);
+    value
+        .validate()
+        .expect("a light that agrees with its group is valid");
+}
+
+#[test]
 fn omitted_fields_take_their_defaults() {
     let document = serde_json::json!({
         "schemaVersion": 0,
@@ -393,6 +490,7 @@ fn omitted_fields_take_their_defaults() {
 
     assert_eq!(value.scene.unit_scale, 1.0);
     assert_eq!(value.pages[0].uv_set, 1);
+    assert!(value.pages[0].light_groups.is_empty());
     assert!(value.lights[0].cast_shadows);
     assert_eq!(value.lights[0].color, [1.0, 1.0, 1.0]);
     let direction = value.direction.as_ref().expect("a direction spec");

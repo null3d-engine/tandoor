@@ -1067,6 +1067,7 @@ mod tests {
             targets: vec!["floor".to_owned()],
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
+            light_groups: Vec::new(),
         };
         let result = Scene::load(dir.join("scene.gltf"), &page);
         (dir, result)

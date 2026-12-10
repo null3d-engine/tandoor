@@ -21,9 +21,10 @@ Schema version 0 is a draft.
 | `schemaVersion` | `0`. The baker reads exactly this version. |
 | `scene.file` | The glTF file, relative to the description. |
 | `scene.unitScale` | Metres in one scene unit. glTF counts metres, so the default is 1. |
-| `pages` | One atlas page per output. Each has a name, a size, the target and blocker node names, the no-shadow-cast names, the light-map UV set and the extra page sides that a consumer samples (`sampledSizes`). The audit always includes the shipped size. |
+| `pages` | One atlas page per output. Each has a name, a size, the target and blocker node names, the no-shadow-cast names, the light-map UV set, the extra page sides that a consumer samples (`sampledSizes`), and the light groups the page bakes (`lightGroups`). The audit always includes the shipped size. |
 | `lights` | Every light, with its kind, group, watts, colour, position or direction, radius, spot cone and blend, range and shadow flag. |
 | `groups` | The light groups. A group is `indirect` or `direct-indirect`. |
+| `pages[].lightGroups` | The light groups this page bakes. Omit it, or give an empty list, to bake every light, grouped or not. When the page names groups, a light joins the page only when it names one of them. Every named group must be declared. An ungrouped light is outside every group, so a named page leaves it out; the manifest records the omitted lights and the bake warns. A page that selects no light is an error. |
 | `direction` | The light names that build the direction map, the weighting and the map's size. The field is parsed and validated, but a bake that sets it is refused until direction output lands in Phase 1. |
 | `settings` | Samples, bounces, diffuse bounces, indirect clamp, seed, gain and denoise. |
 | `sources` | Hashes of the inputs, for a pipeline to check. |
@@ -43,7 +44,8 @@ Schema version 0 is a draft.
       "sampledSizes": [1024],
       "targets": ["floor", "table_top"],
       "blockers": ["column"],
-      "noShadowCast": ["rug"]
+      "noShadowCast": ["rug"],
+      "lightGroups": ["room"]
     }
   ],
   "lights": [
@@ -64,6 +66,13 @@ Schema version 0 is a draft.
 
 The page above lists `1024` in `sampledSizes` because its consumer also samples a
 half-size level. Without that entry, the audit samples only the shipped size.
+The page also names the `room` group, so it bakes that group only. Without
+`lightGroups`, or with an empty list, it would bake every light, grouped or not.
+A page that names groups still bakes each selected light's indirect light; a
+`direct-indirect` group also contributes the direct pass. The resolved groups
+are recorded in declaration order, not the order the page lists them. See [light
+groups and passes](../concepts/light-groups.md).
+
 The example has no `direction` block: a description may carry one, but the baker
 refuses the bake until direction output exists.
 
@@ -77,4 +86,13 @@ refuses the bake until direction output exists.
 - A light's colour components are at least 0, and its position, target and
   direction are finite. `range`, when present, is above 0.
 - A direction light name must exist in `lights`.
+- Every `lightGroups` name must be declared in `groups`, and a page must not
+  name one group twice.
+- A light that names a group must not also name a different `mode`. The group's
+  mode decides. A light outside every group uses its own mode, defaulting to
+  `indirect`.
+- A page that selects no light stops the bake with a named error.
+- Names must not be empty or whitespace: page names, targets, blockers,
+  no-shadow-cast names, page group names, group names, light names, light group
+  references and direction light names.
 - `settings.samples` is above 0, and `diffuseBounces` is at most `bounces`.

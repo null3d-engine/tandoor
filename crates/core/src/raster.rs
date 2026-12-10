@@ -976,6 +976,7 @@ mod tests {
             targets: vec!["panel".to_owned()],
             blockers: vec!["column".to_owned()],
             no_shadow_cast: Vec::new(),
+            light_groups: Vec::new(),
         };
 
         let raster = rasterise(&scene, &page).expect("a blocker needs no light-map coordinates");
@@ -1057,6 +1058,7 @@ mod tests {
             targets: vec!["panel".to_owned()],
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
+            light_groups: Vec::new(),
         };
 
         let raster = rasterise(&scene, &page).expect("raster");
@@ -1073,6 +1075,7 @@ mod tests {
             targets: targets.iter().map(|name| (*name).to_owned()).collect(),
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
+            light_groups: Vec::new(),
         }
     }
 

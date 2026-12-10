@@ -81,6 +81,12 @@
 				"noShadowCast": {
 					"type": "array",
 					"items": { "type": "string", "minLength": 1 }
+				},
+				"lightGroups": {
+					"type": "array",
+					"items": { "type": "string", "minLength": 1 },
+					"uniqueItems": true,
+					"description": "The light groups this page bakes. Omit it, or give an empty list, to bake every light, grouped or not. When the page names groups, a light joins it only when it names one of them; every named group must be declared, and ungrouped lights are left out and recorded in the manifest."
 				}
 			},
 			"additionalProperties": true
@@ -91,7 +97,7 @@
 			"properties": {
 				"name": { "type": "string", "minLength": 1 },
 				"kind": { "enum": ["point", "spot", "sun", "area"] },
-				"group": { "type": "string" },
+				"group": { "type": "string", "minLength": 1 },
 				"mode": { "enum": ["indirect", "direct-indirect"] },
 				"position": {
 					"type": "array",

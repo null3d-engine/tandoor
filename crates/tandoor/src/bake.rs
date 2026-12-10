@@ -3,10 +3,10 @@
 use std::path::Path;
 use std::time::Instant;
 
-use tandoor_core::bake::{BakeDescription, Page};
+use tandoor_core::bake::{BakeDescription, BakeError as DescriptionError, Page, PageLights};
 use tandoor_core::manifest::{
-    Adapter, AuditRecord, Calibration, Footprint, FootprintStatus, Manifest, ModelAuditRecord,
-    Output, PageRecord, SizeAuditRecord, TraceRecord,
+    Adapter, AuditRecord, Calibration, Footprint, FootprintStatus, LightRigGroup, LightRigLight,
+    LightRigRecord, Manifest, ModelAuditRecord, Output, PageRecord, SizeAuditRecord, TraceRecord,
 };
 use tandoor_core::raster::{MARGIN_TEXELS, PageAudit, Rasterised, audit_size, rasterise};
 use tandoor_core::scene::Scene;
@@ -62,6 +62,15 @@ pub fn bake(
     if description.lights.is_empty() {
         return Err(BakeError::NoLights);
     }
+    // Scaling moves the scene's lights into metres, so the page's selection
+    // reads the scaled description that the tracer will use.
+    let traced_description = scale_light_distances(&description, description.scene.unit_scale);
+    let page_lights = traced_description
+        .lights_for_page(&page)
+        .map_err(|error| match error {
+            DescriptionError::EmptyPageSelection { page } => BakeError::PageHasNoLights { page },
+            other => BakeError::description(other),
+        })?;
     let samples = options.samples.unwrap_or(description.settings.samples);
     if samples == 0 {
         return Err(BakeError::ZeroSamples);
@@ -185,12 +194,12 @@ pub fn bake(
         });
     }
 
-    let traced_description = scale_light_distances(&description, description.scene.unit_scale);
     let inputs = TraceInputs {
         uploaded: uploaded.as_ref(),
         scene: &scene,
         raster: &raster,
         bake: &traced_description,
+        lights: &page_lights,
     };
     let trace_started = Instant::now();
     let traced = match tandoor_gpu::trace_page(
@@ -271,6 +280,7 @@ pub fn bake(
                 adapter: &adapter_info,
                 description: &description,
                 page: &page,
+                lights: &page_lights,
                 shipped_size,
                 mode,
                 samples: traced.samples,
@@ -442,6 +452,7 @@ struct ManifestInputs<'a> {
     adapter: &'a AdapterInfo,
     description: &'a BakeDescription,
     page: &'a Page,
+    lights: &'a PageLights<'a>,
     shipped_size: u32,
     mode: TraceMode,
     samples: u32,
@@ -500,6 +511,33 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         width: inputs.page.width,
         height: inputs.page.height,
         uv_set: inputs.page.uv_set,
+        light_rig: Some(LightRigRecord {
+            groups: inputs
+                .lights
+                .groups
+                .iter()
+                .zip(&inputs.lights.group_modes)
+                .map(|(name, &mode)| LightRigGroup {
+                    name: name.clone(),
+                    mode,
+                })
+                .collect(),
+            lights: inputs
+                .lights
+                .lights
+                .iter()
+                .zip(&inputs.lights.modes)
+                .map(|(light, &mode)| LightRigLight {
+                    name: light.name.clone(),
+                    group: light.group.clone(),
+                    mode,
+                })
+                .collect(),
+            light_count: inputs.lights.len() as u64,
+            direct_indirect: inputs.lights.direct_indirect_count() as u64,
+            indirect: inputs.lights.indirect_count() as u64,
+            excluded_ungrouped: inputs.lights.excluded_ungrouped.clone(),
+        }),
     });
     let coarsest_size = inputs
         .audit
@@ -588,6 +626,14 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
     manifest.warnings.push(
         "Phase 0: no denoiser; the footprint and back-facing counts are not measured".to_owned(),
     );
+    if !inputs.lights.excluded_ungrouped.is_empty() {
+        manifest.warnings.push(format!(
+            "page {} names groups and leaves {} ungrouped light(s) out: {}",
+            inputs.page.name,
+            inputs.lights.excluded_ungrouped.len(),
+            inputs.lights.excluded_ungrouped.join(", ")
+        ));
+    }
     Ok(manifest)
 }
 
@@ -671,6 +717,7 @@ mod tests {
             targets: vec!["panel".to_owned()],
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
+            light_groups: Vec::new(),
         };
         assert!(ensure_page_has_texels(&page, &raster).is_err());
     }
@@ -685,6 +732,7 @@ mod tests {
             targets: vec!["panel".to_owned()],
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
+            light_groups: Vec::new(),
         }
     }
 
@@ -798,6 +846,7 @@ mod tests {
 mod report_tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use tandoor_core::bake::LightMode;
     use tandoor_core::raster::{MarginConflict, ModelAudit, SizeAudit, TriangleOverlap};
     use tandoor_gpu::BandTiming;
 
@@ -912,6 +961,7 @@ mod report_tests {
         bvh_seconds: f64,
     ) -> Manifest {
         let page = description.pages[0].clone();
+        let lights = description.lights_for_page(&page).expect("the page lights");
         let raster = raster();
         let audit = audit();
         let stats = radiance();
@@ -920,6 +970,7 @@ mod report_tests {
             adapter: &adapter(),
             description,
             page: &page,
+            lights: &lights,
             shipped_size: 32,
             mode,
             samples: trace.samples,
@@ -954,6 +1005,48 @@ mod report_tests {
         assert_eq!(value.settings["samples"], 3);
         assert_eq!(value.settings["diffuseBounces"], 2);
         assert_eq!(value.settings["denoise"], false);
+
+        let rig = value
+            .page
+            .as_ref()
+            .expect("page")
+            .light_rig
+            .as_ref()
+            .expect("light rig");
+        assert_eq!(
+            rig.groups,
+            vec![
+                LightRigGroup {
+                    name: "room".to_owned(),
+                    mode: LightMode::Indirect,
+                },
+                LightRigGroup {
+                    name: "spill".to_owned(),
+                    mode: LightMode::DirectIndirect,
+                },
+            ]
+        );
+        assert_eq!(rig.light_count, 13);
+        assert_eq!(rig.lights.len(), 13);
+        assert_eq!(
+            rig.lights[0],
+            LightRigLight {
+                name: "key".to_owned(),
+                group: Some("room".to_owned()),
+                mode: LightMode::Indirect,
+            }
+        );
+        assert_eq!(
+            rig.lights[12],
+            LightRigLight {
+                name: "spill".to_owned(),
+                group: Some("spill".to_owned()),
+                mode: LightMode::DirectIndirect,
+            }
+        );
+        assert_eq!(rig.direct_indirect, 1);
+        assert_eq!(rig.indirect, 12);
+        assert!(rig.excluded_ungrouped.is_empty());
 
         let audit = value.audit.as_ref().expect("audit");
         assert_eq!(audit.shipped_size, 32);
@@ -1003,6 +1096,70 @@ mod report_tests {
     }
 
     #[test]
+    fn the_manifest_records_the_pages_resolved_groups() {
+        let mut description = description();
+        description.pages[0].light_groups = vec!["spill".to_owned()];
+        let value = manifest(&description, TraceMode::Hardware, None, 0.0);
+        let rig = value
+            .page
+            .as_ref()
+            .expect("page")
+            .light_rig
+            .as_ref()
+            .expect("light rig");
+        assert_eq!(
+            rig.groups,
+            vec![LightRigGroup {
+                name: "spill".to_owned(),
+                mode: LightMode::DirectIndirect,
+            }]
+        );
+        assert_eq!(
+            rig.lights,
+            vec![LightRigLight {
+                name: "spill".to_owned(),
+                group: Some("spill".to_owned()),
+                mode: LightMode::DirectIndirect,
+            }]
+        );
+        assert_eq!(rig.light_count, 1);
+        assert_eq!(rig.direct_indirect, 1);
+        assert_eq!(rig.indirect, 0);
+        assert!(rig.excluded_ungrouped.is_empty());
+    }
+
+    #[test]
+    fn the_manifest_names_the_ungrouped_lights_a_page_leaves_out() {
+        let mut description = description();
+        let mut stray = description.lights[0].clone();
+        stray.name = "stray".to_owned();
+        stray.group = None;
+        stray.mode = Some(LightMode::DirectIndirect);
+        description.lights.push(stray);
+        description.pages[0].light_groups = vec!["spill".to_owned()];
+
+        let value = manifest(&description, TraceMode::Software, None, 0.0);
+        let rig = value
+            .page
+            .as_ref()
+            .expect("page")
+            .light_rig
+            .as_ref()
+            .expect("light rig");
+        assert_eq!(rig.excluded_ungrouped, vec!["stray"]);
+        assert_eq!(rig.light_count, 1);
+        assert_eq!(rig.lights.len(), 1);
+        assert!(
+            value
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("stray")),
+            "the warning must name the dropped light: {:?}",
+            value.warnings
+        );
+    }
+
+    #[test]
     fn a_hardware_manifest_records_the_structures() {
         let description = description();
         let structures = StructureSummary {
@@ -1023,6 +1180,7 @@ mod report_tests {
     fn a_manifest_without_a_sampled_size_uses_the_shipped_one() {
         let description = description();
         let page = description.pages[0].clone();
+        let lights = description.lights_for_page(&page).expect("the page lights");
         let raster = raster();
         let trace = traced(false, 0.0);
         let stats = radiance();
@@ -1031,6 +1189,7 @@ mod report_tests {
             adapter: &adapter(),
             description: &description,
             page: &page,
+            lights: &lights,
             shipped_size: 512,
             mode: TraceMode::Hardware,
             samples: 1,
