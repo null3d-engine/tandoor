@@ -23,9 +23,12 @@ only executes a line does not count.
 
 ## Coverage
 
-CI measures line coverage with `cargo-llvm-cov` on stable Rust. The job installs
-Mesa's software Vulkan device (lavapipe) so the facade and the command line can
-run the software trace path without ray-query hardware.
+CI measures line coverage with `cargo-llvm-cov` on stable Rust, on macOS with
+Metal. The job sets `TANDOOR_GPU_REQUIRED=1` so a missing adapter fails instead
+of skipping the GPU path. Coverage first ran on Ubuntu with Mesa's lavapipe
+device, but lavapipe segfaulted (signal 11) under instrumentation at the first
+device test. The Metal software path instruments cleanly, so the numbers come
+from a real adapter running the software trace path.
 
 These are the floors:
 
@@ -34,7 +37,7 @@ These are the floors:
 | `tandoor-core` | 95% | The scene loader, description checks, light model, rasteriser, hierarchy and EXR writer run without a device. Near-total coverage is reachable. |
 | `tandoor` | 90% | The facade mixes plain logic with GPU orchestration. The software path runs on CI. A few driver-failure and ray-query-only lines cannot run there. |
 | `tandoor-cli` | 90% | The command line is dispatch and formatting. The integration tests run every command that needs no ray queries. The smoke report is a pure function with unit tests. |
-| `tandoor-gpu` | Report only | Device setup needs a driver, and the WGSL kernel is not instrumented. CI has no ray-query device, so the hardware-only code cannot run. |
+| `tandoor-gpu` | Report only | Device setup needs a driver, and the WGSL kernel is not instrumented. The hardware-only code runs only when the runner's Metal device supports ray tracing. |
 | Gated workspace | 90% | The three gated crates together. The GPU crate is not in this total, for the reason above. |
 
 The GPU crate is reported in the table but does not fail the job. Its floor
@@ -50,8 +53,10 @@ Measured on 2026-12-10 on macOS with Metal, over the whole workspace:
 | `tandoor-gpu` | 1029 | 994 | 96.6% |
 | Gated workspace | 4813 | 4623 | 96.1% |
 
-CI runs on a different platform. The numbers move with the tests that a
-lavapipe device can run, so the floors, not these figures, are the gate.
+The coverage job runs on the same macOS/Metal platform as the measurement above.
+A hardware ray-query test may still skip when the runner's Metal device lacks
+ray tracing; the software path must run. The floors, not the figures, are the
+gate.
 
 ### Line coverage, not branch coverage
 

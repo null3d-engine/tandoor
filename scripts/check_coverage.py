@@ -1,4 +1,4 @@
-"""Check a cargo-llvm-cov JSON summary against the testing guide's floors.
+r"""Check a cargo-llvm-cov JSON summary against the testing guide's floors.
 
 Run the measurement first:
 

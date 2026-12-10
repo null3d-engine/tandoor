@@ -1038,8 +1038,8 @@ mod tests {
                 let value = light.contribution_over_pi(hit, normal, light.position);
                 let clamped = clamp_indirect(scale(value, kind_total / weight), limit);
                 let probability = weight / kind_total;
-                for channel in 0..3 {
-                    total[channel] += probability * clamped[channel];
+                for (total, &value) in total.iter_mut().zip(clamped.iter()) {
+                    *total += probability * value;
                 }
             }
         }
@@ -1076,16 +1076,18 @@ mod tests {
                 weight,
             );
             let clamped = clamp_indirect(value, limit);
-            for channel in 0..3 {
-                sums[kind as usize][channel] += f64::from(clamped[channel]);
+            let sums = &mut sums[kind as usize];
+            for (sum, &value) in sums.iter_mut().zip(clamped.iter()) {
+                *sum += f64::from(value);
             }
         }
         let mut total = [0.0_f32; 3];
         for &kind in &set.used_kinds {
             let count = counts[kind as usize];
             if count > 0 {
-                for channel in 0..3 {
-                    total[channel] += (sums[kind as usize][channel] / f64::from(count)) as f32;
+                let kind_sums = &sums[kind as usize];
+                for (total, &sum) in total.iter_mut().zip(kind_sums.iter()) {
+                    *total += (sum / f64::from(count)) as f32;
                 }
             }
         }

@@ -39,8 +39,12 @@ jobs:
         run: cargo test --workspace
 
   coverage:
-    name: Coverage (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: Coverage (macos-latest, Metal)
+    # Coverage runs on macOS because the Ubuntu runner's lavapipe device
+    # segfaulted (signal 11) under instrumentation at the first device test.
+    # The Metal software path instruments cleanly, so the numbers come from a
+    # real adapter with the software trace path.
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -49,23 +53,12 @@ jobs:
           components: llvm-tools-preview
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --locked
-      - name: Install a software Vulkan device
-        # The facade and CLI tests need an adapter. Lavapipe gives CI the
-        # software trace path; it does not provide ray queries, so the hardware
-        # path stays skipped here.
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes mesa-vulkan-drivers libvulkan1
-      - name: Check the software device
-        run: |
-          cargo run -p tandoor-cli -- devices | tee /tmp/tandoor-devices.txt
-          grep -q "ray query:" /tmp/tandoor-devices.txt || {
-            echo "no wgpu adapter; the coverage floors need the software trace path" >&2
-            exit 1
-          }
       - name: Self-test the coverage checker
         run: python3 scripts/check_coverage.py --self-test
       - name: Measure the workspace
+        env:
+          # A missing adapter must fail, not silently skip the GPU path.
+          TANDOOR_GPU_REQUIRED: "1"
         run: >
           cargo llvm-cov --workspace --json --summary-only
           --output-path target/coverage.json

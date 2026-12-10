@@ -208,9 +208,9 @@ fn bounds(indices: &[u32], triangles: &[[[f32; 3]; 3]]) -> ([f32; 3], [f32; 3]) 
     let mut max = [f32::NEG_INFINITY; 3];
     for &index in indices {
         for vertex in &triangles[index as usize] {
-            for axis in 0..3 {
-                min[axis] = min[axis].min(vertex[axis]);
-                max[axis] = max[axis].max(vertex[axis]);
+            for ((low, high), &value) in min.iter_mut().zip(max.iter_mut()).zip(vertex.iter()) {
+                *low = (*low).min(value);
+                *high = (*high).max(value);
             }
         }
     }
@@ -222,9 +222,9 @@ fn centroid_bounds(indices: &[u32], triangles: &[[[f32; 3]; 3]]) -> ([f32; 3], [
     let mut max = [f32::NEG_INFINITY; 3];
     for &index in indices {
         let centre = centroid(triangles[index as usize]);
-        for axis in 0..3 {
-            min[axis] = min[axis].min(centre[axis]);
-            max[axis] = max[axis].max(centre[axis]);
+        for ((low, high), &value) in min.iter_mut().zip(max.iter_mut()).zip(centre.iter()) {
+            *low = (*low).min(value);
+            *high = (*high).max(value);
         }
     }
     (min, max)

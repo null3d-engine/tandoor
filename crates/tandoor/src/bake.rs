@@ -774,13 +774,13 @@ mod tests {
             assert_eq!(scaled.spot_blend, original.spot_blend);
             assert!((scaled.radius - original.radius * 3.0).abs() < 1e-6);
             if let (Some(after), Some(before)) = (scaled.position, original.position) {
-                for axis in 0..3 {
-                    assert!((after[axis] - before[axis] * 3.0).abs() < 1e-5);
+                for (&after, &before) in after.iter().zip(before.iter()) {
+                    assert!((after - before * 3.0).abs() < 1e-5);
                 }
             }
             if let (Some(after), Some(before)) = (scaled.target, original.target) {
-                for axis in 0..3 {
-                    assert!((after[axis] - before[axis] * 3.0).abs() < 1e-5);
+                for (&after, &before) in after.iter().zip(before.iter()) {
+                    assert!((after - before * 3.0).abs() < 1e-5);
                 }
             }
             if let (Some(after), Some(before)) = (scaled.range, original.range) {

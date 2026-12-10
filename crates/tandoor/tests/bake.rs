@@ -151,9 +151,9 @@ fn read_radiance(path: &std::path::Path, width: usize, height: usize) -> Vec<[f3
         .expect("read the radiance");
     let layer = image.layer_data.first().expect("one layer");
     let mut values = Vec::with_capacity(width * height);
-    for y in 0..height {
-        for x in 0..width {
-            values.push(layer.channel_data.pixels[y][x]);
+    for row in layer.channel_data.pixels.iter().take(height) {
+        for pixel in row.iter().take(width) {
+            values.push(*pixel);
         }
     }
     values

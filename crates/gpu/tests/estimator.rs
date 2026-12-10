@@ -312,16 +312,16 @@ fn texel_point(raster: &Rasterised, index: usize) -> ([f32; 3], [f32; 3]) {
         let l2 = f32::from((texel.bary >> 16) as u16) / 65535.0;
         [1.0 - l1 - l2, l1, l2]
     });
-    let mut point = [0.0_f32; 3];
-    let mut normal = [0.0_f32; 3];
-    for axis in 0..3 {
-        point[axis] = triangle.positions[0][axis] * weights[0]
+    let point = std::array::from_fn(|axis| {
+        triangle.positions[0][axis] * weights[0]
             + triangle.positions[1][axis] * weights[1]
-            + triangle.positions[2][axis] * weights[2];
-        normal[axis] = triangle.normals[0][axis] * weights[0]
+            + triangle.positions[2][axis] * weights[2]
+    });
+    let normal = std::array::from_fn(|axis| {
+        triangle.normals[0][axis] * weights[0]
             + triangle.normals[1][axis] * weights[1]
-            + triangle.normals[2][axis] * weights[2];
-    }
+            + triangle.normals[2][axis] * weights[2]
+    });
     (point, normal)
 }
 
@@ -508,8 +508,8 @@ fn the_direct_pass_matches_the_core_model_for_every_kind() {
         let mut expected = [0.0_f32; 3];
         for light in &set.lights {
             let value = light.contribution_over_pi(point, normal, light.position);
-            for channel in 0..3 {
-                expected[channel] += value[channel];
+            for (expected, &value) in expected.iter_mut().zip(value.iter()) {
+                *expected += value;
             }
         }
         let actual = report.radiance[texel.page as usize];
@@ -602,9 +602,9 @@ fn the_two_paths_shade_the_same_page_alike() {
     for (index, texel) in raster.texels.iter().enumerate() {
         let expected = hardware.radiance[texel.page as usize];
         let actual = software.radiance[texel.page as usize];
-        for channel in 0..3 {
-            let scale = expected[channel].abs().max(1e-3);
-            worst = worst.max((actual[channel] - expected[channel]).abs() / scale);
+        for (&expected, &actual) in expected.iter().take(3).zip(actual.iter().take(3)) {
+            let scale = expected.abs().max(1e-3);
+            worst = worst.max((actual - expected).abs() / scale);
         }
         assert!(
             worst <= 5e-2,
@@ -705,8 +705,8 @@ impl CpuWorld {
                 }
                 add_assign(&mut accumulated, value);
             }
-            for channel in 0..3 {
-                total[channel] += accumulated[channel] / per_light as f32;
+            for (total, &value) in total.iter_mut().zip(accumulated.iter()) {
+                *total += value / per_light as f32;
             }
         }
         total
@@ -734,8 +734,8 @@ fn length(value: [f32; 3]) -> f32 {
 }
 
 fn add_assign(target: &mut [f32; 3], value: [f32; 3]) {
-    for channel in 0..3 {
-        target[channel] += value[channel];
+    for (target, &value) in target.iter_mut().zip(value.iter()) {
+        *target += value;
     }
 }
 
@@ -819,8 +819,8 @@ fn the_indirect_estimator_matches_two_lights_of_one_kind() {
                 ];
                 let clamped = clamp_indirect(scaled, limit);
                 let probability = weight / kind_total;
-                for channel in 0..3 {
-                    expected[channel] += probability * clamped[channel];
+                for (expected, &value) in expected.iter_mut().zip(clamped.iter()) {
+                    *expected += probability * value;
                 }
             }
         }
@@ -829,8 +829,8 @@ fn the_indirect_estimator_matches_two_lights_of_one_kind() {
         let mut count = 0_u64;
         for texel in &raster.texels {
             let value = report.radiance[texel.page as usize];
-            for channel in 0..3 {
-                sums[channel] += f64::from(value[channel]);
+            for (sum, &value) in sums.iter_mut().zip(value.iter().take(3)) {
+                *sum += f64::from(value);
             }
             count += 1;
         }
