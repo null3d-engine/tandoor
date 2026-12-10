@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tandoor::{
-    BakeError, BakeOptions, CancellationToken, FootprintStatus, OutputTarget, PageSelection,
-    Progress, TraceMode, bake, devices,
+    BakeError, BakeOptions, CancellationToken, FootprintStatus, OutputTarget, PageCheck,
+    PageSelection, Progress, TraceMode, bake, devices,
 };
 use tandoor_core::bake::{BakeDescription, LightGroup, LightMode};
 
@@ -446,7 +446,11 @@ fn a_gpu_bake_reports_the_traced_settings() {
         .as_f64()
         .expect("the outside-chart share");
     assert!((share - outside_hits as f64 / checked_hits as f64).abs() < 1e-12);
-    assert_eq!(value["footprint"]["status"], "passed");
+    assert_eq!(value["footprint"]["status"], "notChecked");
+    assert_eq!(
+        value["footprint"]["pageCheck"], "belowResolutionFloor",
+        "a small page does not resolve the page epsilon"
+    );
     let limit = value["footprint"]["maxOutsideChartShare"]
         .as_f64()
         .expect("the limit");
@@ -722,7 +726,8 @@ fn the_demo_page_reports_its_footprint_share() {
     );
     assert!(footprint.outside_chart_hits <= footprint.checked_hits);
     assert!(footprint.beyond_band_hits <= footprint.outside_chart_hits);
-    assert_eq!(footprint.status, FootprintStatus::Passed);
+    assert_eq!(footprint.status, FootprintStatus::NotChecked);
+    assert_eq!(footprint.page_check, PageCheck::BelowResolutionFloor);
     assert_eq!(
         footprint.distance_buckets.total(),
         footprint.outside_chart_hits,
@@ -775,7 +780,11 @@ fn the_demo_page_reports_its_footprint_share() {
 
     let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
-    assert_eq!(value["footprint"]["status"], "passed");
+    assert_eq!(value["footprint"]["status"], "notChecked");
+    assert_eq!(
+        value["footprint"]["pageCheck"], "belowResolutionFloor",
+        "a zero page epsilon has no finite resolution floor; the target bands decide"
+    );
     assert_eq!(value["footprint"]["basis"], "paddingRing");
     assert_eq!(value["footprint"]["ringTexels"].as_u64(), Some(8));
     assert_eq!(value["footprint"]["loadedSize"].as_u64(), Some(2048));
@@ -808,6 +817,99 @@ fn the_demo_page_reports_its_footprint_share() {
 
     let _ = std::fs::remove_dir_all(&output);
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_one_target_page_relies_on_its_target_band() {
+    if devices().is_empty() {
+        tandoor_gpu::skip_without_adapter("the subset footprint: no GPU adapter is available");
+        return;
+    }
+
+    // The demo page cut to one target. The page check cannot run: there is no
+    // cross-target aggregate. The target band decides, so the page's diluted
+    // share never fails the bake.
+    //
+    // The one-target vase page self-shades: eleven of its 5,416 checked hits
+    // (2.03e-3) lie beyond the band, four times the page epsilon and above the
+    // shipped target epsilon. The test raises the target epsilon to 5e-3 so
+    // the residual demonstrates the page/target split; a larger residual then
+    // fails the target.
+    let base = BakeDescription::load(description_path()).expect("bake");
+    let subset = |ring: u32, target_epsilon: f64, tag: &str| {
+        let mut description = base.clone();
+        description.scene.file = demo_dir().join("demo-room.glb").display().to_string();
+        description.pages[0].width = 256;
+        description.pages[0].height = 256;
+        description.pages[0].targets = vec!["vase".to_owned()];
+        description.settings.samples = 16;
+        description.settings.bounces = 10;
+        description.settings.diffuse_bounces = 8;
+        description.settings.footprint_ring_texels = ring;
+        description.settings.footprint_epsilon = 2e-6;
+        description.settings.footprint_target_epsilon = target_epsilon;
+        write_description(&description, tag)
+    };
+    let mut options = options();
+    options.software = true;
+    options.samples = Some(16);
+
+    // The full page passes: the page check stays below its resolution floor,
+    // and the one beyond hit on the vase is diluted under the target epsilon.
+    let mut full = base.clone();
+    full.scene.file = demo_dir().join("demo-room.glb").display().to_string();
+    full.pages[0].width = 256;
+    full.pages[0].height = 256;
+    full.settings.samples = 16;
+    full.settings.bounces = 1;
+    full.settings.diffuse_bounces = 1;
+    full.settings.footprint_epsilon = 2e-6;
+    full.settings.footprint_target_epsilon = 1e-3;
+    let path = write_description(&full, "subset-full");
+    options.bake = path.clone();
+    let report = bake(&options, &CancellationToken::new(), |_| {}).expect("the full page");
+    assert_eq!(report.footprint.page_check, PageCheck::BelowResolutionFloor);
+    assert_eq!(report.footprint.status, FootprintStatus::NotChecked);
+    assert!(report.footprint.beyond_band_hits > 0);
+    assert!(
+        report
+            .footprint
+            .targets
+            .iter()
+            .all(|target| target.status != FootprintStatus::Failed)
+    );
+    let _ = std::fs::remove_file(&path);
+
+    let path = subset(8, 5e-3, "subset-pass");
+    options.bake = path.clone();
+    let report = bake(&options, &CancellationToken::new(), |_| {}).expect("the subset bake");
+    let footprint = &report.footprint;
+    assert_eq!(footprint.page_check, PageCheck::SingleTarget);
+    assert_eq!(footprint.status, FootprintStatus::NotChecked);
+    assert!(
+        footprint.beyond_band_share > 2e-6,
+        "the undiluted page share is above the page epsilon: {}",
+        footprint.beyond_band_share
+    );
+    assert!(footprint.beyond_band_hits > 0);
+    assert_eq!(footprint.targets.len(), 1);
+    assert_eq!(footprint.targets[0].name, "vase");
+    assert_eq!(footprint.targets[0].status, FootprintStatus::Passed);
+    assert!(footprint.targets[0].beyond_band_share < 5e-3);
+    let _ = std::fs::remove_file(&path);
+
+    // A larger residual fails the target's own band, through the same page
+    // that is not checked.
+    let path = subset(0, 5e-3, "subset-fail");
+    options.bake = path.clone();
+    let error = bake(&options, &CancellationToken::new(), |_| {})
+        .expect_err("the larger residual fails the target");
+    assert!(
+        matches!(error, BakeError::FootprintTargetBand { ref target, .. } if target == "vase"),
+        "{error}"
+    );
+
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]

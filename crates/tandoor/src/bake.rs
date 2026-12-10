@@ -8,7 +8,7 @@ use tandoor_core::bake::{
     BakeDescription, BakeError as DescriptionError, Page, PageLights, Settings,
 };
 use tandoor_core::footprint::{
-    allowed_uv_distance, band_share_fails, band_texels, target_band_fails,
+    allowed_uv_distance, band_share_fails, band_texels, page_check_reason, target_band_fails,
 };
 use tandoor_core::manifest::{
     Adapter, AuditRecord, Calibration, DirectionRecord, Footprint, FootprintDistanceBuckets,
@@ -25,9 +25,9 @@ use tandoor_gpu::{TraceInputs, TraceReport};
 use crate::{
     AdapterInfo, BakeError, BakeOptions, BakeReport, BandProgress, CancellationToken,
     DirectionOutput, DirectionSummary, FootprintStatus as ReportFootprintStatus, FootprintSummary,
-    NEAR_BLACK_RADIANCE, OutputPaths, OutputTarget, PageSelection, PageSummary, Progress,
-    RadianceStats, RasterProgress, SceneSummary, StructureSummary, TargetFootprintSummary,
-    TexelCounts, Timings, TraceMode, TraceSummary, write_file,
+    NEAR_BLACK_RADIANCE, OutputPaths, OutputTarget, PageCheck, PageSelection, PageSummary,
+    Progress, RadianceStats, RasterProgress, SceneSummary, StructureSummary,
+    TargetFootprintSummary, TexelCounts, Timings, TraceMode, TraceSummary, write_file,
 };
 
 /// Bake one page and return what it measured.
@@ -644,8 +644,14 @@ fn footprint_summary(
         })
         .collect();
 
+    let contributing_targets = targets
+        .iter()
+        .filter(|target| target.checked_hits > 0)
+        .count();
+    let page_check = page_check_reason(contributing_targets, counts.checked_hits, epsilon);
+
     let beyond = distance.beyond_band_hits;
-    if band_share_fails(counts.checked_hits, beyond, epsilon) {
+    if page_check == PageCheck::Checked && band_share_fails(counts.checked_hits, beyond, epsilon) {
         return Err(BakeError::FootprintBand {
             page: page.name.clone(),
             checked: counts.checked_hits,
@@ -680,7 +686,13 @@ fn footprint_summary(
     }
 
     let share = counts.outside_share();
-    let status = band_page_status(counts.checked_hits, beyond, epsilon);
+    // A page whose check did not run reports that, never a pass. The target
+    // checks already decided the bake; the page shares stay as diagnostics.
+    let status = if page_check == PageCheck::Checked {
+        band_page_status(counts.checked_hits, beyond, epsilon)
+    } else {
+        ReportFootprintStatus::NotChecked
+    };
     let flat_failed = (share as f32) > limit
         || targets
             .iter()
@@ -694,6 +706,7 @@ fn footprint_summary(
     };
     Ok(FootprintSummary {
         status,
+        page_check,
         basis: "paddingRing",
         ring_texels,
         loaded_size,
@@ -1064,6 +1077,7 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
     // still reports the comparison so a reader does not depend on that.
     manifest.footprint = Footprint {
         status: manifest_status(inputs.footprint.status),
+        page_check: inputs.footprint.page_check,
         basis: inputs.footprint.basis.to_owned(),
         ring_texels: inputs.footprint.ring_texels,
         loaded_size: inputs.footprint.loaded_size,
@@ -1663,42 +1677,87 @@ mod tests {
         }
     }
 
+    /// A page report whose two targets split its checked and beyond hits. The
+    /// scene must name `floor` then `vase`.
+    fn split_report(
+        page_checked: u64,
+        page_outside: u64,
+        page_beyond: u64,
+        target_checked: [u64; 2],
+        target_outside: [u64; 2],
+        target_beyond: [u64; 2],
+    ) -> TraceReport {
+        let names = ["floor", "vase"];
+        let targets = target_checked
+            .iter()
+            .enumerate()
+            .map(|(mesh, &checked_hits)| tandoor_gpu::TargetFootprint {
+                mesh: mesh as u32,
+                checked_hits,
+                outside_chart_hits: target_outside[mesh],
+            })
+            .collect();
+        let target_distances = target_checked
+            .iter()
+            .enumerate()
+            .map(|(mesh, _)| tandoor_gpu::TargetFootprintDistance {
+                mesh: mesh as u32,
+                name: names[mesh].to_owned(),
+                buckets: buckets(target_outside[mesh], target_beyond[mesh]),
+                beyond_band_hits: target_beyond[mesh],
+            })
+            .collect();
+        footprint_report(
+            page_checked,
+            page_outside,
+            page_beyond,
+            targets,
+            target_distances,
+            buckets(page_outside, page_beyond),
+        )
+    }
+
+    /// The six bands for a count whose beyond hits sit in the furthest band.
+    fn buckets(outside: u64, beyond: u64) -> [u64; 6] {
+        [outside - beyond, 0, 0, 0, 0, beyond]
+    }
+
     #[test]
     fn the_banded_rule_passes_inside_the_ring_and_fails_beyond_it() {
         let page = test_page();
-        let scene = test_scene(&[]);
+        let scene = test_scene(&["floor", "vase"]);
         let raster = covered_raster();
         // A ring of 2 texels at an 8-texel map is a quarter of the UV square,
         // which is 2 texels of the 8-texel page.
-        let settings = band_settings(2, 8, 0.0, 0.0);
-        let report = |checked, outside, beyond| {
-            footprint_report(
-                checked,
-                outside,
+        let settings = band_settings(2, 8, 0.1, 0.01);
+        let report = |beyond: u64| {
+            let first = beyond / 2;
+            let second = beyond - first;
+            split_report(
+                1_000_000,
+                beyond.max(20),
                 beyond,
-                Vec::new(),
-                Vec::new(),
-                [outside, 0, 0, 0, 0, 0],
+                [500_000, 500_000],
+                [first.max(10), second.max(10)],
+                [first, second],
             )
         };
 
-        let summary =
-            footprint_summary(&page, &scene, &raster, &report(1000, 10, 0), &settings, 1.0)
-                .expect("every outside hit is inside the ring");
+        let summary = footprint_summary(&page, &scene, &raster, &report(0), &settings, 1.0)
+            .expect("every outside hit is inside the ring");
         assert_eq!(summary.status, ReportFootprintStatus::Passed);
+        assert_eq!(summary.page_check, PageCheck::Checked);
         assert!((summary.allowed_uv_distance - 0.25).abs() < 1e-12);
         assert!((summary.band_texels - 2.0).abs() < 1e-12);
-        assert_eq!(summary.epsilon, 0.0);
-        assert_eq!(summary.target_epsilon, 0.0);
         assert_eq!(summary.beyond_band_hits, 0);
 
-        let error = footprint_summary(&page, &scene, &raster, &report(1000, 10, 1), &settings, 1.0)
-            .expect_err("one hit beyond the ring with a zero epsilon");
+        let error = footprint_summary(&page, &scene, &raster, &report(200_000), &settings, 1.0)
+            .expect_err("a fifth of the hits beyond the ring");
         assert!(matches!(
             error,
             BakeError::FootprintBand {
-                checked: 1000,
-                beyond: 1,
+                checked: 1_000_000,
+                beyond: 200_000,
                 ..
             }
         ));
@@ -1708,28 +1767,34 @@ mod tests {
     #[test]
     fn a_band_share_at_the_epsilon_passes_and_one_hit_above_fails() {
         let page = test_page();
-        let scene = test_scene(&[]);
+        let scene = test_scene(&["floor", "vase"]);
         let raster = covered_raster();
-        let settings = band_settings(1, 8, 0.002, 0.002);
-        let report = |beyond| {
-            footprint_report(
-                1000,
-                10,
+        let settings = band_settings(1, 8, 0.002, 0.01);
+        let report = |beyond: u64| {
+            let first = beyond / 2;
+            let second = beyond - first;
+            split_report(
+                1_000_000,
+                beyond.max(10),
                 beyond,
-                Vec::new(),
-                Vec::new(),
-                [10, 0, 0, 0, 0, 0],
+                [500_000, 500_000],
+                [first.max(5), second.max(5)],
+                [first, second],
             )
         };
 
-        let summary = footprint_summary(&page, &scene, &raster, &report(2), &settings, 1.0)
-            .expect("two hits are exactly the epsilon");
+        let summary = footprint_summary(&page, &scene, &raster, &report(2_000), &settings, 1.0)
+            .expect("two thousand hits are exactly the epsilon");
         assert_eq!(summary.status, ReportFootprintStatus::Passed);
+        assert_eq!(summary.page_check, PageCheck::Checked);
         assert!((summary.beyond_band_share - 0.002).abs() < 1e-12);
 
-        let error = footprint_summary(&page, &scene, &raster, &report(3), &settings, 1.0)
+        let error = footprint_summary(&page, &scene, &raster, &report(2_001), &settings, 1.0)
             .expect_err("one hit above the epsilon");
-        assert!(matches!(error, BakeError::FootprintBand { beyond: 3, .. }));
+        assert!(matches!(
+            error,
+            BakeError::FootprintBand { beyond: 2_001, .. }
+        ));
     }
 
     #[test]
@@ -1738,11 +1803,11 @@ mod tests {
         let scene = test_scene(&["floor", "vase"]);
         let raster = covered_raster();
         let settings = band_settings(1, 8, 0.01, 0.01);
-        // The page carries far more checked hits, so its share stays under the
-        // epsilon while a small target's share can exceed it.
+        // A single contributing target leaves the page not checked; the target
+        // rule is the one that decides.
         let report = |checked, beyond, buckets| {
             footprint_report(
-                10_000,
+                checked,
                 0,
                 beyond,
                 vec![tandoor_gpu::TargetFootprint {
@@ -1769,6 +1834,8 @@ mod tests {
             1.0,
         )
         .expect("the target is inside the ring");
+        assert_eq!(summary.status, ReportFootprintStatus::NotChecked);
+        assert_eq!(summary.page_check, PageCheck::SingleTarget);
         assert_eq!(summary.targets[0].status, ReportFootprintStatus::Passed);
 
         let error = footprint_summary(
@@ -1801,48 +1868,133 @@ mod tests {
     }
 
     #[test]
-    fn a_page_residual_uses_the_page_and_target_epsilons_separately() {
+    fn a_one_target_page_is_not_checked_and_the_target_band_decides() {
         let page = test_page();
         let scene = test_scene(&["trim_panel"]);
         let raster = covered_raster();
-        // A page with three beyond-ring hits in two million checked hits: the
-        // page share is 1.5e-6, under the page epsilon. All three sit on one
-        // target, where its own 5,000 checked hits make the share 6e-4, above
-        // the page epsilon and under the target epsilon.
-        let report = || {
+        let report = |beyond| {
             footprint_report(
-                2_000_000,
-                40_000,
-                3,
+                4_000_000,
+                100_000,
+                beyond,
                 vec![tandoor_gpu::TargetFootprint {
                     mesh: 0,
-                    checked_hits: 5_000,
-                    outside_chart_hits: 900,
+                    checked_hits: 4_000_000,
+                    outside_chart_hits: 100_000,
                 }],
                 vec![tandoor_gpu::TargetFootprintDistance {
                     mesh: 0,
                     name: "trim_panel".to_owned(),
-                    buckets: [0, 700, 100, 80, 17, 3],
-                    beyond_band_hits: 3,
+                    buckets: buckets(100_000, beyond),
+                    beyond_band_hits: beyond,
                 }],
-                [0, 30_000, 5_000, 3_000, 1_997, 3],
+                buckets(100_000, beyond),
             )
         };
 
-        // The page epsilon accepts the residual, and the target epsilon accepts
-        // the concentration on that one target.
+        // Ten beyond hits of four million checked are 2.5e-6, above the page
+        // epsilon but far below the target epsilon. With one target there is no
+        // cross-target aggregate, so the page is not checked and the target
+        // decides.
+        let summary = footprint_summary(
+            &page,
+            &scene,
+            &raster,
+            &report(10),
+            &band_settings(1, 8, 2e-6, 1e-3),
+            1.0,
+        )
+        .expect("the target band decides");
+        assert_eq!(summary.status, ReportFootprintStatus::NotChecked);
+        assert_eq!(summary.page_check, PageCheck::SingleTarget);
+        assert!(summary.beyond_band_share > 2e-6);
+        assert_eq!(summary.targets[0].status, ReportFootprintStatus::Passed);
+
+        // A larger residual fails the target's own band.
+        let error = footprint_summary(
+            &page,
+            &scene,
+            &raster,
+            &report(5_000),
+            &band_settings(1, 8, 2e-6, 1e-3),
+            1.0,
+        )
+        .expect_err("the target's own share exceeds its epsilon");
+        assert!(matches!(
+            error,
+            BakeError::FootprintTargetBand { ref target, beyond: 5_000, .. }
+                if target == "trim_panel"
+        ));
+    }
+
+    #[test]
+    fn a_page_below_the_resolution_floor_is_not_checked() {
+        let page = test_page();
+        let scene = test_scene(&["floor", "vase"]);
+        let raster = covered_raster();
+        // A million checked hits are below the eight million that 2e-6 needs to
+        // allow the target floor. Five beyond hits are 5e-6 of the page, over
+        // the page epsilon if the page ran.
+        let report = || split_report(1_000_000, 20, 5, [600_000, 400_000], [12, 8], [3, 2]);
         let summary = footprint_summary(
             &page,
             &scene,
             &raster,
             &report(),
+            &band_settings(1, 8, 2e-6, 1e-3),
+            1.0,
+        )
+        .expect("the target bands decide");
+        assert_eq!(summary.status, ReportFootprintStatus::NotChecked);
+        assert_eq!(summary.page_check, PageCheck::BelowResolutionFloor);
+        assert!((summary.beyond_band_share - 5e-6).abs() < 1e-15);
+        assert!(
+            summary
+                .targets
+                .iter()
+                .all(|target| target.status == ReportFootprintStatus::Passed)
+        );
+    }
+
+    #[test]
+    fn a_page_residual_uses_the_page_and_target_epsilons_separately() {
+        let page = test_page();
+        let scene = test_scene(&["trim_panel", "wall"]);
+        let raster = covered_raster();
+        // Ten million checked hits over two targets put the page above the
+        // eight-million floor. Three beyond hits of ten million are 3e-7, under
+        // the page epsilon. All three sit on one target, where its own 5,000
+        // checked hits make the share 6e-4, over the page epsilon and under the
+        // target epsilon.
+        let report = || {
+            split_report(
+                10_000_000,
+                40_000,
+                3,
+                [5_000, 9_995_000],
+                [900, 39_100],
+                [3, 0],
+            )
+        };
+
+        // Rename the two target records to match the scene.
+        let mut value = report();
+        value.footprint_distance.as_mut().expect("distance").targets[0].name =
+            "trim_panel".to_owned();
+
+        let summary = footprint_summary(
+            &page,
+            &scene,
+            &raster,
+            &value,
             &band_settings(8, 2048, 2e-6, 1e-3),
             1.0,
         )
         .expect("the accepted residual");
+        assert_eq!(summary.page_check, PageCheck::Checked);
         assert_eq!(summary.status, ReportFootprintStatus::Passed);
         assert_eq!(summary.targets[0].status, ReportFootprintStatus::Passed);
-        assert!((summary.beyond_band_share - 3.0 / 2_000_000.0).abs() < 1e-15);
+        assert!((summary.beyond_band_share - 3.0 / 10_000_000.0).abs() < 1e-15);
         assert!((summary.targets[0].beyond_band_share - 3.0 / 5_000.0).abs() < 1e-15);
 
         // Reusing the page epsilon for the target would fail the residual that
@@ -1897,7 +2049,8 @@ mod tests {
             0.01,
         )
         .expect("the banded rule decides");
-        assert_eq!(summary.status, ReportFootprintStatus::Passed);
+        assert_eq!(summary.status, ReportFootprintStatus::NotChecked);
+        assert_eq!(summary.page_check, PageCheck::SingleTarget);
         assert_eq!(summary.flat_status, ReportFootprintStatus::Failed);
         assert_eq!(
             summary.targets[0].flat_status,
@@ -2353,9 +2506,10 @@ mod report_tests {
         .expect("the footprint");
         assert_eq!(
             summary.status,
-            ReportFootprintStatus::Passed,
-            "the report records the passed status"
+            ReportFootprintStatus::NotChecked,
+            "one target leaves the page check unrun"
         );
+        assert_eq!(summary.page_check, PageCheck::SingleTarget);
         assert_eq!(summary.targets.len(), 1);
         assert_eq!(summary.targets[0].name, "floor");
         assert_eq!(summary.targets[0].checked_hits, 8);
@@ -2366,8 +2520,12 @@ mod report_tests {
         assert_eq!(value.footprint.targets[0].status, FootprintStatus::Passed);
         assert_eq!(
             value.footprint.status,
-            FootprintStatus::Passed,
+            FootprintStatus::NotChecked,
             "the manifest records the same status"
+        );
+        assert_eq!(
+            value.footprint.page_check,
+            tandoor_core::manifest::FootprintPageCheck::SingleTarget
         );
         assert_eq!(value.footprint.checked_hits, 8);
         assert_eq!(value.footprint.outside_chart_hits, 0);

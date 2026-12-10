@@ -238,6 +238,25 @@ impl FootprintDistanceBuckets {
     }
 }
 
+/// Why the page-level band check ran or did not.
+///
+/// The page rule compares a share of the page's checked hits. A page whose
+/// target list is a subset has a smaller checked set, so the same residual is a
+/// larger share; a page with one target has no cross-target aggregate at all.
+/// Below the epsilon's resolution floor the share cannot resolve a failure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FootprintPageCheck {
+    /// Two or more targets contributed and the page met the resolution floor.
+    #[default]
+    Checked,
+    /// One target contributed checked hits. The target band decides.
+    SingleTarget,
+    /// The page's checked hits are below `16 / epsilon`. The target bands
+    /// decide.
+    BelowResolutionFloor,
+}
+
 /// The footprint result: secondary hits whose light-map coordinate landed
 /// outside every packed chart.
 ///
@@ -256,6 +275,10 @@ impl FootprintDistanceBuckets {
 pub struct Footprint {
     /// The banded rule's status.
     pub status: FootprintStatus,
+    /// Why the page check ran or did not. When it did not, the target checks
+    /// decide and the page's shares are diagnostics.
+    #[serde(default)]
+    pub page_check: FootprintPageCheck,
     /// The pass/fail basis, so a reader can tell which rule the status uses.
     pub basis: String,
     /// The loader's padding ring, in texels at the loaded map's resolution.

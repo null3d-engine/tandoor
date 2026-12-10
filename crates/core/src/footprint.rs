@@ -12,7 +12,7 @@
 //! conversion keeps one UV band across sizes: at a 512 page an 8-texel ring on
 //! a 2048 loaded map is 2 page texels, at 2048 it is 8, and at 4096 it is 16.
 
-use crate::manifest::TARGET_MIN_CHECKED_HITS;
+use crate::manifest::{FootprintPageCheck, TARGET_MIN_CHECKED_HITS};
 
 /// The loader's padding ring when the description does not state one, in
 /// texels at the loaded map's side.
@@ -31,6 +31,43 @@ pub const DEFAULT_EPSILON: f64 = 2e-6;
 /// hits, so the page epsilon would fail it. One per thousand accepts that
 /// concentration while a lost chart stays far above it.
 pub const DEFAULT_TARGET_EPSILON: f64 = 1e-3;
+
+/// The least page checked hits at which the page epsilon can resolve a failure.
+///
+/// The epsilon allows `epsilon * checked` beyond hits. Below this count that
+/// allowance is under the per-target floor of [`TARGET_MIN_CHECKED_HITS`], so
+/// one hit swings the page status. A zero epsilon has no finite resolution, so
+/// the page check never runs.
+pub fn page_resolution_floor(epsilon: f64) -> f64 {
+    if epsilon > 0.0 {
+        TARGET_MIN_CHECKED_HITS as f64 / epsilon
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Why the page check runs, or why it does not.
+///
+/// The page check needs at least two contributing targets: with one target the
+/// page share is that target's share, so the page rule is redundant. It also
+/// needs enough checked hits for the epsilon to resolve the target floor.
+pub fn page_check_reason(
+    contributing_targets: usize,
+    checked_hits: u64,
+    epsilon: f64,
+) -> FootprintPageCheck {
+    if contributing_targets < 2 {
+        if contributing_targets == 1 {
+            FootprintPageCheck::SingleTarget
+        } else {
+            FootprintPageCheck::BelowResolutionFloor
+        }
+    } else if (checked_hits as f64) < page_resolution_floor(epsilon) {
+        FootprintPageCheck::BelowResolutionFloor
+    } else {
+        FootprintPageCheck::Checked
+    }
+}
 
 /// The allowed UV distance for a ring measured at the loaded map's side.
 pub fn allowed_uv_distance(ring_texels: u32, loaded_size: u32) -> f64 {
@@ -106,6 +143,36 @@ mod tests {
         assert!(!target_band_fails(5_000, 3, 1e-3));
         assert_eq!(DEFAULT_EPSILON, 2e-6);
         assert_eq!(DEFAULT_TARGET_EPSILON, 1e-3);
+    }
+
+    #[test]
+    fn a_page_needs_two_targets_and_the_resolution_floor() {
+        // The floor is where the epsilon allows the target's 16-hit minimum.
+        assert_eq!(page_resolution_floor(2e-6), 8_000_000.0);
+        assert_eq!(page_resolution_floor(0.0), f64::INFINITY);
+
+        assert_eq!(
+            page_check_reason(2, 8_000_000, 2e-6),
+            FootprintPageCheck::Checked
+        );
+        assert_eq!(
+            page_check_reason(2, 7_999_999, 2e-6),
+            FootprintPageCheck::BelowResolutionFloor
+        );
+        assert_eq!(
+            page_check_reason(1, 4_000_000_000, 2e-6),
+            FootprintPageCheck::SingleTarget,
+            "a billion hits do not create a cross-target aggregate"
+        );
+        assert_eq!(
+            page_check_reason(0, 0, 2e-6),
+            FootprintPageCheck::BelowResolutionFloor
+        );
+        assert_eq!(
+            page_check_reason(3, 4_000_000, 0.0),
+            FootprintPageCheck::BelowResolutionFloor,
+            "a zero epsilon has no finite floor"
+        );
     }
 
     #[test]

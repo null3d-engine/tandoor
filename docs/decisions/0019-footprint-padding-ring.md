@@ -37,6 +37,31 @@ The kernel records the hit in one of six bands: under 1, under 2, under 3, under
 8, under 16, and 16 or more page texels. It also counts the hits beyond the
 ring.
 
+A page must be square. The ring is one UV distance, and the page side converts
+it to page texels with a single factor; a non-square page has a different UV per
+texel on each axis, so validation refuses it.
+
+## Subset pages
+
+The page check divides the page's beyond-ring hits by the page's checked hits.
+On a page whose target list is a subset, the checked set is smaller, so the same
+residual is a larger share. A one-target page has no cross-target aggregate at
+all, and its page share is that target's share.
+
+The page check therefore runs only when at least two targets contribute checked
+hits and the page's checked hits reach the resolution floor `16 / epsilon`, the
+count at which the epsilon allows the target floor. Otherwise the page status is
+`notChecked`, `pageCheck` records `singleTarget` or `belowResolutionFloor`, and
+the target bands decide. The page's counts and shares stay in the manifest as
+diagnostics. A solved page check keeps the same failure as before.
+
+The checked-hits floor alone is not enough. A single-target crop can carry
+billions of checked hits, far above any floor, and its undiluted page share can
+still exceed the page epsilon while the target share stays under the target
+epsilon. The contributing-target condition is what removes the dilution
+assumption for such a page. The floor handles the small subset whose share cannot
+resolve the target floor.
+
 ## Settings
 
 Four fields in `settings` carry the rule:

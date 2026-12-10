@@ -77,12 +77,17 @@ the UV width `ringTexels / loadedSize`. The bake page converts that width to
 2048 and 4096. A hit outside a chart within the band keeps its light from the
 loader's padding; a hit beyond the band loses it.
 
-The page fails when its beyond-band hits exceed `footprintEpsilon` of its
-checked hits. A target fails when its own beyond-band hits exceed
-`footprintTargetEpsilon` of its own checked hits; a target with fewer than 16
-checked hits cannot fail. The page and target epsilons differ because one small
-target can carry a page's whole accepted residual. Their defaults are 2e-6 and
-1e-3.
+The page check runs only when at least two targets contribute checked hits and
+the page's checked hits reach the resolution floor `16 / footprintEpsilon`.
+Otherwise `pageCheck` records why (`singleTarget` or `belowResolutionFloor`),
+the page status is `notChecked`, and the target bands decide; the page's checked
+and outside counts and shares stay as diagnostics. A checked page fails when its
+beyond-band hits exceed `footprintEpsilon` of its checked hits. A target fails
+when its own beyond-band hits exceed `footprintTargetEpsilon` of its own checked
+hits; a target with fewer than 16 checked hits cannot fail. The page and target
+epsilons differ because one small target can carry a page's whole accepted
+residual. Their defaults are 2e-6 and 1e-3, and a zero page epsilon has no finite
+floor, so the target bands decide.
 
 Geometric integrity is a separate failure. A target with light-map area but no
 covered texel is refused, and the audit still refuses overlaps, bad margins and
@@ -94,7 +99,8 @@ stay in the record so a reader can compare the old measurement with the rule.
 
 | Member | Value |
 | --- | --- |
-| `status` | The banded rule's status: `passed`, or `notChecked` when no hit was checked. A failing page or target stops the bake with a named error. |
+| `status` | The banded rule's status: `passed`, or `notChecked` when no hit was checked or the page check did not run. A failing checked page or target stops the bake with a named error. |
+| `pageCheck` | Why the page check ran or did not: `checked`, `singleTarget`, or `belowResolutionFloor`. When the page is not checked, the target bands decide. |
 | `basis` | `paddingRing`. |
 | `ringTexels` | The loader's padding ring, in texels at the loaded map's side. |
 | `loadedSize` | The loaded map's side, which sets the ring's UV width. |
@@ -122,11 +128,18 @@ value, and the one target that carries the residual records its own share. The
 flat shares remain diagnostics, so a flat failure can sit beside a passing
 banded status.
 
+A page whose target list is a subset has a smaller checked set, so the same
+residual is a larger share there. A single-target page has no cross-target
+aggregate at all. The page check therefore needs two contributing targets and
+the resolution floor; below either, the target check is the meaningful one and
+the page shares remain diagnostics.
+
 The demo's shipping 2048 page checked 2,520,857 hits; 12,296 (0.4878%) landed
 outside a chart, all in the 1-2 texel band, so 0 lay beyond the 8-texel band. Its
-page epsilon is 0 and its target epsilon 1e-3; every target reports 0 beyond.
-A 256 page would fail: 2 beyond-band hits of 166,171 checked (1.2e-5) are six
-times the page epsilon. That page is not tested or shipped.
+page epsilon is 0, so the page check has no finite floor; its target epsilon is
+1e-3, and every target reports 0 beyond. A 256 page is not tested or shipped;
+its page check is below the floor there, so the target band decides any residual
+on that page.
 
 ### Coordinates
 

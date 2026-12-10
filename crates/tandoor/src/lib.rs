@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tandoor_core::manifest::FootprintDistanceBuckets;
 
+pub use tandoor_core::manifest::FootprintPageCheck as PageCheck;
+
 mod bake;
 mod device;
 mod page;
@@ -535,6 +537,9 @@ pub struct FootprintSummary {
     /// part of the rule fails the bake with a named error before a summary is
     /// returned.
     pub status: FootprintStatus,
+    /// Why the page check ran or did not. When it did not, the target checks
+    /// decide and the page's shares are diagnostics.
+    pub page_check: PageCheck,
     /// The pass/fail basis: the loader's padding ring.
     pub basis: &'static str,
     /// The loader's padding ring, in texels at the loaded map's resolution.
