@@ -103,8 +103,8 @@ The manifest's `footprint` record holds the rule and its result:
 
 The demo fixture is the public reference. Baked at its shipping 2048 page with
 one sample (reduced from four, so the counts are a one-sample measurement), it
-checked 2,520,857 hits. Of these, 12,296 (0.4878 per cent) landed outside a
-chart. All were from 1 to under 2 page texels from a chart. No hit lay beyond the
+checked 2,518,762 hits at b70d9f7. Of these, 11,602 (0.4606 per cent) landed
+outside a chart. All were from 1 to under 2 page texels from a chart. No hit lay beyond the
 8-texel ring, so the demo passes the page and the target checks with the same
 rule; every target reports zero beyond-ring hits. The demo description states the
 ring fields, the page epsilon 0 (its measured residual is zero) and the target
@@ -116,7 +116,9 @@ A 256-page bake with the default page epsilon (2e-6) has 166,171 checked hits,
 below the 8,000,000 floor, so the page check does not run. Its two beyond-ring
 hits are below the floor's resolution, and the target band decides. Raising the
 page epsilon does not change the target's band, so it is not the remedy for those
-hits. That page is neither tested nor shipped.
+hits. The default epsilon scopes this case: the demo's explicit 0 is exact, so a
+256 page for that description runs the page check and fails on the same two hits.
+That page is neither tested nor shipped.
 
 ## Contact gaps
 

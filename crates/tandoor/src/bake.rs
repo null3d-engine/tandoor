@@ -1765,6 +1765,42 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_page_epsilon_fails_on_one_beyond_hit() {
+        let page = test_page();
+        let scene = test_scene(&["floor", "vase"]);
+        let raster = covered_raster();
+        // A zero epsilon has an exact floor, so the page check runs with two
+        // contributing targets and refuses any beyond-band hit.
+        let settings = band_settings(1, 8, 0.0, 0.01);
+        let report = |beyond| {
+            split_report(
+                1_000_000,
+                10,
+                beyond,
+                [500_000, 500_000],
+                [5, 5],
+                [beyond, 0],
+            )
+        };
+
+        let summary = footprint_summary(&page, &scene, &raster, &report(0), &settings, 1.0)
+            .expect("no hit is beyond the ring");
+        assert_eq!(summary.page_check, PageCheck::Checked);
+        assert_eq!(summary.status, ReportFootprintStatus::Passed);
+
+        let error = footprint_summary(&page, &scene, &raster, &report(1), &settings, 1.0)
+            .expect_err("a zero epsilon refuses one beyond hit");
+        assert!(matches!(
+            error,
+            BakeError::FootprintBand {
+                checked: 1_000_000,
+                beyond: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn a_band_share_at_the_epsilon_passes_and_one_hit_above_fails() {
         let page = test_page();
         let scene = test_scene(&["floor", "vase"]);

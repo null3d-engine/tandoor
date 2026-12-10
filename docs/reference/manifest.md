@@ -135,13 +135,16 @@ aggregate at all. The page check therefore needs two contributing targets and
 the resolution floor; below either, the target check is the meaningful one and
 the page shares remain diagnostics.
 
-The demo's shipping 2048 page checked 2,520,857 hits; 12,296 (0.4878%) landed
-outside a chart, all in the 1-2 texel band, so 0 lay beyond the 8-texel band. Its
-page epsilon is 0, so the page check has exact resolution and no floor; it runs
+The demo's shipping 2048 page checked 2,518,762 hits at b70d9f7; 11,602
+(0.4606%) landed outside a chart, all in the 1-2 texel band, so 0 lay beyond the
+8-texel band. Its page epsilon is 0, so the page check has exact resolution and
+no floor; it runs
 and passes, and every target reports 0 beyond. A 256 page with the default page
 epsilon has 166,171 checked hits, below the 8,000,000 floor, so the page check
 does not run; its two beyond-ring hits are below the floor's resolution, and the
-target band decides. That page is not tested or shipped.
+target band decides. The default epsilon scopes this case: the demo's explicit 0
+is exact, so a 256 page for that description runs the page check and fails on the
+same two hits. That page is not tested or shipped.
 
 ### Coordinates
 
