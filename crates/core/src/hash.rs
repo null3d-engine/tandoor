@@ -13,6 +13,22 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// The SHA-256 of a sequence of byte chunks, as lowercase hexadecimal.
+///
+/// It hashes the chunks in order without joining them, so a caller can digest a
+/// record it does not want to hold in memory.
+pub fn sha256_chunks<I, T>(chunks: I) -> String
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<[u8]>,
+{
+    let mut hasher = Sha256::new();
+    for chunk in chunks {
+        hasher.update(chunk);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
 /// The SHA-256 of a file, as lowercase hexadecimal.
 pub fn sha256_file(path: impl AsRef<Path>) -> std::io::Result<String> {
     let file = File::open(path)?;
@@ -43,5 +59,11 @@ mod tests {
             sha256_bytes(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    #[test]
+    fn chunks_hash_as_their_concatenation() {
+        let chunks: [&[u8]; 3] = [b"ab", b"", b"c"];
+        assert_eq!(sha256_chunks(chunks), sha256_bytes(b"abc"));
     }
 }

@@ -1058,3 +1058,27 @@ fn mask_writes_the_chart_mask_without_a_device() {
 
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+#[test]
+fn mask_refuses_one_path_for_both_files() {
+    let analytic = analytic();
+    let folder = temp_folder("mask-collision");
+    std::fs::create_dir_all(&folder).expect("create the temporary folder");
+    let shared = folder.join("shared.bin");
+
+    let (status, _stdout, stderr) = output(
+        tandoor()
+            .arg("mask")
+            .arg(analytic.join("analytic.gltf"))
+            .arg(analytic.join("analytic.bake.json"))
+            .arg("--out")
+            .arg(&shared)
+            .arg("--raster-record")
+            .arg(&shared),
+    );
+    assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
+    assert!(stderr.contains("name the same file"), "{stderr:?}");
+    assert!(!shared.exists(), "no file is written");
+
+    let _ = std::fs::remove_dir_all(&folder);
+}

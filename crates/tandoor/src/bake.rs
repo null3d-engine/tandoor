@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 use tandoor_core::bake::{
-    BakeDescription, BakeError as DescriptionError, Page, PageLights, Settings,
+    BakeDescription, BakeError as DescriptionError, DirectionSpec, Page, PageLights, Settings,
 };
 use tandoor_core::footprint::{
     allowed_uv_distance, band_share_fails, band_texels, page_check_reason, target_band_fails,
@@ -52,28 +52,7 @@ pub fn bake(
     }
     let shipped_size = options.shipped_size.unwrap_or(page.width.max(page.height));
     let direction_spec = description.direction.clone();
-    let direction_enabled = match options.direction {
-        DirectionOutput::Off => false,
-        DirectionOutput::Description => direction_spec.is_some(),
-        DirectionOutput::Default | DirectionOutput::File(_) => true,
-    };
-    if direction_enabled && direction_spec.is_none() {
-        return Err(BakeError::NoDirectionSpec);
-    }
-    let direction_size = direction_enabled
-        .then(|| {
-            direction_spec
-                .as_ref()
-                .map(|spec| spec.resolved_size(shipped_size))
-        })
-        .flatten();
-    if let Some(size) = direction_size
-        && (size == 0 || size > 4096)
-    {
-        return Err(BakeError::InvalidSize {
-            field: "the direction size",
-        });
-    }
+    let direction_size = direction_size(&options.direction, direction_spec.as_ref(), shipped_size)?;
     // The page's placement rotates the direction map into the engine's world.
     // Validation has already accepted the matrix; this keeps the contract for
     // a page built in memory.
@@ -120,6 +99,15 @@ pub fn bake(
             options.force,
         )?;
     }
+    let mut planned_paths: Vec<(&'static str, &Path)> = Vec::new();
+    if let Some(planned) = &planned {
+        planned_paths.push(("the radiance file", &planned.radiance));
+        planned_paths.push(("the manifest", &planned.manifest));
+        if let Some(direction) = &planned.direction {
+            planned_paths.push(("the direction file", direction));
+        }
+    }
+    crate::diagnostics::check_diagnostic_paths(options.diagnostics.as_ref(), &planned_paths)?;
 
     let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
     let scene_hash = hash(&scene_path)?;
@@ -495,6 +483,33 @@ pub(crate) fn select_page(
             index,
             count: description.pages.len(),
         })
+}
+
+/// The side of the direction map that the chosen output asks for.
+pub(crate) fn direction_size(
+    output: &DirectionOutput,
+    spec: Option<&DirectionSpec>,
+    shipped_size: u32,
+) -> Result<Option<u32>, BakeError> {
+    let enabled = match output {
+        DirectionOutput::Off => false,
+        DirectionOutput::Description => spec.is_some(),
+        DirectionOutput::Default | DirectionOutput::File(_) => true,
+    };
+    if enabled && spec.is_none() {
+        return Err(BakeError::NoDirectionSpec);
+    }
+    let size = enabled
+        .then(|| spec.map(|spec| spec.resolved_size(shipped_size)))
+        .flatten();
+    if let Some(size) = size
+        && (size == 0 || size > 4096)
+    {
+        return Err(BakeError::InvalidSize {
+            field: "the direction size",
+        });
+    }
+    Ok(size)
 }
 
 /// Refuse a page side outside the rasteriser's range.
@@ -2457,6 +2472,16 @@ mod report_tests {
         structures: Option<&StructureSummary>,
         bvh_seconds: f64,
     ) -> Manifest {
+        manifest_with(description, mode, structures, bvh_seconds, None)
+    }
+
+    fn manifest_with(
+        description: &BakeDescription,
+        mode: TraceMode,
+        structures: Option<&StructureSummary>,
+        bvh_seconds: f64,
+        diagnostics: Option<&DiagnosticsSummary>,
+    ) -> Manifest {
         let page = description.pages[0].clone();
         let lights = description.lights_for_page(&page).expect("the page lights");
         let scene = test_scene(&["floor"]);
@@ -2488,9 +2513,99 @@ mod report_tests {
             radiance: &stats,
             radiance_file: "demo.exr",
             direction: None,
-            diagnostics: None,
+            diagnostics,
         })
         .expect("the manifest is built")
+    }
+
+    #[test]
+    fn the_manifest_json_records_the_diagnostic_files_and_digest() {
+        let folder = std::env::temp_dir().join(format!(
+            "tandoor-manifest-diagnostics-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("a clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&folder).expect("create the folder");
+        let mask_path = folder.join("page-mask.bin");
+        let record_path = folder.join("page-record.bin");
+        let requested = crate::DiagnosticOptions {
+            mask: Some(mask_path.clone()),
+            raster_record: Some(record_path.clone()),
+        };
+        let summary = crate::diagnostics::write_page_diagnostics(&raster(), Some(&requested))
+            .expect("write the diagnostics")
+            .expect("the run asked for them");
+        let value = serde_json::to_value(manifest_with(
+            &description(),
+            TraceMode::Hardware,
+            None,
+            0.0,
+            Some(&summary),
+        ))
+        .expect("serialise the manifest");
+        assert_eq!(value["diagnostics"]["mask"]["file"], "page-mask.bin");
+        assert_eq!(
+            value["diagnostics"]["mask"]["bytes"],
+            std::fs::metadata(&mask_path).expect("the mask").len()
+        );
+        assert_eq!(
+            value["diagnostics"]["mask"]["sha256"],
+            tandoor_core::hash::sha256_file(&mask_path).expect("hash the mask")
+        );
+        assert_eq!(
+            value["diagnostics"]["rasterRecord"]["file"],
+            "page-record.bin"
+        );
+        assert_eq!(
+            value["diagnostics"]["rasterRecord"]["bytes"],
+            std::fs::metadata(&record_path).expect("the record").len()
+        );
+        assert_eq!(
+            value["diagnostics"]["rasterRecord"]["sha256"],
+            tandoor_core::hash::sha256_file(&record_path).expect("hash the record")
+        );
+        assert_eq!(
+            value["diagnostics"]["rasterRecordDigest"],
+            value["diagnostics"]["rasterRecord"]["sha256"]
+        );
+
+        let default =
+            serde_json::to_value(manifest(&description(), TraceMode::Hardware, None, 0.0))
+                .expect("serialise the default manifest");
+        assert!(
+            default.get("diagnostics").is_none(),
+            "a default manifest must not name a diagnostic file"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_direction_size_follows_the_output_choice() {
+        let spec = DirectionSpec {
+            lights: vec!["key".to_owned()],
+            weighting: "luminance".to_owned(),
+            size: Some(8),
+            range_cut: true,
+        };
+        assert_eq!(
+            direction_size(&DirectionOutput::Off, Some(&spec), 32).expect("off"),
+            None
+        );
+        assert_eq!(
+            direction_size(&DirectionOutput::Description, Some(&spec), 32).expect("description"),
+            Some(8)
+        );
+        assert_eq!(
+            direction_size(&DirectionOutput::Description, None, 32).expect("no spec"),
+            None
+        );
+        assert!(matches!(
+            direction_size(&DirectionOutput::Default, None, 32),
+            Err(BakeError::NoDirectionSpec)
+        ));
     }
 
     #[test]

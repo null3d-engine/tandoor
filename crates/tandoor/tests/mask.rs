@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tandoor::{MaskOptions, PageSelection, mask};
+use tandoor::{DirectionOutput, MaskOptions, PageSelection, mask};
 use tandoor_core::bake::BakeDescription;
 use tandoor_core::raster::{rasterise_with_islands, scene_islands};
 use tandoor_core::scene::Scene;
@@ -31,6 +31,7 @@ fn mask_options(folder: &Path, force: bool) -> MaskOptions {
         page: PageSelection::Index(0),
         shipped_size: None,
         sampled_sizes: Vec::new(),
+        direction: DirectionOutput::Description,
         mask: folder.join("analytic-mask.bin"),
         raster_record: Some(folder.join("analytic-record.bin")),
         force,
@@ -78,6 +79,18 @@ fn the_raster_only_counts_match_a_direct_rasterisation() {
         raster.texels.len() * 12,
         "one entry for each shading texel"
     );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn one_path_for_both_files_is_refused() {
+    let folder = temp_folder("collision");
+    let mut options = mask_options(&folder, false);
+    options.raster_record = Some(options.mask.clone());
+    let error = mask(&options).expect_err("one path cannot hold two files");
+    assert!(error.to_string().contains("name the same file"), "{error}");
+    assert!(!options.mask.exists(), "no file is written");
 
     let _ = std::fs::remove_dir_all(&folder);
 }

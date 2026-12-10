@@ -281,6 +281,7 @@ fn main() -> Result<()> {
                 page,
                 shipped_size,
                 sampled_sizes,
+                direction: DirectionOutput::Description,
                 mask: out,
                 raster_record,
                 force,

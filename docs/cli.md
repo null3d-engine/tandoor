@@ -54,8 +54,8 @@ writes one 12-byte entry for each shading texel, in page order: the page texel,
 its owner triangle and its stored barycentrics, each a little-endian `u32`.
 Both are opt-in; without the flags no file is written. When the run also writes
 a manifest, it records each file's name, byte count and SHA-256, plus the raster
-record's digest, so a parity run can compare the chart ownership without the
-record file. Without `--force`, an existing mask or record file is refused.
+record's digest. The digest proves that two records are the same; the chart
+mask, not the digest, is the chart set. Without `--force`, an existing mask or record file is refused.
 `--footprint-distance <file>` runs the footprint distance diagnostic and writes
 a text histogram to the file. For every secondary hit that lands outside a
 chart, it records how far the containing texel's centre is from the nearest

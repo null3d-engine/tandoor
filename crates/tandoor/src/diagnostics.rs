@@ -7,13 +7,16 @@
 use std::path::{Path, PathBuf};
 
 use tandoor_core::bake::BakeDescription;
-use tandoor_core::hash::sha256_bytes;
+use tandoor_core::hash::{sha256_bytes, sha256_chunks};
 use tandoor_core::manifest::{DiagnosticFileRecord, DiagnosticsRecord};
-use tandoor_core::raster::Rasterised;
+use tandoor_core::raster::{Rasterised, Texel};
 use tandoor_core::scene::Scene;
 
-use crate::bake::{check_sizes, rasterise_page, resolve_scene, select_page};
-use crate::{BakeError, DiagnosticOptions, PageSelection, PageSummary, TexelCounts, write_file};
+use crate::bake::{check_sizes, direction_size, rasterise_page, resolve_scene, select_page};
+use crate::{
+    BakeError, DiagnosticOptions, DirectionOutput, PageSelection, PageSummary, TexelCounts,
+    write_file,
+};
 
 /// One diagnostic file that a run wrote.
 #[derive(Debug, Clone)]
@@ -58,11 +61,24 @@ pub fn chart_mask_bytes(raster: &Rasterised) -> Vec<u8> {
 pub fn raster_record_bytes(raster: &Rasterised) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(raster.texels.len() * 12);
     for texel in &raster.texels {
-        bytes.extend_from_slice(&texel.page.to_le_bytes());
-        bytes.extend_from_slice(&texel.triangle.to_le_bytes());
-        bytes.extend_from_slice(&texel.bary.to_le_bytes());
+        bytes.extend_from_slice(&record_entry(texel));
     }
     bytes
+}
+
+/// One record entry: the page texel, the owner triangle and the packed
+/// barycentrics, each a little-endian `u32`.
+fn record_entry(texel: &Texel) -> [u8; 12] {
+    let mut entry = [0_u8; 12];
+    entry[0..4].copy_from_slice(&texel.page.to_le_bytes());
+    entry[4..8].copy_from_slice(&texel.triangle.to_le_bytes());
+    entry[8..12].copy_from_slice(&texel.bary.to_le_bytes());
+    entry
+}
+
+/// The record's digest without holding its bytes.
+fn record_digest(raster: &Rasterised) -> String {
+    sha256_chunks(raster.texels.iter().map(record_entry))
 }
 
 /// Refuse to replace an existing diagnostic file unless the caller asked.
@@ -87,6 +103,36 @@ pub(crate) fn ensure_diagnostics_free(
     })
 }
 
+/// Refuse two outputs that name the same file.
+///
+/// A later write would replace the file while an earlier record kept its own
+/// hash, so the manifest would name a file whose contents no longer match.
+pub(crate) fn check_diagnostic_paths(
+    diagnostics: Option<&DiagnosticOptions>,
+    planned: &[(&'static str, &Path)],
+) -> Result<(), BakeError> {
+    let mut named: Vec<(&str, &Path)> = planned.to_vec();
+    if let Some(diagnostics) = diagnostics {
+        if let Some(path) = diagnostics.mask.as_deref() {
+            named.push(("the chart mask", path));
+        }
+        if let Some(path) = diagnostics.raster_record.as_deref() {
+            named.push(("the raster record", path));
+        }
+    }
+    for (index, (first_role, first_path)) in named.iter().enumerate() {
+        for (second_role, second_path) in &named[index + 1..] {
+            if first_path == second_path {
+                return Err(BakeError::DiagnosticPathCollision {
+                    first: format!("{first_role} ({})", first_path.display()),
+                    second: format!("{second_role} ({})", second_path.display()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Write the mask and the record when asked, and hash the record's bytes.
 pub(crate) fn write_page_diagnostics(
     raster: &Rasterised,
@@ -98,18 +144,21 @@ pub(crate) fn write_page_diagnostics(
     if options.is_empty() {
         return Ok(None);
     }
-    let record = raster_record_bytes(raster);
-    let raster_record_digest = sha256_bytes(&record);
     let mask = options
         .mask
         .as_deref()
         .map(|path| write_bytes(path, &chart_mask_bytes(raster)))
         .transpose()?;
-    let raster_record = options
-        .raster_record
-        .as_deref()
-        .map(|path| write_bytes(path, &record))
-        .transpose()?;
+    // The record bytes are built only when the file is written. A mask-only
+    // run streams the same bytes through the digest instead.
+    let (raster_record, raster_record_digest) = match options.raster_record.as_deref() {
+        Some(path) => {
+            let record = raster_record_bytes(raster);
+            let digest = sha256_bytes(&record);
+            (Some(write_bytes(path, &record)?), digest)
+        }
+        None => (None, record_digest(raster)),
+    };
     Ok(Some(DiagnosticsSummary {
         mask,
         raster_record,
@@ -164,6 +213,9 @@ pub struct MaskOptions {
     pub shipped_size: Option<u32>,
     /// The page sides the audit samples. Empty uses the page's own list.
     pub sampled_sizes: Vec<u32>,
+    /// Whether the audit includes the description's direction side, as a bake
+    /// with the same choice would. Off leaves it out.
+    pub direction: DirectionOutput,
     /// The chart-mask file.
     pub mask: PathBuf,
     /// The raster-record file, when asked.
@@ -189,17 +241,11 @@ pub fn mask(options: &MaskOptions) -> Result<MaskReport, BakeError> {
     let page = select_page(&description, &options.page)?;
     check_sizes(options.shipped_size, &options.sampled_sizes)?;
     let shipped_size = options.shipped_size.unwrap_or(page.width.max(page.height));
-    let direction_size = description
-        .direction
-        .as_ref()
-        .map(|spec| spec.resolved_size(shipped_size));
-    if let Some(size) = direction_size
-        && (size == 0 || size > 4096)
-    {
-        return Err(BakeError::InvalidSize {
-            field: "the direction size",
-        });
-    }
+    let direction_size = direction_size(
+        &options.direction,
+        description.direction.as_ref(),
+        shipped_size,
+    )?;
     let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
     let mut scene = Scene::load(&scene_path, &page).map_err(BakeError::scene)?;
     scene.scale(description.scene.unit_scale);
@@ -210,6 +256,11 @@ pub fn mask(options: &MaskOptions) -> Result<MaskReport, BakeError> {
         shipped_size,
         direction_size,
     )?;
+    let requested = DiagnosticOptions {
+        mask: Some(options.mask.clone()),
+        raster_record: options.raster_record.clone(),
+    };
+    check_diagnostic_paths(Some(&requested), &[])?;
     ensure_diagnostics_free(
         [
             Some(options.mask.as_path()),
@@ -217,10 +268,6 @@ pub fn mask(options: &MaskOptions) -> Result<MaskReport, BakeError> {
         ],
         options.force,
     )?;
-    let requested = DiagnosticOptions {
-        mask: Some(options.mask.clone()),
-        raster_record: options.raster_record.clone(),
-    };
     let diagnostics = write_page_diagnostics(&prepared.raster, Some(&requested))?
         .expect("the run asked for a mask");
     let page_texels = u64::from(page.width) * u64::from(page.height);
@@ -311,7 +358,7 @@ mod tests {
                 );
             }
         }
-        // The chart reaches v = 0 on the bottom row. A file written with the
+        // The chart reaches v = 0, the image's top row. A file written with the
         // last row first would leave these four bytes zero.
         assert_eq!(&bytes[0..4], &[1, 1, 1, 1], "row 0 is the v = 0 row");
         assert!(bytes[4..].contains(&0));
@@ -430,6 +477,40 @@ mod tests {
                 .expect("an empty request")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn two_outputs_that_name_one_file_are_refused() {
+        let folder = temp_folder("collision");
+        let shared = folder.join("shared.bin");
+        let same_file = DiagnosticOptions {
+            mask: Some(shared.clone()),
+            raster_record: Some(shared.clone()),
+        };
+        let error = check_diagnostic_paths(Some(&same_file), &[]).expect_err("the same file");
+        assert!(error.to_string().contains("name the same file"), "{error}");
+
+        let planned = folder.join("page.exr");
+        let on_output = DiagnosticOptions {
+            mask: Some(planned.clone()),
+            raster_record: None,
+        };
+        let error = check_diagnostic_paths(
+            Some(&on_output),
+            &[("the radiance file", planned.as_path())],
+        )
+        .expect_err("the mask is the radiance file");
+        assert!(error.to_string().contains("the chart mask"), "{error}");
+        assert!(error.to_string().contains("the radiance file"), "{error}");
+
+        let distinct = DiagnosticOptions {
+            mask: Some(shared),
+            raster_record: Some(folder.join("record.bin")),
+        };
+        check_diagnostic_paths(Some(&distinct), &[("the radiance file", planned.as_path())])
+            .expect("distinct paths");
+
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

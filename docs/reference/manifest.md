@@ -70,8 +70,8 @@ sampled size; the per-model density uses the density-report size.
 record. `mask` and `rasterRecord` each hold the file's `file` name, its `bytes`
 and its `sha256`. `rasterRecordDigest` is the SHA-256 of the raster record's
 bytes; it is present whenever either diagnostic was asked for, even when the
-record file itself was not written, so a reader can compare chart ownership
-without the file.
+record file itself was not written, so a reader can check the record's identity
+without the file. The mask, not the digest, is the chart set.
 
 The mask holds one byte for each page texel, 0 or 1, with row 0 at v = 0 and
 the texels in row order. The raster record holds one 12-byte entry for each

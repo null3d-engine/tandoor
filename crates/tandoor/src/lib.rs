@@ -87,6 +87,8 @@ pub enum BakeError {
     InvalidPageIndex { selector: String },
     #[error("refusing to overwrite {paths}; pass --force to replace it")]
     OutputExists { paths: String },
+    #[error("{first} and {second} name the same file; each output needs its own path")]
+    DiagnosticPathCollision { first: String, second: String },
     #[error("the output file {path} has no UTF-8 file name")]
     OutputName { path: String },
     #[error("the outputs were only partly written: {message}")]
