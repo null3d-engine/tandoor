@@ -248,15 +248,19 @@ fn a_direction_spec_must_name_lights_and_use_known_values() {
     value.direction = Some(DirectionSpec {
         lights: Vec::new(),
         weighting: "luminance".to_owned(),
-        size: 128,
+        size: Some(128),
+        range_cut: true,
     });
-    assert_problem(&value, "direction.lights is empty");
+    value
+        .validate()
+        .expect("an empty set derives from the page's rig");
 
     let mut value = minimal();
     value.direction = Some(DirectionSpec {
         lights: vec!["missing".to_owned()],
         weighting: "luminance".to_owned(),
-        size: 128,
+        size: Some(128),
+        range_cut: true,
     });
     assert_problem(
         &value,
@@ -267,7 +271,8 @@ fn a_direction_spec_must_name_lights_and_use_known_values() {
     value.direction = Some(DirectionSpec {
         lights: vec!["key".to_owned()],
         weighting: "uniform".to_owned(),
-        size: 128,
+        size: Some(128),
+        range_cut: true,
     });
     assert_problem(
         &value,
@@ -279,7 +284,8 @@ fn a_direction_spec_must_name_lights_and_use_known_values() {
         value.direction = Some(DirectionSpec {
             lights: vec!["key".to_owned()],
             weighting: "luminance".to_owned(),
-            size,
+            size: Some(size),
+            range_cut: true,
         });
         value
             .validate()
@@ -291,7 +297,8 @@ fn a_direction_spec_must_name_lights_and_use_known_values() {
         value.direction = Some(DirectionSpec {
             lights: vec!["key".to_owned()],
             weighting: "luminance".to_owned(),
-            size,
+            size: Some(size),
+            range_cut: true,
         });
         assert_problem(&value, "direction.size must be from 1 to 4096");
     }
@@ -438,7 +445,8 @@ fn empty_names_are_refused_in_every_name_field() {
     value.direction = Some(DirectionSpec {
         lights: vec![" ".to_owned()],
         weighting: "luminance".to_owned(),
-        size: 128,
+        size: Some(128),
+        range_cut: true,
     });
     assert_problem(&value, "direction has an empty light name");
 }
@@ -495,7 +503,9 @@ fn omitted_fields_take_their_defaults() {
     assert_eq!(value.lights[0].color, [1.0, 1.0, 1.0]);
     let direction = value.direction.as_ref().expect("a direction spec");
     assert_eq!(direction.weighting, "luminance");
-    assert_eq!(direction.size, 1024);
+    assert_eq!(direction.size, None, "omitted uses half the shipped side");
+    assert_eq!(direction.resolved_size(2048), 1024);
+    assert!(direction.range_cut, "range cuts on by default");
     assert_eq!(value.settings.samples, 1024);
     assert_eq!(value.settings.bounces, 10);
     assert_eq!(value.settings.diffuse_bounces, 8);

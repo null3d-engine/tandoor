@@ -6,6 +6,7 @@
 
 pub mod bake;
 pub mod bvh;
+pub mod direction;
 pub mod exr;
 pub mod hash;
 pub mod light;

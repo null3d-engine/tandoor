@@ -44,10 +44,11 @@ probe's `--out` is always a folder, so a path that ends in `.exr` names a
 directory here, unlike `bake`. Without `--force`, it refuses to overwrite an
 existing page-named EXR or `manifest.json` in that folder.
 `--max-outside-chart-share <fraction>` overrides the description's
-`settings.maxOutsideChartShare`; the fraction must be from 0 to 1. The progress
-lines name each trace band's row range as it finishes. Ctrl-C stops the bake
-between bands. A description that sets `direction` is refused before the scene
-loads, because direction output is not implemented yet.
+`settings.maxOutsideChartShare`; the fraction must be from 0 to 1.
+`--direction [PATH]` also writes the direction EXR when the description has a
+direction block. With no value the file is `<stem>-direction.exr`; a value names
+the exact file. The progress lines name each trace band's row range as it
+finishes. Ctrl-C stops the bake between bands.
 
 The probe stops before tracing when the selected page fails an input audit:
 
@@ -106,6 +107,9 @@ probe's tracing options. It adds a page name and a file target:
 - `--software` uses the software hierarchy instead of hardware ray queries.
 - `--max-outside-chart-share <fraction>` overrides the description's
   `settings.maxOutsideChartShare`; the fraction must be from 0 to 1.
+- `--direction [PATH]` also writes the direction EXR when the description has a
+  direction block. With no value the file is `<stem>-direction.exr`; a value
+  names the exact file.
 - `--out <path>` writes the files. A folder receives the radiance EXR and
   `manifest.json`; the EXR is named after the sanitised page name. A page name
   keeps its ASCII letters, digits, `-` and `_`; each other character becomes
@@ -122,9 +126,9 @@ texels and charts, the ray count, the trace and wall seconds, the audit status,
 the footprint status and the paths written. The footprint status comes from the
 bake report, so a run without `--out` reports it too.
 
-The direction refusal, a description without lights, a zero sample count and an
-out-of-range index name their own value; the audit, footprint and non-finite
-errors name the page. Ctrl-C cancels the token between bands. The facade checks
+A direction choice without a description's direction set, a description without
+lights, a zero sample count and an out-of-range index name their own value; the
+audit, footprint and non-finite errors name the page. Ctrl-C cancels the token between bands. The facade checks
 the token before it writes, so a cancel before the write writes nothing and
 exits with `the bake was cancelled`; files from an earlier bake stay in place. A
 cancel that arrives while the files are written cannot be undone: the command

@@ -4,8 +4,8 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tandoor::{
-    BakeOptions, BakeReport, CancellationToken, OutputTarget, PageSelection, Progress, SmokeReport,
-    TraceMode, ValidationReport, bake, devices, smoke, validate,
+    BakeOptions, BakeReport, CancellationToken, DirectionOutput, OutputTarget, PageSelection,
+    Progress, SmokeReport, TraceMode, ValidationReport, bake, devices, smoke, validate,
 };
 
 #[derive(Debug, Parser)]
@@ -63,6 +63,12 @@ enum Command {
         /// from 0 to 1. Defaults to the description's value.
         #[arg(long, value_parser = parse_share)]
         max_outside_chart_share: Option<f32>,
+        /// Also write the direction EXR, when the description asks for one and
+        /// an output folder is given. With no value, the file sits beside the
+        /// radiance EXR as `<stem>-direction.exr`. A value names the exact
+        /// file.
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        direction: Option<String>,
     },
     /// Bake a page and write its radiance EXR and manifest.
     Bake {
@@ -97,6 +103,12 @@ enum Command {
         /// from 0 to 1. Defaults to the description's value.
         #[arg(long, value_parser = parse_share)]
         max_outside_chart_share: Option<f32>,
+        /// Also write the direction EXR, when the description asks for one and
+        /// an output folder is given. With no value, the file sits beside the
+        /// radiance EXR as `<stem>-direction.exr`. A value names the exact
+        /// file.
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        direction: Option<String>,
     },
 }
 
@@ -121,6 +133,7 @@ fn main() -> Result<()> {
             software,
             samples,
             max_outside_chart_share,
+            direction,
         } => {
             let options = BakeOptions {
                 scene,
@@ -133,6 +146,7 @@ fn main() -> Result<()> {
                 output: out.map(OutputTarget::Folder),
                 force,
                 max_outside_chart_share,
+                direction: direction_option(&direction),
             };
             let cancel = install_cancellation()?;
             let mut presenter = ProgressPrinter::new();
@@ -151,6 +165,7 @@ fn main() -> Result<()> {
             software,
             samples,
             max_outside_chart_share,
+            direction,
         } => {
             let page = PageSelection::from_selector(&page)?;
             let options = BakeOptions {
@@ -164,6 +179,7 @@ fn main() -> Result<()> {
                 output: output_target(&out),
                 force,
                 max_outside_chart_share,
+                direction: direction_option(&direction),
             };
             let cancel = install_cancellation()?;
             let mut presenter = ProgressPrinter::new();
@@ -218,6 +234,18 @@ fn output_target(out: &Option<PathBuf>) -> Option<OutputTarget> {
             OutputTarget::Folder(path.clone())
         }
     })
+}
+
+/// Map `--direction` to the facade's direction choice.
+///
+/// Absent uses the description's request; an empty value asks for the default
+/// name; any other value names the exact file.
+fn direction_option(value: &Option<String>) -> DirectionOutput {
+    match value {
+        None => DirectionOutput::Description,
+        Some(path) if path.is_empty() => DirectionOutput::Default,
+        Some(path) => DirectionOutput::File(PathBuf::from(path)),
+    }
 }
 
 /// Report a cancellation that arrived while the facade wrote the outputs.
@@ -365,12 +393,27 @@ fn print_report(report: &BakeReport) {
         report.radiance.max_luminance,
         report.radiance.non_finite_texels
     );
+    if let Some(direction) = &report.direction {
+        println!(
+            "direction: {}x{}, {} of {} covered texels zero ({:.2}%), {} rays in {:.3} s",
+            direction.width,
+            direction.height,
+            direction.zero_vectors,
+            direction.covered_texels,
+            direction.zero_share * 100.0,
+            direction.rays,
+            direction.seconds
+        );
+    }
     if let Some(output) = &report.output {
         println!(
             "wrote {} and {}",
             output.radiance.display(),
             output.manifest.display()
         );
+        if let Some(direction) = &output.direction {
+            println!("wrote {}", direction.display());
+        }
     }
 }
 
@@ -396,8 +439,24 @@ fn print_bake_report(report: &BakeReport) {
     );
     println!("audit: passed");
     println!("footprint: {}", report.footprint.status.label());
+    if let Some(direction) = &report.direction {
+        println!(
+            "direction: {}x{}, {} lights, {} covered texels, {} zero ({:.2}%), {} rays in {:.3} s",
+            direction.width,
+            direction.height,
+            direction.lights.len(),
+            direction.covered_texels,
+            direction.zero_vectors,
+            direction.zero_share * 100.0,
+            direction.rays,
+            direction.seconds
+        );
+    }
     if let Some(output) = &report.output {
         println!("radiance: {}", output.radiance.display());
+        if let Some(direction) = &output.direction {
+            println!("direction: {}", direction.display());
+        }
         println!("manifest: {}", output.manifest.display());
     } else {
         println!("output: none; pass --out to write the radiance and the manifest");

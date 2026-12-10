@@ -269,15 +269,30 @@ impl PageLights<'_> {
 
 /// The lights that build the direction map.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DirectionSpec {
-    /// The light names that take part, in a stable order.
+    /// The light names that take part, in a stable order. An empty list uses
+    /// the page's selected rig.
+    #[serde(default)]
     pub lights: Vec<String>,
     /// The weight's name. Only `luminance` is defined today.
     #[serde(default = "luminance")]
     pub weighting: String,
-    /// The direction map's texels across and down.
-    #[serde(default = "default_direction_size")]
-    pub size: u32,
+    /// The direction map's texels across and down. None means half the shipped
+    /// page side, so a 2048 page gets 1024.
+    #[serde(default)]
+    pub size: Option<u32>,
+    /// True when each light's range cuts its effect off, as the engine's live
+    /// lights do. False reads every light as unbounded.
+    #[serde(default = "truth")]
+    pub range_cut: bool,
+}
+
+impl DirectionSpec {
+    /// The direction side this description asks for at a shipped page side.
+    pub fn resolved_size(&self, shipped_size: u32) -> u32 {
+        self.size.unwrap_or_else(|| (shipped_size / 2).max(1))
+    }
 }
 
 /// The sampling and tracing settings, with the game's Cycles values as defaults.
@@ -684,9 +699,7 @@ impl BakeDescription {
         }
 
         if let Some(direction) = &self.direction {
-            if direction.lights.is_empty() {
-                problems.push("direction.lights is empty".to_owned());
-            }
+            let mut direction_names = BTreeSet::new();
             for name in &direction.lights {
                 if name.trim().is_empty() {
                     problems.push("direction has an empty light name".to_owned());
@@ -694,6 +707,8 @@ impl BakeDescription {
                     problems.push(format!(
                         "direction names light {name}, which is not declared"
                     ));
+                } else if !direction_names.insert(name.as_str()) {
+                    problems.push(format!("direction names light {name} twice"));
                 }
             }
             if direction.weighting != "luminance" {
@@ -702,7 +717,9 @@ impl BakeDescription {
                     direction.weighting
                 ));
             }
-            if direction.size == 0 || direction.size > 4096 {
+            if let Some(size) = direction.size
+                && (size == 0 || size > 4096)
+            {
                 problems.push("direction.size must be from 1 to 4096".to_owned());
             }
         }
@@ -793,10 +810,6 @@ fn default_max_outside_chart_share() -> f32 {
     0.01
 }
 
-fn default_direction_size() -> u32 {
-    1024
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -843,7 +856,8 @@ mod tests {
             direction: Some(DirectionSpec {
                 lights: vec!["key".to_owned()],
                 weighting: luminance(),
-                size: 128,
+                size: Some(128),
+                range_cut: true,
             }),
             settings: Settings::default(),
             sources: BTreeMap::new(),

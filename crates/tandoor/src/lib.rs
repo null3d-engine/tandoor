@@ -2,8 +2,9 @@
 //!
 //! A caller names a glTF scene, a bake description, one page and an output
 //! folder. [`bake`] loads the scene, builds the ray-query structures, traces
-//! the page and writes the radiance EXR and the manifest. The report and the
-//! progress values use only plain Rust types; wgpu stays inside the GPU crate.
+//! the page and writes the radiance EXR and the manifest, plus the direction
+//! EXR when the description asks for one. The report and the progress values
+//! use only plain Rust types; wgpu stays inside the GPU crate.
 //!
 //! The command line is one caller. The future desktop shell is another; both
 //! use the same operation.
@@ -99,9 +100,9 @@ pub enum BakeError {
     #[error("the sample count must be above 0")]
     ZeroSamples,
     #[error(
-        "the bake description requests a direction map, but direction output is not implemented"
+        "the bake was asked for a direction map, but the description has no direction light set; add a direction request naming the lights"
     )]
-    DirectionUnsupported,
+    NoDirectionSpec,
     #[error("{field} must be from 1 to 4096")]
     InvalidSize { field: &'static str },
     #[error("the bake description has no lights")]
@@ -225,6 +226,26 @@ pub enum OutputTarget {
     File(PathBuf),
 }
 
+/// How a bake treats a direction map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectionOutput {
+    /// Bake the direction map when the description asks for one.
+    Description,
+    /// Do not bake a direction map, whatever the description asks.
+    Off,
+    /// Bake the direction map beside the radiance file with the default name.
+    Default,
+    /// Bake the direction map to this exact file.
+    File(PathBuf),
+}
+
+impl DirectionOutput {
+    /// True when this choice bakes a map regardless of the description.
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Off | Self::Description)
+    }
+}
+
 /// The inputs to one page bake.
 #[derive(Debug, Clone)]
 pub struct BakeOptions {
@@ -258,6 +279,8 @@ pub struct BakeOptions {
     /// The largest outside-chart share the footprint check tolerates, from 0 to
     /// 1. None uses the description's value.
     pub max_outside_chart_share: Option<f32>,
+    /// Where to write the direction map, when the bake makes one.
+    pub direction: DirectionOutput,
 }
 
 impl BakeOptions {
@@ -274,6 +297,7 @@ impl BakeOptions {
             output: None,
             force: false,
             max_outside_chart_share: None,
+            direction: DirectionOutput::Description,
         }
     }
 }
@@ -398,6 +422,26 @@ pub struct PageSummary {
     pub height: u32,
 }
 
+/// What the direction pass measured.
+#[derive(Debug, Clone)]
+pub struct DirectionSummary {
+    pub width: u32,
+    pub height: u32,
+    /// True when each light's range cut its effect off.
+    pub range_cut: bool,
+    /// The lights that built the map, in the request's order.
+    pub lights: Vec<String>,
+    /// The page texels that a packed chart covers.
+    pub covered_texels: u64,
+    /// The zero vectors as a share of the covered texels.
+    pub zero_vectors: u64,
+    pub zero_share: f64,
+    /// The shadow rays the pass cast.
+    pub rays: u64,
+    /// The pass's measured time in seconds.
+    pub seconds: f64,
+}
+
 /// The page's texel counts and chart count.
 #[derive(Debug, Clone)]
 pub struct TexelCounts {
@@ -515,6 +559,8 @@ pub struct Timings {
     pub bvh: Option<f64>,
     pub raster: f64,
     pub trace: f64,
+    /// The direction pass's time, or zero when the bake made no direction map.
+    pub direction: f64,
     pub write: f64,
     pub total: f64,
 }
@@ -524,6 +570,8 @@ pub struct Timings {
 pub struct OutputPaths {
     pub radiance: PathBuf,
     pub manifest: PathBuf,
+    /// The direction EXR, when the bake made one.
+    pub direction: Option<PathBuf>,
 }
 
 /// What a bake measured and produced.
@@ -544,6 +592,8 @@ pub struct BakeReport {
     pub radiance: RadianceStats,
     pub footprint: FootprintSummary,
     pub trace: TraceSummary,
+    /// The direction map's result, when the bake made one.
+    pub direction: Option<DirectionSummary>,
     pub timings: Timings,
     pub output: Option<OutputPaths>,
 }

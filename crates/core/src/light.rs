@@ -530,23 +530,23 @@ fn record(light: &Light, gain: f32, mode: LightMode) -> LightRecord {
     }
 }
 
-fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
-fn subtract(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn subtract(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-fn scale(value: [f32; 3], factor: f32) -> [f32; 3] {
+pub(crate) fn scale(value: [f32; 3], factor: f32) -> [f32; 3] {
     [value[0] * factor, value[1] * factor, value[2] * factor]
 }
 
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(crate) fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -554,15 +554,15 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn length_squared(value: [f32; 3]) -> f32 {
+pub(crate) fn length_squared(value: [f32; 3]) -> f32 {
     dot(value, value)
 }
 
-fn length(value: [f32; 3]) -> f32 {
+pub(crate) fn length(value: [f32; 3]) -> f32 {
     length_squared(value).sqrt()
 }
 
-fn normalize_or(value: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+pub(crate) fn normalize_or(value: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     let magnitude = length(value);
     if magnitude < 1e-12 {
         fallback

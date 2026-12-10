@@ -668,7 +668,7 @@ fn bake_names_a_page_index_out_of_range() {
 }
 
 #[test]
-fn bake_refuses_a_direction_request() {
+fn bake_refuses_a_direction_choice_without_a_request() {
     let folder = temp_folder("direction");
     std::fs::create_dir_all(&folder).expect("the temp folder");
     let bake = folder.join("direction.bake.json");
@@ -678,11 +678,6 @@ fn bake_refuses_a_direction_request() {
     .expect("the fixture is JSON");
     description["scene"]["file"] =
         serde_json::json!(analytic().join("analytic.gltf").display().to_string());
-    description["direction"] = serde_json::json!({
-        "lights": ["lamp"],
-        "weighting": "luminance",
-        "size": 64
-    });
     std::fs::write(&bake, serde_json::to_string(&description).expect("JSON"))
         .expect("write the description");
 
@@ -691,11 +686,11 @@ fn bake_refuses_a_direction_request() {
             .arg("bake")
             .arg(analytic().join("analytic.gltf"))
             .arg(&bake)
-            .args(["--samples", "1", "--software"]),
+            .args(["--samples", "1", "--software", "--direction"]),
     );
     assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
     assert!(
-        stderr.contains("direction output is not implemented"),
+        stderr.contains("no direction light set"),
         "the error is {stderr:?}"
     );
 

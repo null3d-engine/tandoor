@@ -17,6 +17,7 @@ use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use tandoor_core::bake::{BakeDescription, LightMode, PageLights};
 use tandoor_core::bvh::Bvh;
+use tandoor_core::direction::DirectionLight;
 use tandoor_core::light::{Extent, LightSet, kind_index};
 use tandoor_core::raster::Rasterised;
 use tandoor_core::scene::{Material, Scene};
@@ -41,6 +42,9 @@ const HARDWARE_BAND_ROWS: u32 = 512;
 const SOFTWARE_BAND_ROWS: u32 = 256;
 const EMPTY_STORAGE_BYTES: usize = 32;
 const VARIANT_MARKER: &str = "// INSERT: trace_ray";
+/// The most ray-accounting work one direction dispatch may hold, so its 32-bit
+/// counter cannot wrap.
+const DIRECTION_MAX_TEXELS: usize = 1 << 20;
 
 /// The hardware variant enables ray queries and maps an instance hit to the
 /// flat triangle index.
@@ -151,7 +155,10 @@ fn intersect_triangle(origin: vec3f, direction: vec3f, triangle: Triangle) -> Tr
         weights = -weights;
         scale = -scale;
     }
-    if weights.x < 0.0 || weights.y < 0.0 || weights.z < 0.0 {
+    // A shared edge may evaluate a weight a few float32 steps below zero, as
+    // the core hierarchy allows; accept that much so the ray still hits.
+    let tolerance = 1e-6 * scale;
+    if weights.x < -tolerance || weights.y < -tolerance || weights.z < -tolerance {
         return empty_triangle_hit();
     }
 
@@ -299,12 +306,29 @@ struct Uniforms {
     bounces: u32,
     cull_mask: u32,
     direct_count: u32,
-    reserved1: u32,
+    direction_count: u32,
     reserved2: u32,
     clamp: f32,
-    pad0: f32,
+    direction_offset: f32,
     pad1: f32,
     pad2: f32,
+}
+
+/// One light of the direction map, as the kernel reads it.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuDirectionLight {
+    /// The place in xyz and the shadow flag in w.
+    position: [f32; 4],
+    /// A sun's travel direction, a spot's axis toward the surface, or an area
+    /// light's emitting normal.
+    direction: [f32; 4],
+    /// The linear colour in rgb.
+    color: [f32; 4],
+    /// The kind, the intensity, the range and the inner cone cosine.
+    params: [f32; 4],
+    /// The outer cone cosine, the area width and height, and the samples a side.
+    params2: [f32; 4],
 }
 
 /// One ray for the hardware and software hit comparison.
@@ -341,6 +365,19 @@ pub struct TraceInputs<'a> {
     /// The page's resolved lights, after its group filter and each light's
     /// mode. The kernel uploads exactly these records.
     pub lights: &'a PageLights<'a>,
+    /// The direction map, when the bake makes one.
+    pub direction: Option<DirectionInputs<'a>>,
+}
+
+/// The direction page and the lights that build it.
+///
+/// The page is rasterised at the direction size and carries its own covered
+/// mask. The lights are the request's set, already reduced to the values the
+/// weight reads and with the requested range cut applied.
+#[derive(Debug, Clone, Copy)]
+pub struct DirectionInputs<'a> {
+    pub raster: &'a Rasterised,
+    pub lights: &'a [DirectionLight],
 }
 
 /// One band's timing.
@@ -385,6 +422,27 @@ pub struct TraceReport {
     pub bvh_nodes: usize,
     /// The software hierarchy's build time, or 0 for the hardware path.
     pub bvh_seconds: f64,
+    /// The direction map, when the bake made one.
+    pub direction: Option<DirectionTrace>,
+}
+
+/// What one direction pass measured and produced.
+#[derive(Debug, Clone)]
+pub struct DirectionTrace {
+    /// The direction page's side in texels.
+    pub width: u32,
+    pub height: u32,
+    /// One vector for each page texel. A texel outside every chart, or one
+    /// that no light reaches, holds zero.
+    pub directions: Vec<[f32; 4]>,
+    /// The page texels that a packed chart covers.
+    pub covered_texels: u64,
+    /// The covered texels that stored zero.
+    pub zero_vectors: u64,
+    /// The shadow rays the pass cast.
+    pub rays: u64,
+    /// The pass's measured time, in seconds.
+    pub seconds: f64,
 }
 
 /// The footprint check's counts for one page.
@@ -473,6 +531,11 @@ pub fn trace_page(
     if inputs.lights.is_empty() {
         anyhow::bail!("the page selects no lights");
     }
+    if let Some(direction) = &inputs.direction
+        && direction.lights.is_empty()
+    {
+        anyhow::bail!("the direction request selects no lights");
+    }
 
     let trace = GpuTrace::new(device, queue, inputs, software)?;
     // Diffuse paths stop at the smaller limit. Zero keeps the direct-only fast
@@ -517,7 +580,26 @@ pub fn trace_page(
     let mut target_outside = vec![0_u64; trace.target_meshes.len()];
     let probe_rays = empty_storage(device, "probe rays");
     let probe_hits = empty_storage(device, "probe hits");
-    let bind_group = trace.bind_group(device, inputs.uploaded, &output, &probe_rays, &probe_hits);
+    let direction_page_bytes = inputs.direction.map(|direction| {
+        u64::from(direction.raster.width) * u64::from(direction.raster.height) * 16
+    });
+    let direction_output = match direction_page_bytes {
+        Some(bytes) => device.create_buffer(&BufferDescriptor {
+            label: Some("page direction"),
+            size: bytes,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        }),
+        None => empty_storage(device, "page direction"),
+    };
+    let bind_group = trace.bind_group(
+        device,
+        inputs.uploaded,
+        &output,
+        &probe_rays,
+        &probe_hits,
+        &direction_output,
+    );
 
     let started = Instant::now();
     let mut bands = Vec::new();
@@ -563,10 +645,10 @@ pub fn trace_page(
                 bounces,
                 cull_mask: 0,
                 direct_count: trace.direct_count,
-                reserved1: 0,
+                direction_count: trace.direction_count,
                 reserved2: 0,
                 clamp: inputs.bake.settings.indirect_clamp,
-                pad0: 0.0,
+                direction_offset: trace.direction_offset,
                 pad1: 0.0,
                 pad2: 0.0,
             };
@@ -642,6 +724,19 @@ pub fn trace_page(
     let radiance = read_values::<[f32; 4]>(device, &readback, page_bytes)?;
     let seconds = started.elapsed().as_secs_f64();
 
+    let direction = match (&inputs.direction, direction_page_bytes) {
+        (Some(direction), Some(bytes)) => Some(trace_direction(
+            device,
+            queue,
+            &trace,
+            &bind_group,
+            &direction_output,
+            direction,
+            bytes,
+        )?),
+        _ => None,
+    };
+
     let targets: Vec<TargetFootprint> = trace
         .target_meshes
         .iter()
@@ -673,7 +768,205 @@ pub fn trace_page(
         targets,
         bvh_nodes: trace.bvh.as_ref().map_or(0, |bvh| bvh.nodes().len()),
         bvh_seconds: trace.bvh_seconds,
+        direction,
     })
+}
+
+/// Trace the direction page and read its vectors back.
+///
+/// The direction page has its own size and covered mask. It reuses the same
+/// scene, structures, triangle list and shadow rule, so the radiance and
+/// direction maps cannot disagree about the world. Each dispatch is bounded so
+/// its 32-bit ray counter cannot wrap.
+fn trace_direction(
+    device: &Device,
+    queue: &Queue,
+    trace: &GpuTrace,
+    bind_group: &wgpu::BindGroup,
+    output: &Buffer,
+    inputs: &DirectionInputs<'_>,
+    page_bytes: u64,
+) -> Result<DirectionTrace> {
+    let width = inputs.raster.width;
+    let height = inputs.raster.height;
+    let band_rows = if trace.software {
+        SOFTWARE_BAND_ROWS
+    } else {
+        HARDWARE_BAND_ROWS
+    };
+    let chunk = direction_chunk(trace.direction_count);
+    let ray_readback = device.create_buffer(&BufferDescriptor {
+        label: Some("direction ray readback"),
+        size: 4,
+        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let started = Instant::now();
+    let mut rays = 0_u64;
+    for row_start in (0..height).step_by(band_rows as usize) {
+        let row_end = (row_start + band_rows).min(height);
+        let page_start = row_start as usize * width as usize;
+        let page_end = row_end as usize * width as usize;
+        let start = inputs
+            .raster
+            .texels
+            .partition_point(|texel| (texel.page as usize) < page_start);
+        let end = inputs
+            .raster
+            .texels
+            .partition_point(|texel| (texel.page as usize) < page_end);
+        let mut chunk_start = start;
+        while chunk_start < end {
+            let chunk_end = (chunk_start + chunk).min(end);
+            let uniform = Uniforms {
+                width,
+                height,
+                samples: 0,
+                seed: 0,
+                page_start: chunk_start as u32,
+                page_end: chunk_end as u32,
+                light_count: 0,
+                bounces: 0,
+                cull_mask: 0,
+                direct_count: 0,
+                direction_count: trace.direction_count,
+                reserved2: 0,
+                clamp: 0.0,
+                direction_offset: trace.direction_offset,
+                pad1: 0.0,
+                pad2: 0.0,
+            };
+            queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
+            queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
+
+            let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("direction chunk"),
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                    label: Some("direction chunk pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&trace.direction_pipeline);
+                pass.set_bind_group(0, bind_group, &[]);
+                pass.dispatch_workgroups(
+                    ((chunk_end - chunk_start) as u32).div_ceil(WORKGROUP),
+                    1,
+                    1,
+                );
+            }
+            encoder.copy_buffer_to_buffer(&trace.ray_counter, 0, &ray_readback, 0, 4);
+            queue.submit(Some(encoder.finish()));
+            device
+                .poll(PollType::wait_indefinitely())
+                .context("a direction chunk did not finish")?;
+            let counts = read_values::<u32>(device, &ray_readback, 4)?;
+            rays += u64::from(counts[0]);
+            chunk_start = chunk_end;
+        }
+    }
+
+    let readback = device.create_buffer(&BufferDescriptor {
+        label: Some("page direction readback"),
+        size: page_bytes,
+        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some("direction readback"),
+    });
+    encoder.copy_buffer_to_buffer(output, 0, &readback, 0, page_bytes);
+    queue.submit(Some(encoder.finish()));
+    device
+        .poll(PollType::wait_indefinitely())
+        .context("the direction readback did not finish")?;
+    let directions = read_values::<[f32; 4]>(device, &readback, page_bytes)?;
+    let seconds = started.elapsed().as_secs_f64();
+
+    let mut zero_vectors = 0_u64;
+    for texel in &inputs.raster.texels {
+        let vector = directions[texel.page as usize];
+        if vector[0] == 0.0 && vector[1] == 0.0 && vector[2] == 0.0 {
+            zero_vectors += 1;
+        }
+    }
+
+    Ok(DirectionTrace {
+        width,
+        height,
+        directions,
+        covered_texels: inputs.raster.valid_texels(),
+        zero_vectors,
+        rays,
+        seconds,
+    })
+}
+
+/// The most texels one direction dispatch may trace.
+///
+/// Every emitter sample casts one shadow ray, and an area light reads four
+/// samples, so the bound keeps the 32-bit counter clear of its limit.
+fn direction_chunk(light_count: u32) -> usize {
+    let per_texel = u64::from(light_count.max(1)) * 4;
+    let bound = (u64::from(u32::MAX) / per_texel).max(1);
+    (bound.min(DIRECTION_MAX_TEXELS as u64)) as usize
+}
+
+/// The diagonal of the scene's world bounding box.
+///
+/// A direction shadow ray starts one part in ten thousand of this length along
+/// the surface normal, the offset the reference tool uses.
+fn scene_extent(scene: &Scene) -> f32 {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for mesh in &scene.meshes {
+        for position in &mesh.positions {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(position[axis]);
+                max[axis] = max[axis].max(position[axis]);
+            }
+        }
+    }
+    if !min.iter().all(|value| value.is_finite()) {
+        return 0.0;
+    }
+    let delta = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+    (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt()
+}
+
+/// Build the GPU's direction light records.
+fn direction_light_records(lights: &[DirectionLight]) -> Vec<GpuDirectionLight> {
+    lights
+        .iter()
+        .map(|light| GpuDirectionLight {
+            position: [
+                light.position[0],
+                light.position[1],
+                light.position[2],
+                if light.cast_shadows { 1.0 } else { 0.0 },
+            ],
+            direction: [
+                light.direction[0],
+                light.direction[1],
+                light.direction[2],
+                0.0,
+            ],
+            color: [light.color[0], light.color[1], light.color[2], 0.0],
+            params: [
+                light.kind.code() as f32,
+                light.intensity,
+                light.range,
+                light.inner_cos,
+            ],
+            params2: [
+                light.outer_cos,
+                light.area[0],
+                light.area[1],
+                light.samples as f32,
+            ],
+        })
+        .collect()
 }
 
 /// Trace a sample of rays with the chosen path and return their nearest hits.
@@ -708,7 +1001,15 @@ pub fn probe_ray_hits(
         usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let bind_group = trace.bind_group(device, inputs.uploaded, &output, &ray_buffer, &hit_buffer);
+    let direction_output = empty_storage(device, "probe direction");
+    let bind_group = trace.bind_group(
+        device,
+        inputs.uploaded,
+        &output,
+        &ray_buffer,
+        &hit_buffer,
+        &direction_output,
+    );
 
     let uniform = Uniforms {
         cull_mask,
@@ -743,6 +1044,7 @@ struct GpuTrace {
     bind_group_layout: wgpu::BindGroupLayout,
     main_pipeline: wgpu::ComputePipeline,
     probe_pipeline: wgpu::ComputePipeline,
+    direction_pipeline: wgpu::ComputePipeline,
     uniform: Buffer,
     ray_counter: Buffer,
     /// The page's chart mask, one bit for each page texel.
@@ -765,6 +1067,14 @@ struct GpuTrace {
     kind_order: Buffer,
     /// The indices of the lights that the direct pass samples.
     direct_lights: Buffer,
+    /// The direction page's valid texels, or an empty placeholder.
+    direction_texels: Buffer,
+    /// The direction lights, or an empty placeholder.
+    direction_lights: Buffer,
+    /// The direction light count.
+    direction_count: u32,
+    /// The offset along the normal that a direction shadow ray starts from.
+    direction_offset: f32,
     starts: Buffer,
     /// The material texture arrays and the layer that each image uses.
     textures: UploadedTextures,
@@ -840,6 +1150,28 @@ impl GpuTrace {
                 bytemuck::cast_slice(&tables.direct_lights),
             )
         };
+        let direction_records = inputs
+            .direction
+            .map(|direction| direction_light_records(direction.lights))
+            .unwrap_or_default();
+        let direction_texels = match inputs.direction {
+            Some(direction) if !direction.raster.texels.is_empty() => create_storage(
+                device,
+                "direction texels",
+                bytemuck::cast_slice(&direction.raster.texels),
+            ),
+            _ => empty_storage(device, "direction texels"),
+        };
+        let direction_lights = if direction_records.is_empty() {
+            empty_storage(device, "direction lights")
+        } else {
+            create_storage(
+                device,
+                "direction lights",
+                bytemuck::cast_slice(&direction_records),
+            )
+        };
+        let direction_offset = scene_extent(inputs.scene).max(1.0) * 1e-4;
         let starts_buffer = if triangle_starts.is_empty() {
             empty_storage(device, "triangle starts")
         } else {
@@ -897,11 +1229,14 @@ impl GpuTrace {
         });
         let main_pipeline = create_pipeline(device, &pipeline_layout, &shader, "main");
         let probe_pipeline = create_pipeline(device, &pipeline_layout, &shader, "probe");
+        let direction_pipeline =
+            create_pipeline(device, &pipeline_layout, &shader, "direction_main");
 
         Ok(Self {
             bind_group_layout,
             main_pipeline,
             probe_pipeline,
+            direction_pipeline,
             uniform,
             ray_counter,
             chart_mask,
@@ -916,6 +1251,10 @@ impl GpuTrace {
             kind_info: kind_info_buffer,
             kind_order: kind_order_buffer,
             direct_lights: direct_lights_buffer,
+            direction_texels,
+            direction_lights,
+            direction_count: direction_records.len() as u32,
+            direction_offset,
             starts: starts_buffer,
             textures,
             bvh_nodes,
@@ -935,6 +1274,7 @@ impl GpuTrace {
         output: &Buffer,
         probe_rays: &Buffer,
         probe_hits: &Buffer,
+        direction_output: &Buffer,
     ) -> wgpu::BindGroup {
         let mut entries = vec![
             BindGroupEntry {
@@ -1029,6 +1369,18 @@ impl GpuTrace {
             BindGroupEntry {
                 binding: 21,
                 resource: self.footprint_counts.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 22,
+                resource: self.direction_texels.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 23,
+                resource: self.direction_lights.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 24,
+                resource: direction_output.as_entire_binding(),
             },
         ]);
         if !self.software {
@@ -1817,6 +2169,9 @@ fn bind_group_entries(software: bool) -> Vec<BindGroupLayoutEntry> {
         sampler_entry(19),
         storage_entry(20, true),
         storage_entry(21, false),
+        storage_entry(22, true),
+        storage_entry(23, true),
+        storage_entry(24, false),
     ]);
     entries
 }

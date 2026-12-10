@@ -15,7 +15,7 @@ use thiserror::Error;
 /// A radiance file that the baker cannot write.
 #[derive(Debug, Error)]
 pub enum ExrError {
-    #[error("the radiance has {actual} texels, but the page holds {expected}")]
+    #[error("the image has {actual} texels, but the page holds {expected}")]
     Size { actual: usize, expected: usize },
     #[error("could not write {path}: {source}")]
     Write {
@@ -26,6 +26,29 @@ pub enum ExrError {
 
 /// Write a page's linear radiance as a 32-bit float RGB scanline OpenEXR.
 pub fn write_radiance(
+    path: impl AsRef<Path>,
+    width: usize,
+    height: usize,
+    data: &[[f32; 4]],
+) -> Result<(), ExrError> {
+    write_rgb(path, width, height, data)
+}
+
+/// Write a page's direction map as a 32-bit float RGB scanline OpenEXR.
+///
+/// Each pixel holds a unit vector in the scene's world frame, or zero. The
+/// channels are the vector's x, y and z. Null3D's encoder reads this file with
+/// `--direction-axis y-up`.
+pub fn write_direction(
+    path: impl AsRef<Path>,
+    width: usize,
+    height: usize,
+    data: &[[f32; 4]],
+) -> Result<(), ExrError> {
+    write_rgb(path, width, height, data)
+}
+
+fn write_rgb(
     path: impl AsRef<Path>,
     width: usize,
     height: usize,

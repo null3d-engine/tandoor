@@ -367,6 +367,7 @@ fn trace(
         raster,
         bake,
         lights: &lights,
+        direction: None,
     };
     trace_page(device, queue, &inputs, samples, software, |_, _| true).expect("trace")
 }
@@ -671,6 +672,7 @@ fn an_empty_selection_is_refused_before_tracing() {
         raster: &raster,
         bake: &bake,
         lights: &empty,
+        direction: None,
     };
     let error = trace_page(&device, &queue, &inputs, 1, true, |_, _| true)
         .expect_err("an empty selection must not trace");
@@ -704,6 +706,7 @@ fn the_progress_finishes_the_page_when_the_last_rows_are_empty() {
         raster: &raster,
         bake: &bake,
         lights: &lights,
+        direction: None,
     };
     let mut events = Vec::new();
     let report = trace_page(&device, &queue, &inputs, 1, true, |band, fraction| {
@@ -1395,6 +1398,7 @@ fn measure_the_demo_target_shares() {
         raster: &raster,
         bake: &bake,
         lights: &lights,
+        direction: None,
     };
     let samples = 64_u32;
     let report = trace_page(&device, &queue, &inputs, samples, false, |_, _| true).expect("trace");

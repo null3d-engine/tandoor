@@ -5,11 +5,14 @@
 //! machine has no adapter with ray queries, because the hardware path is one
 //! side of the comparison; the software path itself needs no ray-query feature.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use tandoor_core::bake::BakeDescription;
+use tandoor_core::bake::{
+    BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SceneRef, Settings,
+};
 use tandoor_core::raster::rasterise;
-use tandoor_core::scene::Scene;
+use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_gpu::{ProbeHit, ProbeRay, TraceInputs, probe_ray_hits};
 
 const GATHER_CULL: u32 = 0xFF;
@@ -44,6 +47,7 @@ fn the_software_path_finds_the_same_hits_as_the_hardware_path() {
         raster: &raster,
         bake: &bake,
         lights: &lights,
+        direction: None,
     };
     let software_inputs = TraceInputs {
         uploaded: None,
@@ -51,6 +55,7 @@ fn the_software_path_finds_the_same_hits_as_the_hardware_path() {
         raster: &raster,
         bake: &bake,
         lights: &lights,
+        direction: None,
     };
 
     let rays = sample_rays(&raster);
@@ -175,4 +180,231 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 fn normalize(value: [f32; 3]) -> [f32; 3] {
     let length = (value[0] * value[0] + value[1] * value[1] + value[2] * value[2]).sqrt();
     [value[0] / length, value[1] / length, value[2] / length]
+}
+
+/// A floor and two triangles that share an edge.
+fn shared_edge_scene() -> (Scene, Page) {
+    let floor = Mesh {
+        name: "floor".to_owned(),
+        positions: vec![
+            [-1.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+        ],
+        normals: vec![[0.0, 1.0, 0.0]; 4],
+        light_uvs: vec![[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]],
+        material_uvs: Vec::new(),
+        indices: vec![0, 1, 3, 0, 3, 2],
+        material: 0,
+        target: true,
+        blocker: false,
+        casts_shadow: true,
+    };
+    let a = [-1.0_f32, -1.0, 0.0];
+    let b = [-1.75, -1.0, -1.75];
+    let c = [1.25, 1.5, -1.5];
+    let d = [0.75, 1.5, -1.25];
+    let blocker = Mesh {
+        name: "blocker".to_owned(),
+        positions: vec![a, b, c, d],
+        normals: vec![[0.0, 0.0, 1.0]; 4],
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices: vec![0, 1, 2, 1, 0, 3],
+        material: 0,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+    };
+    let scene = Scene {
+        meshes: vec![floor, blocker],
+        materials: vec![Material {
+            name: "white".to_owned(),
+            base_color: [0.8, 0.8, 0.8],
+            base_color_alpha: 1.0,
+            metallic: 0.0,
+            roughness: 1.0,
+            emissive: [0.0; 3],
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+        }],
+        images: Vec::new(),
+        triangle_count: 4,
+    };
+    let page = Page {
+        name: "edge".to_owned(),
+        width: 8,
+        height: 8,
+        uv_set: 1,
+        sampled_sizes: Vec::new(),
+        targets: vec!["floor".to_owned()],
+        blockers: vec!["blocker".to_owned()],
+        no_shadow_cast: Vec::new(),
+        light_groups: Vec::new(),
+    };
+    (scene, page)
+}
+
+fn shared_edge_bake(page: Page) -> BakeDescription {
+    BakeDescription {
+        schema_version: tandoor_core::bake::SCHEMA_VERSION,
+        scene: SceneRef {
+            file: "synthetic.glb".to_owned(),
+            unit_scale: 1.0,
+        },
+        pages: vec![page],
+        lights: vec![Light {
+            name: "key".to_owned(),
+            kind: LightKind::Point,
+            group: Some("bake".to_owned()),
+            mode: None,
+            position: Some([0.0, 1.0, 0.0]),
+            target: None,
+            direction: None,
+            color: [1.0, 1.0, 1.0],
+            watts: 100.0,
+            radius: 0.0,
+            spot_size_deg: None,
+            spot_blend: None,
+            range: None,
+            cast_shadows: true,
+            area: None,
+        }],
+        groups: vec![LightGroup {
+            name: "bake".to_owned(),
+            mode: LightMode::DirectIndirect,
+        }],
+        direction: None,
+        settings: Settings::default(),
+        sources: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn the_hardware_and_software_paths_agree_on_a_shared_edge() {
+    let (scene, page) = shared_edge_scene();
+    let bake = shared_edge_bake(page.clone());
+    let raster = rasterise(&scene, &page).expect("raster");
+    assert_eq!(raster.texels.len(), 64);
+    let lights = bake.lights_for_page(&page).expect("page lights");
+
+    let Ok((_adapter, device, queue)) = tandoor_gpu::open_device(true) else {
+        tandoor_gpu::skip_without_ray_query_device(
+            "the shared-edge comparison: no adapter with experimental ray queries is available",
+        );
+        return;
+    };
+    let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("structures");
+    let inputs = TraceInputs {
+        uploaded: Some(&uploaded),
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        lights: &lights,
+        direction: None,
+    };
+
+    // The ray from the core counterexample meets the shared edge at t = 1.
+    let a = [-1.0_f32, -1.0, 0.0];
+    let b = [-1.75, -1.0, -1.75];
+    let c = [1.25, 1.5, -1.5];
+    let point = [
+        a[0] + (b[0] - a[0]) * 0.25,
+        a[1] + (b[1] - a[1]) * 0.25,
+        a[2] + (b[2] - a[2]) * 0.25,
+    ];
+    let direction = [0.423_044_5_f32, 0.093_039_52, -0.901_319_56];
+    let shared_origin = [
+        point[0] - direction[0],
+        point[1] - direction[1],
+        point[2] - direction[2],
+    ];
+
+    // A ray into the first blocker triangle's interior, where the hit is unique.
+    let centroid = [
+        (a[0] + b[0] + c[0]) / 3.0,
+        (a[1] + b[1] + c[1]) / 3.0,
+        (a[2] + b[2] + c[2]) / 3.0,
+    ];
+    let normal = normalize(cross(sub(b, a), sub(c, a)));
+    let interior_origin = add(centroid, normal);
+    let interior_direction = scale(normal, -1.0);
+
+    let rays = vec![
+        ProbeRay {
+            origin: [shared_origin[0], shared_origin[1], shared_origin[2], 1e30],
+            direction: [direction[0], direction[1], direction[2], 0.0],
+        },
+        ProbeRay {
+            origin: [
+                interior_origin[0],
+                interior_origin[1],
+                interior_origin[2],
+                1e30,
+            ],
+            direction: [
+                interior_direction[0],
+                interior_direction[1],
+                interior_direction[2],
+                0.0,
+            ],
+        },
+        ProbeRay {
+            origin: [10.0, 10.0, 10.0, 1e30],
+            direction: [0.0, 1.0, 0.0, 0.0],
+        },
+    ];
+
+    let hardware =
+        probe_ray_hits(&device, &queue, &inputs, false, SHADOW_CULL, &rays).expect("hardware hits");
+    let software =
+        probe_ray_hits(&device, &queue, &inputs, true, SHADOW_CULL, &rays).expect("software hits");
+
+    // The shared edge is blocked on both paths. Either triangle may claim it.
+    assert_ne!(
+        hardware[0].triangle,
+        u32::MAX,
+        "the hardware path must report the shared edge"
+    );
+    assert_ne!(
+        software[0].triangle,
+        u32::MAX,
+        "the software path must report the shared edge"
+    );
+    assert!(
+        (2..=3).contains(&hardware[0].triangle),
+        "the hardware hit triangle is {}",
+        hardware[0].triangle
+    );
+    assert!(
+        (2..=3).contains(&software[0].triangle),
+        "the software hit triangle is {}",
+        software[0].triangle
+    );
+
+    // The interior hit is unique, so both paths must name the same triangle.
+    assert_eq!(hardware[1].triangle, 2, "the hardware interior triangle");
+    assert_eq!(software[1].triangle, 2, "the software interior triangle");
+    assert_eq!(
+        hardware[1].front_face, software[1].front_face,
+        "the interior front face"
+    );
+    for axis in 0..2 {
+        let difference = (hardware[1].bary[axis] - software[1].bary[axis]).abs();
+        assert!(
+            difference <= 1e-3,
+            "the interior barycentric {axis} differs by {difference}"
+        );
+    }
+
+    // A ray that meets nothing misses on both paths.
+    assert_eq!(hardware[2].triangle, u32::MAX, "the hardware miss");
+    assert_eq!(software[2].triangle, u32::MAX, "the software miss");
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }

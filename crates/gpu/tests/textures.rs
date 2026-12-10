@@ -227,6 +227,7 @@ fn trace(
         raster,
         bake,
         lights: &lights,
+        direction: None,
     };
     trace_page(device, queue, &inputs, samples, software, |_, _| true).expect("trace")
 }

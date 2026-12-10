@@ -79,12 +79,37 @@ struct Uniforms {
     bounces: u32,
     cull_mask: u32,
     direct_count: u32,
-    reserved1: u32,
+    direction_count: u32,
     reserved2: u32,
     clamp: f32,
-    pad0: f32,
+    direction_offset: f32,
     pad1: f32,
     pad2: f32,
+};
+
+/// One light of the direction map.
+///
+/// The kind is the reference tool's order: zero for a sun, then a point, a
+/// spot and an area light. The intensity is the light's power, the range its
+/// cut-off (zero for none) and the cosines bound the spot's cone.
+struct DirectionLight {
+    // xyz place, w casts shadows (1) or not (0).
+    position: vec4f,
+    // A sun's travel direction, a spot's axis toward the surface, or an area
+    // light's emitting normal.
+    direction: vec4f,
+    // rgb colour.
+    color: vec4f,
+    // x kind, y intensity, z range, w inner cone cosine.
+    params: vec4f,
+    // x outer cone cosine, y area width, z area height, w samples a side.
+    params2: vec4f,
+};
+
+struct Surface {
+    point: vec3f,
+    normal: vec3f,
+    weights: vec3f,
 };
 
 struct ProbeRay {
@@ -122,6 +147,12 @@ struct ProbeHit {
 // clears the pairs between dispatches, so a pair never holds more than one
 // dispatch's hits.
 @group(0) @binding(21) var<storage, read_write> footprint_counts: array<atomic<u32>>;
+// The direction page's valid texels.
+@group(0) @binding(22) var<storage, read> direction_texels: array<Texel>;
+// The direction lights, in the request's order.
+@group(0) @binding(23) var<storage, read> direction_lights: array<DirectionLight>;
+// The direction page, one vector for each texel.
+@group(0) @binding(24) var<storage, read_write> direction_out: array<vec4f>;
 
 const PI: f32 = 3.141592653589793;
 const SHADOW_CULL: u32 = 0xFEu;
@@ -291,23 +322,19 @@ fn light_contribution(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) -
 /// The ray marches through transparent hits, multiplying the transmission by
 /// one minus each hit's alpha, and stops at the first opaque hit. This is the
 /// shadow rule, not the indirect cap: up to `TRANSPARENT_HIT_LIMIT` transparent
-/// hits are crossed, and the 17th transparent hit blocks the light.
-fn shadow_transmission(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) -> f32 {
-    let light = lights[index];
-    var origin = point + normal * 1e-4;
-    // The first segment keeps the direction and the maximum distance that the
-    // opaque march used, so an opaque scene traces exactly the same ray.
-    var direction: vec3f;
-    var t_max: f32;
-    if u32(light.params.x) == 2u {
-        direction = light.direction.xyz;
-        t_max = 1e30;
-    } else {
-        let delta = emitter - point;
-        let distance = length(delta);
-        direction = delta / distance;
-        t_max = distance - 1e-4;
-    }
+/// hits are crossed, and the 17th transparent hit blocks the light. `reaim`
+/// turns the ray back toward the emitter after each transparent hit, as a point
+/// or spot light needs; a sun keeps its direction.
+fn march_transmission(
+    origin_in: vec3f,
+    direction_in: vec3f,
+    t_max_in: f32,
+    emitter: vec3f,
+    reaim: bool,
+) -> f32 {
+    var origin = origin_in;
+    var direction = direction_in;
+    var t_max = t_max_in;
     var transmission = 1.0;
     var transparent_hits = 0u;
     loop {
@@ -337,7 +364,7 @@ fn shadow_transmission(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) 
             return 0.0;
         }
         origin = hit_point + direction * 1e-4;
-        if u32(light.params.x) != 2u {
+        if reaim {
             let delta = emitter - origin;
             let distance = length(delta);
             direction = delta / distance;
@@ -347,6 +374,45 @@ fn shadow_transmission(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) 
     // The loop only leaves by returning; the value keeps the type checker
     // satisfied.
     return 0.0;
+}
+
+/// The share of a light that reaches a point through transparent surfaces.
+fn shadow_transmission(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) -> f32 {
+    let light = lights[index];
+    let origin = point + normal * 1e-4;
+    if u32(light.params.x) == 2u {
+        return march_transmission(origin, light.direction.xyz, 1e30, emitter, false);
+    }
+    let delta = emitter - point;
+    let distance = length(delta);
+    return march_transmission(origin, delta / distance, distance - 1e-4, emitter, true);
+}
+
+/// The share of a direction light that reaches a point.
+///
+/// A direction light uses the radiance pass's shadow rule: the ray starts one
+/// part of the scene's diagonal along the normal, passes transparent surfaces
+/// with their alpha removed, and an opaque surface stops it. The first segment
+/// also honors the reference tool's minimum: half of that offset along the
+/// ray. The shared intersection starts at `T_MIN`, so the origin moves to the
+/// tool's minimum and the far end shortens by the same distance.
+fn direction_transmission(
+    point: vec3f,
+    normal: vec3f,
+    unit: vec3f,
+    distance: f32,
+    emitter: vec3f,
+    sun: bool,
+) -> f32 {
+    let offset = uniforms.direction_offset;
+    let shift = max(offset * 0.5 - T_MIN, 0.0);
+    let origin = point + normal * offset + unit * shift;
+    let t_max = select(distance - offset, 1e30, sun) - shift;
+    if !(t_max > T_MIN) {
+        // A light closer than the offsets is not stopped by its own surface.
+        return 1.0;
+    }
+    return march_transmission(origin, unit, t_max, emitter, !sun);
 }
 
 /// The Cycles indirect clamp: scale the whole colour when its summed magnitude
@@ -775,14 +841,13 @@ fn chart_weights(point: vec2f, a: vec2f, b: vec2f, c: vec2f) -> vec3f {
     return vec3f(1.0 - l1 - l2, l1, l2);
 }
 
-/// Shade one valid texel and store its radiance.
-fn shade(index: u32) {
-    let texel = texels[index];
+/// The surface point and normal of one valid texel.
+///
+/// The texel's centre is shaded, as a bake does. The rasteriser stores the
+/// sub-sample that proved coverage; that point serves the chart's edge texels,
+/// whose centre falls outside the triangle.
+fn texel_surface(texel: Texel) -> Surface {
     let triangle = triangles[texel.triangle];
-
-    // Shade the texel's centre, as a bake does. The rasteriser stores the
-    // sub-sample that proved coverage; that point serves the chart's edge
-    // texels, whose centre falls outside the triangle.
     let page_x = texel.page % uniforms.width;
     let page_y = texel.page / uniforms.width;
     let centre = vec2f(
@@ -803,17 +868,25 @@ fn shade(index: u32) {
     let normal = normalize(
         triangle.n0.xyz * weights.x + triangle.n1.xyz * weights.y + triangle.n2.xyz * weights.z,
     );
+    return Surface(point, normal, weights);
+}
+
+/// Shade one valid texel and store its radiance.
+fn shade(index: u32) {
+    let texel = texels[index];
+    let triangle = triangles[texel.triangle];
+    let surface = texel_surface(texel);
 
     let material = materials[triangle.info.x];
     let material_uv =
-        triangle.uv0.zw * weights.x + triangle.uv1.zw * weights.y + triangle.uv2.zw * weights.z;
+        triangle.uv0.zw * surface.weights.x + triangle.uv1.zw * surface.weights.y + triangle.uv2.zw * surface.weights.z;
     let alpha = material_alpha(material, material_uv);
 
     var state = uniforms.seed ^ (texel.page * 747796405u) + 1u;
-    let direct = direct_lighting(point, normal, &state);
+    let direct = direct_lighting(surface.point, surface.normal, &state);
     var indirect = vec3f(0.0);
     if uniforms.bounces > 0u {
-        indirect = indirect_lighting(point, normal, &state);
+        indirect = indirect_lighting(surface.point, surface.normal, &state);
     }
 
     // Principled's alpha mixes the surface with a transparent BSDF, so the
@@ -826,6 +899,170 @@ fn shade(index: u32) {
     out[texel.page] = vec4f((direct + indirect) * alpha, 1.0);
 }
 
+/// A vector at unit length, or the fallback below the reference's floor.
+fn unit_or(value: vec3f, fallback: vec3f) -> vec3f {
+    let magnitude = length(value);
+    if !(magnitude > 1e-9) || !(magnitude < 1e30) {
+        return fallback;
+    }
+    return value / magnitude;
+}
+
+/// The distance falloff the direction weight reads: the inverse square with a
+/// floor, and a fade to zero at the light's range when it has one.
+fn direction_distance_attenuation(distance: f32, range: f32) -> f32 {
+    let inverse = 1.0 / max(distance * distance, 0.01);
+    if range > 0.0 {
+        let t = min(distance / range, 1.0);
+        let inner = max(1.0 - t * t * t * t, 0.0);
+        return inverse * inner * inner;
+    }
+    return inverse;
+}
+
+/// The spot cone's falloff: nothing outside the outer angle, a smooth step
+/// across the penumbra and full light inside the inner angle.
+fn direction_spot_attenuation(light: DirectionLight, unit_to_light: vec3f) -> f32 {
+    let axis = unit_or(light.direction.xyz, vec3f(0.0));
+    if all(axis == vec3f(0.0)) {
+        return 0.0;
+    }
+    let cosine = dot(axis, -unit_to_light);
+    let outer = light.params2.x;
+    let inner = light.params.w;
+    if cosine < outer {
+        return 0.0;
+    }
+    if inner <= outer {
+        return 1.0;
+    }
+    let t = clamp((cosine - outer) / (inner - outer), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+/// One sample of an area light's rectangle, in the reference tool's basis.
+fn direction_area_sample(light: DirectionLight, sample: u32, side: u32) -> vec3f {
+    let axis = unit_or(light.direction.xyz, vec3f(0.0, 1.0, 0.0));
+    let helper = select(
+        vec3f(0.0, 1.0, 0.0),
+        vec3f(1.0, 0.0, 0.0),
+        abs(axis.y) >= 0.99,
+    );
+    let tangent = unit_or(cross(axis, helper), vec3f(1.0, 0.0, 0.0));
+    let bitangent = cross(axis, tangent);
+    let column = sample % side;
+    let row = sample / side;
+    let u = (f32(column) + 0.5) / f32(side) - 0.5;
+    let v = (f32(row) + 0.5) / f32(side) - 0.5;
+    return light.position.xyz
+        + tangent * (u * light.params2.y)
+        + bitangent * (v * light.params2.z);
+}
+
+/// One light's weighted unit-vector sum at a point, before normalisation.
+///
+/// A light that casts shadows keeps only the share that reaches the point. A
+/// light that casts no shadow contributes in full, as the engine applies it.
+fn direction_light_sum(point: vec3f, normal: vec3f, index: u32) -> vec3f {
+    let light = direction_lights[index];
+    let kind = u32(light.params.x);
+    let intensity = light.params.y;
+    let luminance = dot(light.color.rgb, vec3f(0.2126, 0.7152, 0.0722));
+    if !(intensity > 0.0) || !(luminance > 0.0) {
+        return vec3f(0.0);
+    }
+    // The position's fourth channel carries the light's shadow flag.
+    let casts_shadows = light.position.w > 0.5;
+    var side = 1u;
+    if kind == 3u {
+        side = max(u32(light.params2.w), 1u);
+    }
+    let divisor = f32(side * side);
+
+    var sum = vec3f(0.0);
+    for (var sample = 0u; sample < side * side; sample = sample + 1u) {
+        var emitter = light.position.xyz;
+        if kind == 3u {
+            emitter = direction_area_sample(light, sample, side);
+        }
+
+        var unit: vec3f;
+        var distance: f32;
+        var attenuation: f32;
+        if kind == 0u {
+            unit = unit_or(-light.direction.xyz, vec3f(0.0));
+            if all(unit == vec3f(0.0)) {
+                continue;
+            }
+            // A sun reads the same at every place.
+            distance = 1e30;
+            attenuation = 1.0;
+        } else {
+            let to_light = emitter - point;
+            distance = length(to_light);
+            if !(distance >= 1e-6) {
+                continue;
+            }
+            unit = to_light / distance;
+            attenuation = direction_distance_attenuation(distance, light.params.z);
+            if kind == 2u {
+                attenuation = attenuation * direction_spot_attenuation(light, unit);
+            } else if kind == 3u {
+                let axis = unit_or(light.direction.xyz, vec3f(0.0));
+                if all(axis == vec3f(0.0)) {
+                    continue;
+                }
+                // The rectangle emits from one face only.
+                if dot(axis, -unit) <= 0.0 {
+                    continue;
+                }
+            }
+        }
+
+        let cosine = max(dot(normal, unit), 0.0);
+        if cosine == 0.0 {
+            continue;
+        }
+        let weight = intensity * luminance * cosine * attenuation / divisor;
+        if !(weight > 0.0) {
+            continue;
+        }
+        var transmission = 1.0;
+        if casts_shadows {
+            transmission = direction_transmission(
+                point,
+                normal,
+                unit,
+                distance,
+                emitter,
+                kind == 0u,
+            );
+        }
+        if !(transmission > 0.0) {
+            continue;
+        }
+        sum = sum + unit * (weight * transmission);
+    }
+    return sum;
+}
+
+/// Store one direction texel: the normalized sum toward the lights, or zero.
+fn direction_texel(index: u32) {
+    let texel = direction_texels[index];
+    let surface = texel_surface(texel);
+    var sum = vec3f(0.0);
+    for (var light = 0u; light < uniforms.direction_count; light = light + 1u) {
+        sum = sum + direction_light_sum(surface.point, surface.normal, light);
+    }
+    let magnitude_squared = dot(sum, sum);
+    var unit = vec3f(0.0);
+    // The reference keeps a sum whose length is below a billionth at zero.
+    if magnitude_squared > 1e-18 {
+        unit = sum * inverseSqrt(magnitude_squared);
+    }
+    direction_out[texel.page] = vec4f(unit, 0.0);
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     let index = uniforms.page_start + id.x;
@@ -833,6 +1070,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     shade(index);
+}
+
+@compute @workgroup_size(64)
+fn direction_main(@builtin(global_invocation_id) id: vec3u) {
+    let index = uniforms.page_start + id.x;
+    if index >= uniforms.page_end {
+        return;
+    }
+    direction_texel(index);
 }
 
 @compute @workgroup_size(64)

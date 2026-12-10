@@ -29,9 +29,8 @@ It prints the page, light and group counts.
 tandoor bake fixtures/demo/demo-room.glb fixtures/demo/demo-room.bake.json -o out/
 ```
 
-`bake` lands in Phase 1. It writes one linear EXR for the page and a manifest.
-Direction maps and validity masks are not written yet; a description that asks
-for direction is refused.
+`bake` lands in Phase 1. It writes one linear EXR for the page, a direction EXR
+when the page asks for one, and a manifest. Validity masks are not written.
 
 Encode the result with Null3D's command:
 

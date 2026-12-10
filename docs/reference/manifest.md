@@ -24,7 +24,8 @@ Schema version 0 is a draft.
 | `page` | The page's `name`, `width`, `height`, `uvSet` and the light rig it traced, below. |
 | `audit` | The input audit's counts, shipped size and per-model densities, below. |
 | `calibration` | The radiance convention and intensity convention, below. |
-| `outputs` | The files written, with each output's kind. |
+| `direction` | The direction map's record, when one was written, below. |
+| `outputs` | The files written, with each output's kind (`radiance` or `direction`). |
 | `timings` | `load`, `setup`, `structures` (hardware only), `bvh` (software only), `raster` and `trace`, in seconds. |
 | `texels` | `pageTexels`, `validTexels`, `mirroredTriangles` and `degenerateTriangles`. `backFacing` is 0 until that measurement lands. |
 | `footprint` | The secondary-hit test: the page's checked and outside-chart hit counts and shares, the effective limit, the chart-mask bytes and one record per target, below. |
@@ -104,6 +105,49 @@ gutter, because the loader's padding holds the chart's edge value.
 | `nearBlackShare` | That count divided by `pageTexels`. |
 | `intensityConvention` | `map scale times material intensity`: how the engine turns the encoded map into surface light. |
 | `unitScale` | The scene's `unitScale`, the metres in one scene unit. |
+
+## The direction record
+
+When a bake writes a direction map, `direction` holds:
+
+| Member | Value |
+| --- | --- |
+| `file` | The direction EXR's name. |
+| `size` | The map's side in texels. |
+| `rangeCut` | True when each light's range cut its effect off. |
+| `lights` | The resolved light names, in request order. |
+| `coveredTexels` | The direction page texels that a chart covers. |
+| `zeroVectors` | Covered texels whose light sum had no direction. |
+| `zeroShare` | `zeroVectors` divided by `coveredTexels`. |
+| `rays` | The shadow rays the pass cast. |
+| `seconds` | The pass's measured time. |
+| `deterministic` | True: the pass has no random samples. |
+
+`outputs` gains an entry with `kind` `direction` beside the radiance entry. The
+shape is:
+
+```json
+{
+  "direction": {
+    "file": "demo-direction.exr",
+    "size": 2048,
+    "rangeCut": true,
+    "lights": ["key", "fill"],
+    "coveredTexels": 2660000,
+    "zeroVectors": 0,
+    "zeroShare": 0.0,
+    "rays": 123456789,
+    "seconds": 0.5,
+    "deterministic": true
+  },
+  "outputs": [
+    { "file": "demo.exr", "kind": "radiance", "lightGroup": null },
+    { "file": "demo-direction.exr", "kind": "direction", "lightGroup": null }
+  ]
+}
+```
+
+The direction counts in this shape example are illustrative.
 
 ## Example
 

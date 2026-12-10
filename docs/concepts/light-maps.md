@@ -14,12 +14,11 @@ material's diffuse term.
 ## What tandoor writes
 
 - One 32-bit float linear OpenEXR of radiance per page.
+- A direction EXR when the page asks for one; see [direction maps](direction-maps.md).
 - A JSON manifest with the inputs, the settings, the timings and the counts.
 
-The baker does not write a per-light-group EXR, a direction EXR or a validity
-mask. A bake description may name a direction set, but the baker refuses that
-bake until direction output lands in Phase 1. The manifest records only the
-radiance file that was written.
+The baker does not write a per-light-group EXR or a validity mask. An absent or
+empty direction set writes no direction map.
 
 tandoor does not write the `.null3d.baked-light` file. Null3D's
 `assets lightmap encode` does that from the EXR and the glTF.
@@ -41,9 +40,10 @@ open contract decision.
 ## Rows and axes
 
 The EXR's first row is the row a glTF mesh samples at `v = 0`, the image's top
-row. A direction map is not written yet; when it lands, its payload will be a
-unit vector in world space, pointing from the surface toward the light, in the
-glTF y-up frame, as three signed bytes times 127.
+row. The direction map follows the same row order. It holds a unit vector in
+world space, pointing from the surface toward the aggregate light, in the glTF
+y-up frame. The engine mirrors a below-surface vector and leans a near-parallel
+one toward the normal; see [direction maps](direction-maps.md).
 
 ## Next
 
@@ -51,6 +51,7 @@ glTF y-up frame, as three signed bytes times 127.
 - [Manifest](../reference/manifest.md)
 - [Materials and alpha](materials.md)
 - [Light groups and passes](light-groups.md)
+- [Direction maps](direction-maps.md)
 - [Command line](../cli.md)
 - [D-0015: Tandoor writes linear E/pi](../decisions/0015-linear-radiance-contract.md)
 - [D-0017: Direction contract](../decisions/0017-direction-contract.md)

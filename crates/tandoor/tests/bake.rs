@@ -7,7 +7,7 @@ use tandoor::{
     BakeError, BakeOptions, CancellationToken, FootprintStatus, OutputTarget, PageSelection,
     Progress, TraceMode, bake, devices,
 };
-use tandoor_core::bake::{BakeDescription, DirectionSpec, LightGroup, LightMode};
+use tandoor_core::bake::{BakeDescription, LightGroup, LightMode};
 use tandoor_core::manifest::TARGET_MAX_OUTSIDE_CHART_SHARE;
 
 fn demo_dir() -> PathBuf {
@@ -30,6 +30,7 @@ fn options() -> BakeOptions {
         output: None,
         force: false,
         max_outside_chart_share: None,
+        direction: tandoor::DirectionOutput::Description,
     }
 }
 
@@ -134,6 +135,7 @@ fn scale_options(
         output: Some(OutputTarget::Folder(output.to_path_buf())),
         force: false,
         max_outside_chart_share: None,
+        direction: tandoor::DirectionOutput::Description,
     }
 }
 
@@ -177,19 +179,16 @@ fn zero_samples_is_refused() {
 }
 
 #[test]
-fn a_direction_request_is_refused() {
-    let mut description = BakeDescription::load(description_path()).expect("bake");
-    description.direction = Some(DirectionSpec {
-        lights: vec!["key".to_owned()],
-        weighting: "luminance".to_owned(),
-        size: 64,
-    });
-    let path = write_description(&description, "direction");
+fn a_direction_choice_without_a_request_is_refused() {
+    // The description carries the light set, so asking for a direction map on
+    // one that has none is a named error before the device opens.
+    let path = small_description();
     let mut options = options();
     options.bake = path.clone();
+    options.direction = tandoor::DirectionOutput::Default;
 
     let result = bake(&options, &CancellationToken::new(), |_| {});
-    assert!(matches!(result, Err(BakeError::DirectionUnsupported)));
+    assert!(matches!(result, Err(BakeError::NoDirectionSpec)));
 
     let _ = std::fs::remove_file(&path);
 }
@@ -922,6 +921,7 @@ fn a_page_sampled_size_reaches_the_manifest() {
         output: Some(OutputTarget::Folder(output.clone())),
         force: false,
         max_outside_chart_share: None,
+        direction: tandoor::DirectionOutput::Description,
     };
     let report = bake(&options, &CancellationToken::new(), |_| {}).expect("page sampled sizes");
     let manifest =

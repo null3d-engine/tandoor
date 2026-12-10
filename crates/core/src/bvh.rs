@@ -279,11 +279,21 @@ fn box_hit(node: &Node, ray: &Ray, inverse: &[f32; 3], t_max: f32) -> bool {
     near <= far
 }
 
+/// How far a barycentric weight may fall below zero and still count as a hit.
+///
+/// Two triangles that share an edge evaluate the edge's weight with different
+/// rounding, and either can land a few float32 steps below zero. Accepting that
+/// step keeps a ray on the shared edge from slipping between them. The value
+/// matches the rasteriser's edge tolerance.
+const BARYCENTRIC_EPSILON: f32 = 1e-6;
+
 /// The watertight ray-triangle test of Woop, Benthin and Wald.
 ///
 /// The ray is sheared so that it runs along the third axis, and the three
-/// scaled barycentrics come from shared edge functions. The shader runs the
-/// same arithmetic.
+/// scaled barycentrics come from shared edge functions. A shared edge may
+/// evaluate a weight a few float32 steps below zero; the accept test allows
+/// that much so a ray on the edge still hits. The shader runs the same
+/// arithmetic.
 fn intersect_triangle(ray: &Ray, triangle: &[[f32; 3]; 3]) -> Option<(f32, [f32; 2])> {
     let direction = ray.direction;
     let absolute = [direction[0].abs(), direction[1].abs(), direction[2].abs()];
@@ -330,7 +340,8 @@ fn intersect_triangle(ray: &Ray, triangle: &[[f32; 3]; 3]) -> Option<(f32, [f32;
     } else {
         (u, v, w, determinant)
     };
-    if u < 0.0 || v < 0.0 || w < 0.0 {
+    let tolerance = BARYCENTRIC_EPSILON * determinant;
+    if u < -tolerance || v < -tolerance || w < -tolerance {
         return None;
     }
     Some((t, [v / determinant, w / determinant]))
@@ -621,5 +632,107 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Node, left), 12);
         assert_eq!(std::mem::offset_of!(Node, max), 16);
         assert_eq!(std::mem::offset_of!(Node, right), 28);
+    }
+
+    #[test]
+    fn a_ray_exactly_on_a_shared_edge_still_hits() {
+        // These two triangles share the edge A-B and a ray meets that edge at
+        // a quarter of the way along it. Each triangle evaluates the opposite
+        // vertex's weight at about -1.4e-8, so a zero test rejects both and the
+        // ray slips between them. The hardware ray query reports a hit, so the
+        // software hierarchy must report it too.
+        let a = [-1.0_f32, -1.0, 0.0];
+        let b = [-1.75, -1.0, -1.75];
+        let c = [1.25, 1.5, -1.5];
+        let d = [0.75, 1.5, -1.25];
+        let triangles = [[a, b, c], [b, a, d]];
+        let bvh = Bvh::build(&triangles);
+
+        let point = [
+            a[0] + (b[0] - a[0]) * 0.25,
+            a[1] + (b[1] - a[1]) * 0.25,
+            a[2] + (b[2] - a[2]) * 0.25,
+        ];
+        let direction = [0.610_725_9_f32, 0.219_196_2, 0.760_898_7];
+        let origin = [
+            point[0] - direction[0],
+            point[1] - direction[1],
+            point[2] - direction[2],
+        ];
+
+        let hit = bvh
+            .intersect(
+                &triangles,
+                &[SHADOW_MASK; 2],
+                &ray(origin, direction),
+                SHADOW_CULL,
+            )
+            .expect("a ray on the shared edge is a hit");
+        assert!((hit.t - 1.0).abs() < 1e-5, "the edge is at t = {}", hit.t);
+        assert!(hit.triangle < 2, "the hit is one of the pair");
+        let first = 1.0 - hit.bary[0] - hit.bary[1];
+        for weight in [first, hit.bary[0], hit.bary[1]] {
+            assert!(
+                (-BARYCENTRIC_EPSILON..=1.0 + BARYCENTRIC_EPSILON).contains(&weight),
+                "the weight {weight} is outside the edge tolerance"
+            );
+        }
+        assert!(
+            first.min(hit.bary[0]).min(hit.bary[1]).abs() < BARYCENTRIC_EPSILON,
+            "the hit is not on the shared edge: {:?}",
+            hit.bary
+        );
+    }
+
+    #[test]
+    fn an_open_edge_keeps_its_edge() {
+        // The tolerance accepts a hit a few float32 steps outside an edge. It
+        // must not grow into a crack: a point clearly outside still misses,
+        // and a point just inside still hits.
+        let triangles = [[[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
+        let bvh = Bvh::build(&triangles);
+        let outside = bvh.intersect(
+            &triangles,
+            &[SHADOW_MASK],
+            &ray([0.501, 0.501, 1.0], [0.0, 0.0, -1.0]),
+            GATHER_CULL,
+        );
+        assert!(outside.is_none(), "a point outside the edge is a miss");
+
+        let inside = bvh
+            .intersect(
+                &triangles,
+                &[SHADOW_MASK],
+                &ray([0.499_999, 0.5, 1.0], [0.0, 0.0, -1.0]),
+                GATHER_CULL,
+            )
+            .expect("a point just inside the edge is a hit");
+        assert!((inside.t - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_nearer_triangle_still_wins_over_a_shared_edge() {
+        // A nearer triangle must beat the shared-edge pair at the same ray.
+        // Accepting a second hit on the edge must not replace a closer one.
+        let left = [[0.0_f32, -1.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]];
+        let right = [[0.0_f32, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let near = [[-1.0_f32, -1.0, 0.5], [1.0, -1.0, 0.5], [0.0, 2.0, 0.5]];
+        let triangles = [left, right, near];
+        let bvh = Bvh::build(&triangles);
+
+        let hit = bvh
+            .intersect(
+                &triangles,
+                &[SHADOW_MASK; 3],
+                &ray([0.0, 0.3, 1.0], [0.0, 0.0, -1.0]),
+                GATHER_CULL,
+            )
+            .expect("a hit");
+        assert_eq!(hit.triangle, 2, "the nearer triangle wins");
+        assert!(
+            (hit.t - 0.5).abs() < 1e-5,
+            "the near hit is at t = {}",
+            hit.t
+        );
     }
 }

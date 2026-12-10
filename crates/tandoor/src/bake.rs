@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use tandoor_core::bake::{BakeDescription, BakeError as DescriptionError, Page, PageLights};
 use tandoor_core::manifest::{
-    Adapter, AuditRecord, Calibration, Footprint, FootprintStatus, LightRigGroup, LightRigLight,
-    LightRigRecord, Manifest, ModelAuditRecord, Output, PageRecord, SizeAuditRecord,
+    Adapter, AuditRecord, Calibration, DirectionRecord, Footprint, FootprintStatus, LightRigGroup,
+    LightRigLight, LightRigRecord, Manifest, ModelAuditRecord, Output, PageRecord, SizeAuditRecord,
     TARGET_MAX_OUTSIDE_CHART_SHARE, TARGET_MIN_CHECKED_HITS, TargetFootprintRecord, TraceRecord,
     target_footprint_fails,
 };
@@ -17,10 +17,10 @@ use tandoor_gpu::{TraceInputs, TraceReport};
 
 use crate::{
     AdapterInfo, BakeError, BakeOptions, BakeReport, BandProgress, CancellationToken,
-    FootprintStatus as ReportFootprintStatus, FootprintSummary, NEAR_BLACK_RADIANCE, OutputPaths,
-    OutputTarget, PageSelection, PageSummary, Progress, RadianceStats, RasterProgress,
-    SceneSummary, StructureSummary, TargetFootprintSummary, TexelCounts, Timings, TraceMode,
-    TraceSummary, write_file,
+    DirectionOutput, DirectionSummary, FootprintStatus as ReportFootprintStatus, FootprintSummary,
+    NEAR_BLACK_RADIANCE, OutputPaths, OutputTarget, PageSelection, PageSummary, Progress,
+    RadianceStats, RasterProgress, SceneSummary, StructureSummary, TargetFootprintSummary,
+    TexelCounts, Timings, TraceMode, TraceSummary, write_file,
 };
 
 /// Bake one page and return what it measured.
@@ -48,9 +48,6 @@ pub fn bake(
             index: page_index,
             count: description.pages.len(),
         })?;
-    if description.direction.is_some() {
-        return Err(BakeError::DirectionUnsupported);
-    }
     if options
         .shipped_size
         .is_some_and(|size| size == 0 || size > 4096)
@@ -70,6 +67,30 @@ pub fn bake(
     }
     if description.lights.is_empty() {
         return Err(BakeError::NoLights);
+    }
+    let shipped_size = options.shipped_size.unwrap_or(page.width.max(page.height));
+    let direction_spec = description.direction.clone();
+    let direction_enabled = match options.direction {
+        DirectionOutput::Off => false,
+        DirectionOutput::Description => direction_spec.is_some(),
+        DirectionOutput::Default | DirectionOutput::File(_) => true,
+    };
+    if direction_enabled && direction_spec.is_none() {
+        return Err(BakeError::NoDirectionSpec);
+    }
+    let direction_size = direction_enabled
+        .then(|| {
+            direction_spec
+                .as_ref()
+                .map(|spec| spec.resolved_size(shipped_size))
+        })
+        .flatten();
+    if let Some(size) = direction_size
+        && (size == 0 || size > 4096)
+    {
+        return Err(BakeError::InvalidSize {
+            field: "the direction size",
+        });
     }
     // Scaling moves the scene's lights into metres, so the page's selection
     // reads the scaled description that the tracer will use.
@@ -93,7 +114,7 @@ pub fn bake(
     let planned = options
         .output
         .as_ref()
-        .map(|target| plan_output(target, &page))
+        .map(|target| plan_output(target, &page, direction_size, &options.direction))
         .transpose()?;
     if let Some(planned) = &planned {
         ensure_outputs_free(planned, options.force)?;
@@ -175,8 +196,7 @@ pub fn bake(
     let raster = rasterise(&scene, &page).map_err(BakeError::raster)?;
     let raster_seconds = raster_started.elapsed().as_secs_f64();
     ensure_page_has_texels(&page, &raster)?;
-    let shipped_size = options.shipped_size.unwrap_or(page.width.max(page.height));
-    let sampled_sizes = resolve_sampled_sizes(options, &page, shipped_size);
+    let sampled_sizes = resolve_sampled_sizes(options, &page, shipped_size, direction_size);
     let mut sizes = Vec::with_capacity(sampled_sizes.len());
     for &size in &sampled_sizes {
         let size_audit = if size == page.width && page.width == page.height {
@@ -221,12 +241,40 @@ pub fn bake(
         });
     }
 
+    let direction_lights = match (&direction_spec, direction_size) {
+        (Some(spec), Some(_)) => Some(
+            tandoor_core::direction::lights_for_page(
+                &traced_description,
+                &page_lights,
+                spec.range_cut,
+            )
+            .map_err(BakeError::description)?,
+        ),
+        _ => None,
+    };
+    // The direction page carries its own targets, UVs and covered mask at the
+    // direction size. It shares the scene, the structures and the light rig.
+    let direction_raster = match direction_size {
+        Some(size) => {
+            let mut direction_page = page.clone();
+            direction_page.width = size;
+            direction_page.height = size;
+            Some(rasterise(&scene, &direction_page).map_err(BakeError::raster)?)
+        }
+        None => None,
+    };
+    let direction = direction_raster
+        .as_ref()
+        .zip(direction_lights.as_ref())
+        .map(|(raster, lights)| tandoor_gpu::DirectionInputs { raster, lights });
+
     let inputs = TraceInputs {
         uploaded: uploaded.as_ref(),
         scene: &scene,
         raster: &raster,
         bake: &traced_description,
         lights: &page_lights,
+        direction,
     };
     let trace_started = Instant::now();
     let traced = match tandoor_gpu::trace_page(
@@ -281,6 +329,30 @@ pub fn bake(
         bvh_nodes: traced.bvh_nodes,
         bvh_seconds: traced.bvh_seconds,
     };
+    // The manifest names the set the pass actually read, which is the request's
+    // list or, when it names none, the page's selected rig.
+    let resolved_direction_lights: Vec<String> = direction_lights
+        .as_ref()
+        .map(|lights| lights.iter().map(|light| light.name.clone()).collect())
+        .unwrap_or_default();
+    let direction_summary = match (&traced.direction, &direction_spec) {
+        (Some(pass), Some(spec)) => Some(DirectionSummary {
+            width: pass.width,
+            height: pass.height,
+            range_cut: spec.range_cut,
+            lights: resolved_direction_lights,
+            covered_texels: pass.covered_texels,
+            zero_vectors: pass.zero_vectors,
+            zero_share: if pass.covered_texels == 0 {
+                0.0
+            } else {
+                pass.zero_vectors as f64 / pass.covered_texels as f64
+            },
+            rays: pass.rays,
+            seconds: pass.seconds,
+        }),
+        _ => None,
+    };
 
     let mut write_seconds = 0.0;
     let output = match &planned {
@@ -294,6 +366,10 @@ pub fn bake(
                 source,
             })?;
 
+            let direction_record = match (&planned.direction_name, &direction_summary) {
+                (Some(file), Some(summary)) => Some((file.as_str(), summary)),
+                _ => None,
+            };
             let manifest = build_manifest(ManifestInputs {
                 adapter: &adapter_info,
                 description: &description,
@@ -314,18 +390,29 @@ pub fn bake(
                 audit: &audit,
                 radiance: &radiance,
                 radiance_file: &planned.radiance_name,
+                direction: direction_record,
             })?;
+            let direction_data = match (&traced.direction, &planned.direction) {
+                (Some(pass), Some(_)) => Some((
+                    pass.directions.as_slice(),
+                    pass.width as usize,
+                    pass.height as usize,
+                )),
+                _ => None,
+            };
             write_outputs(
                 planned,
                 &manifest,
                 &traced.radiance,
                 page.width as usize,
                 page.height as usize,
+                direction_data,
             )?;
             write_seconds = write_started.elapsed().as_secs_f64();
             Some(OutputPaths {
                 radiance: planned.radiance.clone(),
                 manifest: planned.manifest.clone(),
+                direction: planned.direction.clone(),
             })
         }
         None => None,
@@ -338,6 +425,10 @@ pub fn bake(
         bvh: bvh_seconds,
         raster: raster_seconds,
         trace: traced.seconds,
+        direction: traced
+            .direction
+            .as_ref()
+            .map_or(0.0, |direction| direction.seconds),
         write: write_seconds,
         total: started.elapsed().as_secs_f64(),
     };
@@ -358,6 +449,7 @@ pub fn bake(
         radiance,
         footprint,
         trace,
+        direction: direction_summary,
         timings,
         output,
     })
@@ -365,13 +457,21 @@ pub fn bake(
 
 /// The sampled sizes to audit, ascending and with the shipped size included.
 ///
-/// The caller's list and the page's own list are combined. With neither, only
-/// the shipped size is audited: Tandoor writes radiance, so it does not impose
-/// a coarser direction level unless a consumer of this page samples one.
-fn resolve_sampled_sizes(options: &BakeOptions, page: &Page, shipped_size: u32) -> Vec<u32> {
+/// The caller's list and the page's own list are combined. The direction page
+/// side is added when the bake makes a direction map: charts that are disjoint
+/// at the radiance size can share a texel at the coarser direction size.
+fn resolve_sampled_sizes(
+    options: &BakeOptions,
+    page: &Page,
+    shipped_size: u32,
+    direction_size: Option<u32>,
+) -> Vec<u32> {
     let mut sizes = options.sampled_sizes.clone();
     sizes.extend(page.sampled_sizes.iter().copied());
     sizes.push(shipped_size);
+    if let Some(size) = direction_size {
+        sizes.push(size);
+    }
     sizes.sort_unstable();
     sizes.dedup();
     sizes
@@ -628,6 +728,7 @@ struct ManifestInputs<'a> {
     audit: &'a PageAudit,
     radiance: &'a RadianceStats,
     radiance_file: &'a str,
+    direction: Option<(&'a str, &'a DirectionSummary)>,
 }
 
 fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
@@ -754,6 +855,28 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         kind: "radiance".to_owned(),
         light_group: None,
     });
+    if let Some((file, direction)) = inputs.direction {
+        manifest.direction = Some(DirectionRecord {
+            file: file.to_owned(),
+            size: direction.width,
+            range_cut: direction.range_cut,
+            lights: direction.lights.clone(),
+            covered_texels: direction.covered_texels,
+            zero_vectors: direction.zero_vectors,
+            zero_share: direction.zero_share,
+            rays: direction.rays,
+            seconds: direction.seconds,
+            deterministic: true,
+        });
+        manifest.outputs.push(Output {
+            file: file.to_owned(),
+            kind: "direction".to_owned(),
+            light_group: None,
+        });
+        manifest
+            .timings
+            .insert("direction".to_owned(), direction.seconds);
+    }
     manifest
         .timings
         .insert("load".to_owned(), inputs.load_seconds);
@@ -849,10 +972,19 @@ struct PlannedOutput {
     radiance: PathBuf,
     manifest: PathBuf,
     radiance_name: String,
+    /// The direction EXR, when the bake makes one.
+    direction: Option<PathBuf>,
+    /// The direction file's name in its folder.
+    direction_name: Option<String>,
 }
 
-/// Plan the radiance and manifest paths for a target.
-fn plan_output(target: &OutputTarget, page: &Page) -> Result<PlannedOutput, BakeError> {
+/// Plan the radiance, direction and manifest paths for a target.
+fn plan_output(
+    target: &OutputTarget,
+    page: &Page,
+    direction_size: Option<u32>,
+    direction_output: &DirectionOutput,
+) -> Result<PlannedOutput, BakeError> {
     let (folder, radiance, radiance_name) = match target {
         OutputTarget::Folder(folder) => {
             let radiance_name = format!("{}.exr", output_stem(&page.name));
@@ -871,12 +1003,41 @@ fn plan_output(target: &OutputTarget, page: &Page) -> Result<PlannedOutput, Bake
         }
     };
     let manifest = folder.join("manifest.json");
+    let (direction, direction_name) = match (direction_size, direction_output) {
+        (Some(_), DirectionOutput::File(file)) => {
+            let name = file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| BakeError::OutputName {
+                    path: file.display().to_string(),
+                })?
+                .to_owned();
+            (Some(file.clone()), Some(name))
+        }
+        (Some(_), _) => {
+            let name = format!("{}-direction.exr", radiance_stem(&radiance_name));
+            (Some(folder.join(&name)), Some(name))
+        }
+        (None, _) => (None, None),
+    };
     Ok(PlannedOutput {
         folder,
         radiance,
         manifest,
         radiance_name,
+        direction,
+        direction_name,
     })
+}
+
+/// The stem of a radiance file's name, without its extension.
+fn radiance_stem(radiance_name: &str) -> String {
+    Path::new(radiance_name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("radiance")
+        .to_owned()
 }
 
 /// The folder that holds an output file.
@@ -892,11 +1053,16 @@ fn ensure_outputs_free(planned: &PlannedOutput, force: bool) -> Result<(), BakeE
     if force {
         return Ok(());
     }
-    let existing: Vec<String> = [&planned.radiance, &planned.manifest]
-        .into_iter()
-        .filter(|path| path.exists())
-        .map(|path| path.display().to_string())
-        .collect();
+    let existing: Vec<String> = [
+        Some(&planned.radiance),
+        Some(&planned.manifest),
+        planned.direction.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|path| path.exists())
+    .map(|path| path.display().to_string())
+    .collect();
     if existing.is_empty() {
         return Ok(());
     }
@@ -947,14 +1113,15 @@ fn with_cleanup(error: BakeError, problems: Vec<String>) -> BakeError {
     }
 }
 
-/// Write the radiance and the manifest as one pair.
+/// Write the radiance, the direction and the manifest as one set.
 ///
-/// Both files are written under temporary names in the destination folder and
-/// renamed into place, radiance first and manifest last. A failure before the
-/// renames removes both temporaries and leaves the previous files unchanged.
-/// A failure between the renames removes the remaining temporary and reports
-/// the radiance that survived, so a mixed pair is never reported as success.
-/// A temporary that cannot be removed is named in the returned error.
+/// Every file is written under a temporary name in the destination folder and
+/// renamed into place, radiance first, direction next and manifest last. A
+/// failure before the renames removes the temporaries and leaves the previous
+/// files unchanged. A failure between the renames removes the remaining
+/// temporaries and reports the files that survived, so a mixed set is never
+/// reported as success. A temporary that cannot be removed is named in the
+/// returned error.
 ///
 /// Unix rename replaces an existing destination atomically. A platform that
 /// refuses to rename over an existing file fails here instead of removing the
@@ -965,35 +1132,64 @@ fn write_outputs(
     radiance: &[[f32; 4]],
     width: usize,
     height: usize,
+    direction: Option<(&[[f32; 4]], usize, usize)>,
 ) -> Result<(), BakeError> {
     let radiance_temp = temporary_path(&planned.radiance);
     let manifest_temp = temporary_path(&planned.manifest);
+    let direction_temp = match (&planned.direction, direction) {
+        (Some(path), Some((data, direction_width, direction_height))) => Some((
+            temporary_path(path),
+            path,
+            data,
+            direction_width,
+            direction_height,
+        )),
+        _ => None,
+    };
+    let mut temps = vec![radiance_temp.as_path(), manifest_temp.as_path()];
+    if let Some((temp, ..)) = &direction_temp {
+        temps.push(temp.as_path());
+    }
 
     if let Err(error) = tandoor_core::exr::write_radiance(&radiance_temp, width, height, radiance) {
         let mut problems = Vec::new();
-        remove_temporary(&radiance_temp, &mut problems);
-        remove_temporary(&manifest_temp, &mut problems);
+        for temp in &temps {
+            remove_temporary(temp, &mut problems);
+        }
+        return Err(with_cleanup(BakeError::exr(error), problems));
+    }
+    if let Some((temp, _, data, direction_width, direction_height)) = &direction_temp
+        && let Err(error) =
+            tandoor_core::exr::write_direction(temp, *direction_width, *direction_height, data)
+    {
+        let mut problems = Vec::new();
+        for temp in &temps {
+            remove_temporary(temp, &mut problems);
+        }
         return Err(with_cleanup(BakeError::exr(error), problems));
     }
     let manifest_json = match serde_json::to_string_pretty(manifest) {
         Ok(json) => json,
         Err(error) => {
             let mut problems = Vec::new();
-            remove_temporary(&radiance_temp, &mut problems);
-            remove_temporary(&manifest_temp, &mut problems);
+            for temp in &temps {
+                remove_temporary(temp, &mut problems);
+            }
             return Err(with_cleanup(BakeError::manifest(error), problems));
         }
     };
     if let Err(error) = write_file(&manifest_temp, manifest_json) {
         let mut problems = Vec::new();
-        remove_temporary(&radiance_temp, &mut problems);
-        remove_temporary(&manifest_temp, &mut problems);
+        for temp in &temps {
+            remove_temporary(temp, &mut problems);
+        }
         return Err(with_cleanup(error, problems));
     }
     if let Err(source) = std::fs::rename(&radiance_temp, &planned.radiance) {
         let mut problems = Vec::new();
-        remove_temporary(&radiance_temp, &mut problems);
-        remove_temporary(&manifest_temp, &mut problems);
+        for temp in &temps {
+            remove_temporary(temp, &mut problems);
+        }
         return Err(with_cleanup(
             BakeError::Write {
                 path: planned.radiance.display().to_string(),
@@ -1002,15 +1198,44 @@ fn write_outputs(
             problems,
         ));
     }
-    if let Err(source) = std::fs::rename(&manifest_temp, &planned.manifest) {
+    if let Some((temp, path, ..)) = &direction_temp
+        && let Err(source) = std::fs::rename(temp, path)
+    {
         let mut problems = Vec::new();
-        remove_temporary(&radiance_temp, &mut problems);
-        remove_temporary(&manifest_temp, &mut problems);
+        for candidate in &temps {
+            remove_temporary(candidate, &mut problems);
+        }
         return Err(with_cleanup(
             BakeError::OutputPartial {
                 message: format!(
-                    "the radiance file {} was written, but the manifest {} was not replaced; the previous manifest, if any, is unchanged: {source}",
+                    "the radiance file {} was written, but the direction file {} was not replaced; the previous manifest, if any, is unchanged: {source}",
                     planned.radiance.display(),
+                    path.display()
+                ),
+            },
+            problems,
+        ));
+    }
+    if let Err(source) = std::fs::rename(&manifest_temp, &planned.manifest) {
+        let mut problems = Vec::new();
+        for temp in &temps {
+            remove_temporary(temp, &mut problems);
+        }
+        let written = match &planned.direction {
+            Some(direction) => format!(
+                "the radiance file {} and the direction file {} were written",
+                planned.radiance.display(),
+                direction.display()
+            ),
+            None => format!(
+                "the radiance file {} was written",
+                planned.radiance.display()
+            ),
+        };
+        return Err(with_cleanup(
+            BakeError::OutputPartial {
+                message: format!(
+                    "{written}, but the manifest {} was not replaced; the previous manifest, if any, is unchanged: {source}",
                     planned.manifest.display()
                 ),
             },
@@ -1224,6 +1449,7 @@ mod tests {
             targets,
             bvh_nodes: 0,
             bvh_seconds: 0.0,
+            direction: None,
         }
     }
 
@@ -1361,7 +1587,7 @@ mod tests {
     fn the_sampled_sizes_default_to_the_shipped_size() {
         let options = BakeOptions::new("scene.gltf", "bake.json");
         assert_eq!(
-            resolve_sampled_sizes(&options, &test_page(), 4096),
+            resolve_sampled_sizes(&options, &test_page(), 4096, None),
             vec![4096]
         );
     }
@@ -1373,7 +1599,7 @@ mod tests {
         let mut options = BakeOptions::new("scene.gltf", "bake.json");
         options.sampled_sizes = vec![1024];
         assert_eq!(
-            resolve_sampled_sizes(&options, &page, 4096),
+            resolve_sampled_sizes(&options, &page, 4096, None),
             vec![1024, 2048, 4096]
         );
     }
@@ -1512,6 +1738,7 @@ mod report_tests {
             }],
             bvh_nodes: if software { 7 } else { 0 },
             bvh_seconds,
+            direction: None,
         }
     }
 
@@ -1570,6 +1797,7 @@ mod report_tests {
             audit: &audit,
             radiance: &stats,
             radiance_file: "demo.exr",
+            direction: None,
         })
         .expect("the manifest is built")
     }
@@ -1829,6 +2057,7 @@ mod report_tests {
             audit: &empty,
             radiance: &stats,
             radiance_file: "demo.exr",
+            direction: None,
         })
         .expect("the manifest is built");
 
@@ -1876,8 +2105,13 @@ mod report_tests {
     #[test]
     fn a_folder_target_plans_the_page_file_and_manifest() {
         let page = description().pages[0].clone();
-        let planned = plan_output(&OutputTarget::Folder(PathBuf::from("out")), &page)
-            .expect("the folder plan");
+        let planned = plan_output(
+            &OutputTarget::Folder(PathBuf::from("out")),
+            &page,
+            None,
+            &DirectionOutput::Description,
+        )
+        .expect("the folder plan");
         assert_eq!(planned.folder, PathBuf::from("out"));
         assert_eq!(planned.radiance, PathBuf::from("out/demo.exr"));
         assert_eq!(planned.manifest, PathBuf::from("out/manifest.json"));
@@ -1887,8 +2121,13 @@ mod report_tests {
     #[test]
     fn a_file_target_keeps_the_requested_name() {
         let page = description().pages[0].clone();
-        let planned = plan_output(&OutputTarget::File(PathBuf::from("out/room.exr")), &page)
-            .expect("the file plan");
+        let planned = plan_output(
+            &OutputTarget::File(PathBuf::from("out/room.exr")),
+            &page,
+            None,
+            &DirectionOutput::Description,
+        )
+        .expect("the file plan");
         assert_eq!(planned.folder, PathBuf::from("out"));
         assert_eq!(planned.radiance, PathBuf::from("out/room.exr"));
         assert_eq!(planned.manifest, PathBuf::from("out/manifest.json"));
@@ -1898,8 +2137,13 @@ mod report_tests {
     #[test]
     fn a_file_without_a_folder_plans_the_working_folder() {
         let page = description().pages[0].clone();
-        let planned = plan_output(&OutputTarget::File(PathBuf::from("room.exr")), &page)
-            .expect("the file plan");
+        let planned = plan_output(
+            &OutputTarget::File(PathBuf::from("room.exr")),
+            &page,
+            None,
+            &DirectionOutput::Description,
+        )
+        .expect("the file plan");
         assert_eq!(planned.folder, PathBuf::from("."));
         assert_eq!(planned.manifest, PathBuf::from("./manifest.json"));
     }
@@ -1909,7 +2153,13 @@ mod report_tests {
         let folder = temp_path("output-refusal");
         std::fs::create_dir_all(&folder).expect("the temp folder");
         let page = description().pages[0].clone();
-        let planned = plan_output(&OutputTarget::Folder(folder.clone()), &page).expect("the plan");
+        let planned = plan_output(
+            &OutputTarget::Folder(folder.clone()),
+            &page,
+            None,
+            &DirectionOutput::Description,
+        )
+        .expect("the plan");
         let radiance = folder.join("demo.exr");
         let manifest = folder.join("manifest.json");
         std::fs::write(&radiance, b"keep the radiance").expect("write the radiance");
@@ -1944,7 +2194,13 @@ mod report_tests {
         let file = folder.join("room.exr");
         std::fs::write(&file, b"keep").expect("write the file");
         let page = description().pages[0].clone();
-        let planned = plan_output(&OutputTarget::File(file.clone()), &page).expect("the plan");
+        let planned = plan_output(
+            &OutputTarget::File(file.clone()),
+            &page,
+            None,
+            &DirectionOutput::Description,
+        )
+        .expect("the plan");
 
         let error = ensure_outputs_free(&planned, false).expect_err("an existing file");
         assert_eq!(
@@ -1974,11 +2230,13 @@ mod report_tests {
         let planned = plan_output(
             &OutputTarget::Folder(folder.clone()),
             &description().pages[0],
+            None,
+            &DirectionOutput::Description,
         )
         .expect("the plan");
         let manifest = Manifest::new(tandoor_core::VERSION);
 
-        write_outputs(&planned, &manifest, &[[0.5, 0.25, 0.0, 1.0]; 4], 2, 2)
+        write_outputs(&planned, &manifest, &[[0.5, 0.25, 0.0, 1.0]; 4], 2, 2, None)
             .expect("the pair is written");
 
         assert!(planned.radiance.is_file(), "the radiance is written");
@@ -1995,11 +2253,13 @@ mod report_tests {
         let planned = plan_output(
             &OutputTarget::Folder(folder.clone()),
             &description().pages[0],
+            None,
+            &DirectionOutput::Description,
         )
         .expect("the plan");
         let manifest = Manifest::new(tandoor_core::VERSION);
 
-        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2)
+        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2, None)
             .expect_err("the manifest rename fails");
 
         assert!(matches!(error, BakeError::OutputPartial { .. }), "{error}");
@@ -2023,6 +2283,24 @@ mod report_tests {
             radiance,
             manifest,
             radiance_name: "demo.exr".to_owned(),
+            direction: None,
+            direction_name: None,
+        }
+    }
+
+    fn planned_with_direction(
+        folder: &Path,
+        radiance: PathBuf,
+        manifest: PathBuf,
+        direction: PathBuf,
+    ) -> PlannedOutput {
+        PlannedOutput {
+            folder: folder.to_path_buf(),
+            radiance,
+            manifest,
+            radiance_name: "demo.exr".to_owned(),
+            direction: Some(direction),
+            direction_name: Some("demo-direction.exr".to_owned()),
         }
     }
 
@@ -2039,7 +2317,7 @@ mod report_tests {
         );
         let manifest = Manifest::new(tandoor_core::VERSION);
 
-        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2)
+        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2, None)
             .expect_err("the radiance write fails");
 
         assert!(matches!(error, BakeError::Exr { .. }), "{error}");
@@ -2061,7 +2339,7 @@ mod report_tests {
         );
         let manifest = Manifest::new(tandoor_core::VERSION);
 
-        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2)
+        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2, None)
             .expect_err("the manifest write fails");
 
         assert!(matches!(error, BakeError::Write { .. }), "{error}");
@@ -2081,12 +2359,14 @@ mod report_tests {
         let planned = plan_output(
             &OutputTarget::Folder(folder.clone()),
             &description().pages[0],
+            None,
+            &DirectionOutput::Description,
         )
         .expect("the plan");
         std::fs::create_dir_all(&planned.radiance).expect("a directory at the radiance path");
         let manifest = Manifest::new(tandoor_core::VERSION);
 
-        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2)
+        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2, None)
             .expect_err("the radiance rename fails");
 
         assert!(matches!(error, BakeError::Write { .. }), "{error}");
@@ -2104,12 +2384,14 @@ mod report_tests {
         let planned = plan_output(
             &OutputTarget::Folder(folder.clone()),
             &description().pages[0],
+            None,
+            &DirectionOutput::Description,
         )
         .expect("the plan");
         std::fs::write(&planned.manifest, b"old").expect("write the old manifest");
         let manifest = Manifest::new(tandoor_core::VERSION);
 
-        write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2)
+        write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2, None)
             .expect("the pair is written over the old manifest");
 
         let text = std::fs::read_to_string(&planned.manifest).expect("read the manifest");
@@ -2218,5 +2500,234 @@ mod report_tests {
             .insert("second".to_owned(), "second-hash".to_owned());
         let value = manifest(&description, TraceMode::Software, None, 0.0);
         assert_eq!(value.inputs["second"], "second-hash");
+    }
+    #[test]
+    fn a_folder_target_plans_the_direction_name() {
+        let page = description().pages[0].clone();
+        let planned = plan_output(
+            &OutputTarget::Folder(PathBuf::from("out")),
+            &page,
+            Some(16),
+            &DirectionOutput::Description,
+        )
+        .expect("the folder plan");
+        assert_eq!(
+            planned.direction,
+            Some(PathBuf::from("out/demo-direction.exr"))
+        );
+        assert_eq!(
+            planned.direction_name.as_deref(),
+            Some("demo-direction.exr")
+        );
+    }
+
+    #[test]
+    fn a_file_target_plans_the_direction_beside_it() {
+        let page = description().pages[0].clone();
+        let planned = plan_output(
+            &OutputTarget::File(PathBuf::from("out/room.exr")),
+            &page,
+            Some(16),
+            &DirectionOutput::Description,
+        )
+        .expect("the file plan");
+        assert_eq!(
+            planned.direction,
+            Some(PathBuf::from("out/room-direction.exr"))
+        );
+    }
+
+    #[test]
+    fn a_named_direction_path_is_kept() {
+        let page = description().pages[0].clone();
+        let planned = plan_output(
+            &OutputTarget::Folder(PathBuf::from("out")),
+            &page,
+            Some(16),
+            &DirectionOutput::File(PathBuf::from("out/custom.exr")),
+        )
+        .expect("the named plan");
+        assert_eq!(planned.direction, Some(PathBuf::from("out/custom.exr")));
+        assert_eq!(planned.direction_name.as_deref(), Some("custom.exr"));
+    }
+
+    #[test]
+    fn a_bake_without_a_direction_plans_no_direction_file() {
+        let page = description().pages[0].clone();
+        let planned = plan_output(
+            &OutputTarget::Folder(PathBuf::from("out")),
+            &page,
+            None,
+            &DirectionOutput::Description,
+        )
+        .expect("the plan");
+        assert!(planned.direction.is_none());
+        assert!(planned.direction_name.is_none());
+    }
+
+    #[test]
+    fn an_existing_direction_file_is_refused() {
+        let folder = temp_path("direction-refusal");
+        std::fs::create_dir_all(&folder).expect("the temp folder");
+        let page = description().pages[0].clone();
+        let planned = plan_output(
+            &OutputTarget::Folder(folder.clone()),
+            &page,
+            Some(16),
+            &DirectionOutput::Description,
+        )
+        .expect("the plan");
+        let direction = planned.direction.clone().expect("a direction path");
+        std::fs::write(&direction, b"keep").expect("write the direction");
+
+        let error = ensure_outputs_free(&planned, false).expect_err("an existing direction");
+        assert!(error.to_string().contains("demo-direction.exr"), "{error}");
+        assert_eq!(
+            std::fs::read(&direction).expect("read the direction"),
+            b"keep"
+        );
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_direction_file_is_written_with_the_pair() {
+        let folder = temp_path("direction-pair");
+        std::fs::create_dir_all(&folder).expect("the temp folder");
+        let planned = plan_output(
+            &OutputTarget::Folder(folder.clone()),
+            &description().pages[0],
+            Some(2),
+            &DirectionOutput::Description,
+        )
+        .expect("the plan");
+        let direction_path = planned.direction.clone().expect("a direction path");
+        let manifest = Manifest::new(tandoor_core::VERSION);
+        let direction = [[0.0_f32, 1.0, 0.0, 0.0]; 4];
+
+        write_outputs(
+            &planned,
+            &manifest,
+            &[[0.5, 0.25, 0.0, 1.0]; 4],
+            2,
+            2,
+            Some((&direction, 2, 2)),
+        )
+        .expect("the set is written");
+
+        assert!(planned.radiance.is_file());
+        assert!(direction_path.is_file());
+        assert!(planned.manifest.is_file());
+        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_direction_write_failure_leaves_no_temporaries() {
+        let folder = temp_path("direction-write-fail");
+        std::fs::create_dir_all(&folder).expect("the temp folder");
+        let blocker = folder.join("blocker");
+        std::fs::write(&blocker, b"file").expect("write the blocker");
+        let planned = planned_with_direction(
+            &folder,
+            folder.join("demo.exr"),
+            folder.join("manifest.json"),
+            blocker.join("demo-direction.exr"),
+        );
+        let manifest = Manifest::new(tandoor_core::VERSION);
+        let direction = [[0.0_f32, 1.0, 0.0, 0.0]; 4];
+
+        let error = write_outputs(
+            &planned,
+            &manifest,
+            &[[0.0; 4]; 4],
+            2,
+            2,
+            Some((&direction, 2, 2)),
+        )
+        .expect_err("the direction write fails");
+
+        assert!(matches!(error, BakeError::Exr { .. }), "{error}");
+        assert!(!planned.radiance.exists(), "no radiance is left behind");
+        assert!(!planned.manifest.exists());
+        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_direction_rename_failure_reports_the_radiance() {
+        let folder = temp_path("direction-rename-fail");
+        std::fs::create_dir_all(&folder).expect("the temp folder");
+        let planned = plan_output(
+            &OutputTarget::Folder(folder.clone()),
+            &description().pages[0],
+            Some(2),
+            &DirectionOutput::Description,
+        )
+        .expect("the plan");
+        let direction_path = planned.direction.clone().expect("a direction path");
+        std::fs::create_dir_all(&direction_path).expect("a directory at the direction path");
+        let manifest = Manifest::new(tandoor_core::VERSION);
+        let direction = [[0.0_f32, 1.0, 0.0, 0.0]; 4];
+
+        let error = write_outputs(
+            &planned,
+            &manifest,
+            &[[0.0; 4]; 4],
+            2,
+            2,
+            Some((&direction, 2, 2)),
+        )
+        .expect_err("the direction rename fails");
+
+        assert!(matches!(error, BakeError::OutputPartial { .. }), "{error}");
+        assert!(planned.radiance.is_file(), "the radiance survived");
+        assert!(!planned.manifest.exists(), "no manifest is written");
+        assert!(
+            error.to_string().contains("the direction file"),
+            "the error names the direction: {error}"
+        );
+        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_manifest_rename_failure_reports_the_radiance_and_direction() {
+        let folder = temp_path("direction-manifest-fail");
+        std::fs::create_dir_all(&folder).expect("the temp folder");
+        let planned = plan_output(
+            &OutputTarget::Folder(folder.clone()),
+            &description().pages[0],
+            Some(2),
+            &DirectionOutput::Description,
+        )
+        .expect("the plan");
+        let direction_path = planned.direction.clone().expect("a direction path");
+        std::fs::create_dir_all(&planned.manifest).expect("a directory at the manifest path");
+        let manifest = Manifest::new(tandoor_core::VERSION);
+        let direction = [[0.0_f32, 1.0, 0.0, 0.0]; 4];
+
+        let error = write_outputs(
+            &planned,
+            &manifest,
+            &[[0.0; 4]; 4],
+            2,
+            2,
+            Some((&direction, 2, 2)),
+        )
+        .expect_err("the manifest rename fails");
+
+        assert!(matches!(error, BakeError::OutputPartial { .. }), "{error}");
+        assert!(planned.radiance.is_file(), "the radiance survived");
+        assert!(direction_path.is_file(), "the direction survived");
+        let message = error.to_string();
+        assert!(message.contains("the radiance file"), "{message}");
+        assert!(message.contains("the direction file"), "{message}");
+        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
+
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

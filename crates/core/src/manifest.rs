@@ -47,6 +47,9 @@ pub struct Manifest {
     /// The page's radiance calibration.
     #[serde(default)]
     pub calibration: Option<Calibration>,
+    /// The direction map, when the bake wrote one.
+    #[serde(default)]
+    pub direction: Option<DirectionRecord>,
     /// The files the bake wrote.
     #[serde(default)]
     pub outputs: Vec<Output>,
@@ -316,6 +319,34 @@ pub struct SizeAuditRecord {
     pub worst_margin_texels: Option<f32>,
 }
 
+/// The direction map a bake wrote, and what its pass measured.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectionRecord {
+    /// The direction EXR beside the radiance file.
+    pub file: String,
+    /// The map's side in texels.
+    pub size: u32,
+    /// True when each light's range cut its effect off.
+    pub range_cut: bool,
+    /// The lights that built the map, in the request's order.
+    pub lights: Vec<String>,
+    /// The page texels that a packed chart covers.
+    pub covered_texels: u64,
+    /// The covered texels whose sum had no direction and stayed zero.
+    pub zero_vectors: u64,
+    /// The zero vectors as a share of the covered texels.
+    pub zero_share: f64,
+    /// The shadow rays the pass cast.
+    pub rays: u64,
+    /// The pass's measured time in seconds.
+    pub seconds: f64,
+    /// True when the pass ran without a nondeterministic step. The direction
+    /// pass has no random samples: one shadow ray for each light at each
+    /// emitter sample, so the same inputs give the same map.
+    pub deterministic: bool,
+}
+
 /// The page's radiance calibration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -352,6 +383,7 @@ impl Manifest {
             page: None,
             audit: None,
             calibration: None,
+            direction: None,
             outputs: Vec::new(),
             timings: BTreeMap::new(),
             texels: TexelCounts::default(),

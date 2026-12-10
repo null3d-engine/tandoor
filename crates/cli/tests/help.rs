@@ -35,6 +35,7 @@ fn probe_help_names_every_option() {
         "--out",
         "--force",
         "--max-outside-chart-share",
+        "--direction",
     ] {
         assert!(
             text.contains(option),
@@ -61,6 +62,7 @@ fn bake_help_names_every_option() {
         "--out",
         "--force",
         "--max-outside-chart-share",
+        "--direction",
     ] {
         assert!(
             text.contains(option),

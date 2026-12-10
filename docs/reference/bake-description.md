@@ -25,7 +25,7 @@ Schema version 0 is a draft.
 | `lights` | Every light, with its kind, group, watts, colour, position or direction, radius, spot cone and blend, range and shadow flag. |
 | `groups` | The light groups. A group is `indirect` or `direct-indirect`. |
 | `pages[].lightGroups` | The light groups this page bakes. Omit it, or give an empty list, to bake every light, grouped or not. When the page names groups, a light joins the page only when it names one of them. Every named group must be declared. An ungrouped light is outside every group, so a named page leaves it out; the manifest records the omitted lights and the bake warns. A page that selects no light is an error. |
-| `direction` | The light names that build the direction map, the weighting and the map's size. The field is parsed and validated, but a bake that sets it is refused until direction output lands in Phase 1. |
+| `direction` | The lights that build the direction map (`lights`), the weighting (`luminance`), the map's side (`size`, from 1 to 4096, default half the shipped page side) and `rangeCut` (default true, as the engine's live lights have it). An empty `lights` list uses the page's selected rig; a named list is deliberate and independent of the page's light groups. The bake writes the map when asked; see [direction maps](../concepts/direction-maps.md). |
 | `settings` | Samples, bounces, diffuse bounces, indirect clamp, seed, gain and denoise. |
 | `sources` | Hashes of the inputs, for a pipeline to check. |
 
@@ -60,6 +60,7 @@ Schema version 0 is a draft.
     }
   ],
   "groups": [{ "name": "room", "mode": "indirect" }],
+  "direction": { "lights": ["key"], "weighting": "luminance", "rangeCut": true },
   "settings": { "samples": 256, "bounces": 10, "diffuseBounces": 8 }
 }
 ```
@@ -73,8 +74,11 @@ A page that names groups still bakes each selected light's indirect light; a
 are recorded in declaration order, not the order the page lists them. See [light
 groups and passes](../concepts/light-groups.md).
 
-The example has no `direction` block: a description may carry one, but the baker
-refuses the bake until direction output exists.
+The `direction` block names the `key` light. Without `lights`, the direction map
+would use the page's selected rig; a named list is independent of the page's
+light groups. Without `size`, the map's side is half the shipped page side, so
+this 2048 page gives 1024. `rangeCut` defaults to true. The `--direction` option
+writes the map; see [direction maps](../concepts/direction-maps.md).
 
 ## Limits
 
@@ -85,7 +89,9 @@ refuses the bake until direction output exists.
 - An area light needs an `area`, with both sides above 0.
 - A light's colour components are at least 0, and its position, target and
   direction are finite. `range`, when present, is above 0.
-- A direction light name must exist in `lights`.
+- A direction light name must exist in `lights`, and a direction must not name
+  one light twice. `direction.size`, when present, is from 1 to 4096;
+  `direction.weighting` is `luminance` today.
 - Every `lightGroups` name must be declared in `groups`, and a page must not
   name one group twice.
 - A light that names a group must not also name a different `mode`. The group's
