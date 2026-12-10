@@ -106,12 +106,35 @@ pub(crate) fn ensure_diagnostics_free(
 /// The path with its identity resolved as far as it exists.
 ///
 /// A file that exists is canonicalised in full, so a symlink compares equal to
-/// its target. Otherwise the parent is canonicalised and the file name kept, so
-/// a symlinked directory or a `..` component still compares equal. A parent
-/// that does not exist stays as written; the write reports it.
+/// its target. A dangling symlink still names its target, so its link is
+/// followed against the link's parent. Otherwise the parent is canonicalised
+/// and the file name kept, so a symlinked directory or a `..` component still
+/// compares equal. A parent that does not exist stays as written; the write
+/// reports it.
 fn comparable_path(path: &Path) -> PathBuf {
+    comparable_path_within(path, 0)
+}
+
+/// Follow at most eight links, so a symlink cycle cannot recurse forever.
+fn comparable_path_within(path: &Path, follows: usize) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
+    }
+    if follows < 8
+        && let Ok(target) = std::fs::read_link(path)
+    {
+        let resolved = if target.is_absolute() {
+            target
+        } else {
+            match path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                Some(parent) => parent.join(target),
+                None => target,
+            }
+        };
+        return comparable_path_within(&resolved, follows + 1);
     }
     let Some(name) = path.file_name() else {
         return path.to_path_buf();
@@ -629,6 +652,48 @@ mod tests {
         let error =
             check_diagnostic_paths(Some(&options), &[("the radiance file", radiance.as_path())])
                 .expect_err("the mask symlink names the radiance file");
+        assert!(error.to_string().contains("name the same file"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_file_symlink_names_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let folder = temp_folder("dangling");
+        // Neither target is written; only the links exist.
+        let record = folder.join("record.bin");
+        let mask_link = folder.join("mask.bin");
+        if symlink(&record, &mask_link).is_err() {
+            eprintln!("skipping the dangling symlink case: the filesystem refused a symlink");
+            let _ = std::fs::remove_dir_all(&folder);
+            return;
+        }
+        let options = DiagnosticOptions {
+            mask: Some(mask_link),
+            raster_record: Some(record),
+        };
+        let error = check_diagnostic_paths(Some(&options), &[])
+            .expect_err("the dangling mask symlink names the record");
+        assert!(error.to_string().contains("name the same file"), "{error}");
+
+        // A relative link target resolves against the link's own folder.
+        let radiance = folder.join("page.exr");
+        let planned_link = folder.join("planned-mask.bin");
+        if symlink("page.exr", &planned_link).is_err() {
+            eprintln!("skipping the relative target case: the filesystem refused a symlink");
+            let _ = std::fs::remove_dir_all(&folder);
+            return;
+        }
+        let options = DiagnosticOptions {
+            mask: Some(planned_link),
+            raster_record: None,
+        };
+        let error =
+            check_diagnostic_paths(Some(&options), &[("the radiance file", radiance.as_path())])
+                .expect_err("the dangling mask symlink names the radiance file");
         assert!(error.to_string().contains("name the same file"), "{error}");
 
         let _ = std::fs::remove_dir_all(&folder);
