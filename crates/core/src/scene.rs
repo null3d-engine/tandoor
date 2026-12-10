@@ -118,7 +118,7 @@ pub struct Material {
 /// metallic times this share. The table is linear between the measured points.
 pub fn specular_energy_weight(roughness: f32) -> f32 {
     const POINTS: [f32; 21] = [
-        0.960_000_0,
+        0.96,
         0.960_000_3,
         0.960_002_7,
         0.960_013_4,
@@ -134,7 +134,7 @@ pub fn specular_energy_weight(roughness: f32) -> f32 {
         0.967_964_4,
         0.970_472_8,
         0.973_191_4,
-        0.976_009_0,
+        0.976_009,
         0.978_800_9,
         0.981_480_2,
         0.983_952_8,
@@ -1457,7 +1457,7 @@ mod tests {
     #[test]
     fn the_measured_specular_weights_interpolate() {
         const MEASURED: [f32; 21] = [
-            0.960_000_0,
+            0.96,
             0.960_000_3,
             0.960_002_7,
             0.960_013_4,
@@ -1473,7 +1473,7 @@ mod tests {
             0.967_964_4,
             0.970_472_8,
             0.973_191_4,
-            0.976_009_0,
+            0.976_009,
             0.978_800_9,
             0.981_480_2,
             0.983_952_8,
