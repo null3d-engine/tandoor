@@ -10,6 +10,6 @@ path for GPUs without ray-tracing hardware and for CI. CPU paths exist for tests
 
 ## Reason
 
-This is the owner's decision. A CPU bake of a venue page takes hours to days.
-The software traversal keeps the baker usable on cards without ray queries and
-gives CI a path.
+This is the owner's decision. A production bake can take hours. The software
+traversal keeps the baker usable on cards without ray queries and gives CI a
+path.

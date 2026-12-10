@@ -1,0 +1,42 @@
+//! The command line names every command.
+
+#[test]
+fn help_lists_the_commands() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_tandoor"))
+        .arg("--help")
+        .output()
+        .expect("run tandoor --help");
+    assert!(output.status.success(), "tandoor --help failed");
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    for command in ["devices", "smoke", "validate", "probe", "bake"] {
+        assert!(
+            text.contains(command),
+            "the help does not name {command}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn probe_help_names_every_option() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_tandoor"))
+        .args(["probe", "--help"])
+        .output()
+        .expect("run tandoor probe --help");
+    assert!(output.status.success(), "tandoor probe --help failed");
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    for option in [
+        "--page",
+        "--shipped-size",
+        "--sampled-size",
+        "--samples",
+        "--software",
+        "--out",
+    ] {
+        assert!(
+            text.contains(option),
+            "the probe help does not name {option}:\n{text}"
+        );
+    }
+}

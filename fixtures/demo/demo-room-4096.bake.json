@@ -343,17 +343,6 @@
 			"mode": "direct-indirect"
 		}
 	],
-	"direction": {
-		"lights": [
-			"key",
-			"fill",
-			"spot_north",
-			"spot_east",
-			"sun"
-		],
-		"weighting": "luminance",
-		"size": 1024
-	},
 	"settings": {
 		"samples": 256,
 		"bounces": 10,

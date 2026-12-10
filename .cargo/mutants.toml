@@ -1,0 +1,60 @@
+# Mutation testing watches the core model: the light formulas, the hierarchy,
+# the rasteriser and its audit, the EXR writer and the description checks.
+#
+# The glTF loader and the file hasher are integration code: their mutants are
+# slow, need a fixture on disk for every build, and mostly exercise gltf-rs
+# rather than tandoor's own logic. They stay out of the mutation gate and are
+# covered by the fixture tests instead.
+examine_globs = ["crates/core/src/*.rs"]
+exclude_globs = [
+    "crates/core/src/scene.rs",
+    "crates/core/src/hash.rs",
+]
+
+# Test only the core package. The facade's software bake takes seconds to run
+# and is not needed to judge a core mutant.
+test_package = ["tandoor-core"]
+test_workspace = false
+
+# A mutant that trips a denied lint is not a test failure, so do not treat the
+# lint as the verdict.
+cap_lints = true
+
+# Run the unit and integration tests, not the doc tests.
+additional_cargo_test_args = ["--lib", "--tests"]
+
+# The core suite includes a million-sample light test, which a loaded machine
+# can stretch. A tenfold bound still catches a hang without calling a slow run
+# a timeout.
+timeout_multiplier = 10.0
+
+# Gated-equivalent mutations. Each one changes a tree shape or a float boundary
+# that no valid ray can reach; none changes a ray hit.
+exclude_re = [
+    # The centroid only orders the median split. Any deterministic centroid
+    # gives a valid tree and the same hits; the split-axis test pins the axis
+    # choice. The `%` mutations are not listed: the test catches them.
+    'replace \+ with [-*] in centroid',
+    'replace / with \* in centroid',
+    # The extent arithmetic and the equal-extent tie only choose the split
+    # axis. They change balance, not the hit; the split-axis test pins it.
+    'replace - with \+ in longest_axis',
+    'replace - with / in longest_axis',
+    'replace > with >= in longest_axis',
+    # An equal-extent tie in the triangle axis choice. Both axes are valid
+    # shears; the zero-direction and barycentric tests pin the hit.
+    'replace > with >= in intersect_triangle',
+    # A hit needs a non-zero determinant, so the face dot is never exactly zero.
+    'replace < with <= in front_face',
+    # A parallel slab that accepts a ray outside the box is a conservative
+    # false positive; the triangle test still rejects the hit. Only the
+    # maximum-edge comparison can reject a real hit, and the max-plane test
+    # pins that one.
+    'replace (\|\| with &&|> with ==) in box_hit',
+]
+
+# The sign normalisation in the watertight test and its determinant sign differ
+# only at an exactly zero component or determinant, which are not valid hits.
+# They stay as reported survivors rather than line-specific exclusions, which
+# would go stale when the file moves.
+

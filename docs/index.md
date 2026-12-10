@@ -12,8 +12,8 @@ hardware first, and on Linux and Windows after it.
 
 The baker is in **Phase 0**. The GPU path is proven on an M3 Max: wgpu builds the
 acceleration structures, a compute ray query hits, and the demo page traces. The
-software traversal, the full-bounce parity gate and the drop-in measurements are
-next.
+software traversal now runs on adapters without ray queries. The full-bounce
+parity gate and the drop-in measurements are next.
 
 ![A warm-lit interior with a wooden table on a green rug, a wall shelf, crates, a glass pane, a brass candlestick, a ceramic vase, a steel toolbox, and iron and copper pots, with a blue window.](images/index/hero.webp)
 

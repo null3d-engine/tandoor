@@ -1,0 +1,51 @@
+name: mutation
+
+on:
+  schedule:
+    # Weekly, Monday at 03:17 UTC.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    name: Mutation score (tandoor-core)
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked
+      - name: Test the mutants
+        id: mutants
+        # A surviving mutant makes cargo-mutants exit non-zero. The reporting
+        # step owns the verdict: it applies the score floor and names the
+        # survivors. The exit status is kept so an infrastructure failure is
+        # not mistaken for surviving mutants.
+        continue-on-error: true
+        run: |
+          set +e
+          cargo mutants --package tandoor-core --no-times --jobs 4
+          status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit $status
+      - name: Self-test the mutation checker
+        if: always()
+        run: python3 scripts/check_mutation.py --self-test
+      - name: Enforce the mutation floor
+        if: always()
+        env:
+          MUTANTS_STATUS: ${{ steps.mutants.outputs.status }}
+        run: >
+          python3 scripts/check_mutation.py mutants.out/outcomes.json 90
+          --step-status "$MUTANTS_STATUS"
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-report
+          path: mutants.out
+          if-no-files-found: warn

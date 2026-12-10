@@ -1,0 +1,625 @@
+//! A deterministic binary bounding-volume hierarchy over a flat triangle list.
+//!
+//! The hardware tracer casts rays through ray queries. The software tracer
+//! walks this tree instead. Every split takes the median of the centroids along
+//! the longest axis, so the tree's shape and node order depend only on the
+//! input order. The node layout is the one the compute shader reads: bounds,
+//! child indices or a leaf range.
+
+use bytemuck::{Pod, Zeroable};
+
+/// The number of triangles a leaf holds before the builder splits it.
+const LEAF_SIZE: usize = 4;
+
+/// The high bit of a leaf's first index marks a leaf node.
+pub const LEAF_FLAG: u32 = 0x8000_0000;
+
+/// The most nodes on the traversal stack. Median splits keep the tree
+/// balanced, so every u32-length triangle list fits.
+pub const STACK_SIZE: usize = 64;
+
+/// One node of the hierarchy.
+///
+/// The field order matches the shader's structure: a `vec3f` is followed by a
+/// scalar, so the bounds and both indices pack into 32 bytes with no padding.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+pub struct Node {
+    /// The lower corner of the node's bounds.
+    pub min: [f32; 3],
+    /// An internal node holds the left child's index. A leaf holds the leaf
+    /// flag with the first index into the triangle order.
+    pub left: u32,
+    /// The upper corner of the node's bounds.
+    pub max: [f32; 3],
+    /// An internal node holds the right child's index. A leaf holds its
+    /// triangle count.
+    pub right: u32,
+}
+
+/// A ray in world space.
+#[derive(Debug, Clone, Copy)]
+pub struct Ray {
+    pub origin: [f32; 3],
+    pub direction: [f32; 3],
+    pub t_min: f32,
+    pub t_max: f32,
+}
+
+/// The nearest triangle that a ray meets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hit {
+    /// The triangle's index in the flat triangle list.
+    pub triangle: u32,
+    /// The barycentric weights of the second and third vertices.
+    pub bary: [f32; 2],
+    /// The distance along the ray.
+    pub t: f32,
+    /// True when the ray meets the triangle's front face.
+    pub front_face: bool,
+}
+
+/// A built hierarchy: the nodes and the triangle order its leaves index.
+#[derive(Debug, Clone)]
+pub struct Bvh {
+    nodes: Vec<Node>,
+    order: Vec<u32>,
+}
+
+impl Bvh {
+    /// Build the hierarchy over a flat triangle list.
+    ///
+    /// An empty list builds one empty leaf, so a traversal always finds a root.
+    pub fn build(triangles: &[[[f32; 3]; 3]]) -> Self {
+        let mut bvh = Self {
+            nodes: Vec::new(),
+            order: Vec::with_capacity(triangles.len()),
+        };
+        if triangles.is_empty() {
+            bvh.nodes.push(Node {
+                left: LEAF_FLAG,
+                ..Node::default()
+            });
+            return bvh;
+        }
+        let mut indices: Vec<u32> = (0..triangles.len() as u32).collect();
+        bvh.build_node(&mut indices, triangles);
+        bvh
+    }
+
+    /// The nodes, in creation order. The root is node 0.
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    /// The triangle indices that the leaves hold, leaf by leaf.
+    pub fn order(&self) -> &[u32] {
+        &self.order
+    }
+
+    /// True when the node is a leaf.
+    pub fn is_leaf(node: &Node) -> bool {
+        node.left & LEAF_FLAG != 0
+    }
+
+    /// Trace a ray to its nearest accepted triangle.
+    ///
+    /// The mask test matches the hardware path: a triangle is visible when one
+    /// of its mask bits is in the ray's cull mask.
+    pub fn intersect(
+        &self,
+        triangles: &[[[f32; 3]; 3]],
+        masks: &[u32],
+        ray: &Ray,
+        cull_mask: u32,
+    ) -> Option<Hit> {
+        assert_eq!(masks.len(), triangles.len(), "one mask for each triangle");
+        if self.nodes.is_empty() {
+            return None;
+        }
+
+        let inverse = [
+            1.0 / ray.direction[0],
+            1.0 / ray.direction[1],
+            1.0 / ray.direction[2],
+        ];
+        let mut best = None;
+        let mut best_t = ray.t_max;
+        let mut stack = [0_u32; STACK_SIZE];
+        let mut top = 0_usize;
+        stack[top] = 0;
+        top += 1;
+        while top > 0 {
+            top -= 1;
+            let node = &self.nodes[stack[top] as usize];
+            if !box_hit(node, ray, &inverse, best_t) {
+                continue;
+            }
+            if Self::is_leaf(node) {
+                let first = (node.left & !LEAF_FLAG) as usize;
+                let count = node.right as usize;
+                for &triangle in &self.order[first..first + count] {
+                    if masks[triangle as usize] & cull_mask == 0 {
+                        continue;
+                    }
+                    let positions = &triangles[triangle as usize];
+                    if let Some((t, bary)) = intersect_triangle(ray, positions)
+                        && t < best_t
+                    {
+                        best_t = t;
+                        best = Some(Hit {
+                            triangle,
+                            bary,
+                            t,
+                            front_face: front_face(positions, ray.direction),
+                        });
+                    }
+                }
+            } else {
+                debug_assert!(top + 2 <= STACK_SIZE, "the tree is deeper than the stack");
+                stack[top] = node.left;
+                top += 1;
+                stack[top] = node.right;
+                top += 1;
+            }
+        }
+        best
+    }
+
+    fn build_node(&mut self, indices: &mut [u32], triangles: &[[[f32; 3]; 3]]) -> u32 {
+        let index = self.nodes.len() as u32;
+        self.nodes.push(Node::default());
+        let (min, max) = bounds(indices, triangles);
+        if indices.len() <= LEAF_SIZE {
+            let first = self.order.len() as u32;
+            self.order.extend_from_slice(indices);
+            self.nodes[index as usize] = Node {
+                min,
+                left: LEAF_FLAG | first,
+                max,
+                right: indices.len() as u32,
+            };
+            return index;
+        }
+
+        let (centroid_min, centroid_max) = centroid_bounds(indices, triangles);
+        let axis = longest_axis(centroid_min, centroid_max);
+        indices.sort_unstable_by(|&a, &b| {
+            centroid(triangles[a as usize])[axis]
+                .total_cmp(&centroid(triangles[b as usize])[axis])
+                .then_with(|| a.cmp(&b))
+        });
+        let middle = indices.len() / 2;
+        let (left_indices, right_indices) = indices.split_at_mut(middle);
+        let left = self.build_node(left_indices, triangles);
+        let right = self.build_node(right_indices, triangles);
+        self.nodes[index as usize] = Node {
+            min,
+            left,
+            max,
+            right,
+        };
+        index
+    }
+}
+
+fn bounds(indices: &[u32], triangles: &[[[f32; 3]; 3]]) -> ([f32; 3], [f32; 3]) {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for &index in indices {
+        for vertex in &triangles[index as usize] {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(vertex[axis]);
+                max[axis] = max[axis].max(vertex[axis]);
+            }
+        }
+    }
+    (min, max)
+}
+
+fn centroid_bounds(indices: &[u32], triangles: &[[[f32; 3]; 3]]) -> ([f32; 3], [f32; 3]) {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for &index in indices {
+        let centre = centroid(triangles[index as usize]);
+        for axis in 0..3 {
+            min[axis] = min[axis].min(centre[axis]);
+            max[axis] = max[axis].max(centre[axis]);
+        }
+    }
+    (min, max)
+}
+
+fn centroid(triangle: [[f32; 3]; 3]) -> [f32; 3] {
+    [
+        (triangle[0][0] + triangle[1][0] + triangle[2][0]) / 3.0,
+        (triangle[0][1] + triangle[1][1] + triangle[2][1]) / 3.0,
+        (triangle[0][2] + triangle[1][2] + triangle[2][2]) / 3.0,
+    ]
+}
+
+fn longest_axis(min: [f32; 3], max: [f32; 3]) -> usize {
+    let extent = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+    let mut axis = 0;
+    if extent[1] > extent[axis] {
+        axis = 1;
+    }
+    if extent[2] > extent[axis] {
+        axis = 2;
+    }
+    axis
+}
+
+fn box_hit(node: &Node, ray: &Ray, inverse: &[f32; 3], t_max: f32) -> bool {
+    let mut near = ray.t_min;
+    let mut far = t_max;
+    for (axis, &inverse) in inverse.iter().enumerate() {
+        let origin = ray.origin[axis];
+        if !inverse.is_finite() {
+            // A zero direction component runs parallel to this slab. The ray
+            // enters only when its origin lies inside the slab; multiplying by
+            // infinity would give a non-finite interval. The small tolerance
+            // keeps a ray that starts on the boundary inside.
+            const SLAB_EPSILON: f32 = 1e-6;
+            if origin < node.min[axis] - SLAB_EPSILON || origin > node.max[axis] + SLAB_EPSILON {
+                return false;
+            }
+            continue;
+        }
+        let first = (node.min[axis] - origin) * inverse;
+        let second = (node.max[axis] - origin) * inverse;
+        let (low, high) = if first <= second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        near = near.max(low);
+        far = far.min(high);
+    }
+    near <= far
+}
+
+/// The watertight ray-triangle test of Woop, Benthin and Wald.
+///
+/// The ray is sheared so that it runs along the third axis, and the three
+/// scaled barycentrics come from shared edge functions. The shader runs the
+/// same arithmetic.
+fn intersect_triangle(ray: &Ray, triangle: &[[f32; 3]; 3]) -> Option<(f32, [f32; 2])> {
+    let direction = ray.direction;
+    let absolute = [direction[0].abs(), direction[1].abs(), direction[2].abs()];
+    let mut kz = 0;
+    if absolute[1] > absolute[kz] {
+        kz = 1;
+    }
+    if absolute[2] > absolute[kz] {
+        kz = 2;
+    }
+    let mut kx = (kz + 1) % 3;
+    let mut ky = (kx + 1) % 3;
+    if direction[kz] < 0.0 {
+        std::mem::swap(&mut kx, &mut ky);
+    }
+    let shear_x = direction[kx] / direction[kz];
+    let shear_y = direction[ky] / direction[kz];
+    let scale_z = 1.0 / direction[kz];
+
+    let a = subtract(triangle[0], ray.origin);
+    let b = subtract(triangle[1], ray.origin);
+    let c = subtract(triangle[2], ray.origin);
+    let ax = a[kx] - shear_x * a[kz];
+    let ay = a[ky] - shear_y * a[kz];
+    let bx = b[kx] - shear_x * b[kz];
+    let by = b[ky] - shear_y * b[kz];
+    let cx = c[kx] - shear_x * c[kz];
+    let cy = c[ky] - shear_y * c[kz];
+
+    let u = cx * by - cy * bx;
+    let v = ax * cy - ay * cx;
+    let w = bx * ay - by * ax;
+    let determinant = u + v + w;
+    if determinant == 0.0 {
+        return None;
+    }
+    let t = (u * (scale_z * a[kz]) + v * (scale_z * b[kz]) + w * (scale_z * c[kz])) / determinant;
+    if !(t >= ray.t_min && t <= ray.t_max) {
+        return None;
+    }
+
+    let (u, v, w, determinant) = if determinant < 0.0 {
+        (-u, -v, -w, -determinant)
+    } else {
+        (u, v, w, determinant)
+    };
+    if u < 0.0 || v < 0.0 || w < 0.0 {
+        return None;
+    }
+    Some((t, [v / determinant, w / determinant]))
+}
+
+fn front_face(triangle: &[[f32; 3]; 3], direction: [f32; 3]) -> bool {
+    let first = subtract(triangle[1], triangle[0]);
+    let second = subtract(triangle[2], triangle[0]);
+    dot(cross(first, second), direction) < 0.0
+}
+
+fn subtract(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHADOW_MASK: u32 = 0xFF;
+    const NO_SHADOW_MASK: u32 = 0x01;
+    const SHADOW_CULL: u32 = 0xFE;
+    const GATHER_CULL: u32 = 0xFF;
+
+    fn ray(origin: [f32; 3], direction: [f32; 3]) -> Ray {
+        Ray {
+            origin,
+            direction,
+            t_min: 1e-4,
+            t_max: 1e30,
+        }
+    }
+
+    /// A triangle in the z = 0 plane, facing the positive z axis.
+    fn facing_z() -> [[f32; 3]; 3] {
+        [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]]
+    }
+
+    #[test]
+    fn a_ray_hits_a_triangle() {
+        let triangles = [facing_z()];
+        let bvh = Bvh::build(&triangles);
+        let hit = bvh
+            .intersect(
+                &triangles,
+                &[SHADOW_MASK],
+                &ray([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]),
+                GATHER_CULL,
+            )
+            .expect("a hit");
+
+        assert_eq!(hit.triangle, 0);
+        assert!((hit.t - 1.0).abs() < 1e-5);
+        assert!((hit.bary[0] - 0.25).abs() < 1e-5);
+        assert!((hit.bary[1] - 0.5).abs() < 1e-5);
+        assert!(hit.front_face);
+    }
+
+    #[test]
+    fn a_ray_misses_every_triangle() {
+        let triangles = [facing_z()];
+        let bvh = Bvh::build(&triangles);
+        assert!(
+            bvh.intersect(
+                &triangles,
+                &[SHADOW_MASK],
+                &ray([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+                GATHER_CULL,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_ray_parallel_to_a_slab_outside_it_misses() {
+        let triangles = [facing_z()];
+        let bvh = Bvh::build(&triangles);
+        assert!(
+            bvh.intersect(
+                &triangles,
+                &[SHADOW_MASK],
+                &ray([2.0, 0.0, 1.0], [0.0, 0.0, -1.0]),
+                GATHER_CULL,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_ray_on_a_slab_boundary_still_enters() {
+        let triangles = [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
+        let bvh = Bvh::build(&triangles);
+        let hit = bvh
+            .intersect(
+                &triangles,
+                &[SHADOW_MASK],
+                &ray([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]),
+                GATHER_CULL,
+            )
+            .expect("a ray on the slab boundary enters");
+        assert!((hit.t - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_ray_along_each_axis_hits_its_triangle() {
+        let z = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
+        let x = [[5.0, 4.0, 4.0], [5.0, 6.0, 4.0], [5.0, 5.0, 6.0]];
+        let y = [[-6.0, -5.0, -6.0], [-4.0, -5.0, -6.0], [-5.0, -5.0, -4.0]];
+        let triangles = [z, x, y];
+        let bvh = Bvh::build(&triangles);
+        let masks = [SHADOW_MASK; 3];
+        let cases = [
+            ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], 0_u32),
+            ([0.0, 0.0, -1.0], [0.0, 0.0, 1.0], 0),
+            ([6.0, 5.0, 5.0], [-1.0, 0.0, 0.0], 1),
+            ([4.0, 5.0, 5.0], [1.0, 0.0, 0.0], 1),
+            ([-5.0, -6.0, -5.0], [0.0, 1.0, 0.0], 2),
+            ([-5.0, -4.0, -5.0], [0.0, -1.0, 0.0], 2),
+        ];
+        for (origin, direction, expected) in cases {
+            let hit = bvh
+                .intersect(&triangles, &masks, &ray(origin, direction), GATHER_CULL)
+                .unwrap_or_else(|| panic!("the ray {origin:?} {direction:?} must hit"));
+            assert_eq!(hit.triangle, expected, "ray {origin:?} {direction:?}");
+            assert!((hit.t - 1.0).abs() < 1e-5);
+        }
+    }
+
+    fn brute_force(triangles: &[[[f32; 3]; 3]], ray: &Ray) -> Option<(u32, f32)> {
+        let mut best: Option<(u32, f32)> = None;
+        for (index, positions) in triangles.iter().enumerate() {
+            if let Some((t, _)) = intersect_triangle(ray, positions)
+                && best.is_none_or(|(_, best_t)| t < best_t)
+            {
+                best = Some((index as u32, t));
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn axis_aligned_rays_match_brute_force() {
+        let z = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
+        let x = [[5.0, 4.0, 4.0], [5.0, 6.0, 4.0], [5.0, 5.0, 6.0]];
+        let y = [[-6.0, -5.0, -6.0], [-4.0, -5.0, -6.0], [-5.0, -5.0, -4.0]];
+        let triangles = [z, x, y];
+        let bvh = Bvh::build(&triangles);
+        let masks = [SHADOW_MASK; 3];
+        let xs = [-6.0_f32, -1.0, 0.0, 1.0, 5.0, 6.0];
+        let ys = [-5.0_f32, -1.0, 0.0, 1.0, 5.0, 6.0];
+        let zs = [-6.0_f32, -2.0, 0.0, 1.0, 5.0, 6.0];
+        let directions = [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ];
+        let mut checked = 0;
+        for direction in directions {
+            for &x0 in &xs {
+                for &y0 in &ys {
+                    for &z0 in &zs {
+                        let origin = [x0, y0, z0];
+                        let cast = ray(origin, direction);
+                        let expected = brute_force(&triangles, &cast);
+                        let actual = bvh
+                            .intersect(&triangles, &masks, &cast, GATHER_CULL)
+                            .map(|hit| (hit.triangle, hit.t));
+                        match (actual, expected) {
+                            (None, None) => {}
+                            (Some((triangle, t)), Some((expected_triangle, expected_t))) => {
+                                assert_eq!(
+                                    triangle, expected_triangle,
+                                    "ray {origin:?} {direction:?}"
+                                );
+                                assert!(
+                                    (t - expected_t).abs() < 1e-5,
+                                    "ray {origin:?} {direction:?}: {t} against {expected_t}"
+                                );
+                            }
+                            (actual, expected) => panic!(
+                                "ray {origin:?} {direction:?}: {actual:?} against {expected:?}"
+                            ),
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 1_296, "the axis-aligned set ran");
+    }
+
+    #[test]
+    fn the_nearest_hit_wins() {
+        let far = [[-2.0, -2.0, -2.0], [2.0, -2.0, -2.0], [0.0, 2.0, -2.0]];
+        let near = [[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [0.0, 2.0, 0.0]];
+        let triangles = [far, near];
+        let bvh = Bvh::build(&triangles);
+        let hit = bvh
+            .intersect(
+                &triangles,
+                &[SHADOW_MASK; 2],
+                &ray([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]),
+                GATHER_CULL,
+            )
+            .expect("a hit");
+
+        assert_eq!(hit.triangle, 1);
+        assert!((hit.t - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn leaves_hold_a_contiguous_range_in_a_stable_order() {
+        let mut triangles = Vec::new();
+        for index in 0..12 {
+            let x = index as f32 * 3.0;
+            triangles.push([[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 1.0, 0.0]]);
+        }
+        let first = Bvh::build(&triangles);
+        let second = Bvh::build(&triangles);
+        assert_eq!(first.nodes(), second.nodes());
+        assert_eq!(first.order(), second.order());
+
+        let mut sorted = first.order().to_vec();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..triangles.len() as u32).collect::<Vec<_>>());
+
+        let mut leaves = 0;
+        for node in first.nodes() {
+            if !Bvh::is_leaf(node) {
+                continue;
+            }
+            leaves += 1;
+            let start = (node.left & !LEAF_FLAG) as usize;
+            let end = start + node.right as usize;
+            assert!(end <= first.order().len());
+            for &triangle in &first.order()[start..end] {
+                for vertex in &triangles[triangle as usize] {
+                    for (axis, &value) in vertex.iter().enumerate() {
+                        assert!(value >= node.min[axis]);
+                        assert!(value <= node.max[axis]);
+                    }
+                }
+            }
+        }
+        assert!(leaves > 1);
+    }
+
+    #[test]
+    fn a_mask_decides_which_triangle_the_ray_meets() {
+        let near = [[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [0.0, 2.0, 0.0]];
+        let far = [[-2.0, -2.0, -2.0], [2.0, -2.0, -2.0], [0.0, 2.0, -2.0]];
+        let triangles = [near, far];
+        let masks = [NO_SHADOW_MASK, SHADOW_MASK];
+        let bvh = Bvh::build(&triangles);
+        let origin = [0.0, 0.0, 1.0];
+        let direction = [0.0, 0.0, -1.0];
+
+        let gather = bvh
+            .intersect(&triangles, &masks, &ray(origin, direction), GATHER_CULL)
+            .expect("the near triangle is visible to a gather ray");
+        assert_eq!(gather.triangle, 0);
+
+        let shadow = bvh
+            .intersect(&triangles, &masks, &ray(origin, direction), SHADOW_CULL)
+            .expect("the far triangle is visible to a shadow ray");
+        assert_eq!(shadow.triangle, 1);
+    }
+
+    #[test]
+    fn a_node_is_the_size_and_layout_the_shader_reads() {
+        assert_eq!(std::mem::size_of::<Node>(), 32);
+        assert_eq!(std::mem::offset_of!(Node, min), 0);
+        assert_eq!(std::mem::offset_of!(Node, left), 12);
+        assert_eq!(std::mem::offset_of!(Node, max), 16);
+        assert_eq!(std::mem::offset_of!(Node, right), 28);
+    }
+}

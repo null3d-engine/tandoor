@@ -31,7 +31,6 @@ from mathutils import Vector
 ROOM_CUTS = 96
 FURNITURE_CUTS = 8
 PAGE_SIZE = 2048
-DIRECTION_SIZE = 1024
 TEXTURE_SIZE = 256
 TEXTURE_DIR = "textures"
 
@@ -96,7 +95,7 @@ def smart_light_map(obj):
     bpy.ops.mesh.select_all(action="SELECT")
     bpy.ops.uv.smart_project(
         angle_limit=math.radians(66.0),
-        island_margin=0.02,
+        island_margin=0.10,
         area_weight=0.0,
         correct_aspect=True,
         scale_to_bounds=True,
@@ -646,11 +645,6 @@ def description(scene_file, size, targets, blockers, lights):
             {"name": "room", "mode": "indirect"},
             {"name": "spill", "mode": "direct-indirect"},
         ],
-        "direction": {
-            "lights": ["key", "fill", "spot_north", "spot_east", "sun"],
-            "weighting": "luminance",
-            "size": DIRECTION_SIZE,
-        },
         "settings": {
             "samples": 256,
             "bounces": 10,

@@ -67,6 +67,10 @@ pub struct Page {
     /// The texture coordinate set that holds the light-map coordinates.
     #[serde(default = "one_u32")]
     pub uv_set: u32,
+    /// The further page sides that a consumer samples, such as a half-size
+    /// direction level. Empty audits only the shipped size.
+    #[serde(default)]
+    pub sampled_sizes: Vec<u32>,
     /// The glTF node names that take light.
     #[serde(default)]
     pub targets: Vec<String>,
@@ -146,6 +150,17 @@ pub enum LightMode {
     /// The light exists only in the bake; the bake keeps its direct and
     /// indirect light.
     DirectIndirect,
+}
+
+/// The cosines of a spot light's outer and inner half-angles.
+///
+/// Cycles sets the inner half-angle to the outer one scaled by one minus the
+/// blend. The cone is full inside the inner angle and falls to zero at the
+/// outer angle.
+pub fn spot_cosines(spot_size_deg: f32, spot_blend: f32) -> (f32, f32) {
+    let half_angle = (spot_size_deg * 0.5).to_radians();
+    let blend = spot_blend.clamp(0.0, 1.0);
+    (half_angle.cos(), (half_angle * (1.0 - blend)).cos())
 }
 
 /// A group of lights that share a mode.
@@ -292,6 +307,14 @@ impl BakeDescription {
                     page.name, page.uv_set
                 ));
             }
+            for &size in &page.sampled_sizes {
+                if size == 0 || size > 4096 {
+                    problems.push(format!(
+                        "page {} has sampled size {size}, outside 1 to 4096",
+                        page.name
+                    ));
+                }
+            }
             if page.targets.is_empty() {
                 problems.push(format!("page {} has no targets", page.name));
             }
@@ -306,6 +329,53 @@ impl BakeDescription {
             }
             if !(light.radius.is_finite() && light.radius >= 0.0) {
                 problems.push(format!("light {} has an invalid radius", light.name));
+            }
+            if light
+                .color
+                .iter()
+                .any(|channel| !(channel.is_finite() && *channel >= 0.0))
+            {
+                problems.push(format!("light {} has an invalid colour", light.name));
+            }
+            for (label, point) in [
+                ("position", light.position),
+                ("target", light.target),
+                ("direction", light.direction),
+            ] {
+                if let Some(point) = point
+                    && point.iter().any(|value| !value.is_finite())
+                {
+                    problems.push(format!("light {} has a non-finite {label}", light.name));
+                }
+            }
+            if let Some(size) = light.spot_size_deg
+                && !(size.is_finite() && size > 0.0 && size <= 180.0)
+            {
+                problems.push(format!(
+                    "light {} has spotSizeDeg {size}, outside 0 to 180",
+                    light.name
+                ));
+            }
+            if let Some(blend) = light.spot_blend
+                && !(blend.is_finite() && (0.0..=1.0).contains(&blend))
+            {
+                problems.push(format!(
+                    "light {} has spotBlend {blend}, outside 0 to 1",
+                    light.name
+                ));
+            }
+            if let Some(range) = light.range
+                && !(range.is_finite() && range > 0.0)
+            {
+                problems.push(format!(
+                    "light {} has range {range}, which is not above 0",
+                    light.name
+                ));
+            }
+            if let Some(area) = light.area
+                && !area.iter().all(|side| side.is_finite() && *side > 0.0)
+            {
+                problems.push(format!("light {} has an invalid area", light.name));
             }
             if let Some(group) = &light.group
                 && !groups.contains(group.as_str())
@@ -446,6 +516,7 @@ mod tests {
                 width: 256,
                 height: 256,
                 uv_set: 1,
+                sampled_sizes: Vec::new(),
                 targets: vec!["floor".to_owned()],
                 blockers: Vec::new(),
                 no_shadow_cast: Vec::new(),
@@ -505,5 +576,158 @@ mod tests {
         let mut value = minimal();
         value.pages[0].width = 8192;
         assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn a_sampled_size_must_be_on_the_page() {
+        let mut value = minimal();
+        value.pages[0].sampled_sizes = vec![1024, 0];
+        let error = value.validate().expect_err("a zero sampled size");
+        assert!(error.to_string().contains("sampled size 0"));
+
+        value.pages[0].sampled_sizes = vec![8192];
+        assert!(value.validate().is_err());
+
+        value.pages[0].sampled_sizes = vec![4096];
+        assert!(value.validate().is_ok());
+    }
+
+    #[test]
+    fn a_spot_size_must_be_above_zero_and_at_most_180() {
+        let mut value = minimal();
+        value.lights[0].kind = LightKind::Spot;
+        value.lights[0].target = Some([0.0, 0.0, 0.0]);
+        value.lights[0].spot_size_deg = Some(0.0);
+        value.lights[0].spot_blend = Some(0.5);
+        let error = value.validate().expect_err("a zero spot size");
+        assert!(error.to_string().contains("spotSizeDeg 0"), "{error}");
+
+        value.lights[0].spot_size_deg = Some(181.0);
+        let error = value.validate().expect_err("a cone over 180");
+        assert!(error.to_string().contains("spotSizeDeg 181"), "{error}");
+
+        value.lights[0].spot_size_deg = Some(45.0);
+        assert!(value.validate().is_ok());
+    }
+
+    #[test]
+    fn a_spot_blend_must_lie_in_the_unit_interval() {
+        let mut value = minimal();
+        value.lights[0].spot_blend = Some(1.5);
+        let error = value.validate().expect_err("a blend above 1");
+        assert!(error.to_string().contains("spotBlend 1.5"), "{error}");
+
+        value.lights[0].spot_blend = Some(-0.1);
+        assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn a_light_range_must_be_positive() {
+        let mut value = minimal();
+        value.lights[0].range = Some(0.0);
+        let error = value.validate().expect_err("a zero range");
+        assert!(error.to_string().contains("range 0"), "{error}");
+
+        value.lights[0].range = Some(f32::INFINITY);
+        assert!(value.validate().is_err());
+
+        value.lights[0].range = Some(4.0);
+        assert!(value.validate().is_ok());
+    }
+
+    #[test]
+    fn an_area_light_needs_positive_sides() {
+        let mut value = minimal();
+        value.lights[0].kind = LightKind::Area;
+        value.lights[0].area = Some([1.0, 0.0]);
+        let error = value.validate().expect_err("a zero area side");
+        assert!(error.to_string().contains("invalid area"), "{error}");
+
+        value.lights[0].area = Some([1.0, f32::NAN]);
+        assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn a_light_colour_must_be_finite_and_nonnegative() {
+        let mut value = minimal();
+        value.lights[0].color = [-0.1, 1.0, 1.0];
+        let error = value.validate().expect_err("a negative colour");
+        assert!(error.to_string().contains("invalid colour"), "{error}");
+
+        value.lights[0].color = [1.0, f32::NAN, 1.0];
+        assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn a_light_position_must_be_finite() {
+        let mut value = minimal();
+        value.lights[0].position = Some([0.0, f32::INFINITY, 0.0]);
+        assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn the_sample_and_bounce_ranges_are_enforced() {
+        let mut value = minimal();
+        value.settings.samples = 0;
+        assert!(value.validate().is_err());
+
+        value.settings.samples = 1;
+        value.settings.bounces = 1;
+        value.settings.diffuse_bounces = 2;
+        assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn the_gain_and_unit_scale_ranges_are_enforced() {
+        let mut value = minimal();
+        value.settings.gain = -1.0;
+        assert!(value.validate().is_err());
+
+        value.settings.gain = 1.0;
+        value.scene.unit_scale = f32::INFINITY;
+        assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn a_spot_matches_the_gltf_exporters_cones() {
+        let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo");
+        let bake = BakeDescription::load(demo.join("demo-room.bake.json")).expect("bake");
+        let (document, _buffers, _images) = gltf::import(demo.join("demo-room.glb")).expect("glb");
+
+        let mut exported = std::collections::HashMap::new();
+        for light in document.lights().expect("KHR_lights_punctual lights") {
+            if let gltf::khr_lights_punctual::Kind::Spot {
+                inner_cone_angle,
+                outer_cone_angle,
+            } = light.kind()
+            {
+                exported.insert(
+                    light.name().expect("a light name").to_owned(),
+                    (inner_cone_angle, outer_cone_angle),
+                );
+            }
+        }
+
+        let mut checked = 0;
+        for light in &bake.lights {
+            let Some(&(inner_angle, outer_angle)) = exported.get(&light.name) else {
+                continue;
+            };
+            let size = light.spot_size_deg.expect("a spot size");
+            let blend = light.spot_blend.expect("a spot blend");
+            let (outer_cosine, inner_cosine) = spot_cosines(size, blend);
+            assert!(
+                (outer_cosine - outer_angle.cos()).abs() < 1e-5,
+                "{} outer cone",
+                light.name
+            );
+            assert!(
+                (inner_cosine - inner_angle.cos()).abs() < 1e-5,
+                "{} inner cone",
+                light.name
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 4, "the demo has four spot lights");
     }
 }

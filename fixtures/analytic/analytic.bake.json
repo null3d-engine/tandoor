@@ -1,0 +1,55 @@
+{
+	"schemaVersion": 0,
+	"scene": {
+		"file": "analytic.gltf",
+		"unitScale": 1.0
+	},
+	"pages": [
+		{
+			"name": "analytic",
+			"width": 32,
+			"height": 32,
+			"uvSet": 1,
+			"targets": [
+				"floor"
+			],
+			"blockers": [],
+			"noShadowCast": []
+		}
+	],
+	"lights": [
+		{
+			"name": "lamp",
+			"kind": "point",
+			"group": "bake",
+			"color": [
+				1.0,
+				1.0,
+				1.0
+			],
+			"watts": 200.0,
+			"radius": 0.0,
+			"castShadows": true,
+			"position": [
+				0.8,
+				1.5,
+				0.8
+			]
+		}
+	],
+	"groups": [
+		{
+			"name": "bake",
+			"mode": "direct-indirect"
+		}
+	],
+	"settings": {
+		"samples": 4096,
+		"bounces": 0,
+		"diffuseBounces": 0,
+		"indirectClamp": 0.0,
+		"seed": 1,
+		"gain": 1.0,
+		"denoise": false
+	}
+}

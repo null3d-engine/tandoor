@@ -39,6 +39,9 @@ backend and the barycentrics. A miss is an error.
 
 ## Requirements
 
+- Any GPU with Vulkan, DirectX 12 or Metal for the software path, which needs no
+  ray-query feature.
 - macOS 15 or newer on Apple silicon for hardware ray queries.
-- Vulkan or DirectX 12 with ray queries on Linux and Windows.
+- Vulkan or DirectX 12 with ray queries on Linux and Windows for the hardware
+  path.
 - No GPU is needed for the schema and rasteriser tests.

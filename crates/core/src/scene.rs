@@ -5,14 +5,55 @@
 //! world space, with the light-map coordinates and the material beside it. This
 //! module does that flattening once.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use glam::{Mat3, Mat4, Quat, Vec3};
 use gltf::scene::Transform;
+use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::bake::BakeDescription;
+use crate::bake::Page;
+
+/// One texture slot that a material reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextureKind {
+    BaseColor,
+    MetallicRoughness,
+    Normal,
+    Occlusion,
+    Emissive,
+    /// A texture slot inside a glTF material extension, named as that
+    /// extension and slot.
+    Extension(String),
+}
+
+impl TextureKind {
+    /// The slot's name in a message.
+    pub fn label(&self) -> &str {
+        match self {
+            Self::BaseColor => "base colour",
+            Self::MetallicRoughness => "metallic-roughness",
+            Self::Normal => "normal",
+            Self::Occlusion => "occlusion",
+            Self::Emissive => "emissive",
+            Self::Extension(name) => name,
+        }
+    }
+}
+
+impl std::fmt::Display for TextureKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.label())
+    }
+}
+
+/// A material texture and the coordinate set it reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterialTexture {
+    pub kind: TextureKind,
+    pub uv_set: u32,
+}
 
 /// A material's diffuse response and its fixed colour.
 #[derive(Debug, Clone)]
@@ -57,15 +98,29 @@ pub enum SceneError {
     NoPositions { mesh: String },
     #[error("target {name} is not a node in the glTF")]
     MissingTarget { name: String },
-    #[error("target {name} has no TEXCOORD_1 light-map coordinates")]
-    MissingLightUv { name: String },
+    #[error("target {name} has no TEXCOORD_{uv_set} light-map coordinates")]
+    MissingLightUv { name: String, uv_set: u32 },
     #[error("the glTF has no material for primitive {mesh}")]
     NoMaterial { mesh: String },
+    #[error(
+        "material {material} ({name}) reads texture coordinate set {uv_set} in its {texture} texture, which the light map uses; first triangle {triangle}"
+    )]
+    TextureUvSet {
+        material: u32,
+        name: String,
+        texture: TextureKind,
+        uv_set: u32,
+        triangle: u32,
+    },
 }
 
 impl Scene {
-    /// Read a glTF, flatten its nodes, and check it against a bake description.
-    pub fn load(path: impl AsRef<Path>, bake: &BakeDescription) -> Result<Self, SceneError> {
+    /// Read a glTF, flatten its nodes, and check it against one page.
+    ///
+    /// Only the selected page's targets, blockers and no-shadow names mark the
+    /// flattened meshes, and the page's texture coordinate set supplies the
+    /// light-map coordinates.
+    pub fn load(path: impl AsRef<Path>, page: &Page) -> Result<Self, SceneError> {
         let path = path.as_ref();
         let (document, buffers, _images) =
             gltf::import(path).map_err(|source| SceneError::Gltf {
@@ -88,15 +143,50 @@ impl Scene {
                 }
             })
             .collect();
+        let material_textures: Vec<Vec<MaterialTexture>> = document
+            .materials()
+            .map(|material| {
+                let pbr = material.pbr_metallic_roughness();
+                let mut textures = Vec::new();
+                if let Some(texture) = pbr.base_color_texture() {
+                    textures.push(MaterialTexture {
+                        kind: TextureKind::BaseColor,
+                        uv_set: info_uv(&texture),
+                    });
+                }
+                if let Some(texture) = pbr.metallic_roughness_texture() {
+                    textures.push(MaterialTexture {
+                        kind: TextureKind::MetallicRoughness,
+                        uv_set: info_uv(&texture),
+                    });
+                }
+                if let Some(texture) = material.normal_texture() {
+                    textures.push(MaterialTexture {
+                        kind: TextureKind::Normal,
+                        uv_set: wrapper_uv(texture.tex_coord(), texture.extensions()),
+                    });
+                }
+                if let Some(texture) = material.occlusion_texture() {
+                    textures.push(MaterialTexture {
+                        kind: TextureKind::Occlusion,
+                        uv_set: wrapper_uv(texture.tex_coord(), texture.extensions()),
+                    });
+                }
+                if let Some(texture) = material.emissive_texture() {
+                    textures.push(MaterialTexture {
+                        kind: TextureKind::Emissive,
+                        uv_set: info_uv(&texture),
+                    });
+                }
+                textures.extend(extension_textures(pbr.extensions()));
+                textures.extend(extension_textures(material.extensions()));
+                textures
+            })
+            .collect();
 
-        let mut targets = HashSet::new();
-        let mut blockers = HashSet::new();
-        let mut no_shadow = HashSet::new();
-        for page in &bake.pages {
-            targets.extend(page.targets.iter().map(String::as_str));
-            blockers.extend(page.blockers.iter().map(String::as_str));
-            no_shadow.extend(page.no_shadow_cast.iter().map(String::as_str));
-        }
+        let targets: HashSet<&str> = page.targets.iter().map(String::as_str).collect();
+        let blockers: HashSet<&str> = page.blockers.iter().map(String::as_str).collect();
+        let no_shadow: HashSet<&str> = page.no_shadow_cast.iter().map(String::as_str).collect();
 
         let scene = document
             .default_scene()
@@ -111,6 +201,7 @@ impl Scene {
         let mut meshes = Vec::new();
         let mut triangle_count = 0_u64;
         let mut found_targets = HashSet::new();
+        let mut target_material_triangle: BTreeMap<usize, u32> = BTreeMap::new();
 
         for node in document.nodes() {
             let Some(mesh) = node.mesh() else {
@@ -160,18 +251,27 @@ impl Scene {
                 };
 
                 let light_uvs: Vec<[f32; 2]> = reader
-                    .read_tex_coords(1)
+                    .read_tex_coords(page.uv_set)
                     .map(|values| values.into_f32().collect())
                     .unwrap_or_default();
 
                 if is_target && light_uvs.is_empty() {
-                    return Err(SceneError::MissingLightUv { name });
+                    return Err(SceneError::MissingLightUv {
+                        name,
+                        uv_set: page.uv_set,
+                    });
                 }
 
                 let material = primitive
                     .material()
                     .index()
                     .ok_or_else(|| SceneError::NoMaterial { mesh: name.clone() })?;
+
+                if is_target {
+                    target_material_triangle
+                        .entry(material)
+                        .or_insert(triangle_count as u32);
+                }
 
                 let mesh_name = if primitive_index == 0 {
                     name.clone()
@@ -201,6 +301,20 @@ impl Scene {
             }
         }
 
+        for (material, triangle) in target_material_triangle {
+            for texture in &material_textures[material] {
+                if texture.uv_set == page.uv_set {
+                    return Err(SceneError::TextureUvSet {
+                        material: material as u32,
+                        name: materials[material].name.clone(),
+                        texture: texture.kind.clone(),
+                        uv_set: texture.uv_set,
+                        triangle,
+                    });
+                }
+            }
+        }
+
         Ok(Self {
             meshes,
             materials,
@@ -208,9 +322,26 @@ impl Scene {
         })
     }
 
-    /// The meshes that take light on any page.
+    /// The meshes that take light on the selected page.
     pub fn targets(&self) -> impl Iterator<Item = &Mesh> {
         self.meshes.iter().filter(|mesh| mesh.target)
+    }
+
+    /// Scale every mesh position by the scene's unit scale.
+    ///
+    /// Light positions and distances scale by the same factor; normals stay
+    /// unit length.
+    pub fn scale(&mut self, factor: f32) {
+        if factor == 1.0 {
+            return;
+        }
+        for mesh in &mut self.meshes {
+            for position in &mut mesh.positions {
+                position[0] *= factor;
+                position[1] *= factor;
+                position[2] *= factor;
+            }
+        }
     }
 }
 
@@ -255,6 +386,66 @@ fn compute_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
         .collect()
 }
 
+/// The coordinate set a texture info reads, including the override that
+/// `KHR_texture_transform` can carry.
+fn info_uv(info: &gltf::texture::Info<'_>) -> u32 {
+    wrapper_uv(info.tex_coord(), info.extensions())
+}
+
+fn wrapper_uv(base: u32, extensions: Option<&Map<String, Value>>) -> u32 {
+    extensions
+        .and_then(|extensions| extensions.get("KHR_texture_transform"))
+        .and_then(Value::as_object)
+        .and_then(|transform| transform.get("texCoord"))
+        .and_then(Value::as_u64)
+        .map_or(base, |value| value as u32)
+}
+
+/// Every texture slot named by a material extension's JSON.
+fn extension_textures(extensions: Option<&Map<String, Value>>) -> Vec<MaterialTexture> {
+    let mut textures = Vec::new();
+    if let Some(extensions) = extensions {
+        for (extension, value) in extensions {
+            collect_texture_infos(extension, value, &mut textures);
+        }
+    }
+    textures
+}
+
+/// Walk one extension value, treating every object with a texture index as a
+/// texture slot and reading its effective coordinate set.
+fn collect_texture_infos(path: &str, value: &Value, textures: &mut Vec<MaterialTexture>) {
+    match value {
+        Value::Object(map) => {
+            if map.get("index").is_some_and(Value::is_u64) {
+                let base = map.get("texCoord").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let uv_set = map
+                    .get("extensions")
+                    .and_then(Value::as_object)
+                    .and_then(|extensions| extensions.get("KHR_texture_transform"))
+                    .and_then(Value::as_object)
+                    .and_then(|transform| transform.get("texCoord"))
+                    .and_then(Value::as_u64)
+                    .map_or(base, |value| value as u32);
+                textures.push(MaterialTexture {
+                    kind: TextureKind::Extension(path.to_owned()),
+                    uv_set,
+                });
+            } else {
+                for (key, value) in map {
+                    collect_texture_infos(&format!("{path}.{key}"), value, textures);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (index, value) in items.iter().enumerate() {
+                collect_texture_infos(&format!("{path}.{index}"), value, textures);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,7 +459,7 @@ mod tests {
     #[test]
     fn the_demo_scene_flattens() {
         let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
-        let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake).expect("scene");
+        let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake.pages[0]).expect("scene");
 
         assert_eq!(scene.triangle_count, 197_788);
         assert_eq!(scene.meshes.len(), 40);
@@ -293,12 +484,241 @@ mod tests {
     }
 
     #[test]
+    fn scaling_moves_the_geometry_and_leaves_the_normals() {
+        let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
+        let mut scene =
+            Scene::load(demo_dir().join("demo-room.glb"), &bake.pages[0]).expect("scene");
+        let positions: Vec<_> = scene
+            .meshes
+            .iter()
+            .map(|mesh| mesh.positions.clone())
+            .collect();
+        let normals: Vec<_> = scene
+            .meshes
+            .iter()
+            .map(|mesh| mesh.normals.clone())
+            .collect();
+
+        scene.scale(2.0);
+
+        assert_eq!(scene.triangle_count, 197_788);
+        for (mesh, before) in scene.meshes.iter().zip(&positions) {
+            for (after, before) in mesh.positions.iter().zip(before) {
+                assert_eq!(*after, [before[0] * 2.0, before[1] * 2.0, before[2] * 2.0]);
+            }
+        }
+        for (mesh, before) in scene.meshes.iter().zip(&normals) {
+            assert_eq!(mesh.normals, *before);
+        }
+    }
+
+    #[test]
     fn every_target_has_second_set_uvs() {
         let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
-        let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake).expect("scene");
+        let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake.pages[0]).expect("scene");
         for mesh in scene.targets() {
             assert!(!mesh.light_uvs.is_empty(), "{} has no light UVs", mesh.name);
             assert_eq!(mesh.light_uvs.len(), mesh.positions.len());
         }
+    }
+
+    #[test]
+    fn a_page_selects_its_own_targets_and_uv_set() {
+        let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
+        let mut first = bake.pages[0].clone();
+        first.targets = vec!["floor".to_owned()];
+        first.blockers = Vec::new();
+        first.no_shadow_cast = Vec::new();
+        first.uv_set = 1;
+
+        let mut second = first.clone();
+        second.targets = vec!["wall_east".to_owned()];
+        second.uv_set = 0;
+
+        let path = demo_dir().join("demo-room.glb");
+        let first_scene = Scene::load(&path, &first).expect("first page");
+        assert_eq!(
+            first_scene
+                .targets()
+                .map(|mesh| mesh.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["floor"]
+        );
+
+        let second_scene = Scene::load(&path, &second).expect("second page");
+        assert_eq!(
+            second_scene
+                .targets()
+                .map(|mesh| mesh.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["wall_east"]
+        );
+
+        // The ceiling's material carries no textures, so its light-map set may
+        // be 0 without tripping the texture audit.
+        let mut untextured = first.clone();
+        untextured.targets = vec!["ceiling".to_owned()];
+        let mut untextured_uv0 = untextured.clone();
+        untextured_uv0.uv_set = 0;
+        let uv0_scene = Scene::load(&path, &untextured_uv0).expect("uv set 0");
+        let uv1_scene = Scene::load(&path, &untextured).expect("uv set 1");
+        let ceiling_uv0 = uv0_scene
+            .meshes
+            .iter()
+            .find(|mesh| mesh.name == "ceiling" && mesh.target)
+            .expect("ceiling at uv set 0");
+        let ceiling_uv1 = uv1_scene
+            .meshes
+            .iter()
+            .find(|mesh| mesh.name == "ceiling" && mesh.target)
+            .expect("ceiling at uv set 1");
+        assert_ne!(
+            ceiling_uv0.light_uvs, ceiling_uv1.light_uvs,
+            "the two texture coordinate sets must differ"
+        );
+    }
+
+    #[test]
+    fn a_texture_on_the_light_map_set_is_refused() {
+        let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
+        let mut page = bake.pages[0].clone();
+        page.targets = vec!["floor".to_owned()];
+        page.uv_set = 0;
+
+        let error = Scene::load(demo_dir().join("demo-room.glb"), &page)
+            .expect_err("the floor's base colour texture reads set 0");
+        match &error {
+            SceneError::TextureUvSet {
+                texture, uv_set, ..
+            } => {
+                assert_eq!(*uv_set, 0);
+                assert_eq!(texture, &TextureKind::BaseColor);
+                assert!(error.to_string().contains("first triangle"));
+            }
+            other => panic!("expected a texture UV set conflict, got {other:?}"),
+        }
+    }
+
+    fn analytic_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/analytic")
+    }
+
+    /// A copy of the analytic scene with a texture and one JSON edit, loaded
+    /// against a page that uses `uv_set`.
+    fn texture_scene(
+        uv_set: u32,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> (PathBuf, Result<Scene, SceneError>) {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("tandoor-texture-{}-{count}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+
+        let text = std::fs::read_to_string(analytic_dir().join("analytic.gltf")).expect("gltf");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        value["images"] = serde_json::json!([{ "uri": "cloth.png" }]);
+        value["textures"] = serde_json::json!([{ "source": 0 }]);
+        edit(&mut value);
+
+        std::fs::write(
+            dir.join("analytic.bin"),
+            std::fs::read(analytic_dir().join("analytic.bin")).expect("bin"),
+        )
+        .expect("write bin");
+        std::fs::write(
+            dir.join("cloth.png"),
+            std::fs::read(demo_dir().join("textures/cloth.png")).expect("texture"),
+        )
+        .expect("write texture");
+        std::fs::write(
+            dir.join("scene.gltf"),
+            serde_json::to_string(&value).expect("json"),
+        )
+        .expect("write gltf");
+
+        let page = Page {
+            name: "test".to_owned(),
+            width: 32,
+            height: 32,
+            uv_set,
+            sampled_sizes: Vec::new(),
+            targets: vec!["floor".to_owned()],
+            blockers: Vec::new(),
+            no_shadow_cast: Vec::new(),
+        };
+        let result = Scene::load(dir.join("scene.gltf"), &page);
+        (dir, result)
+    }
+
+    #[test]
+    fn an_extension_texture_on_the_light_map_set_is_refused() {
+        let (dir, result) = texture_scene(1, |value| {
+            value["materials"][0]["extensions"] = serde_json::json!({
+                "KHR_materials_pbrSpecularGlossiness": {
+                    "diffuseTexture": { "index": 0, "texCoord": 1 }
+                }
+            });
+        });
+        let error = result.expect_err("the extension's diffuse texture reads set 1");
+        match &error {
+            SceneError::TextureUvSet {
+                texture, uv_set, ..
+            } => {
+                assert_eq!(*uv_set, 1);
+                assert!(
+                    matches!(texture, TextureKind::Extension(name) if name.contains("diffuseTexture")),
+                    "the message must name the extension slot: {texture}"
+                );
+            }
+            other => panic!("expected a texture UV set conflict, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_texture_transform_override_is_audited() {
+        let (dir, result) = texture_scene(1, |value| {
+            value["materials"][0]["extensions"] = serde_json::json!({
+                "KHR_materials_pbrSpecularGlossiness": {
+                    "diffuseTexture": {
+                        "index": 0,
+                        "texCoord": 0,
+                        "extensions": { "KHR_texture_transform": { "texCoord": 1 } }
+                    }
+                }
+            });
+        });
+        let error = result.expect_err("the transform override points at set 1");
+        assert!(matches!(error, SceneError::TextureUvSet { uv_set: 1, .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (dir, result) = texture_scene(1, |value| {
+            value["materials"][0]["extensions"] = serde_json::json!({
+                "KHR_materials_pbrSpecularGlossiness": {
+                    "diffuseTexture": {
+                        "index": 0,
+                        "texCoord": 1,
+                        "extensions": { "KHR_texture_transform": { "texCoord": 0 } }
+                    }
+                }
+            });
+        });
+        result.expect("the transform override moves the read to set 0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_core_texture_transform_override_is_audited() {
+        let (dir, result) = texture_scene(1, |value| {
+            value["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = serde_json::json!({
+                "index": 0,
+                "texCoord": 0,
+                "extensions": { "KHR_texture_transform": { "texCoord": 1 } }
+            });
+        });
+        let error = result.expect_err("the base colour transform points at set 1");
+        assert!(matches!(error, SceneError::TextureUvSet { uv_set: 1, .. }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

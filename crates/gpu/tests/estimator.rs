@@ -1,0 +1,974 @@
+//! Estimator checks against the shared light model, and run-to-run determinism.
+//!
+//! The analytic core model is the reference for the kernel's direct pass. The
+//! same inputs, seed and page must also produce byte-identical EXRs.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use tandoor_core::bake::{
+    BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SceneRef, Settings,
+};
+use tandoor_core::bvh::{Bvh, Ray};
+use tandoor_core::light::{LightRecord, LightSet, Random, clamp_indirect};
+use tandoor_core::raster::{Rasterised, rasterise};
+use tandoor_core::scene::{Material, Mesh, Scene};
+use tandoor_gpu::{TraceInputs, open_device, trace_page};
+
+const SHADOW_MASK: u32 = 0xFF;
+const NO_SHADOW_MASK: u32 = 0x01;
+const SHADOW_CULL: u32 = 0xFE;
+
+fn fixture_page() -> Page {
+    Page {
+        name: "fixture".to_owned(),
+        width: 32,
+        height: 32,
+        uv_set: 1,
+        sampled_sizes: Vec::new(),
+        targets: vec!["floor".to_owned()],
+        blockers: vec!["ceiling".to_owned()],
+        no_shadow_cast: Vec::new(),
+    }
+}
+
+fn floor_uvs() -> Vec<[f32; 2]> {
+    vec![[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]]
+}
+
+fn white_material() -> Material {
+    Material {
+        name: "white".to_owned(),
+        base_color: [0.8, 0.8, 0.8],
+        metallic: 0.0,
+        roughness: 1.0,
+        emissive: [0.0; 3],
+    }
+}
+
+fn fixture_floor() -> Mesh {
+    Mesh {
+        name: "floor".to_owned(),
+        positions: vec![
+            [-1.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+        ],
+        normals: vec![[0.0, 1.0, 0.0]; 4],
+        light_uvs: floor_uvs(),
+        indices: vec![0, 1, 3, 0, 3, 2],
+        material: 0,
+        target: true,
+        blocker: false,
+        casts_shadow: true,
+    }
+}
+
+fn fixture_scene() -> Scene {
+    let ceiling = Mesh {
+        name: "ceiling".to_owned(),
+        positions: vec![
+            [-1.0, 2.0, 1.0],
+            [1.0, 2.0, 1.0],
+            [-1.0, 2.0, -1.0],
+            [1.0, 2.0, -1.0],
+        ],
+        normals: vec![[0.0, -1.0, 0.0]; 4],
+        light_uvs: Vec::new(),
+        indices: vec![0, 2, 3, 0, 3, 1],
+        material: 0,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+    };
+    Scene {
+        meshes: vec![fixture_floor(), ceiling],
+        materials: vec![white_material()],
+        triangle_count: 4,
+    }
+}
+
+fn floor_scene() -> Scene {
+    Scene {
+        meshes: vec![fixture_floor()],
+        materials: vec![white_material()],
+        triangle_count: 2,
+    }
+}
+
+/// A floor under a huge ceiling. Suns shining up light the ceiling evenly, so
+/// one indirect bounce has an exact, spatially constant expectation.
+fn furnace_scene(half: f32) -> Scene {
+    let ceiling = Mesh {
+        name: "ceiling".to_owned(),
+        positions: vec![
+            [-half, 2.0, half],
+            [half, 2.0, half],
+            [-half, 2.0, -half],
+            [half, 2.0, -half],
+        ],
+        normals: vec![[0.0, -1.0, 0.0]; 4],
+        light_uvs: Vec::new(),
+        indices: vec![0, 2, 3, 0, 3, 1],
+        material: 0,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+    };
+    Scene {
+        meshes: vec![fixture_floor(), ceiling],
+        materials: vec![white_material()],
+        triangle_count: 4,
+    }
+}
+
+/// A floor under a small horizontal plate. The plate casts a soft shadow whose
+/// edge widens with the emitter's size.
+fn penumbra_scene() -> Scene {
+    let plate = Mesh {
+        name: "plate".to_owned(),
+        positions: vec![
+            [-0.25, 1.0, 0.25],
+            [0.25, 1.0, 0.25],
+            [-0.25, 1.0, -0.25],
+            [0.25, 1.0, -0.25],
+        ],
+        normals: vec![[0.0, -1.0, 0.0]; 4],
+        light_uvs: Vec::new(),
+        indices: vec![0, 2, 3, 0, 3, 1],
+        material: 0,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+    };
+    Scene {
+        meshes: vec![fixture_floor(), plate],
+        materials: vec![white_material()],
+        triangle_count: 4,
+    }
+}
+
+fn sized_point_light(radius: f32) -> Light {
+    Light {
+        name: "key".to_owned(),
+        kind: LightKind::Point,
+        group: Some("bake".to_owned()),
+        mode: None,
+        position: Some([0.0, 2.0, 0.0]),
+        target: None,
+        direction: None,
+        color: [1.0, 1.0, 1.0],
+        watts: 200.0,
+        radius,
+        spot_size_deg: None,
+        spot_blend: None,
+        range: None,
+        cast_shadows: true,
+        area: None,
+    }
+}
+
+fn area_light(size: [f32; 2], watts: f32, cast_shadows: bool) -> Light {
+    Light {
+        name: "panel".to_owned(),
+        kind: LightKind::Area,
+        group: Some("bake".to_owned()),
+        mode: None,
+        position: Some([0.0, 2.0, 0.0]),
+        target: None,
+        direction: Some([0.0, -1.0, 0.0]),
+        color: [1.0, 1.0, 1.0],
+        watts,
+        radius: 0.0,
+        spot_size_deg: None,
+        spot_blend: None,
+        range: None,
+        cast_shadows,
+        area: Some(size),
+    }
+}
+
+fn sun_light(name: &str, colour: [f32; 3], watts: f32) -> Light {
+    Light {
+        name: name.to_owned(),
+        kind: LightKind::Sun,
+        group: Some("bake".to_owned()),
+        mode: None,
+        position: None,
+        target: None,
+        direction: Some([0.0, 1.0, 0.0]),
+        color: colour,
+        watts,
+        radius: 0.0,
+        spot_size_deg: None,
+        spot_blend: None,
+        range: None,
+        cast_shadows: false,
+        area: None,
+    }
+}
+
+/// A narrow spot that cannot reach the furnace ceiling. Its kind is present,
+/// but every ceiling hit is outside its cone.
+fn rejected_spot() -> Light {
+    Light {
+        name: "away".to_owned(),
+        kind: LightKind::Spot,
+        group: Some("bake".to_owned()),
+        mode: None,
+        position: Some([0.0, 2.0, 0.0]),
+        target: Some([0.0, 0.0, 0.0]),
+        direction: None,
+        color: [1.0, 1.0, 1.0],
+        watts: 100.0,
+        radius: 0.0,
+        spot_size_deg: Some(10.0),
+        spot_blend: Some(0.0),
+        range: None,
+        cast_shadows: false,
+        area: None,
+    }
+}
+
+fn fixture_bake(radius: f32, samples: u32, bounces: u32, cast_shadows: bool) -> BakeDescription {
+    BakeDescription {
+        schema_version: tandoor_core::bake::SCHEMA_VERSION,
+        scene: SceneRef {
+            file: "fixture.glb".to_owned(),
+            unit_scale: 1.0,
+        },
+        pages: vec![fixture_page()],
+        lights: vec![Light {
+            name: "key".to_owned(),
+            kind: LightKind::Point,
+            group: Some("bake".to_owned()),
+            mode: None,
+            position: Some([0.8, 1.5, -0.8]),
+            target: None,
+            direction: None,
+            color: [1.0, 1.0, 1.0],
+            watts: 200.0,
+            radius,
+            spot_size_deg: None,
+            spot_blend: None,
+            range: None,
+            cast_shadows,
+            area: None,
+        }],
+        groups: vec![LightGroup {
+            name: "bake".to_owned(),
+            mode: LightMode::DirectIndirect,
+        }],
+        direction: None,
+        settings: Settings {
+            samples,
+            bounces,
+            diffuse_bounces: bounces,
+            indirect_clamp: 0.0,
+            seed: 0,
+            gain: 1.0,
+            denoise: false,
+        },
+        sources: BTreeMap::new(),
+    }
+}
+
+fn raster(bake: &BakeDescription, scene: &Scene) -> Rasterised {
+    rasterise(scene, &bake.pages[0]).expect("raster")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bake: &BakeDescription,
+    scene: &Scene,
+    raster: &Rasterised,
+    samples: u32,
+    software: bool,
+    uploaded: Option<&tandoor_gpu::UploadedScene>,
+) -> tandoor_gpu::TraceReport {
+    let inputs = TraceInputs {
+        uploaded,
+        scene,
+        raster,
+        bake,
+    };
+    trace_page(device, queue, &inputs, samples, software, |_, _| true).expect("trace")
+}
+
+fn texel_point(raster: &Rasterised, index: usize) -> ([f32; 3], [f32; 3]) {
+    let texel = raster.texels[index];
+    let triangle = raster.triangles[texel.triangle as usize];
+    let page_x = texel.page % raster.width;
+    let page_y = texel.page / raster.width;
+    let centre = [
+        (page_x as f32 + 0.5) / raster.width as f32,
+        (page_y as f32 + 0.5) / raster.height as f32,
+    ];
+    let weights = chart_weights(centre, triangle.uvs).unwrap_or_else(|| {
+        let l1 = f32::from((texel.bary & 0xFFFF) as u16) / 65535.0;
+        let l2 = f32::from((texel.bary >> 16) as u16) / 65535.0;
+        [1.0 - l1 - l2, l1, l2]
+    });
+    let mut point = [0.0_f32; 3];
+    let mut normal = [0.0_f32; 3];
+    for axis in 0..3 {
+        point[axis] = triangle.positions[0][axis] * weights[0]
+            + triangle.positions[1][axis] * weights[1]
+            + triangle.positions[2][axis] * weights[2];
+        normal[axis] = triangle.normals[0][axis] * weights[0]
+            + triangle.normals[1][axis] * weights[1]
+            + triangle.normals[2][axis] * weights[2];
+    }
+    (point, normal)
+}
+
+fn chart_weights(point: [f32; 2], uvs: [[f32; 2]; 3]) -> Option<[f32; 3]> {
+    let first = [uvs[1][0] - uvs[0][0], uvs[1][1] - uvs[0][1]];
+    let second = [uvs[2][0] - uvs[0][0], uvs[2][1] - uvs[0][1]];
+    let offset = [point[0] - uvs[0][0], point[1] - uvs[0][1]];
+    let denominator = first[0] * second[1] - second[0] * first[1];
+    if denominator.abs() < 1e-20 {
+        return None;
+    }
+    let l1 = (offset[0] * second[1] - second[0] * offset[1]) / denominator;
+    let l2 = (first[0] * offset[1] - offset[0] * first[1]) / denominator;
+    let weights = [1.0 - l1 - l2, l1, l2];
+    if weights.iter().any(|weight| *weight < -1e-6) {
+        None
+    } else {
+        let sum: f32 = weights.iter().sum();
+        Some(weights.map(|weight| weight / sum))
+    }
+}
+
+#[test]
+fn the_direct_pass_matches_the_core_model() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the direct comparison: no GPU adapter is available");
+        return;
+    };
+    let bake = fixture_bake(0.0, 1, 0, false);
+    let scene = fixture_scene();
+    let raster = raster(&bake, &scene);
+    assert!(!raster.texels.is_empty());
+
+    let set = LightSet::build(&bake, [0.0; 3]);
+    let light = &set.lights[0];
+    assert_eq!(light.name, "key");
+
+    let report = trace(&device, &queue, &bake, &scene, &raster, 1, true, None);
+    assert_eq!(report.bounces, 0, "the direct-only fast path ran");
+    assert_eq!(report.samples, 1);
+
+    let mut checked = 0;
+    for (index, texel) in raster.texels.iter().enumerate() {
+        let (point, normal) = texel_point(&raster, index);
+        let expected = light.contribution_over_pi(point, normal, light.position);
+        let actual = report.radiance[texel.page as usize];
+        for channel in 0..3 {
+            let tolerance = 1e-4_f32.max(expected[channel] * 1e-3);
+            assert!(
+                (actual[channel] - expected[channel]).abs() <= tolerance,
+                "texel {index} channel {channel}: {} against {}",
+                actual[channel],
+                expected[channel]
+            );
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, raster.texels.len());
+}
+
+#[test]
+fn the_progress_finishes_the_page_when_the_last_rows_are_empty() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the progress run: no GPU adapter is available");
+        return;
+    };
+    // A 512-row page with its chart in the top quarter leaves the second
+    // software band empty. That band must still report its completed rows, so
+    // the last fraction is exactly one.
+    let mut bake = fixture_bake(0.0, 1, 0, false);
+    bake.pages[0].width = 512;
+    bake.pages[0].height = 512;
+    let mut scene = fixture_scene();
+    scene.meshes[0].light_uvs = vec![[0.0, 0.25], [1.0, 0.25], [0.0, 0.0], [1.0, 0.0]];
+    let raster = raster(&bake, &scene);
+    assert!(!raster.texels.is_empty());
+
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+    };
+    let mut events = Vec::new();
+    let report = trace_page(&device, &queue, &inputs, 1, true, |band, fraction| {
+        events.push((band.rows, band.texels, fraction));
+        true
+    })
+    .expect("trace");
+
+    assert!(!events.is_empty());
+    let fractions: Vec<f32> = events.iter().map(|event| event.2).collect();
+    assert!(
+        fractions.windows(2).all(|pair| pair[0] <= pair[1]),
+        "the fractions went back: {fractions:?}"
+    );
+    assert_eq!(
+        *fractions.last().expect("a band"),
+        1.0,
+        "the page must finish at one: {fractions:?}"
+    );
+    let (rows, texels, _) = *events.last().expect("a band");
+    assert_eq!(texels, 0, "the trailing band holds no texels");
+    assert_eq!(rows.1, bake.pages[0].height);
+    assert_eq!(
+        report.bands.len(),
+        1,
+        "only the dispatched band is counted as work"
+    );
+}
+
+#[test]
+fn the_direct_pass_matches_the_core_model_for_every_kind() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the kind comparison: no GPU adapter is available");
+        return;
+    };
+    // Delta emitters only, so one sample per light is exact. A sun, a spot and
+    // a point exercise the three direct branches; the area branch is stochastic
+    // and is covered by the analytic model tests.
+    let mut bake = fixture_bake(0.0, 1, 0, false);
+    bake.lights = vec![
+        Light {
+            name: "point".to_owned(),
+            kind: LightKind::Point,
+            group: Some("bake".to_owned()),
+            mode: None,
+            position: Some([0.8, 1.5, -0.8]),
+            target: None,
+            direction: None,
+            color: [1.0, 1.0, 1.0],
+            watts: 100.0,
+            radius: 0.0,
+            spot_size_deg: None,
+            spot_blend: None,
+            range: None,
+            cast_shadows: false,
+            area: None,
+        },
+        Light {
+            name: "spot".to_owned(),
+            kind: LightKind::Spot,
+            group: Some("bake".to_owned()),
+            mode: None,
+            position: Some([-0.5, 1.5, 0.5]),
+            target: Some([-0.5, 0.0, 0.5]),
+            direction: None,
+            color: [1.0, 1.0, 1.0],
+            watts: 100.0,
+            radius: 0.0,
+            spot_size_deg: Some(40.0),
+            spot_blend: Some(0.5),
+            range: None,
+            cast_shadows: false,
+            area: None,
+        },
+        Light {
+            name: "sun".to_owned(),
+            kind: LightKind::Sun,
+            group: Some("bake".to_owned()),
+            mode: None,
+            position: None,
+            target: None,
+            direction: Some([0.2, -0.9, 0.3]),
+            color: [1.0, 1.0, 1.0],
+            watts: 4.0,
+            radius: 0.0,
+            spot_size_deg: None,
+            spot_blend: None,
+            range: None,
+            cast_shadows: false,
+            area: None,
+        },
+    ];
+
+    let scene = fixture_scene();
+    let raster = raster(&bake, &scene);
+    let set = LightSet::build(&bake, [0.0; 3]);
+    let report = trace(&device, &queue, &bake, &scene, &raster, 1, true, None);
+    assert_eq!(report.bounces, 0);
+
+    for (index, texel) in raster.texels.iter().enumerate() {
+        let (point, normal) = texel_point(&raster, index);
+        let mut expected = [0.0_f32; 3];
+        for light in &set.lights {
+            let value = light.contribution_over_pi(point, normal, light.position);
+            for channel in 0..3 {
+                expected[channel] += value[channel];
+            }
+        }
+        let actual = report.radiance[texel.page as usize];
+        for channel in 0..3 {
+            let tolerance = 1e-4_f32.max(expected[channel] * 1e-3);
+            assert!(
+                (actual[channel] - expected[channel]).abs() <= tolerance,
+                "texel {index} channel {channel}: {} against {}",
+                actual[channel],
+                expected[channel]
+            );
+        }
+    }
+}
+
+fn exr_twice(device: &wgpu::Device, queue: &wgpu::Queue) -> (PathBuf, PathBuf) {
+    let bake = fixture_bake(0.02, 16, 1, true);
+    let scene = fixture_scene();
+    let raster = raster(&bake, &scene);
+    assert!(!raster.texels.is_empty());
+
+    let first = trace(device, queue, &bake, &scene, &raster, 16, true, None);
+    let second = trace(device, queue, &bake, &scene, &raster, 16, true, None);
+    assert_eq!(first.bounces, 1);
+    assert_eq!(first.radiance, second.radiance, "two runs differ");
+
+    let stem = format!("tandoor-determinism-{}", std::process::id());
+    let first_path = std::env::temp_dir().join(format!("{stem}-a.exr"));
+    let second_path = std::env::temp_dir().join(format!("{stem}-b.exr"));
+    tandoor_core::exr::write_radiance(
+        &first_path,
+        first.width as usize,
+        first.height as usize,
+        &first.radiance,
+    )
+    .expect("first exr");
+    tandoor_core::exr::write_radiance(
+        &second_path,
+        second.width as usize,
+        second.height as usize,
+        &second.radiance,
+    )
+    .expect("second exr");
+    (first_path, second_path)
+}
+
+#[test]
+fn two_software_runs_write_the_same_exr() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the determinism run: no GPU adapter is available");
+        return;
+    };
+    let (first, second) = exr_twice(&device, &queue);
+    let first_bytes = std::fs::read(&first).expect("first bytes");
+    let second_bytes = std::fs::read(&second).expect("second bytes");
+    let _ = std::fs::remove_file(&first);
+    let _ = std::fs::remove_file(&second);
+    assert_eq!(
+        first_bytes, second_bytes,
+        "the same inputs and seed wrote different EXRs"
+    );
+}
+
+#[test]
+fn the_two_paths_shade_the_same_page_alike() {
+    let Ok((_adapter, device, queue)) = open_device(true) else {
+        tandoor_gpu::skip_without_ray_query_device(
+            "the path comparison: no adapter with ray queries is available",
+        );
+        return;
+    };
+    let bake = fixture_bake(0.02, 16, 1, true);
+    let scene = fixture_scene();
+    let raster = raster(&bake, &scene);
+
+    let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("structures");
+    let hardware = trace(
+        &device,
+        &queue,
+        &bake,
+        &scene,
+        &raster,
+        16,
+        false,
+        Some(&uploaded),
+    );
+    let software = trace(&device, &queue, &bake, &scene, &raster, 16, true, None);
+
+    let mut worst = 0.0_f32;
+    for (index, texel) in raster.texels.iter().enumerate() {
+        let expected = hardware.radiance[texel.page as usize];
+        let actual = software.radiance[texel.page as usize];
+        for channel in 0..3 {
+            let scale = expected[channel].abs().max(1e-3);
+            worst = worst.max((actual[channel] - expected[channel]).abs() / scale);
+        }
+        assert!(
+            worst <= 5e-2,
+            "texel {index} differs by {worst} of its value"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A CPU reference built from the core light model and the core hierarchy.
+// ---------------------------------------------------------------------------
+
+struct CpuWorld {
+    triangles: Vec<[[f32; 3]; 3]>,
+    masks: Vec<u32>,
+    bvh: Bvh,
+    lights: LightSet,
+}
+
+impl CpuWorld {
+    fn new(scene: &Scene, raster: &Rasterised, bake: &BakeDescription) -> Self {
+        let triangles: Vec<[[f32; 3]; 3]> = raster
+            .triangles
+            .iter()
+            .map(|triangle| triangle.positions)
+            .collect();
+        let masks: Vec<u32> = raster
+            .triangles
+            .iter()
+            .map(|triangle| {
+                if scene.meshes[triangle.mesh as usize].casts_shadow {
+                    SHADOW_MASK
+                } else {
+                    NO_SHADOW_MASK
+                }
+            })
+            .collect();
+        let bvh = Bvh::build(&triangles);
+        let lights = LightSet::build(bake, [0.0; 3]);
+        Self {
+            triangles,
+            masks,
+            bvh,
+            lights,
+        }
+    }
+
+    fn shadowed(
+        &self,
+        point: [f32; 3],
+        normal: [f32; 3],
+        light: &LightRecord,
+        emitter: [f32; 3],
+    ) -> bool {
+        let (direction, t_max) = if light.kind == LightKind::Sun {
+            (light.direction, 1e30)
+        } else {
+            let delta = sub(emitter, point);
+            let distance = length(delta);
+            (div(delta, distance), distance - 1e-4)
+        };
+        let ray = Ray {
+            origin: add(point, mul(normal, 1e-4)),
+            direction,
+            t_min: 1e-4,
+            t_max,
+        };
+        self.bvh
+            .intersect(&self.triangles, &self.masks, &ray, SHADOW_CULL)
+            .is_some()
+    }
+
+    /// The kernel's direct pass: one emitter sample for each light's attempt,
+    /// shadows against the same hierarchy, per-light means added.
+    fn direct(&self, point: [f32; 3], normal: [f32; 3], samples: u32, seed: u32) -> [f32; 3] {
+        let direct: Vec<&LightRecord> = self
+            .lights
+            .lights
+            .iter()
+            .filter(|light| light.mode == LightMode::DirectIndirect && light.watts > 0.0)
+            .collect();
+        if direct.is_empty() {
+            return [0.0; 3];
+        }
+        let per_light = (samples / direct.len() as u32).max(1);
+        let mut rng = Random::new(seed);
+        let mut total = [0.0_f32; 3];
+        for light in direct {
+            let mut accumulated = [0.0_f32; 3];
+            for _ in 0..per_light {
+                let emitter = light.sample_emitter(rng.uniform(), rng.uniform());
+                let mut value = light.contribution_over_pi(point, normal, emitter);
+                if light.cast_shadows
+                    && value.iter().any(|channel| *channel > 0.0)
+                    && self.shadowed(point, normal, light, emitter)
+                {
+                    value = [0.0; 3];
+                }
+                add_assign(&mut accumulated, value);
+            }
+            for channel in 0..3 {
+                total[channel] += accumulated[channel] / per_light as f32;
+            }
+        }
+        total
+    }
+}
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn mul(value: [f32; 3], factor: f32) -> [f32; 3] {
+    [value[0] * factor, value[1] * factor, value[2] * factor]
+}
+
+fn div(value: [f32; 3], divisor: f32) -> [f32; 3] {
+    [value[0] / divisor, value[1] / divisor, value[2] / divisor]
+}
+
+fn length(value: [f32; 3]) -> f32 {
+    (value[0] * value[0] + value[1] * value[1] + value[2] * value[2]).sqrt()
+}
+
+fn add_assign(target: &mut [f32; 3], value: [f32; 3]) {
+    for channel in 0..3 {
+        target[channel] += value[channel];
+    }
+}
+
+fn find_texel(raster: &Rasterised, page: u32) -> usize {
+    raster
+        .texels
+        .iter()
+        .position(|texel| texel.page == page)
+        .unwrap_or_else(|| panic!("page texel {page} is not valid"))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_indirect_estimator_matches_two_lights_of_one_kind() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the indirect run: no GPU adapter is available");
+        return;
+    };
+    let scene = furnace_scene(1000.0);
+    let mut bake = fixture_bake(0.0, 32_768, 1, false);
+    bake.lights = vec![
+        sun_light("sun_a", [1.0, 0.5, 0.25], 4.0),
+        sun_light("sun_b", [0.25, 0.5, 1.0], 10.0),
+        rejected_spot(),
+    ];
+    bake.groups = vec![LightGroup {
+        name: "bake".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["ceiling".to_owned()];
+    let raster = raster(&bake, &scene);
+    assert_eq!(raster.valid_texels(), 1024);
+
+    let set = LightSet::build(&bake, [0.0; 3]);
+    assert_eq!(
+        set.used_kinds,
+        vec![1, 2],
+        "the rejected spot still forms a kind, and both suns share one"
+    );
+    let hit_point = [0.0, 2.0, 0.0];
+    let hit_normal = [0.0, -1.0, 0.0];
+    let albedo = scene.materials[0].base_color;
+
+    for limit in [0.0_f32, 1.0] {
+        bake.settings.indirect_clamp = limit;
+        let report = trace(&device, &queue, &bake, &scene, &raster, 32_768, true, None);
+
+        // Each kind has its own total and its own mean; the means add.
+        let mut expected = [0.0_f32; 3];
+        for &kind in &set.used_kinds {
+            let kind_weights: Vec<f32> = set
+                .lights
+                .iter()
+                .map(|light| {
+                    if tandoor_core::light::kind_index(light.kind) == kind as usize {
+                        light.selection_weight(hit_point)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let kind_total: f32 = kind_weights.iter().sum();
+            if kind_total <= 0.0 {
+                continue;
+            }
+            for (index, light) in set.lights.iter().enumerate() {
+                let weight = kind_weights[index];
+                if weight <= 0.0 {
+                    continue;
+                }
+                let contribution =
+                    light.contribution_over_pi(hit_point, hit_normal, light.position);
+                let scaled = [
+                    albedo[0] * contribution[0] * kind_total / weight,
+                    albedo[1] * contribution[1] * kind_total / weight,
+                    albedo[2] * contribution[2] * kind_total / weight,
+                ];
+                let clamped = clamp_indirect(scaled, limit);
+                let probability = weight / kind_total;
+                for channel in 0..3 {
+                    expected[channel] += probability * clamped[channel];
+                }
+            }
+        }
+
+        let mut sums = [0.0_f64; 3];
+        let mut count = 0_u64;
+        for texel in &raster.texels {
+            let value = report.radiance[texel.page as usize];
+            for channel in 0..3 {
+                sums[channel] += f64::from(value[channel]);
+            }
+            count += 1;
+        }
+        let mean = [
+            (sums[0] / count as f64) as f32,
+            (sums[1] / count as f64) as f32,
+            (sums[2] / count as f64) as f32,
+        ];
+        for channel in 0..3 {
+            let allowance = 0.01 * expected[channel].max(1.0);
+            assert!(
+                (mean[channel] - expected[channel]).abs() <= allowance,
+                "limit {limit} channel {channel}: page mean {mean:?} against {expected:?}"
+            );
+        }
+        for page in [0_u32, 100, 528, 1023] {
+            let value = report.radiance[page as usize];
+            for channel in 0..3 {
+                let allowance = 0.05 * expected[channel].max(1.0);
+                assert!(
+                    (value[channel] - expected[channel]).abs() <= allowance,
+                    "limit {limit} texel {page} channel {channel}: {value:?} against {expected:?}"
+                );
+            }
+        }
+    }
+
+    // The one-bounce illumination must come from the indirect path only.
+    assert_eq!(bake.settings.diffuse_bounces, 1);
+    assert!(report_has_no_direct(&bake), "the suns are indirect-only");
+}
+
+/// True when no light asks the direct pass for light.
+fn report_has_no_direct(bake: &BakeDescription) -> bool {
+    bake.lights
+        .iter()
+        .all(|light| light.mode != Some(LightMode::DirectIndirect))
+}
+
+#[test]
+fn the_sized_emitters_soften_their_shadows() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the emitter runs: no GPU adapter is available");
+        return;
+    };
+    let scene = penumbra_scene();
+    let samples = 65_536_u32;
+    let row = 16_usize;
+    let probes: Vec<usize> = (4..=12).chain(20..=28).collect();
+    let hardware = open_device(true).ok();
+    let lights = [sized_point_light(0.1), area_light([0.8, 0.4], 200.0, true)];
+
+    for light in lights {
+        let mut bake = fixture_bake(0.0, samples, 0, false);
+        bake.lights = vec![light.clone()];
+        bake.pages[0].targets = vec!["floor".to_owned()];
+        bake.pages[0].blockers = vec!["plate".to_owned()];
+        let raster = raster(&bake, &scene);
+        let world = CpuWorld::new(&scene, &raster, &bake);
+        let software = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
+        let hardware_report = hardware.as_ref().map(|(_adapter, device, queue)| {
+            let uploaded = tandoor_gpu::upload_scene(device, queue, &scene).expect("structures");
+            trace(
+                device,
+                queue,
+                &bake,
+                &scene,
+                &raster,
+                samples,
+                false,
+                Some(&uploaded),
+            )
+        });
+
+        for &column in &probes {
+            let page = (row * 32 + column) as u32;
+            let index = find_texel(&raster, page);
+            let (point, normal) = texel_point(&raster, index);
+            let expected = world.direct(point, normal, samples, 0x1234 + page);
+            let actual = software.radiance[page as usize];
+            for channel in 0..3 {
+                let allowance = 0.08 * expected[channel].max(0.5);
+                assert!(
+                    (actual[channel] - expected[channel]).abs() <= allowance,
+                    "{} texel {column} channel {channel}: {actual:?} against {expected:?}",
+                    light.name
+                );
+            }
+            if let Some(hardware_report) = &hardware_report {
+                let hardware_value = hardware_report.radiance[page as usize];
+                for channel in 0..3 {
+                    let allowance = 0.05 * actual[channel].max(0.5);
+                    assert!(
+                        (hardware_value[channel] - actual[channel]).abs() <= allowance,
+                        "{} texel {column} channel {channel}: hardware {hardware_value:?} against software {actual:?}",
+                        light.name
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_area_light_converges_to_its_flat_limit_as_it_shrinks() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the area convergence run: no GPU adapter is available");
+        return;
+    };
+    let scene = floor_scene();
+    let samples = 65_536_u32;
+    let mut errors = Vec::new();
+    for size in [1.0_f32, 0.02] {
+        let mut bake = fixture_bake(0.0, samples, 0, false);
+        bake.lights = vec![area_light([size, size], 100.0, false)];
+        bake.pages[0].targets = vec!["floor".to_owned()];
+        bake.pages[0].blockers = Vec::new();
+        let raster = raster(&bake, &scene);
+        let report = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
+
+        let page = (16 * 32 + 16) as u32;
+        let index = find_texel(&raster, page);
+        let (point, normal) = texel_point(&raster, index);
+        let set = LightSet::build(&bake, [0.0; 3]);
+        let light = &set.lights[0];
+        let limit = light.contribution_over_pi(point, normal, light.position)[0];
+        let actual = report.radiance[page as usize][0];
+        let error = (actual - limit).abs() / limit;
+        if size < 0.5 {
+            assert!(
+                error < 0.01,
+                "size {size}: {actual} against its flat limit {limit} ({error})"
+            );
+        }
+        errors.push((size, error));
+    }
+    assert!(
+        errors[1].1 < errors[0].1,
+        "the smaller light is not closer to the flat limit: {errors:?}"
+    );
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/gpu", "crates/cli"]
+members = ["crates/core", "crates/gpu", "crates/tandoor", "crates/cli"]
 default-members = ["crates/cli"]
 
 [workspace.package]
@@ -16,7 +16,7 @@ bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }
 exr = "1.74"
 glam = "0.30"
-gltf = { version = "1.4", features = ["KHR_lights_punctual"] }
+gltf = { version = "1.4", features = ["KHR_lights_punctual", "extensions"] }
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,5 +24,6 @@ sha2 = "0.10"
 thiserror = "2"
 wgpu = "=30.0.2"
 
+tandoor = { path = "crates/tandoor" }
 tandoor-core = { path = "crates/core" }
 tandoor-gpu = { path = "crates/gpu" }

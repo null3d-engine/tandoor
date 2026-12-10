@@ -1,4 +1,12 @@
-enable wgpu_ray_query;
+// Shared declarations, shading and light sampling.
+//
+// The hardware and software modules insert their own trace_ray at the marker
+// below. Everything else is one copy: the texel decode, the light model, the
+// direct and indirect estimators and the two entry points.
+//
+// A contribution is the light that leaves a white diffuse surface, which is the
+// irradiance divided by pi. The formulas mirror `tandoor_core::light`; the
+// analytic tests there pin them.
 
 struct Texel {
     page: u32,
@@ -25,11 +33,18 @@ struct Material {
 };
 
 struct Light {
+    // xyz position, w radius.
     position: vec4f,
+    // rgb colour.
     color: vec4f,
+    // Toward a sun, the axis of a spot, or the emitting normal of an area.
     direction: vec4f,
+    // x kind, y outer cone cosine, z spot blend width, w power in watts.
     params: vec4f,
+    // x casts shadows, y range, z area width, w area height.
     params2: vec4f,
+    // x selection weight, y direct mode, z extent (0 delta, 1 sphere, 2 rect).
+    params3: vec4f,
 };
 
 struct Uniforms {
@@ -40,45 +55,57 @@ struct Uniforms {
     page_start: u32,
     page_end: u32,
     light_count: u32,
-    spill_index: u32,
+    bounces: u32,
+    cull_mask: u32,
+    direct_count: u32,
+    reserved1: u32,
+    reserved2: u32,
     clamp: f32,
     pad0: f32,
     pad1: f32,
     pad2: f32,
 };
 
+struct ProbeRay {
+    origin: vec4f,
+    direction: vec4f,
+};
+
+struct ProbeHit {
+    triangle: u32,
+    front_face: u32,
+    bary: vec2f,
+};
+
 @group(0) @binding(0) var<storage, read> texels: array<Texel>;
 @group(0) @binding(1) var<storage, read> triangles: array<Triangle>;
 @group(0) @binding(2) var<storage, read> materials: array<Material>;
 @group(0) @binding(3) var<storage, read> lights: array<Light>;
-@group(0) @binding(4) var<storage, read> cdf: array<f32>;
-@group(0) @binding(5) var<storage, read> triangle_starts: array<u32>;
-@group(0) @binding(6) var accel: acceleration_structure;
-@group(0) @binding(7) var<storage, read_write> out: array<vec4f>;
-@group(0) @binding(8) var<uniform> uniforms: Uniforms;
-@group(0) @binding(9) var<storage, read_write> rays: atomic<u32>;
+@group(0) @binding(4) var<storage, read_write> out: array<vec4f>;
+@group(0) @binding(5) var<uniform> uniforms: Uniforms;
+@group(0) @binding(6) var<storage, read_write> rays: atomic<u32>;
+@group(0) @binding(9) var<storage, read> probe_rays: array<ProbeRay>;
+@group(0) @binding(10) var<storage, read_write> probe_hits: array<ProbeHit>;
+// Two entries for each kind: the first index in the order, then the count.
+@group(0) @binding(13) var<storage, read> kind_info: array<u32>;
+@group(0) @binding(14) var<storage, read> kind_order: array<u32>;
+@group(0) @binding(15) var<storage, read> direct_lights: array<u32>;
 
 const PI: f32 = 3.141592653589793;
 const SHADOW_CULL: u32 = 0xFEu;
 const GATHER_CULL: u32 = 0xFFu;
+const T_MIN: f32 = 1e-4;
+const NO_LIGHT: u32 = 0xFFFFFFFFu;
 
 struct Hit {
-    kind: u32,
-    instance: u32,
-    primitive: u32,
+    hit: u32,
+    triangle: u32,
     bary: vec2f,
+    front_face: u32,
 };
 
-fn trace(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
-    atomicAdd(&rays, 1u);
-    var query: ray_query;
-    rayQueryInitialize(&query, accel, RayDesc(0u, mask, 1e-4, t_max, origin, direction));
-    while rayQueryProceed(&query) {}
-    let hit = rayQueryGetCommittedIntersection(&query);
-    if hit.kind == RAY_QUERY_INTERSECTION_NONE {
-        return Hit(0u, 0u, 0u, vec2f(0.0));
-    }
-    return Hit(1u, hit.instance_index, hit.primitive_index, hit.barycentrics);
+fn miss() -> Hit {
+    return Hit(0u, 0u, vec2f(0.0), 0u);
 }
 
 fn next_u32(state: ptr<function, u32>) -> u32 {
@@ -103,39 +130,81 @@ fn cosine_hemisphere(normal: vec3f, u1: f32, u2: f32) -> vec3f {
     return normalize(tangent * x + bitangent * y + normal * z);
 }
 
-fn sample_light(state: ptr<function, u32>) -> u32 {
-    let total = cdf[uniforms.light_count - 1u];
-    let value = random(state) * total;
-    for (var index = 0u; index < uniforms.light_count; index = index + 1u) {
-        if cdf[index] >= value {
-            return index;
-        }
+/// The spot cone's attenuation, as Cycles computes it. A zero width is a hard
+/// edge at the outer cosine.
+fn spot_attenuation(cos_cone: f32, cos_outer: f32, blend_width: f32) -> f32 {
+    if blend_width <= 0.0 {
+        return select(0.0, 1.0, cos_cone >= cos_outer);
     }
-    return uniforms.light_count - 1u;
+    let x = clamp((cos_cone - cos_outer) * blend_width, 0.0, 1.0);
+    return x * x * (3.0 - 2.0 * x);
 }
 
-fn light_radiance(point: vec3f, normal: vec3f, index: u32) -> vec3f {
+/// The engine's range window: one inside the cut, falling to zero at the cut.
+fn range_window(center_distance: f32, range: f32) -> f32 {
+    if range <= 0.0 {
+        return 1.0;
+    }
+    let ratio = center_distance / range;
+    let inner = clamp(1.0 - ratio * ratio * ratio * ratio, 0.0, 1.0);
+    return inner * inner;
+}
+
+// INSERT: trace_ray
+
+fn trace(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
+    atomicAdd(&rays, 1u);
+    return trace_ray(origin, direction, t_max, mask);
+}
+
+/// Sample a point on a light's emitter.
+fn sample_emitter(index: u32, u1: f32, u2: f32) -> vec3f {
+    let light = lights[index];
+    let extent = u32(light.params3.z);
+    if extent == 1u {
+        let z = 1.0 - 2.0 * u1;
+        let radius = sqrt(max(1.0 - z * z, 0.0));
+        let phi = 2.0 * PI * u2;
+        return light.position.xyz
+            + light.position.w * vec3f(radius * cos(phi), radius * sin(phi), z);
+    }
+    if extent == 2u {
+        let normal = normalize(light.direction.xyz);
+        let helper = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(normal.x) > 0.9);
+        let u = normalize(cross(helper, normal));
+        let v = cross(normal, u);
+        return light.position.xyz
+            + u * ((u1 - 0.5) * light.params2.z)
+            + v * ((u2 - 0.5) * light.params2.w);
+    }
+    return light.position.xyz;
+}
+
+/// One emitter sample's irradiance over pi at a white receiver.
+fn light_contribution(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) -> vec3f {
     let light = lights[index];
     let kind = u32(light.params.x);
     let watts = light.params.w;
     if watts <= 0.0 {
         return vec3f(0.0);
     }
-
-    var to_light: vec3f;
-    var distance: f32;
-    if kind == 2u {
-        to_light = -normalize(light.direction.xyz);
-        distance = 1e30;
-    } else {
-        let delta = light.position.xyz - point;
-        distance = length(delta);
-        if distance < 1e-5 {
-            return vec3f(0.0);
-        }
-        to_light = delta / distance;
+    let extent = u32(light.params3.z);
+    if kind == 3u && extent == 0u {
+        return vec3f(0.0);
     }
 
+    if kind == 2u {
+        let cosine = max(dot(normal, light.direction.xyz), 0.0);
+        return light.color.rgb * (watts / PI) * cosine;
+    }
+
+    let delta = emitter - point;
+    let distance_squared = dot(delta, delta);
+    if distance_squared < 1e-8 {
+        return vec3f(0.0);
+    }
+    let distance = sqrt(distance_squared);
+    let to_light = delta / distance;
     let cosine = max(dot(normal, to_light), 0.0);
     if cosine <= 0.0 {
         return vec3f(0.0);
@@ -143,28 +212,283 @@ fn light_radiance(point: vec3f, normal: vec3f, index: u32) -> vec3f {
 
     var spot = 1.0;
     if kind == 1u {
-        let axis = normalize(light.direction.xyz);
-        let cone_cosine = dot(-to_light, axis);
-        let half_cosine = light.params.y;
-        let blend_width = max((1.0 - half_cosine) * light.params.z, 1e-6);
-        let t = clamp((cone_cosine - half_cosine) / blend_width, 0.0, 1.0);
-        spot = t * t * (3.0 - 2.0 * t);
+        let cone_cosine = dot(-to_light, light.direction.xyz);
+        spot = spot_attenuation(cone_cosine, light.params.y, light.params.z);
         if spot <= 0.0 {
             return vec3f(0.0);
         }
     }
 
-    if light.params2.x > 0.5 {
-        let hit = trace(point + normal * 1e-4, to_light, distance - 1e-4, SHADOW_CULL);
-        if hit.kind != 0u {
-            return vec3f(0.0);
-        }
+    let window = range_window(length(light.position.xyz - point), light.params2.y);
+    if window <= 0.0 {
+        return vec3f(0.0);
     }
 
-    if kind == 2u {
-        return light.color.rgb * (watts / PI) * cosine * spot;
+    var value = 0.0;
+    if extent == 0u {
+        value = watts / (4.0 * PI * PI * distance_squared) * cosine * spot * window;
+    } else {
+        let emitter_normal = select(
+            light.direction.xyz,
+            normalize(emitter - light.position.xyz),
+            extent == 1u,
+        );
+        let emitter_cosine = dot(emitter_normal, -delta / distance);
+        if emitter_cosine <= 0.0 {
+            return vec3f(0.0);
+        }
+        value = watts / (PI * PI) * cosine * emitter_cosine / distance_squared * spot * window;
     }
-    return light.color.rgb * (watts / (4.0 * PI * PI * distance * distance)) * cosine * spot;
+    return light.color.rgb * value;
+}
+
+fn shadowed(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) -> bool {
+    let light = lights[index];
+    var direction: vec3f;
+    var t_max: f32;
+    if u32(light.params.x) == 2u {
+        direction = light.direction.xyz;
+        t_max = 1e30;
+    } else {
+        let delta = emitter - point;
+        let distance = length(delta);
+        direction = delta / distance;
+        t_max = distance - 1e-4;
+    }
+    let hit = trace(point + normal * 1e-4, direction, t_max, SHADOW_CULL);
+    return hit.hit != 0u;
+}
+
+/// The Cycles indirect clamp: scale the whole colour when its summed magnitude
+/// passes the limit, so the hue stays.
+fn clamp_contribution(value: vec3f) -> vec3f {
+    if uniforms.clamp <= 0.0 {
+        return value;
+    }
+    let magnitude = abs(value.x) + abs(value.y) + abs(value.z);
+    if magnitude > uniforms.clamp {
+        return value * (uniforms.clamp / magnitude);
+    }
+    return value;
+}
+
+/// The expected contribution of one light at a point, used to select it.
+///
+/// The value mirrors `LightRecord::selection_weight`: a sun's irradiance, a
+/// point's or spot's inverse square, and an area light's divided square. A spot
+/// that does not reach the point weighs little.
+fn selection_weight_at(point: vec3f, index: u32) -> f32 {
+    let light = lights[index];
+    let watts = light.params.w;
+    if watts <= 0.0 {
+        return 0.0;
+    }
+    let luminance = dot(light.color.rgb, vec3f(0.2126, 0.7152, 0.0722));
+    if luminance <= 0.0 {
+        return 0.0;
+    }
+    let kind = u32(light.params.x);
+    if kind == 3u && u32(light.params3.z) == 0u {
+        return 0.0;
+    }
+    if kind == 2u {
+        return watts * luminance / PI;
+    }
+    let offset = light.position.xyz - point;
+    let distance_squared = max(
+        dot(offset, offset),
+        max(light.position.w * light.position.w, 1e-4),
+    );
+    if kind == 3u {
+        return watts * luminance / (PI * PI * distance_squared);
+    }
+    var weight = watts * luminance / (4.0 * PI * PI * distance_squared);
+    if kind == 1u {
+        let offset_length = length(offset);
+        let to_point = select(normalize(-offset), light.direction.xyz, offset_length < 1e-12);
+        let cone_cosine = dot(to_point, light.direction.xyz);
+        weight = weight * max(spot_attenuation(cone_cosine, light.params.y, light.params.z), 1e-4);
+    }
+    return weight;
+}
+
+struct Choice {
+    index: u32,
+    inverse: f32,
+};
+
+/// Choose a light of a kind where the light is evaluated.
+///
+/// The choice and the reciprocal density are read at the hit point, so a light
+/// that reaches the hit is sampled in proportion to what it gives there. An
+/// inflated inverse from a distant reference point would let the clamp remove
+/// a light that the scene does see.
+fn choose_light_at_hit(kind: u32, point: vec3f, u: f32) -> Choice {
+    let start = kind_info[2u * kind];
+    let count = kind_info[2u * kind + 1u];
+    var total = 0.0;
+    for (var slot = 0u; slot < count; slot = slot + 1u) {
+        total = total + selection_weight_at(point, kind_order[start + slot]);
+    }
+    if total <= 0.0 {
+        return Choice(NO_LIGHT, 0.0);
+    }
+    let threshold = clamp(u, 0.0, 0.999999) * total;
+    var accumulated = 0.0;
+    var chosen = NO_LIGHT;
+    var chosen_weight = 0.0;
+    for (var slot = 0u; slot < count; slot = slot + 1u) {
+        let index = kind_order[start + slot];
+        let weight = selection_weight_at(point, index);
+        if weight <= 0.0 {
+            continue;
+        }
+        accumulated = accumulated + weight;
+        chosen = index;
+        chosen_weight = weight;
+        if accumulated >= threshold {
+            return Choice(index, total / weight);
+        }
+    }
+    if chosen == NO_LIGHT {
+        return Choice(NO_LIGHT, 0.0);
+    }
+    return Choice(chosen, total / chosen_weight);
+}
+
+/// Direct light from every light that the bake owns.
+///
+/// Each such light is sampled on its emitter; a light without an extent needs
+/// one sample. The per-light means add, so the estimate covers the whole set.
+fn direct_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> vec3f {
+    let direct_count = uniforms.direct_count;
+    if direct_count == 0u {
+        return vec3f(0.0);
+    }
+    let per_light = max(1u, uniforms.samples / direct_count);
+
+    var total = vec3f(0.0);
+    for (var slot = 0u; slot < direct_count; slot = slot + 1u) {
+        let index = direct_lights[slot];
+        let light = lights[index];
+        var accumulated = vec3f(0.0);
+        for (var attempt = 0u; attempt < per_light; attempt = attempt + 1u) {
+            let emitter = sample_emitter(index, random(state), random(state));
+            var value = light_contribution(point, normal, index, emitter);
+            if light.params2.x > 0.5 && any(value > vec3f(0.0)) {
+                if shadowed(point, normal, index, emitter) {
+                    value = vec3f(0.0);
+                }
+            }
+            accumulated = accumulated + value;
+        }
+        total = total + accumulated / f32(per_light);
+    }
+    return total;
+}
+
+/// Indirect light from diffuse paths.
+///
+/// The camera samples take turns over the light kinds, so every kind is sampled
+/// at least once. At each hit, one light of the kind is chosen by its expected
+/// contribution there and weighted by the reciprocal of that density, which
+/// keeps the mean exact before the clamp. Each hit adds one light sample and
+/// clamps it as Cycles clamps indirect light.
+fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> vec3f {
+    // The kinds that hold any light that can emit. The per-hit choice reads the
+    // weights again at the hit; this list only decides which kinds take turns.
+    var kind_present = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    for (var index = 0u; index < uniforms.light_count; index = index + 1u) {
+        let light = lights[index];
+        let kind = u32(light.params.x);
+        kind_present[kind] = kind_present[kind] + light.params3.x;
+    }
+    var used = array<u32, 4>(0u, 0u, 0u, 0u);
+    var used_count = 0u;
+    for (var kind = 0u; kind < 4u; kind = kind + 1u) {
+        if kind_present[kind] > 0.0 {
+            used[used_count] = kind;
+            used_count = used_count + 1u;
+        }
+    }
+    if used_count == 0u {
+        return vec3f(0.0);
+    }
+
+    var sums = array<vec3f, 4>(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
+    var counts = array<u32, 4>(0u, 0u, 0u, 0u);
+
+    for (var path = 0u; path < uniforms.samples; path = path + 1u) {
+        let kind = used[path % used_count];
+
+        var origin = point;
+        var shading_normal = normal;
+        var throughput = vec3f(1.0);
+        for (var bounce = 0u; bounce < uniforms.bounces; bounce = bounce + 1u) {
+            let direction = cosine_hemisphere(shading_normal, random(state), random(state));
+            let hit = trace(origin + shading_normal * 1e-4, direction, 1e30, GATHER_CULL);
+            if hit.hit == 0u {
+                break;
+            }
+
+            let triangle = triangles[hit.triangle];
+            let h1 = hit.bary.x;
+            let h2 = hit.bary.y;
+            let h0 = 1.0 - h1 - h2;
+            let hit_point = triangle.p0.xyz * h0 + triangle.p1.xyz * h1 + triangle.p2.xyz * h2;
+            var hit_normal = normalize(
+                triangle.n0.xyz * h0 + triangle.n1.xyz * h1 + triangle.n2.xyz * h2,
+            );
+            if dot(hit_normal, direction) > 0.0 {
+                hit_normal = -hit_normal;
+            }
+            let material = materials[triangle.info.x];
+            let albedo = material.base.rgb * (1.0 - material.params.x);
+            throughput = throughput * albedo;
+
+            let choice = choose_light_at_hit(kind, hit_point, random(state));
+            if choice.index != NO_LIGHT {
+                let emitter = sample_emitter(choice.index, random(state), random(state));
+                var value =
+                    throughput
+                    * light_contribution(hit_point, hit_normal, choice.index, emitter)
+                    * choice.inverse;
+                if lights[choice.index].params2.x > 0.5 && any(value > vec3f(0.0)) {
+                    if shadowed(hit_point, hit_normal, choice.index, emitter) {
+                        value = vec3f(0.0);
+                    }
+                }
+                sums[kind] = sums[kind] + clamp_contribution(value);
+            }
+
+            origin = hit_point;
+            shading_normal = hit_normal;
+        }
+        counts[kind] = counts[kind] + 1u;
+    }
+
+    var total = vec3f(0.0);
+    for (var slot = 0u; slot < used_count; slot = slot + 1u) {
+        let kind = used[slot];
+        if counts[kind] > 0u {
+            total = total + sums[kind] / f32(counts[kind]);
+        }
+    }
+    return total;
+}
+
+/// The barycentric weights of a point in a triangle's light-map chart.
+fn chart_weights(point: vec2f, a: vec2f, b: vec2f, c: vec2f) -> vec3f {
+    let first = b - a;
+    let second = c - a;
+    let offset = point - a;
+    let denominator = first.x * second.y - second.x * first.y;
+    if abs(denominator) < 1e-20 {
+        return vec3f(-1.0, -1.0, -1.0);
+    }
+    let l1 = (offset.x * second.y - second.x * offset.y) / denominator;
+    let l2 = (first.x * offset.y - offset.x * first.y) / denominator;
+    return vec3f(1.0 - l1 - l2, l1, l2);
 }
 
 @compute @workgroup_size(64)
@@ -176,41 +500,51 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
     let texel = texels[index];
     let triangle = triangles[texel.triangle];
-    let l1 = f32(texel.bary & 0xFFFFu) / 65535.0;
-    let l2 = f32(texel.bary >> 16u) / 65535.0;
-    let l0 = 1.0 - l1 - l2;
-    let point = triangle.p0.xyz * l0 + triangle.p1.xyz * l1 + triangle.p2.xyz * l2;
-    let normal = normalize(triangle.n0.xyz * l0 + triangle.n1.xyz * l1 + triangle.n2.xyz * l2);
+
+    // Shade the texel's centre, as a bake does. The rasteriser stores the
+    // sub-sample that proved coverage; that point serves the chart's edge
+    // texels, whose centre falls outside the triangle.
+    let page_x = texel.page % uniforms.width;
+    let page_y = texel.page / uniforms.width;
+    let centre = vec2f(
+        (f32(page_x) + 0.5) / f32(uniforms.width),
+        (f32(page_y) + 0.5) / f32(uniforms.height),
+    );
+    var weights = chart_weights(centre, triangle.uv0.xy, triangle.uv1.xy, triangle.uv2.xy);
+    if weights.x < -1e-6 || weights.y < -1e-6 || weights.z < -1e-6 {
+        let l1 = f32(texel.bary & 0xFFFFu) / 65535.0;
+        let l2 = f32(texel.bary >> 16u) / 65535.0;
+        weights = vec3f(1.0 - l1 - l2, l1, l2);
+    } else {
+        weights = clamp(weights, vec3f(0.0), vec3f(1.0));
+        weights = weights / (weights.x + weights.y + weights.z);
+    }
+
+    let point = triangle.p0.xyz * weights.x + triangle.p1.xyz * weights.y + triangle.p2.xyz * weights.z;
+    let normal = normalize(
+        triangle.n0.xyz * weights.x + triangle.n1.xyz * weights.y + triangle.n2.xyz * weights.z,
+    );
 
     var state = uniforms.seed ^ (texel.page * 747796405u) + 1u;
+    let direct = direct_lighting(point, normal, &state);
     var indirect = vec3f(0.0);
-    for (var sample = 0u; sample < uniforms.samples; sample = sample + 1u) {
-        let direction = cosine_hemisphere(normal, random(&state), random(&state));
-        let hit = trace(point + normal * 1e-4, direction, 1e30, GATHER_CULL);
-        if hit.kind != 0u {
-            let hit_triangle = triangles[triangle_starts[hit.instance] + hit.primitive];
-            let h1 = hit.bary.x;
-            let h2 = hit.bary.y;
-            let h0 = 1.0 - h1 - h2;
-            let hit_point = hit_triangle.p0.xyz * h0 + hit_triangle.p1.xyz * h1 + hit_triangle.p2.xyz * h2;
-            let hit_normal = normalize(
-                hit_triangle.n0.xyz * h0 + hit_triangle.n1.xyz * h1 + hit_triangle.n2.xyz * h2,
-            );
-            let material = materials[hit_triangle.info.x];
-            let albedo = material.base.rgb * (1.0 - material.params.x);
-            let light_index = sample_light(&state);
-            var contribution = albedo * light_radiance(hit_point, hit_normal, light_index);
-            if uniforms.clamp > 0.0 {
-                contribution = min(contribution, vec3f(uniforms.clamp));
-            }
-            indirect += contribution;
-        }
+    if uniforms.bounces > 0u {
+        indirect = indirect_lighting(point, normal, &state);
     }
 
-    var direct = vec3f(0.0);
-    if uniforms.spill_index < uniforms.light_count {
-        direct = light_radiance(point, normal, uniforms.spill_index);
-    }
+    out[texel.page] = vec4f(direct + indirect, 1.0);
+}
 
-    out[texel.page] = vec4f(direct + indirect / f32(uniforms.samples), 1.0);
+@compute @workgroup_size(64)
+fn probe(@builtin(global_invocation_id) id: vec3u) {
+    if id.x >= arrayLength(&probe_rays) {
+        return;
+    }
+    let ray = probe_rays[id.x];
+    let hit = trace(ray.origin.xyz, ray.direction.xyz, ray.origin.w, uniforms.cull_mask);
+    if hit.hit == 0u {
+        probe_hits[id.x] = ProbeHit(0xFFFFFFFFu, 0u, vec2f(0.0));
+    } else {
+        probe_hits[id.x] = ProbeHit(hit.triangle, hit.front_face, hit.bary);
+    }
 }

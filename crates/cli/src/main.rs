@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use tandoor_core::bake::BakeDescription;
-use tandoor_core::scene::Scene;
+use tandoor::{
+    BakeOptions, BakeReport, Progress, SmokeReport, TraceMode, ValidationReport, bake, devices,
+    smoke, validate,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -33,9 +35,25 @@ enum Command {
         scene: PathBuf,
         /// The bake description.
         bake: PathBuf,
+        /// The page index in the bake description.
+        #[arg(long, default_value_t = 0)]
+        page: usize,
+        /// The shipped page side in texels. Defaults to the bake page's side.
+        #[arg(long)]
+        shipped_size: Option<u32>,
+        /// A page side the material samples; repeat for each. The page's
+        /// sampledSizes and the shipped size are always included.
+        #[arg(long = "sampled-size")]
+        sampled_sizes: Vec<u32>,
         /// Write the radiance EXR and the manifest to this folder.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Trace with the software hierarchy instead of hardware ray queries.
+        #[arg(long)]
+        software: bool,
+        /// Override the bake description's sample count.
+        #[arg(long)]
+        samples: Option<u32>,
     },
     /// Bake a page. Phase 1.
     Bake {
@@ -49,202 +67,206 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Devices => {
-            let adapters = tandoor_gpu::adapters();
-            if adapters.is_empty() {
-                println!("no adapters");
-                return Ok(());
-            }
-            for adapter in adapters {
-                let info = &adapter.info;
-                println!(
-                    "{} ({:?}, {:?}) driver {} {}",
-                    info.name, info.backend, info.device_type, info.driver, info.driver_info
-                );
-                println!(
-                    "  ray query: {}",
-                    adapter
-                        .features
-                        .contains(tandoor_gpu::Features::EXPERIMENTAL_RAY_QUERY)
-                );
-                println!(
-                    "  limits: max_buffer_size={} max_storage_binding={} max_blas_primitives={} max_tlas_instances={}",
-                    adapter.limits.max_buffer_size,
-                    adapter.limits.max_storage_buffer_binding_size,
-                    adapter.limits.max_blas_primitive_count,
-                    adapter.limits.max_tlas_instance_count
-                );
-            }
-        }
+        Command::Devices => print_devices(),
         Command::Smoke => {
-            let report = tandoor_gpu::ray_query_smoke()?;
-            println!(
-                "{} ({}) hit={} barycentrics=({:.3}, {:.3})",
-                report.adapter,
-                report.backend,
-                report.hit,
-                report.barycentrics[0],
-                report.barycentrics[1]
-            );
-            if !report.hit {
-                anyhow::bail!("the ray missed the triangle");
-            }
+            let report = smoke()?;
+            println!("{}", smoke_report(&report));
+            smoke_outcome(&report)?;
         }
-        Command::Validate { bake } => {
-            let description = BakeDescription::load(&bake)?;
-            println!(
-                "valid: {} page(s), {} light(s), {} group(s)",
-                description.pages.len(),
-                description.lights.len(),
-                description.groups.len()
-            );
-        }
-        Command::Probe { scene, bake, out } => {
-            let description = BakeDescription::load(&bake)?;
-            let scene_path = scene;
-            let scene = Scene::load(&scene_path, &description)?;
-            let (adapter, device, queue) = tandoor_gpu::open_device(true)?;
-            let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene)?;
-            let info = adapter.get_info();
-            println!("adapter: {} ({:?})", info.name, info.backend);
-            println!(
-                "scene: {} meshes, {} targets, {} triangles",
-                scene.meshes.len(),
-                scene.targets().count(),
-                scene.triangle_count
-            );
-            println!(
-                "structures: {} BLAS, {} shadowless, {:.2} MiB of vertices and indices, built in {:.3} s",
-                uploaded.meshes.len(),
-                uploaded
-                    .meshes
-                    .iter()
-                    .filter(|mesh| !mesh.casts_shadow)
-                    .count(),
-                uploaded.input_bytes as f64 / (1024.0 * 1024.0),
-                uploaded.build_time.as_secs_f64()
-            );
-            let page = description.pages.first().expect("a page");
-            let started = std::time::Instant::now();
-            let raster = tandoor_core::raster::rasterise(&scene, page)?;
-            let total = page.width as u64 * page.height as u64;
-            println!(
-                "page {}: {}x{}, {} valid texels ({:.2}%), {} mirrored, {} degenerate, rasterised in {:.3} s",
-                page.name,
-                page.width,
-                page.height,
-                raster.valid_texels(),
-                100.0 * raster.valid_texels() as f64 / total as f64,
-                raster.mirrored_triangles,
-                raster.degenerate_triangles,
-                started.elapsed().as_secs_f64()
-            );
-            let raster_seconds = started.elapsed().as_secs_f64();
-            let samples = description.settings.samples;
-            let traced = tandoor_gpu::trace_page(
-                &device,
-                &queue,
-                &uploaded,
-                &scene,
-                &raster,
-                &description,
+        Command::Validate { bake: path } => print_validation(&validate(&path)?),
+        Command::Probe {
+            scene,
+            bake: description,
+            page,
+            shipped_size,
+            sampled_sizes,
+            out,
+            software,
+            samples,
+        } => {
+            let options = BakeOptions {
+                scene,
+                bake: description,
+                page,
+                shipped_size,
+                sampled_sizes,
                 samples,
-            )?;
-            println!(
-                "trace: {} samples, {} rays, {:.2} s ({:.2} Mrays/s), {} bands, output {:.1} MiB",
-                traced.samples,
-                traced.rays,
-                traced.seconds,
-                traced.rays as f64 / traced.seconds.max(1e-9) / 1e6,
-                traced.bands.len(),
-                traced.radiance.len() as f64 * 16.0 / (1024.0 * 1024.0)
-            );
-            let mut lit = 0_u64;
-            let mut sum = 0.0_f64;
-            let mut maximum = 0.0_f32;
-            let mut bad = 0_u64;
-            for pixel in &traced.radiance {
-                if !pixel[0].is_finite() || !pixel[1].is_finite() || !pixel[2].is_finite() {
-                    bad += 1;
-                    continue;
-                }
-                let luminance = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
-                if luminance > 0.0 {
-                    lit += 1;
-                    sum += luminance as f64;
-                    maximum = maximum.max(luminance);
-                }
-            }
-            println!(
-                "radiance: {} lit texels, mean {:.5}, max {:.5}, {} non-finite",
-                lit,
-                sum / lit.max(1) as f64,
-                maximum,
-                bad
-            );
-            for band in &traced.bands {
-                println!(
-                    "  rows {}..{}: {} texels in {:.3} s",
-                    band.rows.0, band.rows.1, band.texels, band.seconds
-                );
-            }
-            if let Some(out) = out {
-                std::fs::create_dir_all(&out)?;
-                let exr_path = out.join("demo.exr");
-                tandoor_core::exr::write_radiance(
-                    &exr_path,
-                    traced.width as usize,
-                    traced.height as usize,
-                    &traced.radiance,
-                )?;
-                let mut manifest = tandoor_core::manifest::Manifest::new(tandoor_core::VERSION);
-                manifest.adapter = Some(tandoor_core::manifest::Adapter {
-                    name: info.name.clone(),
-                    backend: format!("{:?}", info.backend),
-                    driver: info.driver.clone(),
-                    driver_info: info.driver_info.clone(),
-                    device_type: format!("{:?}", info.device_type),
-                });
-                manifest.inputs.insert(
-                    "scene".to_owned(),
-                    tandoor_core::hash::sha256_file(&scene_path)?,
-                );
-                manifest
-                    .inputs
-                    .insert("bake".to_owned(), tandoor_core::hash::sha256_file(&bake)?);
-                manifest.settings = serde_json::to_value(&description.settings)?;
-                manifest.outputs.push(tandoor_core::manifest::Output {
-                    file: "demo.exr".to_owned(),
-                    kind: "radiance".to_owned(),
-                    light_group: None,
-                });
-                manifest
-                    .timings
-                    .insert("structures".to_owned(), uploaded.build_time.as_secs_f64());
-                manifest.timings.insert("raster".to_owned(), raster_seconds);
-                manifest.timings.insert("trace".to_owned(), traced.seconds);
-                manifest.texels.page_texels = total;
-                manifest.texels.valid_texels = raster.valid_texels();
-                manifest.footprint = tandoor_core::manifest::Footprint {
-                    checked_texels: traced.radiance.len() as u64,
-                    outside_chart_texels: 0,
-                    passed: false,
-                };
-                manifest.warnings.push(
-                    "Phase 0: one bounce, no denoiser, the footprint is not checked".to_owned(),
-                );
-                let manifest_path = out.join("manifest.json");
-                std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
-                println!(
-                    "wrote {} and {}",
-                    exr_path.display(),
-                    manifest_path.display()
-                );
-            }
+                software,
+                output: out,
+            };
+            let cancel = tandoor::CancellationToken::new();
+            let handler = cancel.clone();
+            ctrlc::set_handler(move || handler.cancel())
+                .context("could not install the Ctrl-C handler")?;
+            let report = bake(&options, &cancel, print_progress)?;
+            print_report(&report);
         }
         Command::Bake { .. } => {
             anyhow::bail!("bake is not implemented yet; it lands in Phase 1");
         }
     }
     Ok(())
+}
+
+/// The smoke test's one-line report.
+fn smoke_report(report: &SmokeReport) -> String {
+    format!(
+        "{} ({}) hit={} barycentrics=({:.3}, {:.3})",
+        report.adapter, report.backend, report.hit, report.barycentrics[0], report.barycentrics[1]
+    )
+}
+
+/// The error that a missed smoke ray is.
+fn smoke_outcome(report: &SmokeReport) -> Result<()> {
+    if !report.hit {
+        anyhow::bail!("the ray missed the triangle");
+    }
+    Ok(())
+}
+
+fn print_devices() {
+    let adapters = devices();
+    if adapters.is_empty() {
+        println!("no adapters");
+        return;
+    }
+    for adapter in adapters {
+        println!(
+            "{} ({}, {}) driver {} {}",
+            adapter.name, adapter.backend, adapter.device_type, adapter.driver, adapter.driver_info
+        );
+        println!("  ray query: {}", adapter.ray_query);
+        println!(
+            "  limits: max_buffer_size={} max_storage_binding={} max_blas_primitives={} max_tlas_instances={}",
+            adapter.limits.max_buffer_size,
+            adapter.limits.max_storage_buffer_binding_size,
+            adapter.limits.max_blas_primitive_count,
+            adapter.limits.max_tlas_instance_count
+        );
+    }
+}
+
+fn print_validation(report: &ValidationReport) {
+    println!(
+        "valid: {} page(s), {} light(s), {} group(s)",
+        report.pages, report.lights, report.groups
+    );
+}
+
+fn print_progress(progress: Progress) {
+    match progress {
+        Progress::Adapter(adapter) => {
+            println!("adapter: {} ({})", adapter.name, adapter.backend);
+        }
+        Progress::Scene(scene) => {
+            println!(
+                "scene: {} meshes, {} targets, {} triangles",
+                scene.meshes, scene.targets, scene.triangles
+            );
+        }
+        Progress::Structures(structures) => {
+            println!(
+                "structures: {} BLAS, {} shadowless, {:.2} MiB of vertices and indices, built in {:.3} s",
+                structures.meshes,
+                structures.shadowless,
+                structures.input_bytes as f64 / (1024.0 * 1024.0),
+                structures.seconds
+            );
+        }
+        Progress::Rasterised(raster) => {
+            println!(
+                "page {}: {}x{}, {} valid texels ({:.2}%), {} charts, {} mirrored, {} degenerate, rasterised in {:.3} s",
+                raster.page,
+                raster.width,
+                raster.height,
+                raster.valid_texels,
+                100.0 * raster.valid_texels as f64 / raster.page_texels.max(1) as f64,
+                raster.charts,
+                raster.mirrored_triangles,
+                raster.degenerate_triangles,
+                raster.seconds
+            );
+        }
+        Progress::Band(band) => {
+            println!(
+                "  rows {}..{}: {} texels in {:.3} s ({:.0}%)",
+                band.rows.0,
+                band.rows.1,
+                band.texels,
+                band.seconds,
+                100.0 * band.fraction
+            );
+        }
+    }
+}
+
+fn print_report(report: &BakeReport) {
+    println!(
+        "mode: {}, {} diffuse bounce(s), {} samples",
+        report.mode.label(),
+        report.diffuse_bounces,
+        report.samples
+    );
+    println!(
+        "trace: {} rays, {:.2} s ({:.2} Mrays/s) on the {} path, {} bands, radiance buffer {:.1} MiB",
+        report.trace.rays,
+        report.trace.seconds,
+        report.trace.rays as f64 / report.trace.seconds.max(1e-9) / 1e6,
+        report.mode.label(),
+        report.trace.bands,
+        report.texels.page_texels as f64 * 16.0 / (1024.0 * 1024.0)
+    );
+    if report.mode == TraceMode::Software {
+        println!(
+            "hierarchy: {} nodes over {} triangles, built in {:.3} s",
+            report.trace.bvh_nodes, report.scene.triangles, report.trace.bvh_seconds
+        );
+    }
+    println!(
+        "radiance: {} lit texels, mean {:.5}, max {:.5}, {} non-finite",
+        report.radiance.lit_texels,
+        report.radiance.mean_luminance,
+        report.radiance.max_luminance,
+        report.radiance.non_finite_texels
+    );
+    if let Some(output) = &report.output {
+        println!(
+            "wrote {} and {}",
+            output.radiance.display(),
+            output.manifest.display()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hit_names_the_adapter_and_the_barycentrics() {
+        let report = SmokeReport {
+            adapter: "test gpu".to_owned(),
+            backend: "Vulkan".to_owned(),
+            hit: true,
+            barycentrics: [0.25, 0.5],
+        };
+        assert_eq!(
+            smoke_report(&report),
+            "test gpu (Vulkan) hit=true barycentrics=(0.250, 0.500)"
+        );
+        smoke_outcome(&report).expect("a hit is not an error");
+    }
+
+    #[test]
+    fn a_miss_is_an_error() {
+        let report = SmokeReport {
+            adapter: "test gpu".to_owned(),
+            backend: "Vulkan".to_owned(),
+            hit: false,
+            barycentrics: [0.0, 0.0],
+        };
+        assert!(smoke_report(&report).contains("hit=false"));
+        let error = smoke_outcome(&report).expect_err("a miss");
+        assert_eq!(error.to_string(), "the ray missed the triangle");
+    }
 }

@@ -8,8 +8,9 @@ summary: "The input pair and the commands. The bake command lands in Phase 1."
 
 A bake reads two inputs:
 
-- a glTF scene whose light-map coordinates are in the second texture coordinate
-  set, `TEXCOORD_1`;
+- a glTF scene whose target nodes carry light-map coordinates in the texture
+  coordinate set that the page names (`uvSet`, which defaults to 1, so
+  `TEXCOORD_1`);
 - a JSON bake description that says which nodes take light, which only block it,
   which lights are bake-only, the light groups, the direction set and the
   settings.
@@ -28,8 +29,9 @@ It prints the page, light and group counts.
 tandoor bake fixtures/demo/demo-room.glb fixtures/demo/demo-room.bake.json -o out/
 ```
 
-`bake` lands in Phase 1. It writes a linear EXR for each light group, a direction
-EXR, a validity mask and a manifest.
+`bake` lands in Phase 1. It writes one linear EXR for the page and a manifest.
+Direction maps and validity masks are not written yet; a description that asks
+for direction is refused.
 
 Encode the result with Null3D's command:
 

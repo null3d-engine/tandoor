@@ -7,7 +7,7 @@
 
 The tools that read an encoded light map as the engine reads it stay in Null3D:
 `assets lightmap-report`, `assets lightmap-diff` and the inspector. Tandoor's
-diagnostics read its own EXR, validity mask and manifest.
+diagnostics read its own EXR and manifest.
 
 ## Reason
 

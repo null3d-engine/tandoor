@@ -22,6 +22,69 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  gpu:
+    name: GPU tests (macOS, software path required)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run the tests with a GPU adapter required
+        # The software GPU path must run; a missing adapter or a failed device
+        # creation is a failure here. A hardware ray-query test may still skip
+        # when the runner's Metal device lacks ray tracing, and the skip names
+        # that reason in the output.
+        env:
+          TANDOOR_GPU_REQUIRED: "1"
+        run: cargo test --workspace
+
+  coverage:
+    name: Coverage (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - name: Install cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --locked
+      - name: Install a software Vulkan device
+        # The facade and CLI tests need an adapter. Lavapipe gives CI the
+        # software trace path; it does not provide ray queries, so the hardware
+        # path stays skipped here.
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes mesa-vulkan-drivers libvulkan1
+      - name: Check the software device
+        run: |
+          cargo run -p tandoor-cli -- devices | tee /tmp/tandoor-devices.txt
+          grep -q "ray query:" /tmp/tandoor-devices.txt || {
+            echo "no wgpu adapter; the coverage floors need the software trace path" >&2
+            exit 1
+          }
+      - name: Self-test the coverage checker
+        run: python3 scripts/check_coverage.py --self-test
+      - name: Measure the workspace
+        run: >
+          cargo llvm-cov --workspace --json --summary-only
+          --output-path target/coverage.json
+          --ignore-filename-regex '(^|/)(tests|target|\.cargo)/'
+      - name: Enforce the coverage floors
+        run: python3 scripts/check_coverage.py target/coverage.json
+
+  encode-roundtrip:
+    name: Encode round trip (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the round-trip test
+        run: cargo build --release -p tandoor --test encode_roundtrip
+      - name: Decode a bake through the pinned encoder
+        run: TANDOOR_ENCODE=1 cargo test -p tandoor --test encode_roundtrip --release
+
   privacy:
     name: No game data
     runs-on: ubuntu-latest
@@ -29,7 +92,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Refuse game paths and large binaries
         run: |
-          if git grep -n -i -E 'falmouth|prowfish|velvet-pool' -- . ':!README.md' ':!docs/decisions' ':!AGENTS.md' ':!.github/workflows/ci.yml'; then
+          if git grep -n -i -E 'falmouth|prowfish|velvet-pool' -- . ':!.github/workflows/ci.yml'; then
             echo "A game name is in a committed file" >&2
             exit 1
           fi

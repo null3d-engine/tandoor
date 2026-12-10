@@ -1,0 +1,407 @@
+//! The bake description's checks and its omitted-field defaults.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use tandoor_core::bake::{
+    BakeDescription, BakeError, DirectionSpec, Light, LightGroup, LightKind, LightMode, Page,
+    SCHEMA_VERSION, SceneRef, Settings,
+};
+
+fn point_light(name: &str) -> Light {
+    Light {
+        name: name.to_owned(),
+        kind: LightKind::Point,
+        group: None,
+        mode: None,
+        position: Some([0.0, 1.0, 0.0]),
+        target: None,
+        direction: None,
+        color: [1.0, 1.0, 1.0],
+        watts: 100.0,
+        radius: 0.0,
+        spot_size_deg: None,
+        spot_blend: None,
+        range: None,
+        cast_shadows: true,
+        area: None,
+    }
+}
+
+fn minimal() -> BakeDescription {
+    BakeDescription {
+        schema_version: SCHEMA_VERSION,
+        scene: SceneRef {
+            file: "demo.glb".to_owned(),
+            unit_scale: 1.0,
+        },
+        pages: vec![Page {
+            name: "demo".to_owned(),
+            width: 256,
+            height: 256,
+            uv_set: 1,
+            sampled_sizes: Vec::new(),
+            targets: vec!["floor".to_owned()],
+            blockers: Vec::new(),
+            no_shadow_cast: Vec::new(),
+        }],
+        lights: vec![point_light("key")],
+        groups: Vec::new(),
+        direction: None,
+        settings: Settings::default(),
+        sources: BTreeMap::new(),
+    }
+}
+
+fn assert_problem(value: &BakeDescription, needle: &str) {
+    let error = value.validate().expect_err("the description is invalid");
+    let message = error.to_string();
+    assert!(
+        message.contains(needle),
+        "{message:?} does not contain {needle:?}"
+    );
+}
+
+#[test]
+fn a_minimal_description_is_valid() {
+    minimal().validate().expect("valid");
+}
+
+#[test]
+fn the_schema_version_must_match() {
+    let mut value = minimal();
+    value.schema_version = SCHEMA_VERSION + 1;
+    assert_problem(&value, "schemaVersion is 1, but this baker reads 0");
+}
+
+#[test]
+fn the_scene_reference_must_be_usable() {
+    let mut value = minimal();
+    value.scene.file = "  ".to_owned();
+    assert_problem(&value, "scene.file is empty");
+
+    for factor in [0.0, -1.0, f32::NAN] {
+        let mut value = minimal();
+        value.scene.unit_scale = factor;
+        assert_problem(&value, "scene.unitScale must be finite and above 0");
+    }
+}
+
+#[test]
+fn a_description_needs_a_page() {
+    let mut value = minimal();
+    value.pages.clear();
+    assert_problem(&value, "pages is empty");
+}
+
+#[test]
+fn light_names_and_group_names_are_unique() {
+    let mut value = minimal();
+    value.lights.push(point_light("key"));
+    assert_problem(&value, "light name key is repeated");
+
+    let mut value = minimal();
+    value.groups = vec![
+        LightGroup {
+            name: "bake".to_owned(),
+            mode: LightMode::Indirect,
+        },
+        LightGroup {
+            name: "bake".to_owned(),
+            mode: LightMode::DirectIndirect,
+        },
+    ];
+    assert_problem(&value, "a light group name is repeated");
+}
+
+#[test]
+fn a_page_must_have_a_name_side_uv_set_and_targets() {
+    let mut value = minimal();
+    value.pages[0].name = " ".to_owned();
+    assert_problem(&value, "a page has no name");
+
+    let mut value = minimal();
+    value.pages[0].height = 0;
+    assert_problem(&value, "page demo has a zero side");
+
+    let mut value = minimal();
+    value.pages[0].width = 8192;
+    assert_problem(&value, "page demo is larger than 4096 x 4096");
+
+    let mut value = minimal();
+    value.pages[0].uv_set = 2;
+    assert_problem(&value, "page demo names uvSet 2, but only 0 and 1 exist");
+
+    let mut value = minimal();
+    value.pages[0].targets.clear();
+    assert_problem(&value, "page demo has no targets");
+
+    let mut value = minimal();
+    value.pages[0].targets = vec![" ".to_owned()];
+    assert_problem(&value, "page demo has an empty target name");
+}
+
+#[test]
+fn a_page_side_may_be_4096_and_not_more() {
+    let mut value = minimal();
+    value.pages[0].width = 4096;
+    value.pages[0].height = 4096;
+    value.validate().expect("4096 is the limit, not above it");
+
+    for (width, height) in [(4097, 4096), (4096, 4097)] {
+        let mut value = minimal();
+        value.pages[0].width = width;
+        value.pages[0].height = height;
+        assert_problem(&value, "page demo is larger than 4096 x 4096");
+    }
+}
+
+#[test]
+fn a_sampled_page_side_is_from_1_to_4096() {
+    let mut value = minimal();
+    value.pages[0].sampled_sizes = vec![1, 4096];
+    value.validate().expect("the ends of the range are valid");
+
+    for size in [0, 4097] {
+        let mut value = minimal();
+        value.pages[0].sampled_sizes = vec![size];
+        assert_problem(
+            &value,
+            &format!("page demo has sampled size {size}, outside 1 to 4096"),
+        );
+    }
+}
+
+#[test]
+fn a_light_must_have_a_valid_power_radius_and_group() {
+    let mut value = minimal();
+    value.lights[0].watts = -1.0;
+    assert_problem(&value, "light key has an invalid power");
+
+    let mut value = minimal();
+    value.lights[0].watts = f32::INFINITY;
+    assert_problem(&value, "light key has an invalid power");
+
+    let mut value = minimal();
+    value.lights[0].radius = -1.0;
+    assert_problem(&value, "light key has an invalid radius");
+
+    let mut value = minimal();
+    value.lights[0].group = Some("missing".to_owned());
+    assert_problem(
+        &value,
+        "light key names group missing, which is not declared",
+    );
+}
+
+#[test]
+fn a_light_must_name_the_position_or_direction_its_kind_reads() {
+    for kind in [LightKind::Point, LightKind::Spot, LightKind::Area] {
+        let mut value = minimal();
+        value.lights[0].kind = kind;
+        value.lights[0].position = None;
+        assert_problem(&value, "light key has no position");
+    }
+
+    let mut value = minimal();
+    value.lights[0].kind = LightKind::Sun;
+    value.lights[0].direction = None;
+    assert_problem(&value, "light key has no direction");
+}
+
+#[test]
+fn a_spot_needs_a_cone_a_blend_and_a_target() {
+    let mut value = minimal();
+    value.lights[0].kind = LightKind::Spot;
+    assert_problem(&value, "spot light key needs spotSizeDeg and spotBlend");
+    assert_problem(&value, "spot light key has no target");
+
+    // One missing field is enough to refuse the light.
+    for (size, blend) in [(Some(30.0), None), (None, Some(0.2))] {
+        let mut value = minimal();
+        value.lights[0].kind = LightKind::Spot;
+        value.lights[0].spot_size_deg = size;
+        value.lights[0].spot_blend = blend;
+        value.lights[0].target = Some([0.0, 0.0, 0.0]);
+        assert_problem(&value, "spot light key needs spotSizeDeg and spotBlend");
+    }
+
+    let mut value = minimal();
+    value.lights[0].kind = LightKind::Spot;
+    value.lights[0].spot_size_deg = Some(30.0);
+    value.lights[0].spot_blend = Some(0.2);
+    value.lights[0].target = Some([0.0, 0.0, 0.0]);
+    value.validate().expect("a complete spot is valid");
+}
+
+#[test]
+fn an_area_light_needs_an_area() {
+    let mut value = minimal();
+    value.lights[0].kind = LightKind::Area;
+    assert_problem(&value, "area light key has no area");
+}
+
+#[test]
+fn a_direction_spec_must_name_lights_and_use_known_values() {
+    let mut value = minimal();
+    value.direction = Some(DirectionSpec {
+        lights: Vec::new(),
+        weighting: "luminance".to_owned(),
+        size: 128,
+    });
+    assert_problem(&value, "direction.lights is empty");
+
+    let mut value = minimal();
+    value.direction = Some(DirectionSpec {
+        lights: vec!["missing".to_owned()],
+        weighting: "luminance".to_owned(),
+        size: 128,
+    });
+    assert_problem(
+        &value,
+        "direction names light missing, which is not declared",
+    );
+
+    let mut value = minimal();
+    value.direction = Some(DirectionSpec {
+        lights: vec!["key".to_owned()],
+        weighting: "uniform".to_owned(),
+        size: 128,
+    });
+    assert_problem(
+        &value,
+        "direction.weighting uniform is not known; use luminance",
+    );
+
+    for size in [1, 4096] {
+        let mut value = minimal();
+        value.direction = Some(DirectionSpec {
+            lights: vec!["key".to_owned()],
+            weighting: "luminance".to_owned(),
+            size,
+        });
+        value
+            .validate()
+            .expect("the ends of the size range are valid");
+    }
+
+    for size in [0, 4097] {
+        let mut value = minimal();
+        value.direction = Some(DirectionSpec {
+            lights: vec!["key".to_owned()],
+            weighting: "luminance".to_owned(),
+            size,
+        });
+        assert_problem(&value, "direction.size must be from 1 to 4096");
+    }
+}
+
+#[test]
+fn the_tracing_settings_must_be_sane() {
+    let mut value = minimal();
+    value.settings.samples = 0;
+    assert_problem(&value, "settings.samples must be above 0");
+
+    let mut value = minimal();
+    value.settings.bounces = 2;
+    value.settings.diffuse_bounces = 2;
+    value.validate().expect("equal bounce counts are allowed");
+
+    let mut value = minimal();
+    value.settings.bounces = 2;
+    value.settings.diffuse_bounces = 3;
+    assert_problem(&value, "settings.diffuseBounces is above settings.bounces");
+
+    for clamp in [0.0, 1.0] {
+        let mut value = minimal();
+        value.settings.indirect_clamp = clamp;
+        value.validate().expect("a clamp at or above zero is valid");
+    }
+    for clamp in [-1.0, f32::NAN, f32::INFINITY] {
+        let mut value = minimal();
+        value.settings.indirect_clamp = clamp;
+        assert_problem(
+            &value,
+            "settings.indirectClamp must be finite and 0 or more",
+        );
+    }
+
+    for gain in [0.0, 1.0] {
+        let mut value = minimal();
+        value.settings.gain = gain;
+        value.validate().expect("a gain at or above zero is valid");
+    }
+    for gain in [-1.0, f32::NAN, f32::INFINITY] {
+        let mut value = minimal();
+        value.settings.gain = gain;
+        assert_problem(&value, "settings.gain must be finite and 0 or more");
+    }
+}
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn temp_path(tag: &str) -> std::path::PathBuf {
+    let count = COUNTER.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!(
+        "tandoor-validation-{tag}-{}-{count}.json",
+        std::process::id()
+    ))
+}
+
+#[test]
+fn load_names_the_file_it_cannot_read_or_parse() {
+    let missing = temp_path("missing");
+    let error = BakeDescription::load(&missing).expect_err("a missing file");
+    assert!(matches!(error, BakeError::Read { .. }));
+
+    let malformed = temp_path("malformed");
+    std::fs::write(&malformed, "{ not a description").expect("write");
+    let error = BakeDescription::load(&malformed).expect_err("malformed JSON");
+    let _ = std::fs::remove_file(&malformed);
+    match error {
+        BakeError::Parse { path, .. } => {
+            assert!(path.ends_with(&format!("{}", malformed.display())))
+        }
+        other => panic!("expected a parse error, got {other:?}"),
+    }
+}
+
+#[test]
+fn omitted_fields_take_their_defaults() {
+    let document = serde_json::json!({
+        "schemaVersion": 0,
+        "scene": { "file": "demo.glb" },
+        "pages": [{
+            "name": "demo",
+            "width": 8,
+            "height": 8,
+            "targets": ["floor"]
+        }],
+        "lights": [{
+            "name": "key",
+            "kind": "point",
+            "watts": 100.0,
+            "position": [0.0, 1.0, 0.0]
+        }],
+        "direction": { "lights": ["key"] },
+        "settings": {}
+    });
+    let value: BakeDescription = serde_json::from_value(document).expect("the defaults apply");
+    value
+        .validate()
+        .expect("the defaulted description is valid");
+
+    assert_eq!(value.scene.unit_scale, 1.0);
+    assert_eq!(value.pages[0].uv_set, 1);
+    assert!(value.lights[0].cast_shadows);
+    assert_eq!(value.lights[0].color, [1.0, 1.0, 1.0]);
+    let direction = value.direction.as_ref().expect("a direction spec");
+    assert_eq!(direction.weighting, "luminance");
+    assert_eq!(direction.size, 1024);
+    assert_eq!(value.settings.samples, 1024);
+    assert_eq!(value.settings.bounces, 10);
+    assert_eq!(value.settings.diffuse_bounces, 8);
+    assert_eq!(value.settings.indirect_clamp, 1.0);
+    assert_eq!(value.settings.seed, 0);
+    assert_eq!(value.settings.gain, 1.0);
+}

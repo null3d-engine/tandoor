@@ -5,8 +5,10 @@
 //! wgpu device, the acceleration structures and the tracers.
 
 pub mod bake;
+pub mod bvh;
 pub mod exr;
 pub mod hash;
+pub mod light;
 pub mod manifest;
 pub mod raster;
 pub mod scene;

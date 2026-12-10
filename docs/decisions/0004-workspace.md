@@ -5,13 +5,17 @@
 
 ## Decision
 
-The Rust workspace has three crates:
+The Rust workspace has four crates:
 
 - `tandoor-core`: scene input, bake description, texel rasteriser, light table,
   EXR writer and manifest.
 - `tandoor-gpu`: the wgpu device, acceleration structures, hardware and software
-  tracers.
+  tracers, and the mapping from the core light table to the records the shader
+  reads.
+- `tandoor`: the public library facade and its one bake operation.
 - `tandoor-cli`: the `tandoor` binary.
+
+Decision D-0014 fixes the boundary between these crates.
 
 ## Reason
 
