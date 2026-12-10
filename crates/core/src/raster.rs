@@ -1458,7 +1458,9 @@ fn mesh_of(raster: &Rasterised, triangle: u32) -> u32 {
     }
 }
 
-fn barycentric(point: Vec2, a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Option<[f32; 3]> {
+/// The unclamped barycentrics of a point in the triangle, or `None` when the
+/// triangle's area is too small to define them.
+fn raw_weights(point: Vec2, a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Option<[f32; 3]> {
     let a = Vec2::from_array(a);
     let b = Vec2::from_array(b);
     let c = Vec2::from_array(c);
@@ -1471,10 +1473,15 @@ fn barycentric(point: Vec2, a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Option<[f3
     }
     let l1 = (v2.x * v1.y - v1.x * v2.y) / denominator;
     let l2 = (v0.x * v2.y - v2.x * v0.y) / denominator;
-    let l0 = 1.0 - l1 - l2;
-    let epsilon = -1e-6;
-    if l0 >= epsilon && l1 >= epsilon && l2 >= epsilon {
-        Some([l0, l1, l2])
+    Some([1.0 - l1 - l2, l1, l2])
+}
+
+/// Barycentrics of a point inside or on the triangle. A point outside any
+/// edge, even by a rounding error, returns `None`.
+fn barycentric(point: Vec2, a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Option<[f32; 3]> {
+    let weights = raw_weights(point, a, b, c)?;
+    if weights.iter().all(|weight| *weight >= 0.0) {
+        Some(weights)
     } else {
         None
     }
@@ -1484,25 +1491,13 @@ fn barycentric(point: Vec2, a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Option<[f3
 /// foot when the point lies inside, otherwise the closest point on the
 /// nearest edge segment (which includes the vertices).
 fn closest_barycentric(point: Vec2, a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Option<[f32; 3]> {
+    let weights = raw_weights(point, a, b, c)?;
+    if weights.iter().all(|weight| *weight >= 0.0) {
+        return Some(weights);
+    }
     let a = Vec2::from_array(a);
     let b = Vec2::from_array(b);
     let c = Vec2::from_array(c);
-    let v0 = b - a;
-    let v1 = c - a;
-    let v2 = point - a;
-    let denominator = v0.x * v1.y - v1.x * v0.y;
-    if denominator.abs() < UV_EPSILON {
-        return None;
-    }
-    let l1 = (v2.x * v1.y - v1.x * v2.y) / denominator;
-    let l2 = (v0.x * v2.y - v2.x * v0.y) / denominator;
-    let l0 = 1.0 - l1 - l2;
-    let epsilon = -1e-6;
-    // A point up to 1e-6 outside is treated as inside; its stored point is
-    // within 1e-6 UV of the edge.
-    if l0 >= epsilon && l1 >= epsilon && l2 >= epsilon {
-        return Some([l0, l1, l2]);
-    }
     let mut best: Option<(f32, [f32; 3])> = None;
     for (index, (start, end)) in [(a, b), (b, c), (c, a)].into_iter().enumerate() {
         let edge = end - start;
@@ -1564,19 +1559,6 @@ mod tests {
             let triangle = raster.triangles[texel.triangle as usize];
             assert!(scene.meshes[triangle.mesh as usize].target);
         }
-    }
-
-    fn raw_weights(point: Vec2, a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> [f32; 3] {
-        let a = Vec2::from_array(a);
-        let b = Vec2::from_array(b);
-        let c = Vec2::from_array(c);
-        let v0 = b - a;
-        let v1 = c - a;
-        let v2 = point - a;
-        let denominator = v0.x * v1.y - v1.x * v0.y;
-        let l1 = (v2.x * v1.y - v1.x * v2.y) / denominator;
-        let l2 = (v0.x * v2.y - v2.x * v0.y) / denominator;
-        [1.0 - l1 - l2, l1, l2]
     }
 
     fn mesh(name: &str, z: f32, target: bool, light_uvs: Vec<[f32; 2]>) -> Mesh {
@@ -1878,7 +1860,7 @@ mod tests {
         let b = [10.0, 0.0];
         let c = [0.0, 0.001];
         let point = Vec2::new(3.3125, 0.0625);
-        let weights = raw_weights(point, a, b, c);
+        let weights = raw_weights(point, a, b, c).expect("the raw weights");
         assert!(weights[0] < 0.0, "the premise: {weights:?}");
 
         let bary = closest_barycentric(point, a, b, c).expect("the closest point");
@@ -1923,6 +1905,48 @@ mod tests {
     }
 
     #[test]
+    fn a_point_just_outside_takes_the_edge_foot_not_the_clamped_point() {
+        // The point sits eight tenths of a millionth of a UV unit below the
+        // B-C edge, inside the tolerance the old inside test allowed. The
+        // true foot is on that edge; clamping the negative A weight alone
+        // would move the stored point along the A-C weights instead.
+        let a = [2.0, 1.0];
+        let b = [0.0, 0.0];
+        let c = [2.0, 0.0];
+        let point = Vec2::new(1.0, -8.0e-7);
+        let raw = raw_weights(point, a, b, c).expect("the raw weights");
+        assert!(
+            raw[0] < 0.0 && raw[0] > -1e-6,
+            "the premise: the point is just outside: {raw:?}"
+        );
+        assert!(
+            barycentric(point, a, b, c).is_none(),
+            "the inside test must reject a negative weight"
+        );
+
+        let bary = closest_barycentric(point, a, b, c).expect("the closest point");
+        assert!(
+            bary.iter().all(|weight| *weight >= 0.0),
+            "the closest point holds a negative weight: {bary:?}"
+        );
+        assert!(bary[0].abs() < 1e-7, "the point lies on the edge: {bary:?}");
+        let reconstructed = Vec2::new(
+            bary[0] * a[0] + bary[1] * b[0] + bary[2] * c[0],
+            bary[0] * a[1] + bary[1] * b[1] + bary[2] * c[1],
+        );
+        assert!(
+            (reconstructed - Vec2::new(1.0, 0.0)).length() < 1e-7,
+            "the closest point is {reconstructed:?}, not the edge foot"
+        );
+
+        let clamped = Vec2::new(raw[1] * b[0] + raw[2] * c[0], raw[1] * b[1] + raw[2] * c[1]);
+        assert!(
+            (reconstructed - clamped).length() > 5e-7,
+            "the stored point is the clamped point {clamped:?}, not the foot"
+        );
+    }
+
+    #[test]
     fn a_two_negative_point_can_still_closest_an_edge() {
         // Two negative weights do not imply the vertex: the true closest
         // point is on the C-A edge, while the clamp returns vertex A.
@@ -1930,7 +1954,7 @@ mod tests {
         let b = [1.0, 0.0];
         let c = [-0.9, 0.1];
         let point = Vec2::new(-0.2, -0.05);
-        let weights = raw_weights(point, a, b, c);
+        let weights = raw_weights(point, a, b, c).expect("the raw weights");
         assert!(
             weights[1] < 0.0 && weights[2] < 0.0,
             "the premise: {weights:?}"
@@ -1958,7 +1982,7 @@ mod tests {
         let b = [1.0, 0.0];
         let c = [0.0, 1.0];
         let point = Vec2::new(-0.1, -0.1);
-        let weights = raw_weights(point, a, b, c);
+        let weights = raw_weights(point, a, b, c).expect("the raw weights");
         assert!(
             weights[1] < 0.0 && weights[2] < 0.0,
             "the premise: {weights:?}"

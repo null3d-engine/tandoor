@@ -58,6 +58,7 @@ pub struct BakeDescription {
 
 /// The scene file and the working unit scale.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SceneRef {
     /// The glTF file, relative to the bake description.
     pub file: String,

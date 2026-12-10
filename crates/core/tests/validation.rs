@@ -541,6 +541,52 @@ fn an_unknown_setting_is_refused() {
 }
 
 #[test]
+fn an_unknown_scene_field_is_refused() {
+    let document = serde_json::json!({
+        "schemaVersion": 0,
+        "scene": { "file": "demo.glb", "unitScaled": 2.0 },
+        "pages": [{
+            "name": "demo",
+            "width": 8,
+            "height": 8,
+            "targets": ["floor"]
+        }]
+    });
+    let error = serde_json::from_value::<BakeDescription>(document)
+        .expect_err("a misspelled scene field must not pass");
+    assert!(error.to_string().contains("unknown field"), "{error}");
+}
+
+#[test]
+fn the_scene_unit_scale_reads_its_camel_case_key() {
+    let document = serde_json::json!({
+        "schemaVersion": 0,
+        "scene": { "file": "demo.glb", "unitScale": 2.5 },
+        "pages": [{
+            "name": "demo",
+            "width": 8,
+            "height": 8,
+            "targets": ["floor"]
+        }]
+    });
+    let value: BakeDescription = serde_json::from_value(document).expect("the scene unit scale");
+    assert_eq!(value.scene.unit_scale, 2.5);
+}
+
+#[test]
+fn the_schema_closes_the_scene_object() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/bake-description.schema.json");
+    let text = std::fs::read_to_string(path).expect("the schema file");
+    let schema: serde_json::Value = serde_json::from_str(&text).expect("the schema JSON");
+    assert_eq!(
+        schema["properties"]["scene"]["additionalProperties"],
+        serde_json::json!(false),
+        "the scene object must deny unknown fields like the page and settings"
+    );
+}
+
+#[test]
 fn the_footprint_rule_settings_stay_in_range() {
     let mut value = minimal();
 

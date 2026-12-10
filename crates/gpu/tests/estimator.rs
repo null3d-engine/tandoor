@@ -1070,6 +1070,30 @@ fn constant_uv_box(uv: [f32; 2], material: usize, target: bool) -> Mesh {
     }
 }
 
+/// A floor chart that ends inside the page, under a constant-coordinate box.
+/// The chart's edge texels hold sub-samples beyond their centres, so the
+/// rasteriser shades them without making them chart. The box is black, so the
+/// bounce rays that its hits record add no radiance to the floor.
+fn sub_sample_fixture(samples: u32, bounces: u32) -> (BakeDescription, Scene) {
+    let mut black = white_material();
+    black.base_color = [0.0; 3];
+    let scene = Scene {
+        meshes: vec![
+            floor_with_chart(0.585, 0.585),
+            constant_uv_box([0.5, 0.5], 1, true),
+        ],
+        materials: vec![white_material(), black],
+        images: Vec::new(),
+        triangle_count: 20,
+    };
+    let mut bake = fixture_bake(0.0, samples, bounces, false);
+    bake.pages[0].width = 16;
+    bake.pages[0].height = 16;
+    bake.pages[0].targets = vec!["floor".to_owned(), "box".to_owned()];
+    bake.pages[0].blockers = Vec::new();
+    (bake, scene)
+}
+
 fn blend_material(alpha: f32) -> Material {
     let mut material = white_material();
     material.alpha_mode = AlphaMode::Blend;
@@ -1610,24 +1634,9 @@ fn the_tracer_visits_sub_sample_only_edge_texels() {
         return;
     };
     let samples = 2_u32;
-    // The floor's chart ends at u = v = 0.585 of a 16 x 16 page. Texels 0..8
-    // hold a centre; texel 9 is outside by its centre but holds a left or
-    // bottom sub-sample, so the rasteriser emits it for shading without making
-    // it chart.
-    let scene = Scene {
-        meshes: vec![
-            floor_with_chart(0.585, 0.585),
-            constant_uv_box([0.5, 0.5], 0, true),
-        ],
-        materials: vec![white_material()],
-        images: Vec::new(),
-        triangle_count: 20,
-    };
-    let mut bake = fixture_bake(0.0, samples, 1, false);
-    bake.pages[0].width = 16;
-    bake.pages[0].height = 16;
-    bake.pages[0].targets = vec!["floor".to_owned(), "box".to_owned()];
-    bake.pages[0].blockers = Vec::new();
+    // The floor's chart ends at u = v = 0.585 of a 16 x 16 page, before the
+    // texel-9 centres but after their inner sub-samples.
+    let (bake, scene) = sub_sample_fixture(samples, 1);
     let raster = raster(&bake, &scene);
     assert!(
         raster.shading_texels() > raster.covered_texels(),
@@ -1655,6 +1664,61 @@ fn the_tracer_visits_sub_sample_only_edge_texels() {
         "the sub-sample-only texels are visited"
     );
     assert_eq!(report.footprint.outside_chart_hits, 0);
+}
+
+#[test]
+fn a_sub_sample_only_texel_is_traced_at_its_stored_point() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the sub-sample point run: no GPU adapter is available");
+        return;
+    };
+    let samples = 1_u32;
+    // One bounce sends a gather ray from every shading texel into the black
+    // box, so the footprint count names the visited texels while the map
+    // holds the direct term alone.
+    let (bake, scene) = sub_sample_fixture(samples, 1);
+    let raster = raster(&bake, &scene);
+    assert!(
+        raster.shading_texels() > raster.covered_texels(),
+        "the fixture must hold a sub-sample-only edge texel: chart {}, shading {}",
+        raster.covered_texels(),
+        raster.shading_texels()
+    );
+
+    let report = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
+    assert_eq!(
+        report.footprint.checked_hits,
+        raster.shading_texels() * u64::from(samples),
+        "the tracer visits every shading texel"
+    );
+
+    let set = LightSet::build(&bake, [0.0; 3]);
+    let light = &set.lights[0];
+    let mut shading_only = 0;
+    for (index, texel) in raster.texels.iter().enumerate() {
+        let page_x = texel.page % raster.width;
+        let page_y = texel.page / raster.width;
+        if raster.is_covered(page_x, page_y) {
+            continue;
+        }
+        shading_only += 1;
+        let (point, normal) = texel_point(&raster, index);
+        let expected = light.contribution_over_pi(point, normal, light.position);
+        let actual = report.radiance[texel.page as usize];
+        for channel in 0..3 {
+            let tolerance = 1e-4_f32.max(expected[channel] * 1e-3);
+            assert!(
+                (actual[channel] - expected[channel]).abs() <= tolerance,
+                "texel {index} channel {channel}: {} against {} at its stored point",
+                actual[channel],
+                expected[channel]
+            );
+        }
+    }
+    assert!(
+        shading_only > 0,
+        "the fixture holds no texel that shading alone emits"
+    );
 }
 
 #[test]

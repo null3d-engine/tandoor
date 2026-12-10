@@ -26,7 +26,7 @@
 					"description": "Metres in one scene unit."
 				}
 			},
-			"additionalProperties": true
+			"additionalProperties": false
 		},
 		"pages": {
 			"type": "array",
