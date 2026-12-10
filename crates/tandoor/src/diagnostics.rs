@@ -111,18 +111,23 @@ pub(crate) fn ensure_diagnostics_free(
 /// and the file name kept, so a symlinked directory or a `..` component still
 /// compares equal. A parent that does not exist stays as written; the write
 /// reports it.
-fn comparable_path(path: &Path) -> PathBuf {
+fn comparable_path(path: &Path) -> Result<PathBuf, BakeError> {
     comparable_path_within(path, 0)
 }
 
-/// Follow at most eight links, so a symlink cycle cannot recurse forever.
-fn comparable_path_within(path: &Path, follows: usize) -> PathBuf {
+/// Follow at most eight links. A longer or cyclic chain is refused, because its
+/// final target cannot be known and the write must not follow it.
+fn comparable_path_within(path: &Path, follows: usize) -> Result<PathBuf, BakeError> {
     if let Ok(canonical) = std::fs::canonicalize(path) {
-        return canonical;
+        return Ok(canonical);
     }
-    if follows < 8
-        && let Ok(target) = std::fs::read_link(path)
-    {
+    if let Ok(target) = std::fs::read_link(path) {
+        if follows >= 8 {
+            return Err(BakeError::OutputSymlinkChain {
+                path: path.display().to_string(),
+                max: 8,
+            });
+        }
         let resolved = if target.is_absolute() {
             target
         } else {
@@ -137,33 +142,35 @@ fn comparable_path_within(path: &Path, follows: usize) -> PathBuf {
         return comparable_path_within(&resolved, follows + 1);
     }
     let Some(name) = path.file_name() else {
-        return path.to_path_buf();
+        return Ok(path.to_path_buf());
     };
-    match path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        Some(parent) => match std::fs::canonicalize(parent) {
-            Ok(canonical) => canonical.join(name),
-            Err(_) => path.to_path_buf(),
+    Ok(
+        match path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            Some(parent) => match std::fs::canonicalize(parent) {
+                Ok(canonical) => canonical.join(name),
+                Err(_) => path.to_path_buf(),
+            },
+            None => std::env::current_dir()
+                .map(|current| current.join(name))
+                .unwrap_or_else(|_| PathBuf::from(name)),
         },
-        None => std::env::current_dir()
-            .map(|current| current.join(name))
-            .unwrap_or_else(|_| PathBuf::from(name)),
-    }
+    )
 }
 
 /// True when two paths name the same file, including through a file or parent
 /// symlink, a `..` component, or a case difference on a filesystem that
 /// ignores case.
-fn same_path(first: &Path, second: &Path) -> bool {
-    let first = comparable_path(first);
-    let second = comparable_path(second);
+fn same_path(first: &Path, second: &Path) -> Result<bool, BakeError> {
+    let first = comparable_path(first)?;
+    let second = comparable_path(second)?;
     if first == second {
-        return true;
+        return Ok(true);
     }
-    cfg!(any(target_os = "macos", target_os = "windows"))
-        && first.to_string_lossy().to_lowercase() == second.to_string_lossy().to_lowercase()
+    Ok(cfg!(any(target_os = "macos", target_os = "windows"))
+        && first.to_string_lossy().to_lowercase() == second.to_string_lossy().to_lowercase())
 }
 
 /// Refuse two outputs that name the same file.
@@ -185,7 +192,7 @@ pub(crate) fn check_diagnostic_paths(
     }
     for (index, (first_role, first_path)) in named.iter().enumerate() {
         for (second_role, second_path) in &named[index + 1..] {
-            if same_path(first_path, second_path) {
+            if same_path(first_path, second_path)? {
                 return Err(BakeError::DiagnosticPathCollision {
                     first: format!("{first_role} ({})", first_path.display()),
                     second: format!("{second_role} ({})", second_path.display()),
@@ -695,6 +702,67 @@ mod tests {
             check_diagnostic_paths(Some(&options), &[("the radiance file", radiance.as_path())])
                 .expect_err("the dangling mask symlink names the radiance file");
         assert!(error.to_string().contains("name the same file"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_over_long_symlink_chain_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let folder = temp_folder("long-chain");
+        let target = folder.join("target.bin");
+        // Nine links: link0 -> link1 -> ... -> link8 -> target.bin.
+        for index in 0..9 {
+            let link = folder.join(format!("link{index}.bin"));
+            let next = if index == 8 {
+                target.clone()
+            } else {
+                folder.join(format!("link{}.bin", index + 1))
+            };
+            if symlink(&next, &link).is_err() {
+                eprintln!("skipping the long chain case: the filesystem refused a symlink");
+                let _ = std::fs::remove_dir_all(&folder);
+                return;
+            }
+        }
+        let options = DiagnosticOptions {
+            mask: Some(folder.join("link0.bin")),
+            raster_record: Some(target),
+        };
+        let error =
+            check_diagnostic_paths(Some(&options), &[]).expect_err("the chain has nine links");
+        assert!(
+            error.to_string().contains("more than 8 symlinks"),
+            "{error}"
+        );
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_cycle_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let folder = temp_folder("cycle");
+        let first = folder.join("first.bin");
+        let second = folder.join("second.bin");
+        if symlink(&second, &first).is_err() || symlink(&first, &second).is_err() {
+            eprintln!("skipping the cycle case: the filesystem refused a symlink");
+            let _ = std::fs::remove_dir_all(&folder);
+            return;
+        }
+        let options = DiagnosticOptions {
+            mask: Some(first),
+            raster_record: Some(folder.join("other.bin")),
+        };
+        let error = check_diagnostic_paths(Some(&options), &[]).expect_err("the chain cycles");
+        assert!(
+            error.to_string().contains("more than 8 symlinks"),
+            "{error}"
+        );
 
         let _ = std::fs::remove_dir_all(&folder);
     }

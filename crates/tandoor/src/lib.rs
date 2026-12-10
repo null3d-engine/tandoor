@@ -89,6 +89,10 @@ pub enum BakeError {
     OutputExists { paths: String },
     #[error("{first} and {second} name the same file; each output needs its own path")]
     DiagnosticPathCollision { first: String, second: String },
+    #[error(
+        "{path} follows more than {max} symlinks; an over-long or cyclic link chain is not a safe output path"
+    )]
+    OutputSymlinkChain { path: String, max: usize },
     #[error("the output file {path} has no UTF-8 file name")]
     OutputName { path: String },
     #[error("the outputs were only partly written: {message}")]
