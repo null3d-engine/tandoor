@@ -34,6 +34,23 @@ is quantized at that step. The bake has no higher-precision texture path today.
 The [fidelity limits](fidelity-limits.md#eight-bit-texture-store) page gives the
 cause, the failure mode and how to detect it.
 
+## Specular and IOR
+
+The bake reads `KHR_materials_specular.specularFactor` and
+`KHR_materials_ior.ior`. The specular factor is neutral at 1.0, the setting the
+measured panels use; the IOR defaults to 1.5. The diffuse weight follows a table
+measured from uniform panel references at that neutral level, across the
+roughness range. The table is linear between the measured points.
+
+At an indirect hit, a dielectric reflects its diffuse colour times the diffuse
+weight and keeps the complementary specular share. That share is achromatic. A
+metal reflects its coloured base colour times its metalness. This metal share is
+an energy-only approximation: the bake does not model the metal lobe's direction
+or roughness, so a scene with large metal areas can differ from the reference.
+
+The bake does not read `specularColorFactor` or the specular texture. A coloured
+or textured specular reflection is a known limitation of the model.
+
 ## Alpha
 
 A material's alpha is its base-colour factor alpha times its image alpha, then
