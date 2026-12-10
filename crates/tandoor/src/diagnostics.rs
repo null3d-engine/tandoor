@@ -103,12 +103,16 @@ pub(crate) fn ensure_diagnostics_free(
     })
 }
 
-/// The path with every existing parent canonicalised and the file name kept.
+/// The path with its identity resolved as far as it exists.
 ///
-/// Two spellings of one file, through a symlinked directory or a `..`
-/// component, therefore compare equal. A parent that does not exist stays as
-/// written; the write reports it.
+/// A file that exists is canonicalised in full, so a symlink compares equal to
+/// its target. Otherwise the parent is canonicalised and the file name kept, so
+/// a symlinked directory or a `..` component still compares equal. A parent
+/// that does not exist stays as written; the write reports it.
 fn comparable_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
     let Some(name) = path.file_name() else {
         return path.to_path_buf();
     };
@@ -126,8 +130,9 @@ fn comparable_path(path: &Path) -> PathBuf {
     }
 }
 
-/// True when two paths name the same file, including through a parent symlink,
-/// a `..` component, or a case difference on a filesystem that ignores case.
+/// True when two paths name the same file, including through a file or parent
+/// symlink, a `..` component, or a case difference on a filesystem that
+/// ignores case.
 fn same_path(first: &Path, second: &Path) -> bool {
     let first = comparable_path(first);
     let second = comparable_path(second);
@@ -584,6 +589,48 @@ mod tests {
         let error = check_diagnostic_paths(Some(&options), &[])
             .expect_err("a parent symlink names one file");
         assert!(error.to_string().contains("name the same file"), "{error}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_symlink_names_the_same_file() {
+        use std::os::unix::fs::symlink;
+
+        let folder = temp_folder("file-symlink");
+        let record = folder.join("record.bin");
+        std::fs::write(&record, b"record").expect("write the record");
+        let mask_link = folder.join("mask.bin");
+        if symlink(&record, &mask_link).is_err() {
+            eprintln!("skipping the file symlink case: the filesystem refused a symlink");
+            let _ = std::fs::remove_dir_all(&folder);
+            return;
+        }
+        let options = DiagnosticOptions {
+            mask: Some(mask_link.clone()),
+            raster_record: Some(record),
+        };
+        let error = check_diagnostic_paths(Some(&options), &[])
+            .expect_err("the mask symlink names the record");
+        assert!(error.to_string().contains("name the same file"), "{error}");
+
+        let radiance = folder.join("page.exr");
+        std::fs::write(&radiance, b"radiance").expect("write the radiance");
+        let planned_link = folder.join("planned-mask.bin");
+        if symlink(&radiance, &planned_link).is_err() {
+            eprintln!("skipping the planned output case: the filesystem refused a symlink");
+            let _ = std::fs::remove_dir_all(&folder);
+            return;
+        }
+        let options = DiagnosticOptions {
+            mask: Some(planned_link),
+            raster_record: None,
+        };
+        let error =
+            check_diagnostic_paths(Some(&options), &[("the radiance file", radiance.as_path())])
+                .expect_err("the mask symlink names the radiance file");
+        assert!(error.to_string().contains("name the same file"), "{error}");
+
         let _ = std::fs::remove_dir_all(&folder);
     }
 
