@@ -8,7 +8,9 @@
   "build": "release",
   "traceMode": "hardware ray query",
   "commit": "323e171",
+  "commitFull": "323e1711f0d8cc7fa421b63d698a759db44dc2d7",
   "commitNote": "",
+  "binarySha256": "3ff88f8686795fcda5d1d055f8e2f289452c9d0439cb1ba9084e75a485e335f7",
   "fixture": {
     "file": "fixtures/demo/demo-room.glb",
     "sha256": "4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5"
