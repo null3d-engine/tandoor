@@ -49,7 +49,7 @@ struct Material {
     // Metallic-roughness image rectangle.
     metallic_rect: vec4f,
     // x alpha mode (0 opaque, 1 mask, 2 blend), y mask cutoff, z base colour
-    // factor alpha.
+    // factor alpha, w the scale of the level-0.5 specular share.
     alpha: vec4f,
     // x base colour bucket, y metallic-roughness bucket. Each selects one of
     // the role's per-side texture arrays.
@@ -608,12 +608,13 @@ fn sample_metallic(bucket: u32, coordinate: vec2f, layer: i32) -> vec4f {
     return vec4f(1.0);
 }
 
-/// The Principled diffuse energy share at one roughness.
+/// The Principled diffuse energy share at one roughness, at Specular IOR
+/// Level 0.5 and IOR 1.5.
 ///
 /// The game measured the values on uniform CPU panels: base colour one,
-/// metallic zero, IOR 1.5, Specular IOR Level 0.5, no coat, sheen or
-/// transmission, at 0.05 roughness steps. The share is linear between the
-/// measured points.
+/// metallic zero, those specular settings, no coat, sheen or transmission, at
+/// 0.05 roughness steps. The share is linear between the measured points; the
+/// material's specular scale moves the complement of this curve.
 fn specular_energy_weight(roughness: f32) -> f32 {
     let points = array<f32, 21>(
         0.9600000, 0.9600003, 0.9600027, 0.9600134, 0.9600432,
@@ -631,12 +632,15 @@ fn specular_energy_weight(roughness: f32) -> f32 {
     return points[index] + (points[index + 1u] - points[index]) * fraction;
 }
 
-/// A surface's diffuse albedo: its textured base colour times the diffuse share.
+/// The radiance a surface reflects at an indirect hit.
 ///
 /// The metallic-roughness image packs metallic in blue and roughness in green.
-/// Principled's diffuse lobe is weighted by one minus the metalness and by the
-/// measured specular energy share at the surface's roughness, so a full metal
-/// reflects no diffuse light and a dielectric keeps its share of the albedo.
+/// The dielectric part of the surface diffuses its base colour times the
+/// measured diffuse share and retains the complementary specular share
+/// achromatically; the game's DIFFUSE/INDIRECT pass carries that reflection of
+/// the light at the hit. The metallic part reflects its coloured base colour.
+/// Only energy is modelled: the metal lobe's direction and roughness are not
+/// traced separately.
 fn material_albedo(material: Material, uv: vec2f) -> vec3f {
     // The base colour image's alpha is read by `material_alpha`, not here.
     var base = material.base.rgb;
@@ -665,7 +669,15 @@ fn material_albedo(material: Material, uv: vec2f) -> vec3f {
         metallic = metallic * sample.b;
         roughness = roughness * sample.g;
     }
-    return base * (1.0 - clamp(metallic, 0.0, 1.0)) * specular_energy_weight(roughness);
+    let share = clamp(
+        (1.0 - specular_energy_weight(roughness)) * material.alpha.w,
+        0.0,
+        1.0,
+    );
+    let dielectric = 1.0 - clamp(metallic, 0.0, 1.0);
+    let diffuse = base * (dielectric * (1.0 - share));
+    let specular = vec3f(dielectric * share) + base * clamp(metallic, 0.0, 1.0);
+    return diffuse + specular;
 }
 
 /// A surface's alpha at a point.

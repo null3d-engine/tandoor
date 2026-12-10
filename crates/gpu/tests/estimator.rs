@@ -51,6 +51,8 @@ fn white_material() -> Material {
         alpha_cutoff: 0.5,
         base_color_texture: None,
         metallic_roughness_texture: None,
+        specular_level: 0.5,
+        ior: 1.5,
     }
 }
 
@@ -1077,6 +1079,9 @@ fn constant_uv_box(uv: [f32; 2], material: usize, target: bool) -> Mesh {
 fn sub_sample_fixture(samples: u32, bounces: u32) -> (BakeDescription, Scene) {
     let mut black = white_material();
     black.base_color = [0.0; 3];
+    // A black dielectric would still retain the specular share; this fixture
+    // needs a surface that reflects nothing so the map holds the direct term.
+    black.specular_level = 0.0;
     let scene = Scene {
         meshes: vec![
             floor_with_chart(0.585, 0.585),

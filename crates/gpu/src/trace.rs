@@ -270,8 +270,8 @@ struct GpuMaterial {
     base_rect: [f32; 4],
     /// The metallic-roughness image's rectangle in the array.
     metallic_rect: [f32; 4],
-    /// The alpha mode (0 opaque, 1 mask, 2 blend), the mask cutoff and the
-    /// base colour factor's alpha.
+    /// The alpha mode (0 opaque, 1 mask, 2 blend), the mask cutoff, the base
+    /// colour factor's alpha and the scale of the level-0.5 specular share.
     alpha: [f32; 4],
     /// The base and metallic-roughness bucket indices, then two spare words.
     buckets: [u32; 4],
@@ -2640,7 +2640,7 @@ fn material_records(scene: &Scene, textures: &UploadedTextures) -> Vec<GpuMateri
                     material.alpha_mode.code() as f32,
                     material.alpha_cutoff,
                     material.base_color_alpha,
-                    0.0,
+                    material.specular_share_scale(),
                 ],
             }
         })
@@ -3268,6 +3268,8 @@ mod tests {
                     transform: TextureTransform::default(),
                 }),
                 metallic_roughness_texture: None,
+                specular_level: 0.5,
+                ior: 1.5,
             })
             .collect();
         Scene {
