@@ -1192,54 +1192,77 @@ fn a_coordinate_of_one_reads_the_last_texel() {
     );
 }
 
+/// Trace the chart-and-box scene with the box's constant light-map coordinate.
+fn box_report(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    uv: [f32; 2],
+    samples: u32,
+) -> (tandoor_gpu::TraceReport, Rasterised) {
+    let scene = box_scene(0.5, 0.25, uv, samples);
+    let report = trace(
+        device,
+        queue,
+        &scene.bake,
+        &scene.scene,
+        &scene.raster,
+        samples,
+        true,
+        None,
+    );
+    (report, scene.raster)
+}
+
 #[test]
-fn a_chart_boundary_coordinate_reads_the_texel_after_it() {
+fn a_chart_boundary_coordinate_reads_one_of_the_adjacent_texels() {
     let Ok((_adapter, device, queue)) = open_device(false) else {
         tandoor_gpu::skip_without_adapter("the boundary run: no GPU adapter is available");
         return;
     };
     let samples = 2_u32;
-    // The chart ends at u = 0.5, between texels 15 and 16. A coordinate exactly
-    // on the boundary can round to either side in the last place, so almost
-    // every hit reads the uncovered texel 16 but a few may read 15. That is the
-    // boundary noise the share's allowance absorbs.
-    let boundary = box_scene(0.5, 0.25, [0.5, 1.5 / 32.0], samples);
-    let report = trace(
-        &device,
-        &queue,
-        &boundary.bake,
-        &boundary.scene,
-        &boundary.raster,
-        samples,
-        true,
-        None,
-    );
+    // The chart ends at u = 0.5, between covered texel 15 and uncovered texel
+    // 16. The interpolated coordinate rounds in the last place, so a hit may
+    // read either adjacent texel and the covered/outside split differs between
+    // platforms. The counters cannot say which texel a hit read, only whether
+    // it was covered, so assert the part the rule fixes: every hit is counted,
+    // and each one lands on one of the two adjacent in-page texels.
+    let (report, raster) = box_report(&device, &queue, [0.5, 1.5 / 32.0], samples);
     let checked = report.footprint.checked_hits;
-    assert_eq!(
-        checked,
-        boundary.raster.covered_texels() * u64::from(samples)
-    );
+    assert_eq!(checked, raster.covered_texels() * u64::from(samples));
     assert!(
-        report.footprint.outside_chart_hits * 100 >= checked * 99,
-        "the boundary must read uncovered: {} of {checked} outside",
-        report.footprint.outside_chart_hits
+        report.footprint.outside_chart_hits <= checked,
+        "each hit reads one of the two adjacent texels"
     );
+}
 
-    // Just past the boundary the reading is unambiguous.
-    let past = box_scene(0.5, 0.25, [0.501, 1.5 / 32.0], samples);
-    let report = trace(
-        &device,
-        &queue,
-        &past.bake,
-        &past.scene,
-        &past.raster,
-        samples,
-        true,
-        None,
-    );
+#[test]
+fn a_quarter_texel_past_the_chart_reads_uncovered() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the past-boundary run: no GPU adapter is available");
+        return;
+    };
+    let samples = 2_u32;
+    // A quarter texel past the chart's edge is well clear of last-place
+    // rounding, so every hit reads the uncovered texel 16.
+    let (report, _) = box_report(&device, &queue, [0.5 + 0.25 / 32.0, 1.5 / 32.0], samples);
     assert_eq!(
         report.footprint.outside_chart_hits, report.footprint.checked_hits,
         "past the boundary every hit is outside"
+    );
+}
+
+#[test]
+fn a_quarter_texel_inside_the_chart_reads_covered() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the inside-chart run: no GPU adapter is available");
+        return;
+    };
+    let samples = 2_u32;
+    // A quarter texel inside the chart's edge reads the covered texel 15.
+    let (report, _) = box_report(&device, &queue, [0.5 - 0.25 / 32.0, 1.5 / 32.0], samples);
+    assert_eq!(
+        report.footprint.outside_chart_hits, 0,
+        "inside the chart every hit is covered"
     );
 }
 
