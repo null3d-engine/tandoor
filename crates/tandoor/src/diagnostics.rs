@@ -103,6 +103,41 @@ pub(crate) fn ensure_diagnostics_free(
     })
 }
 
+/// The path with every existing parent canonicalised and the file name kept.
+///
+/// Two spellings of one file, through a symlinked directory or a `..`
+/// component, therefore compare equal. A parent that does not exist stays as
+/// written; the write reports it.
+fn comparable_path(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => match std::fs::canonicalize(parent) {
+            Ok(canonical) => canonical.join(name),
+            Err(_) => path.to_path_buf(),
+        },
+        None => std::env::current_dir()
+            .map(|current| current.join(name))
+            .unwrap_or_else(|_| PathBuf::from(name)),
+    }
+}
+
+/// True when two paths name the same file, including through a parent symlink,
+/// a `..` component, or a case difference on a filesystem that ignores case.
+fn same_path(first: &Path, second: &Path) -> bool {
+    let first = comparable_path(first);
+    let second = comparable_path(second);
+    if first == second {
+        return true;
+    }
+    cfg!(any(target_os = "macos", target_os = "windows"))
+        && first.to_string_lossy().to_lowercase() == second.to_string_lossy().to_lowercase()
+}
+
 /// Refuse two outputs that name the same file.
 ///
 /// A later write would replace the file while an earlier record kept its own
@@ -122,7 +157,7 @@ pub(crate) fn check_diagnostic_paths(
     }
     for (index, (first_role, first_path)) in named.iter().enumerate() {
         for (second_role, second_path) in &named[index + 1..] {
-            if first_path == second_path {
+            if same_path(first_path, second_path) {
                 return Err(BakeError::DiagnosticPathCollision {
                     first: format!("{first_role} ({})", first_path.display()),
                     second: format!("{second_role} ({})", second_path.display()),
@@ -246,16 +281,6 @@ pub fn mask(options: &MaskOptions) -> Result<MaskReport, BakeError> {
         description.direction.as_ref(),
         shipped_size,
     )?;
-    let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
-    let mut scene = Scene::load(&scene_path, &page).map_err(BakeError::scene)?;
-    scene.scale(description.scene.unit_scale);
-    let prepared = rasterise_page(
-        &scene,
-        &page,
-        &options.sampled_sizes,
-        shipped_size,
-        direction_size,
-    )?;
     let requested = DiagnosticOptions {
         mask: Some(options.mask.clone()),
         raster_record: options.raster_record.clone(),
@@ -267,6 +292,16 @@ pub fn mask(options: &MaskOptions) -> Result<MaskReport, BakeError> {
             options.raster_record.as_deref(),
         ],
         options.force,
+    )?;
+    let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
+    let mut scene = Scene::load(&scene_path, &page).map_err(BakeError::scene)?;
+    scene.scale(description.scene.unit_scale);
+    let prepared = rasterise_page(
+        &scene,
+        &page,
+        &options.sampled_sizes,
+        shipped_size,
+        direction_size,
     )?;
     let diagnostics = write_page_diagnostics(&prepared.raster, Some(&requested))?
         .expect("the run asked for a mask");
@@ -510,6 +545,59 @@ mod tests {
         check_diagnostic_paths(Some(&distinct), &[("the radiance file", planned.as_path())])
             .expect("distinct paths");
 
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_dot_dot_component_names_the_same_file() {
+        let folder = temp_folder("dotdot");
+        let nested = folder.join("nested");
+        std::fs::create_dir(&nested).expect("create the nested folder");
+        let options = DiagnosticOptions {
+            mask: Some(folder.join("page.bin")),
+            raster_record: Some(nested.join("..").join("page.bin")),
+        };
+        let error = check_diagnostic_paths(Some(&options), &[])
+            .expect_err("the same file by two spellings");
+        assert!(error.to_string().contains("name the same file"), "{error}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_symlink_names_the_same_file() {
+        use std::os::unix::fs::symlink;
+
+        let folder = temp_folder("symlink");
+        let real = folder.join("real");
+        std::fs::create_dir(&real).expect("create the real folder");
+        let link = folder.join("link");
+        if symlink(&real, &link).is_err() {
+            eprintln!("skipping the symlink case: the filesystem refused a symlink");
+            let _ = std::fs::remove_dir_all(&folder);
+            return;
+        }
+        let options = DiagnosticOptions {
+            mask: Some(real.join("page.bin")),
+            raster_record: Some(link.join("page.bin")),
+        };
+        let error = check_diagnostic_paths(Some(&options), &[])
+            .expect_err("a parent symlink names one file");
+        assert!(error.to_string().contains("name the same file"), "{error}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_case_difference_names_the_same_file() {
+        let folder = temp_folder("case");
+        let options = DiagnosticOptions {
+            mask: Some(folder.join("page.bin")),
+            raster_record: Some(folder.join("PAGE.BIN")),
+        };
+        let error = check_diagnostic_paths(Some(&options), &[])
+            .expect_err("a case difference names one file here");
+        assert!(error.to_string().contains("name the same file"), "{error}");
         let _ = std::fs::remove_dir_all(&folder);
     }
 

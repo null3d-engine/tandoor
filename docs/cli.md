@@ -182,7 +182,9 @@ can obtain the candidate's own chart set without a bake. It takes `--page`,
 - `--raster-record <file>` also writes the per-texel raster record.
 - `--force` replaces existing files.
 
-It runs the same input audit as the bake and fails on the same faults. It
+It runs the same input audit as the bake and fails on the same faults. The
+audit includes the description's direction side, as the `bake` command does; a
+library caller can choose `DirectionOutput::Off` to leave that side out. It
 prints the page's texel count, valid (chart) texels, charts, mirrored triangles
 and degenerate triangles, which are the counts the bake reports for the same
 page. It does not trace, so it needs no GPU.

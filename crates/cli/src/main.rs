@@ -208,7 +208,7 @@ fn main() -> Result<()> {
                 force,
                 max_outside_chart_share,
                 direction: direction_option(&direction),
-                footprint_distance: footprint_distance.is_some(),
+                footprint_distance: footprint_distance.clone(),
                 diagnostics: diagnostic_options(&mask, &raster_record),
             };
             let cancel = install_cancellation()?;
@@ -255,7 +255,7 @@ fn main() -> Result<()> {
                 force,
                 max_outside_chart_share,
                 direction: direction_option(&direction),
-                footprint_distance: false,
+                footprint_distance: None,
                 diagnostics: diagnostic_options(&mask, &raster_record),
             };
             let cancel = install_cancellation()?;

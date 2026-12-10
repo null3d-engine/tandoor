@@ -78,7 +78,7 @@ fn options(bake: &std::path::Path, output: &std::path::Path, software: bool) -> 
         force: true,
         max_outside_chart_share: None,
         direction: DirectionOutput::Description,
-        footprint_distance: false,
+        footprint_distance: None,
         diagnostics: None,
     }
 }
@@ -813,7 +813,7 @@ fn bake_blocked_with(scene: &BlockedScene, tag: &str, software: bool) -> Vec<[f3
         force: true,
         max_outside_chart_share: None,
         direction: DirectionOutput::Description,
-        footprint_distance: false,
+        footprint_distance: None,
         diagnostics: None,
     };
     let report = run_bake(&options, &CancellationToken::new(), |_| {}).expect("the blocked bake");
@@ -1497,7 +1497,7 @@ fn the_zero_share_counts_chart_texels() {
         force: true,
         max_outside_chart_share: None,
         direction: DirectionOutput::Description,
-        footprint_distance: false,
+        footprint_distance: None,
         diagnostics: None,
     };
     let report =

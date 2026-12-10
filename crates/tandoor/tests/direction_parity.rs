@@ -324,7 +324,7 @@ fn run_configuration(
         force: true,
         max_outside_chart_share: None,
         direction: DirectionOutput::Description,
-        footprint_distance: false,
+        footprint_distance: None,
         diagnostics: None,
     };
     let report =

@@ -99,15 +99,10 @@ pub fn bake(
             options.force,
         )?;
     }
-    let mut planned_paths: Vec<(&'static str, &Path)> = Vec::new();
-    if let Some(planned) = &planned {
-        planned_paths.push(("the radiance file", &planned.radiance));
-        planned_paths.push(("the manifest", &planned.manifest));
-        if let Some(direction) = &planned.direction {
-            planned_paths.push(("the direction file", direction));
-        }
-    }
-    crate::diagnostics::check_diagnostic_paths(options.diagnostics.as_ref(), &planned_paths)?;
+    crate::diagnostics::check_diagnostic_paths(
+        options.diagnostics.as_ref(),
+        &planned_output_paths(planned.as_ref(), options.footprint_distance.as_deref()),
+    )?;
 
     let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
     let scene_hash = hash(&scene_path)?;
@@ -455,7 +450,7 @@ pub fn bake(
         footprint,
         trace,
         direction: direction_summary,
-        footprint_distance: if options.footprint_distance {
+        footprint_distance: if options.footprint_distance.is_some() {
             traced.footprint_distance.clone()
         } else {
             None
@@ -483,6 +478,26 @@ pub(crate) fn select_page(
             index,
             count: description.pages.len(),
         })
+}
+
+/// The output files the collision guard sees: the planned bake files and the
+/// distance histogram the caller writes.
+fn planned_output_paths<'a>(
+    planned: Option<&'a PlannedOutput>,
+    footprint_distance: Option<&'a Path>,
+) -> Vec<(&'static str, &'a Path)> {
+    let mut paths = Vec::new();
+    if let Some(planned) = planned {
+        paths.push(("the radiance file", planned.radiance.as_path()));
+        paths.push(("the manifest", planned.manifest.as_path()));
+        if let Some(direction) = &planned.direction {
+            paths.push(("the direction file", direction.as_path()));
+        }
+    }
+    if let Some(path) = footprint_distance {
+        paths.push(("the footprint distance file", path));
+    }
+    paths
 }
 
 /// The side of the direction map that the chosen output asks for.
@@ -2580,6 +2595,41 @@ mod report_tests {
             "a default manifest must not name a diagnostic file"
         );
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_collision_guard_sees_the_footprint_distance_file() {
+        let page = description().pages[0].clone();
+        let folder = std::env::temp_dir().join(format!(
+            "tandoor-collision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("a clock")
+                .as_nanos()
+        ));
+        let planned = plan_output(
+            &OutputTarget::Folder(folder),
+            &page,
+            None,
+            &DirectionOutput::Description,
+        )
+        .expect("plan the output");
+        let histogram = std::env::temp_dir().join("page-footprint.txt");
+        let paths = planned_output_paths(Some(&planned), Some(histogram.as_path()));
+        assert!(
+            paths
+                .iter()
+                .any(|(role, path)| *role == "the footprint distance file" && *path == histogram),
+            "the histogram path is missing from {paths:?}"
+        );
+        let diagnostics = crate::DiagnosticOptions {
+            mask: Some(histogram.clone()),
+            raster_record: None,
+        };
+        let error = crate::diagnostics::check_diagnostic_paths(Some(&diagnostics), &paths)
+            .expect_err("the mask names the histogram");
+        assert!(error.to_string().contains("footprint distance"), "{error}");
     }
 
     #[test]

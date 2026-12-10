@@ -182,7 +182,7 @@ fn a_bake_decodes_back_to_the_analytic_light() {
         force: false,
         max_outside_chart_share: None,
         direction: tandoor::DirectionOutput::Description,
-        footprint_distance: false,
+        footprint_distance: None,
         diagnostics: None,
     };
     let report = bake(&options, &CancellationToken::new(), |_| {}).expect("bake the fixture");

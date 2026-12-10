@@ -299,10 +299,10 @@ pub struct BakeOptions {
     pub max_outside_chart_share: Option<f32>,
     /// Where to write the direction map, when the bake makes one.
     pub direction: DirectionOutput,
-    /// Keep the per-hit distance histogram in the report. The bake always
-    /// measures the distances for the ring check and records them in the
-    /// manifest; this only keeps the histogram for a caller that writes it.
-    pub footprint_distance: bool,
+    /// The distance-histogram file the caller will write, or None. Some keeps
+    /// the histogram in the report and lets the collision guard see the path;
+    /// the bake always measures the distances for the ring check.
+    pub footprint_distance: Option<PathBuf>,
     /// Write the chart mask and the per-texel raster record. None writes
     /// neither, so a default bake is unchanged.
     pub diagnostics: Option<DiagnosticOptions>,
@@ -342,7 +342,7 @@ impl BakeOptions {
             force: false,
             max_outside_chart_share: None,
             direction: DirectionOutput::Description,
-            footprint_distance: false,
+            footprint_distance: None,
             diagnostics: None,
         }
     }
