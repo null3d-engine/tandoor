@@ -84,9 +84,8 @@ Recorded runs gave 1.96-2.80 s of trace time, a manifest time sum of
 and 4-7 s wall, not a bound; another run can fall outside. The run used a
 local copy of `demo-room-4096.bake.json` with `samples` 64, `bounces` 1 and
 `diffuseBounces` 1; the committed description uses 256 samples and 8 diffuse
-bounces. The wall time adds the readback and the 4096 EXR write. The production
-8-bounce cost is measured only in the maintainers' local notes and is not
-published here.
+bounces. The wall time adds the readback and the 4096 EXR write. The chart of
+these times is in [Performance](docs/reference/performance.md).
 
 The audit samples the shipped size by default. A page whose consumers sample a
 half-size direction level lists that side in `sampledSizes`; otherwise Tandoor

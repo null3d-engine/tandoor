@@ -1,0 +1,35 @@
+{
+  "page": {
+    "name": "demo",
+    "width": 4096,
+    "height": 4096
+  },
+  "machine": "Apple M3 Max",
+  "build": "release",
+  "commit": "357009a",
+  "commitNote": "plus the working tree",
+  "samples": 64,
+  "diffuseBounces": 1,
+  "counts": {
+    "validTexels": 10645760,
+    "charts": 186,
+    "rays": 968795248
+  },
+  "times": {
+    "trace": {
+      "label": "Trace time",
+      "min": 1.96,
+      "max": 2.80
+    },
+    "manifest": {
+      "label": "Manifest time sum",
+      "min": 2.54,
+      "max": 3.70
+    },
+    "wall": {
+      "label": "Wall time",
+      "min": 3.73,
+      "max": 6.62
+    }
+  }
+}

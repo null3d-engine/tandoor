@@ -2,8 +2,8 @@
 	{
 		"id": "index/demo-room",
 		"pages": [
-			"index#the-demo-scene",
-			"README#the-demo-scene"
+			"index.html#tandoor",
+			"README#tandoor"
 		],
 		"source": "scripted",
 		"command": "blender --background --python scripts/scenes/demo_room.py -- fixtures/demo && blender --background --python scripts/visuals/render_demo.py -- fixtures/demo/demo-room.glb docs/images/index/hero.png && cwebp -q 88 docs/images/index/hero.png -o docs/images/index/hero.webp",
@@ -16,6 +16,24 @@
 			"fixtures/demo/textures/"
 		],
 		"licence": "MIT OR Apache-2.0",
-		"hash": "docs/images/index/hero.webp"
+		"hash": "docs/images/index/hero.webp",
+		"sha256": "3b7a2446744807dff680a59e5603f2c8b27f00ac21865128cc62893f8cb7b125"
+	},
+	{
+		"id": "reference/performance",
+		"pages": [
+			"reference/performance.html#the-measured-run"
+		],
+		"source": "scripted",
+		"command": "python3 scripts/visuals/benchmark_chart.py",
+		"alt": "Horizontal bar chart of the demo bake's measured time bands: trace time 1.96 to 2.80 seconds, manifest time sum 2.54 to 3.70 seconds, and wall time 3.73 to 6.62 seconds. Below the bars are the run counts: 10,645,760 valid texels, 186 charts and 968,795,248 rays.",
+		"caption": "The demo 4096 page at 64 samples and one diffuse bounce on an Apple M3 Max. Each bar spans the lowest and highest recorded value; a later run can fall outside.",
+		"files": [
+			"scripts/visuals/benchmark_chart.py",
+			"scripts/visuals/benchmark_measurements.json"
+		],
+		"licence": "MIT OR Apache-2.0",
+		"hash": "docs/images/reference/performance.svg",
+		"sha256": "9697e734814454a8f0a602719e480e7e7a0fc2d22c47474d2aaa0e59cbcd8729"
 	}
 ]

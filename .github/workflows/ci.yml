@@ -95,3 +95,23 @@ jobs:
             echo "$large" >&2
             exit 1
           fi
+
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install the documentation tools
+        run: npm ci
+      - name: Build the site
+        run: npm run docs:build
+      - name: Prove the checks catch faults
+        run: python3 scripts/check_docs.py --self-test
+      - name: Check links, images and privacy
+        run: python3 scripts/check_docs.py

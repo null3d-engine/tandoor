@@ -11,7 +11,7 @@ carry which nodes are targets, which only block light, which lights exist only i
 the bake, how the lights group, which lights build the direction, or the Cycles
 settings. The bake description carries them.
 
-The schema is [`schemas/bake-description.schema.json`](../../schemas/bake-description.schema.json).
+The schema is [`schemas/bake-description.schema.json`](https://github.com/null3d-engine/tandoor/blob/main/schemas/bake-description.schema.json).
 Schema version 0 is a draft.
 
 ## Members

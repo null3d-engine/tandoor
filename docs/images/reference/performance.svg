@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="440" viewBox="0 0 960 440" role="img" aria-labelledby="chart-title chart-desc">
+<title id="chart-title">The demo 4096 x 4096 page, 64 samples and 1 diffuse bounce</title>
+<desc id="chart-desc">The lowest and highest recorded seconds for the trace, the manifest time sum and the wall time of the recorded benchmark runs.</desc>
+<rect x="0.5" y="0.5" width="959" height="439" rx="12" fill="#ffffff" stroke="#d9e2ec" stroke-width="1"/>
+<text x="48.0" y="48.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" fill="#1f2933" font-weight="600">The demo 4096 x 4096 page, 64 samples and 1 diffuse bounce</text>
+<text x="48.0" y="74.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13" fill="#52606d">Apple M3 Max, release build, commit 357009a plus the working tree</text>
+<text x="48.0" y="94.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13" fill="#52606d">Recorded runs on a shared machine; a later run can fall outside the band.</text>
+<line x1="216.0" y1="112.0" x2="216.0" y2="300.0" stroke="#d9e2ec" stroke-width="1"/>
+<text x="216.0" y="320.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" fill="#52606d" text-anchor="middle">0</text>
+<line x1="312.0" y1="112.0" x2="312.0" y2="300.0" stroke="#d9e2ec" stroke-width="1"/>
+<text x="312.0" y="320.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" fill="#52606d" text-anchor="middle">1</text>
+<line x1="408.0" y1="112.0" x2="408.0" y2="300.0" stroke="#d9e2ec" stroke-width="1"/>
+<text x="408.0" y="320.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" fill="#52606d" text-anchor="middle">2</text>
+<line x1="504.0" y1="112.0" x2="504.0" y2="300.0" stroke="#d9e2ec" stroke-width="1"/>
+<text x="504.0" y="320.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" fill="#52606d" text-anchor="middle">3</text>
+<line x1="600.0" y1="112.0" x2="600.0" y2="300.0" stroke="#d9e2ec" stroke-width="1"/>
+<text x="600.0" y="320.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" fill="#52606d" text-anchor="middle">4</text>
+<line x1="696.0" y1="112.0" x2="696.0" y2="300.0" stroke="#d9e2ec" stroke-width="1"/>
+<text x="696.0" y="320.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" fill="#52606d" text-anchor="middle">5</text>
+<line x1="792.0" y1="112.0" x2="792.0" y2="300.0" stroke="#d9e2ec" stroke-width="1"/>
+<text x="792.0" y="320.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" fill="#52606d" text-anchor="middle">6</text>
+<line x1="888.0" y1="112.0" x2="888.0" y2="300.0" stroke="#d9e2ec" stroke-width="1"/>
+<text x="888.0" y="320.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" fill="#52606d" text-anchor="middle">7</text>
+<text x="552.0" y="342.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" fill="#52606d" text-anchor="middle">seconds</text>
+<text x="198.0" y="146.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" fill="#1f2933" text-anchor="end">Trace time</text>
+<rect x="404.2" y="128.0" width="80.6" height="26.0" rx="6" fill="#0b6e63"/>
+<line x1="404.2" y1="123.0" x2="404.2" y2="159.0" stroke="#0b6e63" stroke-width="2"/>
+<line x1="484.8" y1="123.0" x2="484.8" y2="159.0" stroke="#0b6e63" stroke-width="2"/>
+<text x="494.8" y="146.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" fill="#1f2933">1.96–2.80 s</text>
+<text x="198.0" y="206.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" fill="#1f2933" text-anchor="end">Manifest time sum</text>
+<rect x="459.8" y="188.0" width="111.4" height="26.0" rx="6" fill="#9a5b00"/>
+<line x1="459.8" y1="183.0" x2="459.8" y2="219.0" stroke="#9a5b00" stroke-width="2"/>
+<line x1="571.2" y1="183.0" x2="571.2" y2="219.0" stroke="#9a5b00" stroke-width="2"/>
+<text x="581.2" y="206.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" fill="#1f2933">2.54–3.70 s</text>
+<text x="198.0" y="266.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" fill="#1f2933" text-anchor="end">Wall time</text>
+<rect x="574.1" y="248.0" width="277.4" height="26.0" rx="6" fill="#1d4ed8"/>
+<line x1="574.1" y1="243.0" x2="574.1" y2="279.0" stroke="#1d4ed8" stroke-width="2"/>
+<line x1="851.5" y1="243.0" x2="851.5" y2="279.0" stroke="#1d4ed8" stroke-width="2"/>
+<text x="861.5" y="266.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" fill="#1f2933">3.73–6.62 s</text>
+<line x1="48.0" y1="352.0" x2="912.0" y2="352.0" stroke="#d9e2ec" stroke-width="1"/>
+<text x="48.0" y="380.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13" fill="#1f2933">Valid texels 10,645,760   ·   Charts 186   ·   Rays 968,795,248</text>
+<text x="48.0" y="408.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" fill="#52606d">Wall time includes the readback and the 4096 EXR write. The counts are the stable evidence.</text>
+</svg>

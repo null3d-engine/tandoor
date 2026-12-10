@@ -1,0 +1,18 @@
+{
+  "name": "tandoor-docs",
+  "private": true,
+  "description": "The tandoor user documentation site.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "docs:dev": "vitepress dev docs",
+    "docs:build": "vitepress build docs",
+    "docs:preview": "vitepress preview docs",
+    "docs:check": "python3 scripts/check_docs.py",
+    "docs:chart": "python3 scripts/visuals/benchmark_chart.py"
+  },
+  "devDependencies": {
+    "vitepress": "1.6.4"
+  }
+}
