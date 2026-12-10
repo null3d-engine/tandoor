@@ -38,13 +38,17 @@ cause, the failure mode and how to detect it.
 
 The bake reads `KHR_materials_specular.specularFactor` and
 `KHR_materials_ior.ior`. The specular factor is neutral at 1.0, the setting the
-measured panels use; the IOR defaults to 1.5. The diffuse weight follows a table
-measured from uniform panel references at that neutral level, across the
-roughness range. The table is linear between the measured points.
+measured panels use. The IOR defaults to 1.5 and scales the share through the
+Fresnel F0 ratio to IOR 1.5. The diffuse weight follows a table measured from
+uniform panel references at that neutral level, across the roughness range. The
+table is linear between the measured points.
 
-At an indirect hit, a dielectric reflects its diffuse colour times the diffuse
-weight and keeps the complementary specular share. That share is achromatic. A
-metal reflects its coloured base colour times its metalness. This metal share is
+The specular factor scales the share: 1.0 keeps the measured share, 0 leaves
+the whole diffuse lobe, and a factor above the neutral enlarges the share. The
+diffuse weight takes the remainder. At an indirect hit, a dielectric reflects
+its diffuse colour times that remaining weight and keeps the complementary
+specular share. That share is achromatic. A metal reflects its coloured base
+colour times its metalness. This metal share is
 an energy-only approximation: the bake does not model the metal lobe's direction
 or roughness, so a scene with large metal areas can differ from the reference.
 
