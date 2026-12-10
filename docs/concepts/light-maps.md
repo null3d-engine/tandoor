@@ -53,3 +53,4 @@ glTF y-up frame, as three signed bytes times 127.
 - [Light groups and passes](light-groups.md)
 - [Command line](../cli.md)
 - [D-0015: Tandoor writes linear E/pi](../decisions/0015-linear-radiance-contract.md)
+- [D-0017: Direction contract](../decisions/0017-direction-contract.md)

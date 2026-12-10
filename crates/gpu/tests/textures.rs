@@ -203,6 +203,7 @@ fn furnace_bake(samples: u32, bounces: u32) -> BakeDescription {
             seed: 0,
             gain: 1.0,
             denoise: false,
+            max_outside_chart_share: 0.01,
         },
         sources: BTreeMap::new(),
     }
@@ -1101,6 +1102,7 @@ fn direct_bake() -> BakeDescription {
             seed: 0,
             gain: 1.0,
             denoise: false,
+            max_outside_chart_share: 0.01,
         },
         sources: BTreeMap::new(),
     }

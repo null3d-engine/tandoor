@@ -1,10 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tandoor::{
-    BakeOptions, BakeReport, Progress, SmokeReport, TraceMode, ValidationReport, bake, devices,
-    smoke, validate,
+    BakeOptions, BakeReport, CancellationToken, OutputTarget, PageSelection, Progress, SmokeReport,
+    TraceMode, ValidationReport, bake, devices, smoke, validate,
 };
 
 #[derive(Debug, Parser)]
@@ -45,22 +46,57 @@ enum Command {
         /// sampledSizes and the shipped size are always included.
         #[arg(long = "sampled-size")]
         sampled_sizes: Vec<u32>,
-        /// Write the radiance EXR and the manifest to this folder.
+        /// Write the radiance EXR and the manifest to this folder. The path is
+        /// always a folder, even when it ends in `.exr`.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Replace existing output files instead of refusing.
+        #[arg(long)]
+        force: bool,
         /// Trace with the software hierarchy instead of hardware ray queries.
         #[arg(long)]
         software: bool,
         /// Override the bake description's sample count.
         #[arg(long)]
         samples: Option<u32>,
+        /// The largest outside-chart share the footprint check tolerates,
+        /// from 0 to 1. Defaults to the description's value.
+        #[arg(long, value_parser = parse_share)]
+        max_outside_chart_share: Option<f32>,
     },
-    /// Bake a page. Phase 1.
+    /// Bake a page and write its radiance EXR and manifest.
     Bake {
         /// The glTF scene.
         scene: PathBuf,
         /// The bake description.
         bake: PathBuf,
+        /// The page name, or its zero-based index.
+        #[arg(long, default_value = "0", allow_negative_numbers = true)]
+        page: String,
+        /// The shipped page side in texels. Defaults to the bake page's side.
+        #[arg(long)]
+        shipped_size: Option<u32>,
+        /// A page side the material samples; repeat for each. The page's
+        /// sampledSizes and the shipped size are always included.
+        #[arg(long = "sampled-size")]
+        sampled_sizes: Vec<u32>,
+        /// Write the radiance EXR and the manifest here. A path ending in
+        /// `.exr` names the radiance file; the manifest goes beside it.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Replace existing output files instead of refusing.
+        #[arg(long)]
+        force: bool,
+        /// Trace with the software hierarchy instead of hardware ray queries.
+        #[arg(long)]
+        software: bool,
+        /// Override the bake description's sample count.
+        #[arg(long)]
+        samples: Option<u32>,
+        /// The largest outside-chart share the footprint check tolerates,
+        /// from 0 to 1. Defaults to the description's value.
+        #[arg(long, value_parser = parse_share)]
+        max_outside_chart_share: Option<f32>,
     },
 }
 
@@ -81,9 +117,42 @@ fn main() -> Result<()> {
             shipped_size,
             sampled_sizes,
             out,
+            force,
             software,
             samples,
+            max_outside_chart_share,
         } => {
+            let options = BakeOptions {
+                scene,
+                bake: description,
+                page: PageSelection::Index(page),
+                shipped_size,
+                sampled_sizes,
+                samples,
+                software,
+                output: out.map(OutputTarget::Folder),
+                force,
+                max_outside_chart_share,
+            };
+            let cancel = install_cancellation()?;
+            let mut presenter = ProgressPrinter::new();
+            let report = run_bake(&options, &cancel, |progress| presenter.print(progress))?;
+            ensure_not_cancelled_late(&cancel)?;
+            print_report(&report);
+        }
+        Command::Bake {
+            scene,
+            bake: description,
+            page,
+            shipped_size,
+            sampled_sizes,
+            out,
+            force,
+            software,
+            samples,
+            max_outside_chart_share,
+        } => {
+            let page = PageSelection::from_selector(&page)?;
             let options = BakeOptions {
                 scene,
                 bake: description,
@@ -92,20 +161,134 @@ fn main() -> Result<()> {
                 sampled_sizes,
                 samples,
                 software,
-                output: out,
+                output: output_target(&out),
+                force,
+                max_outside_chart_share,
             };
-            let cancel = tandoor::CancellationToken::new();
-            let handler = cancel.clone();
-            ctrlc::set_handler(move || handler.cancel())
-                .context("could not install the Ctrl-C handler")?;
-            let report = bake(&options, &cancel, print_progress)?;
-            print_report(&report);
-        }
-        Command::Bake { .. } => {
-            anyhow::bail!("bake is not implemented yet; it lands in Phase 1");
+            let cancel = install_cancellation()?;
+            let mut presenter = ProgressPrinter::new();
+            let report = run_bake(&options, &cancel, |progress| presenter.print(progress))?;
+            ensure_not_cancelled_late(&cancel)?;
+            print_bake_report(&report);
         }
     }
     Ok(())
+}
+
+/// A cancellation token that Ctrl-C sets.
+fn install_cancellation() -> Result<CancellationToken> {
+    let cancel = CancellationToken::new();
+    let handler = cancel.clone();
+    ctrlc::set_handler(move || handler.cancel()).context("could not install the Ctrl-C handler")?;
+    Ok(cancel)
+}
+
+fn run_bake(
+    options: &BakeOptions,
+    cancel: &CancellationToken,
+    progress: impl FnMut(Progress),
+) -> Result<BakeReport> {
+    bake(options, cancel, progress).map_err(anyhow::Error::from)
+}
+
+/// True when the output path names a radiance file rather than a folder.
+fn is_exr(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exr"))
+}
+
+/// Parse a share from 0 to 1.
+fn parse_share(value: &str) -> std::result::Result<f32, String> {
+    let share: f32 = value
+        .parse()
+        .map_err(|_| format!("{value} is not a number"))?;
+    if (0.0..=1.0).contains(&share) {
+        Ok(share)
+    } else {
+        Err(format!("{value} is not from 0 to 1"))
+    }
+}
+
+/// Map `--out` to the facade's output target.
+fn output_target(out: &Option<PathBuf>) -> Option<OutputTarget> {
+    out.as_ref().map(|path| {
+        if is_exr(path) {
+            OutputTarget::File(path.clone())
+        } else {
+            OutputTarget::Folder(path.clone())
+        }
+    })
+}
+
+/// Report a cancellation that arrived while the facade wrote the outputs.
+fn ensure_not_cancelled_late(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        anyhow::bail!(
+            "the bake was cancelled while the outputs were written; check the output folder for a complete radiance and manifest pair"
+        );
+    }
+    Ok(())
+}
+
+/// The progress lines that both the probe and the bake print.
+struct ProgressPrinter {
+    started: Instant,
+}
+
+impl ProgressPrinter {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+        }
+    }
+
+    fn print(&mut self, progress: Progress) {
+        match progress {
+            Progress::Adapter(adapter) => {
+                println!("adapter: {} ({})", adapter.name, adapter.backend);
+            }
+            Progress::Scene(scene) => {
+                println!(
+                    "scene: {} meshes, {} targets, {} triangles",
+                    scene.meshes, scene.targets, scene.triangles
+                );
+            }
+            Progress::Structures(structures) => {
+                println!(
+                    "structures: {} BLAS, {} shadowless, {:.2} MiB of vertices and indices, built in {:.3} s",
+                    structures.meshes,
+                    structures.shadowless,
+                    structures.input_bytes as f64 / (1024.0 * 1024.0),
+                    structures.seconds
+                );
+            }
+            Progress::Rasterised(raster) => {
+                println!(
+                    "page {}: {}x{}, {} valid texels ({:.2}%), {} charts, {} mirrored, {} degenerate, rasterised in {:.3} s",
+                    raster.page,
+                    raster.width,
+                    raster.height,
+                    raster.valid_texels,
+                    100.0 * raster.valid_texels as f64 / raster.page_texels.max(1) as f64,
+                    raster.charts,
+                    raster.mirrored_triangles,
+                    raster.degenerate_triangles,
+                    raster.seconds
+                );
+            }
+            Progress::Band(band) => {
+                println!(
+                    "  rows {}..{}: {} texels in {:.3} s ({:.1}%) after {:.2} s",
+                    band.rows.0,
+                    band.rows.1,
+                    band.texels,
+                    band.seconds,
+                    f64::from(band.fraction) * 100.0,
+                    self.started.elapsed().as_secs_f64()
+                );
+            }
+        }
+    }
 }
 
 /// The smoke test's one-line report.
@@ -153,53 +336,6 @@ fn print_validation(report: &ValidationReport) {
     );
 }
 
-fn print_progress(progress: Progress) {
-    match progress {
-        Progress::Adapter(adapter) => {
-            println!("adapter: {} ({})", adapter.name, adapter.backend);
-        }
-        Progress::Scene(scene) => {
-            println!(
-                "scene: {} meshes, {} targets, {} triangles",
-                scene.meshes, scene.targets, scene.triangles
-            );
-        }
-        Progress::Structures(structures) => {
-            println!(
-                "structures: {} BLAS, {} shadowless, {:.2} MiB of vertices and indices, built in {:.3} s",
-                structures.meshes,
-                structures.shadowless,
-                structures.input_bytes as f64 / (1024.0 * 1024.0),
-                structures.seconds
-            );
-        }
-        Progress::Rasterised(raster) => {
-            println!(
-                "page {}: {}x{}, {} valid texels ({:.2}%), {} charts, {} mirrored, {} degenerate, rasterised in {:.3} s",
-                raster.page,
-                raster.width,
-                raster.height,
-                raster.valid_texels,
-                100.0 * raster.valid_texels as f64 / raster.page_texels.max(1) as f64,
-                raster.charts,
-                raster.mirrored_triangles,
-                raster.degenerate_triangles,
-                raster.seconds
-            );
-        }
-        Progress::Band(band) => {
-            println!(
-                "  rows {}..{}: {} texels in {:.3} s ({:.0}%)",
-                band.rows.0,
-                band.rows.1,
-                band.texels,
-                band.seconds,
-                100.0 * band.fraction
-            );
-        }
-    }
-}
-
 fn print_report(report: &BakeReport) {
     println!(
         "mode: {}, {} diffuse bounce(s), {} samples",
@@ -238,6 +374,36 @@ fn print_report(report: &BakeReport) {
     }
 }
 
+/// The summary of a finished bake.
+fn print_bake_report(report: &BakeReport) {
+    println!(
+        "mode: {}, {} samples, {} diffuse bounce(s)",
+        report.mode.label(),
+        report.samples,
+        report.diffuse_bounces
+    );
+    println!(
+        "page: {} {}x{}, {} valid texels, {} charts",
+        report.page.name,
+        report.page.width,
+        report.page.height,
+        report.texels.valid_texels,
+        report.texels.charts
+    );
+    println!(
+        "trace: {} rays in {:.3} s, wall {:.3} s",
+        report.trace.rays, report.trace.seconds, report.timings.total
+    );
+    println!("audit: passed");
+    println!("footprint: {}", report.footprint.status.label());
+    if let Some(output) = &report.output {
+        println!("radiance: {}", output.radiance.display());
+        println!("manifest: {}", output.manifest.display());
+    } else {
+        println!("output: none; pass --out to write the radiance and the manifest");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +434,70 @@ mod tests {
         assert!(smoke_report(&report).contains("hit=false"));
         let error = smoke_outcome(&report).expect_err("a miss");
         assert_eq!(error.to_string(), "the ray missed the triangle");
+    }
+
+    #[test]
+    fn an_out_path_ending_in_exr_is_a_file_target() {
+        assert!(is_exr(Path::new("out/room.exr")));
+        assert!(is_exr(Path::new("out/ROOM.EXR")));
+        assert!(!is_exr(Path::new("out")));
+        assert!(!is_exr(Path::new("out/room")));
+
+        let file = Some(PathBuf::from("out/room.exr"));
+        assert_eq!(
+            output_target(&file),
+            Some(OutputTarget::File(PathBuf::from("out/room.exr")))
+        );
+        let folder = Some(PathBuf::from("out"));
+        assert_eq!(
+            output_target(&folder),
+            Some(OutputTarget::Folder(PathBuf::from("out")))
+        );
+        assert_eq!(output_target(&None), None);
+    }
+
+    #[test]
+    fn the_footprint_share_parser_takes_zero_to_one() {
+        assert_eq!(parse_share("0.01"), Ok(0.01));
+        assert_eq!(parse_share("0"), Ok(0.0));
+        assert_eq!(parse_share("1"), Ok(1.0));
+        for rejected in ["1.5", "-0.1", "abc", "NaN", "inf"] {
+            assert!(parse_share(rejected).is_err(), "{rejected} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_token_is_reported_with_its_named_message() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let options = BakeOptions::new("scene.gltf", "bake.json");
+        let error = run_bake(&options, &token, |_| {}).expect_err("a cancelled bake");
+        assert_eq!(error.to_string(), "the bake was cancelled");
+    }
+
+    #[test]
+    fn a_cancelled_token_writes_no_output() {
+        let folder =
+            std::env::temp_dir().join(format!("tandoor-cli-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let token = CancellationToken::new();
+        token.cancel();
+        let mut options = BakeOptions::new("scene.gltf", "bake.json");
+        options.output = Some(OutputTarget::Folder(folder.clone()));
+
+        let error = run_bake(&options, &token, |_| {}).expect_err("a cancelled bake");
+        assert_eq!(error.to_string(), "the bake was cancelled");
+        assert!(!folder.exists(), "a cancelled bake writes nothing");
+    }
+
+    #[test]
+    fn a_late_cancellation_is_reported() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let error = ensure_not_cancelled_late(&token).expect_err("a late cancel");
+        assert!(
+            error.to_string().contains("while the outputs were written"),
+            "the error is {error}"
+        );
     }
 }

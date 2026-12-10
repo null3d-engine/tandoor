@@ -15,3 +15,6 @@ anyhow.workspace = true
 clap.workspace = true
 ctrlc = "3"
 tandoor.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

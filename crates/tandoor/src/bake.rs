@@ -1,12 +1,15 @@
 //! One page bake: load, build, rasterise, trace and write.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 use tandoor_core::bake::{BakeDescription, BakeError as DescriptionError, Page, PageLights};
 use tandoor_core::manifest::{
     Adapter, AuditRecord, Calibration, Footprint, FootprintStatus, LightRigGroup, LightRigLight,
-    LightRigRecord, Manifest, ModelAuditRecord, Output, PageRecord, SizeAuditRecord, TraceRecord,
+    LightRigRecord, Manifest, ModelAuditRecord, Output, PageRecord, SizeAuditRecord,
+    TARGET_MAX_OUTSIDE_CHART_SHARE, TARGET_MIN_CHECKED_HITS, TargetFootprintRecord, TraceRecord,
+    target_footprint_fails,
 };
 use tandoor_core::raster::{MARGIN_TEXELS, PageAudit, Rasterised, audit_size, rasterise};
 use tandoor_core::scene::Scene;
@@ -14,8 +17,10 @@ use tandoor_gpu::{TraceInputs, TraceReport};
 
 use crate::{
     AdapterInfo, BakeError, BakeOptions, BakeReport, BandProgress, CancellationToken,
-    NEAR_BLACK_RADIANCE, OutputPaths, PageSummary, Progress, RadianceStats, RasterProgress,
-    SceneSummary, StructureSummary, TexelCounts, Timings, TraceMode, TraceSummary, write_file,
+    FootprintStatus as ReportFootprintStatus, FootprintSummary, NEAR_BLACK_RADIANCE, OutputPaths,
+    OutputTarget, PageSelection, PageSummary, Progress, RadianceStats, RasterProgress,
+    SceneSummary, StructureSummary, TargetFootprintSummary, TexelCounts, Timings, TraceMode,
+    TraceSummary, write_file,
 };
 
 /// Bake one page and return what it measured.
@@ -31,12 +36,16 @@ pub fn bake(
     let started = Instant::now();
     let load_started = Instant::now();
     let description = BakeDescription::load(&options.bake).map_err(BakeError::description)?;
+    let page_index = match &options.page {
+        PageSelection::Index(index) => crate::page::check_index(&description, *index)?,
+        PageSelection::Name(name) => crate::page::resolve_name(&description, name)?,
+    };
     let page = description
         .pages
-        .get(options.page)
+        .get(page_index)
         .cloned()
         .ok_or(BakeError::PageOutOfRange {
-            index: options.page,
+            index: page_index,
             count: description.pages.len(),
         })?;
     if description.direction.is_some() {
@@ -74,6 +83,20 @@ pub fn bake(
     let samples = options.samples.unwrap_or(description.settings.samples);
     if samples == 0 {
         return Err(BakeError::ZeroSamples);
+    }
+    let max_outside_chart_share = options
+        .max_outside_chart_share
+        .unwrap_or(description.settings.max_outside_chart_share);
+    if !(0.0..=1.0).contains(&max_outside_chart_share) {
+        return Err(BakeError::InvalidFootprintShare);
+    }
+    let planned = options
+        .output
+        .as_ref()
+        .map(|target| plan_output(target, &page))
+        .transpose()?;
+    if let Some(planned) = &planned {
+        ensure_outputs_free(planned, options.force)?;
     }
 
     let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
@@ -172,6 +195,10 @@ pub fn bake(
         zero_area: raster.zero_area.clone(),
     };
     ensure_audit_clean(&page, &audit)?;
+    // A chart that overlaps another is an audit fault and is reported as one.
+    // Once the atlas is clean, a target with area but no covered texel is a
+    // chart missing from the page, whatever its hit count.
+    ensure_target_charts_are_covered(&page, &scene, &raster)?;
     let page_texels = u64::from(page.width) * u64::from(page.height);
     progress(Progress::Rasterised(RasterProgress {
         page: page.name.clone(),
@@ -246,6 +273,7 @@ pub fn bake(
     };
     let radiance = radiance_stats(&traced.radiance);
     ensure_finite_radiance(&page, &traced.radiance, &radiance)?;
+    let footprint = footprint_summary(&page, &scene, &raster, &traced, max_outside_chart_share)?;
     let trace = TraceSummary {
         rays: traced.rays,
         seconds: traced.seconds,
@@ -255,27 +283,17 @@ pub fn bake(
     };
 
     let mut write_seconds = 0.0;
-    let output = match &options.output {
-        Some(folder) => {
+    let output = match &planned {
+        Some(planned) => {
             if cancel.is_cancelled() {
                 return Err(BakeError::Cancelled);
             }
             let write_started = Instant::now();
-            std::fs::create_dir_all(folder).map_err(|source| BakeError::Write {
-                path: folder.display().to_string(),
+            std::fs::create_dir_all(&planned.folder).map_err(|source| BakeError::Write {
+                path: planned.folder.display().to_string(),
                 source,
             })?;
-            let radiance_name = format!("{}.exr", output_stem(&page.name));
-            let radiance_path = folder.join(&radiance_name);
-            tandoor_core::exr::write_radiance(
-                &radiance_path,
-                page.width as usize,
-                page.height as usize,
-                &traced.radiance,
-            )
-            .map_err(BakeError::exr)?;
 
-            let manifest_path = folder.join("manifest.json");
             let manifest = build_manifest(ManifestInputs {
                 adapter: &adapter_info,
                 description: &description,
@@ -292,18 +310,22 @@ pub fn bake(
                 structures: structures.as_ref(),
                 raster: &raster,
                 traced: &traced,
+                footprint: &footprint,
                 audit: &audit,
                 radiance: &radiance,
-                radiance_file: &radiance_name,
+                radiance_file: &planned.radiance_name,
             })?;
-            write_file(
-                &manifest_path,
-                serde_json::to_string_pretty(&manifest).map_err(BakeError::manifest)?,
+            write_outputs(
+                planned,
+                &manifest,
+                &traced.radiance,
+                page.width as usize,
+                page.height as usize,
             )?;
             write_seconds = write_started.elapsed().as_secs_f64();
             Some(OutputPaths {
-                radiance: radiance_path,
-                manifest: manifest_path,
+                radiance: planned.radiance.clone(),
+                manifest: planned.manifest.clone(),
             })
         }
         None => None,
@@ -334,6 +356,7 @@ pub fn bake(
         structures,
         texels,
         radiance,
+        footprint,
         trace,
         timings,
         output,
@@ -413,6 +436,143 @@ fn ensure_finite_radiance(
     })
 }
 
+/// Refuse a page whose secondary hits land outside the packed charts more
+/// often than the description tolerates, over the page or at any target.
+///
+/// The page's share is the summary. A small surface whose chart is missing can
+/// keep the page under its limit, so each target also carries its own rule.
+fn footprint_summary(
+    page: &Page,
+    scene: &Scene,
+    raster: &Rasterised,
+    traced: &TraceReport,
+    limit: f32,
+) -> Result<FootprintSummary, BakeError> {
+    let counts = traced.footprint;
+    let share = counts.outside_share();
+    let targets: Vec<TargetFootprintSummary> = traced
+        .targets
+        .iter()
+        .map(|target| TargetFootprintSummary {
+            mesh: target.mesh,
+            name: scene.meshes[target.mesh as usize].name.clone(),
+            checked_hits: target.checked_hits,
+            outside_chart_hits: target.outside_chart_hits,
+            outside_chart_share: target.outside_share(),
+            status: target_status(target.checked_hits, target.outside_chart_hits),
+        })
+        .collect();
+
+    // The limit is a decimal in the description, held in single precision. A
+    // share equal to the written limit must pass, so the comparison keeps the
+    // limit's precision rather than widening its round-off.
+    if (share as f32) > limit {
+        return Err(BakeError::Footprint {
+            page: page.name.clone(),
+            checked: counts.checked_hits,
+            outside: counts.outside_chart_hits,
+            share_percent: share * 100.0,
+            limit_percent: f64::from(limit) * 100.0,
+        });
+    }
+    let failed = targets
+        .iter()
+        .any(|target| target.status == ReportFootprintStatus::Failed);
+    if failed {
+        let worst = targets
+            .iter()
+            .filter(|target| target.status == ReportFootprintStatus::Failed)
+            .max_by(|left, right| {
+                left.outside_chart_share
+                    .total_cmp(&right.outside_chart_share)
+                    .then(left.outside_chart_hits.cmp(&right.outside_chart_hits))
+                    .then(right.mesh.cmp(&left.mesh))
+            })
+            .expect("a failed target exists");
+        return Err(BakeError::FootprintTarget {
+            page: page.name.clone(),
+            target: worst.name.clone(),
+            checked: worst.checked_hits,
+            outside: worst.outside_chart_hits,
+            share_percent: worst.outside_chart_share * 100.0,
+            limit_percent: TARGET_MAX_OUTSIDE_CHART_SHARE * 100.0,
+            min_hits: TARGET_MIN_CHECKED_HITS,
+        });
+    }
+
+    let status = if counts.checked_hits == 0 {
+        ReportFootprintStatus::NotChecked
+    } else {
+        ReportFootprintStatus::Passed
+    };
+    Ok(FootprintSummary {
+        status,
+        checked_hits: counts.checked_hits,
+        outside_chart_hits: counts.outside_chart_hits,
+        outside_chart_share: share,
+        page_covered_share: raster.covered_share(),
+        max_outside_chart_share: limit,
+        mask_bytes: counts.mask_bytes,
+        targets,
+    })
+}
+
+/// The same footprint status in the manifest's type.
+fn manifest_status(status: ReportFootprintStatus) -> FootprintStatus {
+    match status {
+        ReportFootprintStatus::NotChecked => FootprintStatus::NotChecked,
+        ReportFootprintStatus::Passed => FootprintStatus::Passed,
+        ReportFootprintStatus::Failed => FootprintStatus::Failed,
+    }
+}
+
+/// One target's status under its own rule.
+fn target_status(checked_hits: u64, outside_chart_hits: u64) -> ReportFootprintStatus {
+    if checked_hits == 0 {
+        ReportFootprintStatus::NotChecked
+    } else if target_footprint_fails(checked_hits, outside_chart_hits) {
+        ReportFootprintStatus::Failed
+    } else {
+        ReportFootprintStatus::Passed
+    }
+}
+
+/// Refuse a target whose light-map area is nonzero but whose chart covers no
+/// page texel.
+///
+/// The page-wide share cannot catch this when the surface is rarely hit, and
+/// the per-target rule is deliberately silent below its hit floor. A chart
+/// that covers nothing is missing from the atlas however few hits it takes:
+/// the target's light has no representation at all.
+fn ensure_target_charts_are_covered(
+    page: &Page,
+    scene: &Scene,
+    raster: &Rasterised,
+) -> Result<(), BakeError> {
+    let mut covered = vec![0_u64; scene.meshes.len()];
+    for texel in &raster.texels {
+        let mesh = raster.triangles[texel.triangle as usize].mesh as usize;
+        if let Some(count) = covered.get_mut(mesh) {
+            *count += 1;
+        }
+    }
+    for triangle in &raster.triangles {
+        let mesh = triangle.mesh as usize;
+        if !scene.meshes[mesh].target || covered.get(mesh).is_none_or(|count| *count > 0) {
+            continue;
+        }
+        let [a, b, c] = triangle.uvs;
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+        if area.abs() > 1e-20 {
+            return Err(BakeError::MissingTargetChart {
+                page: page.name.clone(),
+                target: scene.meshes[mesh].name.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn ensure_page_has_texels(page: &Page, raster: &Rasterised) -> Result<(), BakeError> {
     if raster.valid_texels() == 0 {
         return Err(BakeError::EmptyPage {
@@ -464,6 +624,7 @@ struct ManifestInputs<'a> {
     structures: Option<&'a StructureSummary>,
     raster: &'a Rasterised,
     traced: &'a TraceReport,
+    footprint: &'a FootprintSummary,
     audit: &'a PageAudit,
     radiance: &'a RadianceStats,
     radiance_file: &'a str,
@@ -498,6 +659,7 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         "seed": inputs.description.settings.seed,
         "indirectClamp": inputs.description.settings.indirect_clamp,
         "gain": inputs.description.settings.gain,
+        "maxOutsideChartShare": inputs.footprint.max_outside_chart_share,
         "denoise": false,
     });
     manifest.trace = Some(TraceRecord {
@@ -618,14 +780,33 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
     manifest.texels.valid_texels = inputs.raster.valid_texels();
     manifest.texels.mirrored_triangles = inputs.raster.mirrored_triangles;
     manifest.texels.degenerate_triangles = inputs.raster.degenerate_triangles;
+    // A written manifest comes from a bake that passed the limits. The status
+    // still reports the comparison so a reader does not depend on that.
     manifest.footprint = Footprint {
-        status: FootprintStatus::NotChecked,
-        checked_texels: 0,
-        outside_chart_texels: 0,
+        status: manifest_status(inputs.footprint.status),
+        checked_hits: inputs.footprint.checked_hits,
+        outside_chart_hits: inputs.footprint.outside_chart_hits,
+        outside_chart_share: inputs.footprint.outside_chart_share,
+        page_covered_share: inputs.footprint.page_covered_share,
+        max_outside_chart_share: inputs.footprint.max_outside_chart_share,
+        chart_mask_bytes: inputs.footprint.mask_bytes,
+        targets: inputs
+            .footprint
+            .targets
+            .iter()
+            .map(|target| TargetFootprintRecord {
+                mesh: target.mesh,
+                name: target.name.clone(),
+                checked_hits: target.checked_hits,
+                outside_chart_hits: target.outside_chart_hits,
+                outside_chart_share: target.outside_chart_share,
+                status: manifest_status(target.status),
+            })
+            .collect(),
     };
-    manifest.warnings.push(
-        "Phase 0: no denoiser; the footprint and back-facing counts are not measured".to_owned(),
-    );
+    manifest
+        .warnings
+        .push("Phase 0: no denoiser; the back-facing count is not measured".to_owned());
     if !inputs.lights.excluded_ungrouped.is_empty() {
         manifest.warnings.push(format!(
             "page {} names groups and leaves {} ungrouped light(s) out: {}",
@@ -662,6 +843,183 @@ fn output_stem(page: &str) -> String {
     }
 }
 
+/// The output files that a bake will write.
+struct PlannedOutput {
+    folder: PathBuf,
+    radiance: PathBuf,
+    manifest: PathBuf,
+    radiance_name: String,
+}
+
+/// Plan the radiance and manifest paths for a target.
+fn plan_output(target: &OutputTarget, page: &Page) -> Result<PlannedOutput, BakeError> {
+    let (folder, radiance, radiance_name) = match target {
+        OutputTarget::Folder(folder) => {
+            let radiance_name = format!("{}.exr", output_stem(&page.name));
+            let radiance = folder.join(&radiance_name);
+            (folder.clone(), radiance, radiance_name)
+        }
+        OutputTarget::File(file) => {
+            let radiance_name = file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| BakeError::OutputName {
+                    path: file.display().to_string(),
+                })?
+                .to_owned();
+            (output_folder(file), file.clone(), radiance_name)
+        }
+    };
+    let manifest = folder.join("manifest.json");
+    Ok(PlannedOutput {
+        folder,
+        radiance,
+        manifest,
+        radiance_name,
+    })
+}
+
+/// The folder that holds an output file.
+fn output_folder(file: &Path) -> PathBuf {
+    file.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+/// Refuse to replace output files unless the caller asked.
+fn ensure_outputs_free(planned: &PlannedOutput, force: bool) -> Result<(), BakeError> {
+    if force {
+        return Ok(());
+    }
+    let existing: Vec<String> = [&planned.radiance, &planned.manifest]
+        .into_iter()
+        .filter(|path| path.exists())
+        .map(|path| path.display().to_string())
+        .collect();
+    if existing.is_empty() {
+        return Ok(());
+    }
+    Err(BakeError::OutputExists {
+        paths: existing.join(", "),
+    })
+}
+
+/// A unique temporary path in the final file's folder.
+fn temporary_path(final_path: &Path) -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let name = final_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let sequence = SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed);
+    final_path.with_file_name(format!(
+        ".{name}.{}.{sequence}.tandoor-tmp",
+        std::process::id()
+    ))
+}
+
+/// Remove a temporary file and record any failure other than its absence.
+fn remove_temporary(path: &Path, problems: &mut Vec<String>) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(error) => problems.push(format!(
+            "could not remove the temporary {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// Keep the original failure and add the cleanup failures to its message.
+fn with_cleanup(error: BakeError, problems: Vec<String>) -> BakeError {
+    if problems.is_empty() {
+        error
+    } else {
+        BakeError::OutputCleanup {
+            original: Box::new(error),
+            cleanup: problems.join("; "),
+        }
+    }
+}
+
+/// Write the radiance and the manifest as one pair.
+///
+/// Both files are written under temporary names in the destination folder and
+/// renamed into place, radiance first and manifest last. A failure before the
+/// renames removes both temporaries and leaves the previous files unchanged.
+/// A failure between the renames removes the remaining temporary and reports
+/// the radiance that survived, so a mixed pair is never reported as success.
+/// A temporary that cannot be removed is named in the returned error.
+///
+/// Unix rename replaces an existing destination atomically. A platform that
+/// refuses to rename over an existing file fails here instead of removing the
+/// old file first, so the error names the files that survived.
+fn write_outputs(
+    planned: &PlannedOutput,
+    manifest: &Manifest,
+    radiance: &[[f32; 4]],
+    width: usize,
+    height: usize,
+) -> Result<(), BakeError> {
+    let radiance_temp = temporary_path(&planned.radiance);
+    let manifest_temp = temporary_path(&planned.manifest);
+
+    if let Err(error) = tandoor_core::exr::write_radiance(&radiance_temp, width, height, radiance) {
+        let mut problems = Vec::new();
+        remove_temporary(&radiance_temp, &mut problems);
+        remove_temporary(&manifest_temp, &mut problems);
+        return Err(with_cleanup(BakeError::exr(error), problems));
+    }
+    let manifest_json = match serde_json::to_string_pretty(manifest) {
+        Ok(json) => json,
+        Err(error) => {
+            let mut problems = Vec::new();
+            remove_temporary(&radiance_temp, &mut problems);
+            remove_temporary(&manifest_temp, &mut problems);
+            return Err(with_cleanup(BakeError::manifest(error), problems));
+        }
+    };
+    if let Err(error) = write_file(&manifest_temp, manifest_json) {
+        let mut problems = Vec::new();
+        remove_temporary(&radiance_temp, &mut problems);
+        remove_temporary(&manifest_temp, &mut problems);
+        return Err(with_cleanup(error, problems));
+    }
+    if let Err(source) = std::fs::rename(&radiance_temp, &planned.radiance) {
+        let mut problems = Vec::new();
+        remove_temporary(&radiance_temp, &mut problems);
+        remove_temporary(&manifest_temp, &mut problems);
+        return Err(with_cleanup(
+            BakeError::Write {
+                path: planned.radiance.display().to_string(),
+                source,
+            },
+            problems,
+        ));
+    }
+    if let Err(source) = std::fs::rename(&manifest_temp, &planned.manifest) {
+        let mut problems = Vec::new();
+        remove_temporary(&radiance_temp, &mut problems);
+        remove_temporary(&manifest_temp, &mut problems);
+        return Err(with_cleanup(
+            BakeError::OutputPartial {
+                message: format!(
+                    "the radiance file {} was written, but the manifest {} was not replaced; the previous manifest, if any, is unchanged: {source}",
+                    planned.radiance.display(),
+                    planned.manifest.display()
+                ),
+            },
+            problems,
+        ));
+    }
+    Ok(())
+}
+
 fn radiance_stats(radiance: &[[f32; 4]]) -> RadianceStats {
     let mut stats = RadianceStats::default();
     let mut sum = 0.0_f64;
@@ -689,9 +1047,99 @@ fn radiance_stats(radiance: &[[f32; 4]]) -> RadianceStats {
     stats
 }
 
+/// A scene whose meshes are all targets, with the given names.
+#[cfg(test)]
+fn test_scene(names: &[&str]) -> Scene {
+    Scene {
+        meshes: names
+            .iter()
+            .map(|name| tandoor_core::scene::Mesh {
+                name: (*name).to_owned(),
+                positions: Vec::new(),
+                normals: Vec::new(),
+                light_uvs: Vec::new(),
+                material_uvs: Vec::new(),
+                indices: Vec::new(),
+                material: 0,
+                target: true,
+                blocker: false,
+                casts_shadow: true,
+            })
+            .collect(),
+        materials: Vec::new(),
+        images: Vec::new(),
+        triangle_count: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn flat_triangle(mesh: u32, uvs: [[f32; 2]; 3]) -> tandoor_core::raster::Triangle {
+        tandoor_core::raster::Triangle {
+            positions: [[0.0; 3]; 3],
+            normals: [[0.0; 3]; 3],
+            uvs,
+            material: 0,
+            mesh,
+        }
+    }
+
+    fn raster_with(
+        triangles: Vec<tandoor_core::raster::Triangle>,
+        texels: Vec<tandoor_core::raster::Texel>,
+    ) -> Rasterised {
+        Rasterised {
+            width: 8,
+            height: 8,
+            triangles,
+            texels,
+            covered: vec![0xFF; 8],
+            mesh_triangle_start: Vec::new(),
+            mirrored_triangles: 0,
+            degenerate_triangles: 0,
+            owners: vec![u32::MAX; 64],
+            overlaps: Vec::new(),
+            zero_area: Vec::new(),
+        }
+    }
+
+    fn texel_at(page: u32, triangle: u32) -> tandoor_core::raster::Texel {
+        tandoor_core::raster::Texel {
+            page,
+            triangle,
+            bary: 0,
+        }
+    }
+
+    #[test]
+    fn a_target_with_area_but_no_covered_texel_is_a_named_error() {
+        let page = test_page();
+        let scene = test_scene(&["floor", "plate"]);
+        let full = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let area = [[0.1, 0.1], [0.2, 0.1], [0.1, 0.2]];
+        let triangles = vec![flat_triangle(0, full), flat_triangle(1, area)];
+
+        // Only the floor has a covered texel, so the plate's chart is missing.
+        let raster = raster_with(triangles.clone(), vec![texel_at(0, 0)]);
+        let error = ensure_target_charts_are_covered(&page, &scene, &raster)
+            .expect_err("the plate chart is missing");
+        assert!(matches!(
+            error,
+            BakeError::MissingTargetChart { ref target, .. } if target == "plate"
+        ));
+        assert!(error.to_string().contains("plate"), "{error}");
+
+        // One covered texel for the plate passes.
+        let covered = raster_with(triangles.clone(), vec![texel_at(0, 0), texel_at(1, 1)]);
+        ensure_target_charts_are_covered(&page, &scene, &covered).expect("the plate is covered");
+
+        // A zero-area chart is the zero-area audit's fault, not this check.
+        let flat = vec![flat_triangle(0, full), flat_triangle(1, [[0.5, 0.5]; 3])];
+        ensure_target_charts_are_covered(&page, &scene, &raster_with(flat, vec![texel_at(0, 0)]))
+            .expect("no light-map area");
+    }
 
     #[test]
     fn an_empty_page_is_a_named_error() {
@@ -734,6 +1182,129 @@ mod tests {
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
         }
+    }
+
+    /// An 8 x 8 page whose mask covers every texel.
+    fn covered_raster() -> Rasterised {
+        Rasterised {
+            width: 8,
+            height: 8,
+            triangles: Vec::new(),
+            texels: Vec::new(),
+            covered: vec![0xFF; 8],
+            mesh_triangle_start: Vec::new(),
+            mirrored_triangles: 0,
+            degenerate_triangles: 0,
+            owners: vec![u32::MAX; 64],
+            overlaps: Vec::new(),
+            zero_area: Vec::new(),
+        }
+    }
+
+    fn footprint_report(
+        checked: u64,
+        outside: u64,
+        targets: Vec<tandoor_gpu::TargetFootprint>,
+    ) -> TraceReport {
+        TraceReport {
+            width: 8,
+            height: 8,
+            samples: 1,
+            bounces: 1,
+            software: true,
+            radiance: vec![[0.0; 4]; 64],
+            rays: 0,
+            seconds: 0.0,
+            bands: Vec::new(),
+            footprint: tandoor_gpu::FootprintCounts {
+                checked_hits: checked,
+                outside_chart_hits: outside,
+                mask_bytes: 8,
+            },
+            targets,
+            bvh_nodes: 0,
+            bvh_seconds: 0.0,
+        }
+    }
+
+    #[test]
+    fn the_footprint_limit_fails_above_and_passes_below() {
+        let page = test_page();
+        let scene = test_scene(&[]);
+        let raster = covered_raster();
+        let report = |checked, outside| footprint_report(checked, outside, Vec::new());
+
+        // A share equal to the limit passes; one hit above it fails.
+        let summary = footprint_summary(&page, &scene, &raster, &report(1000, 10), 0.01)
+            .expect("at the limit");
+        assert_eq!(summary.status, ReportFootprintStatus::Passed);
+        assert!((summary.outside_chart_share - 0.01).abs() < 1e-12);
+        assert!((summary.page_covered_share - 1.0).abs() < 1e-12);
+        assert_eq!(summary.checked_hits, 1000);
+        assert_eq!(summary.outside_chart_hits, 10);
+        assert_eq!(summary.mask_bytes, 8);
+
+        let error = footprint_summary(&page, &scene, &raster, &report(1000, 11), 0.01)
+            .expect_err("above the limit");
+        assert!(matches!(
+            error,
+            BakeError::Footprint {
+                checked: 1000,
+                outside: 11,
+                ..
+            }
+        ));
+        assert!(error.to_string().contains("footprint"), "{error}");
+
+        // No secondary hits leaves the check unrun, never a divide by zero.
+        let empty = footprint_summary(&page, &scene, &raster, &report(0, 0), 0.0).expect("no hits");
+        assert_eq!(empty.status, ReportFootprintStatus::NotChecked);
+        assert_eq!(empty.outside_chart_share, 0.0);
+    }
+
+    #[test]
+    fn a_target_over_its_own_share_is_a_named_error() {
+        let page = test_page();
+        let scene = test_scene(&["floor", "vase"]);
+        let raster = covered_raster();
+        let report = |checked, outside| {
+            footprint_report(
+                checked,
+                outside,
+                vec![tandoor_gpu::TargetFootprint {
+                    mesh: 1,
+                    checked_hits: checked,
+                    outside_chart_hits: outside,
+                }],
+            )
+        };
+
+        // The page limit is wide, so only the target's rule can fail: 4 % of
+        // 1000 passes, 5.1 % fails, and the error names the target.
+        let summary = footprint_summary(&page, &scene, &raster, &report(1000, 40), 0.10)
+            .expect("below the target rule");
+        assert_eq!(summary.targets.len(), 1);
+        assert_eq!(summary.targets[0].name, "vase");
+        assert_eq!(summary.targets[0].status, ReportFootprintStatus::Passed);
+
+        let error = footprint_summary(&page, &scene, &raster, &report(1000, 51), 0.10)
+            .expect_err("above the target rule");
+        assert!(matches!(
+            error,
+            BakeError::FootprintTarget {
+                checked: 1000,
+                outside: 51,
+                ..
+            }
+        ));
+        assert!(error.to_string().contains("vase"), "{error}");
+        assert!(error.to_string().contains("per-target"), "{error}");
+
+        // Fewer than the rule's hits cannot fail, however large the share. The
+        // page limit is wide so its own rule cannot fire first.
+        let summary = footprint_summary(&page, &scene, &raster, &report(15, 15), 1.0)
+            .expect("too few hits to judge");
+        assert_eq!(summary.targets[0].status, ReportFootprintStatus::Passed);
     }
 
     #[test]
@@ -848,7 +1419,7 @@ mod report_tests {
 
     use tandoor_core::bake::LightMode;
     use tandoor_core::raster::{MarginConflict, ModelAudit, SizeAudit, TriangleOverlap};
-    use tandoor_gpu::BandTiming;
+    use tandoor_gpu::{BandTiming, FootprintCounts};
 
     use super::*;
 
@@ -929,6 +1500,16 @@ mod report_tests {
                 texels: 16,
                 seconds: 1.0,
             }],
+            footprint: FootprintCounts {
+                checked_hits: 8,
+                outside_chart_hits: 0,
+                mask_bytes: 256,
+            },
+            targets: vec![tandoor_gpu::TargetFootprint {
+                mesh: 0,
+                checked_hits: 8,
+                outside_chart_hits: 0,
+            }],
             bvh_nodes: if software { 7 } else { 0 },
             bvh_seconds,
         }
@@ -962,10 +1543,13 @@ mod report_tests {
     ) -> Manifest {
         let page = description.pages[0].clone();
         let lights = description.lights_for_page(&page).expect("the page lights");
+        let scene = test_scene(&["floor"]);
         let raster = raster();
         let audit = audit();
         let stats = radiance();
         let trace = traced(mode == TraceMode::Software, bvh_seconds);
+        let footprint =
+            footprint_summary(&page, &scene, &raster, &trace, 0.01).expect("the footprint");
         build_manifest(ManifestInputs {
             adapter: &adapter(),
             description,
@@ -982,6 +1566,7 @@ mod report_tests {
             structures,
             raster: &raster,
             traced: &trace,
+            footprint: &footprint,
             audit: &audit,
             radiance: &stats,
             radiance_file: "demo.exr",
@@ -1078,7 +1663,43 @@ mod report_tests {
         assert_eq!(value.texels.valid_texels, 0);
         assert_eq!(value.texels.mirrored_triangles, 2);
         assert_eq!(value.texels.degenerate_triangles, 1);
-        assert_eq!(value.footprint.status, FootprintStatus::NotChecked);
+        let scene = test_scene(&["floor"]);
+        let summary = footprint_summary(
+            &description.pages[0],
+            &scene,
+            &raster(),
+            &traced(false, 0.0),
+            0.01,
+        )
+        .expect("the footprint");
+        assert_eq!(
+            summary.status,
+            ReportFootprintStatus::Passed,
+            "the report records the passed status"
+        );
+        assert_eq!(summary.targets.len(), 1);
+        assert_eq!(summary.targets[0].name, "floor");
+        assert_eq!(summary.targets[0].checked_hits, 8);
+        assert_eq!(summary.targets[0].status, ReportFootprintStatus::Passed);
+        assert_eq!(value.footprint.targets.len(), 1);
+        assert_eq!(value.footprint.targets[0].name, "floor");
+        assert_eq!(value.footprint.targets[0].mesh, 0);
+        assert_eq!(value.footprint.targets[0].status, FootprintStatus::Passed);
+        assert_eq!(
+            value.footprint.status,
+            FootprintStatus::Passed,
+            "the manifest records the same status"
+        );
+        assert_eq!(value.footprint.checked_hits, 8);
+        assert_eq!(value.footprint.outside_chart_hits, 0);
+        assert_eq!(value.footprint.outside_chart_share, 0.0);
+        assert_eq!(value.footprint.page_covered_share, 0.0);
+        assert_eq!(value.footprint.max_outside_chart_share, 0.01);
+        assert_eq!(value.footprint.chart_mask_bytes, 256);
+        let written_limit = value.settings["maxOutsideChartShare"]
+            .as_f64()
+            .expect("the written limit");
+        assert!((written_limit - 0.01).abs() < 1e-9, "{written_limit}");
         assert!(value.warnings[0].contains("no denoiser"));
 
         assert_eq!(value.outputs[0].file, "demo.exr");
@@ -1181,8 +1802,11 @@ mod report_tests {
         let description = description();
         let page = description.pages[0].clone();
         let lights = description.lights_for_page(&page).expect("the page lights");
+        let scene = test_scene(&["floor"]);
         let raster = raster();
         let trace = traced(false, 0.0);
+        let footprint =
+            footprint_summary(&page, &scene, &raster, &trace, 0.01).expect("the footprint");
         let stats = radiance();
         let empty = PageAudit::default();
         let value = build_manifest(ManifestInputs {
@@ -1201,6 +1825,7 @@ mod report_tests {
             structures: None,
             raster: &raster,
             traced: &trace,
+            footprint: &footprint,
             audit: &empty,
             radiance: &stats,
             radiance_file: "demo.exr",
@@ -1246,6 +1871,286 @@ mod report_tests {
         assert_eq!(output_stem("a_b-c"), "a_b-c");
         assert_eq!(output_stem("  "), "radiance");
         assert_eq!(output_stem("///"), "radiance");
+    }
+
+    #[test]
+    fn a_folder_target_plans_the_page_file_and_manifest() {
+        let page = description().pages[0].clone();
+        let planned = plan_output(&OutputTarget::Folder(PathBuf::from("out")), &page)
+            .expect("the folder plan");
+        assert_eq!(planned.folder, PathBuf::from("out"));
+        assert_eq!(planned.radiance, PathBuf::from("out/demo.exr"));
+        assert_eq!(planned.manifest, PathBuf::from("out/manifest.json"));
+        assert_eq!(planned.radiance_name, "demo.exr");
+    }
+
+    #[test]
+    fn a_file_target_keeps_the_requested_name() {
+        let page = description().pages[0].clone();
+        let planned = plan_output(&OutputTarget::File(PathBuf::from("out/room.exr")), &page)
+            .expect("the file plan");
+        assert_eq!(planned.folder, PathBuf::from("out"));
+        assert_eq!(planned.radiance, PathBuf::from("out/room.exr"));
+        assert_eq!(planned.manifest, PathBuf::from("out/manifest.json"));
+        assert_eq!(planned.radiance_name, "room.exr");
+    }
+
+    #[test]
+    fn a_file_without_a_folder_plans_the_working_folder() {
+        let page = description().pages[0].clone();
+        let planned = plan_output(&OutputTarget::File(PathBuf::from("room.exr")), &page)
+            .expect("the file plan");
+        assert_eq!(planned.folder, PathBuf::from("."));
+        assert_eq!(planned.manifest, PathBuf::from("./manifest.json"));
+    }
+
+    #[test]
+    fn existing_outputs_are_refused_without_force() {
+        let folder = temp_path("output-refusal");
+        std::fs::create_dir_all(&folder).expect("the temp folder");
+        let page = description().pages[0].clone();
+        let planned = plan_output(&OutputTarget::Folder(folder.clone()), &page).expect("the plan");
+        let radiance = folder.join("demo.exr");
+        let manifest = folder.join("manifest.json");
+        std::fs::write(&radiance, b"keep the radiance").expect("write the radiance");
+        std::fs::write(&manifest, b"keep the manifest").expect("write the manifest");
+
+        let error = ensure_outputs_free(&planned, false).expect_err("existing outputs");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "refusing to overwrite {}, {}; pass --force to replace it",
+                radiance.display(),
+                manifest.display()
+            )
+        );
+        ensure_outputs_free(&planned, true).expect("force replaces");
+        assert_eq!(
+            std::fs::read(&radiance).expect("read the radiance"),
+            b"keep the radiance"
+        );
+        assert_eq!(
+            std::fs::read(&manifest).expect("read the manifest"),
+            b"keep the manifest"
+        );
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn an_existing_file_target_is_refused() {
+        let folder = temp_path("file-refusal");
+        std::fs::create_dir_all(&folder).expect("the temp folder");
+        let file = folder.join("room.exr");
+        std::fs::write(&file, b"keep").expect("write the file");
+        let page = description().pages[0].clone();
+        let planned = plan_output(&OutputTarget::File(file.clone()), &page).expect("the plan");
+
+        let error = ensure_outputs_free(&planned, false).expect_err("an existing file");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "refusing to overwrite {}; pass --force to replace it",
+                file.display()
+            )
+        );
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    fn leftovers(folder: &Path) -> Vec<String> {
+        std::fs::read_dir(folder)
+            .expect("read the folder")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("tandoor-tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn the_output_pair_is_written_without_temporaries() {
+        let folder = temp_path("pair");
+        std::fs::create_dir_all(&folder).expect("the temp folder");
+        let planned = plan_output(
+            &OutputTarget::Folder(folder.clone()),
+            &description().pages[0],
+        )
+        .expect("the plan");
+        let manifest = Manifest::new(tandoor_core::VERSION);
+
+        write_outputs(&planned, &manifest, &[[0.5, 0.25, 0.0, 1.0]; 4], 2, 2)
+            .expect("the pair is written");
+
+        assert!(planned.radiance.is_file(), "the radiance is written");
+        assert!(planned.manifest.is_file(), "the manifest is written");
+        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_failed_manifest_rename_reports_the_written_radiance() {
+        let folder = temp_path("partial");
+        std::fs::create_dir_all(folder.join("manifest.json")).expect("the manifest directory");
+        let planned = plan_output(
+            &OutputTarget::Folder(folder.clone()),
+            &description().pages[0],
+        )
+        .expect("the plan");
+        let manifest = Manifest::new(tandoor_core::VERSION);
+
+        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2)
+            .expect_err("the manifest rename fails");
+
+        assert!(matches!(error, BakeError::OutputPartial { .. }), "{error}");
+        assert!(planned.radiance.is_file(), "the radiance survived");
+        assert!(
+            folder.join("manifest.json").is_dir(),
+            "the manifest path was not replaced"
+        );
+        assert!(
+            error.to_string().contains("the radiance file"),
+            "the error names what survived: {error}"
+        );
+        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    fn planned_with(folder: &Path, radiance: PathBuf, manifest: PathBuf) -> PlannedOutput {
+        PlannedOutput {
+            folder: folder.to_path_buf(),
+            radiance,
+            manifest,
+            radiance_name: "demo.exr".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_radiance_write_failure_leaves_no_temporaries() {
+        let folder = temp_path("radiance-write-fail");
+        std::fs::create_dir_all(&folder).expect("the temp folder");
+        let blocker = folder.join("blocker");
+        std::fs::write(&blocker, b"file").expect("write the blocker");
+        let planned = planned_with(
+            &folder,
+            blocker.join("demo.exr"),
+            folder.join("manifest.json"),
+        );
+        let manifest = Manifest::new(tandoor_core::VERSION);
+
+        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2)
+            .expect_err("the radiance write fails");
+
+        assert!(matches!(error, BakeError::Exr { .. }), "{error}");
+        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_manifest_write_failure_leaves_no_temporaries() {
+        let folder = temp_path("manifest-write-fail");
+        std::fs::create_dir_all(&folder).expect("the temp folder");
+        let blocker = folder.join("blocker");
+        std::fs::write(&blocker, b"file").expect("write the blocker");
+        let planned = planned_with(
+            &folder,
+            folder.join("demo.exr"),
+            blocker.join("manifest.json"),
+        );
+        let manifest = Manifest::new(tandoor_core::VERSION);
+
+        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2)
+            .expect_err("the manifest write fails");
+
+        assert!(matches!(error, BakeError::Write { .. }), "{error}");
+        assert!(
+            !planned.radiance.exists(),
+            "no radiance file is left behind"
+        );
+        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_radiance_rename_failure_leaves_no_temporaries() {
+        let folder = temp_path("radiance-rename-fail");
+        std::fs::create_dir_all(&folder).expect("the temp folder");
+        let planned = plan_output(
+            &OutputTarget::Folder(folder.clone()),
+            &description().pages[0],
+        )
+        .expect("the plan");
+        std::fs::create_dir_all(&planned.radiance).expect("a directory at the radiance path");
+        let manifest = Manifest::new(tandoor_core::VERSION);
+
+        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2)
+            .expect_err("the radiance rename fails");
+
+        assert!(matches!(error, BakeError::Write { .. }), "{error}");
+        assert!(planned.radiance.is_dir(), "the blocking directory stays");
+        assert!(!planned.manifest.exists(), "no manifest is written");
+        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_manifest_rename_replaces_an_existing_file() {
+        let folder = temp_path("manifest-replace");
+        std::fs::create_dir_all(&folder).expect("the temp folder");
+        let planned = plan_output(
+            &OutputTarget::Folder(folder.clone()),
+            &description().pages[0],
+        )
+        .expect("the plan");
+        std::fs::write(&planned.manifest, b"old").expect("write the old manifest");
+        let manifest = Manifest::new(tandoor_core::VERSION);
+
+        write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2)
+            .expect("the pair is written over the old manifest");
+
+        let text = std::fs::read_to_string(&planned.manifest).expect("read the manifest");
+        assert!(text.contains("\"format\""), "the manifest was replaced");
+        assert!(!text.contains("old"), "the old manifest is gone");
+        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_cleanup_failure_is_named() {
+        let folder = temp_path("cleanup-fail");
+        std::fs::create_dir_all(&folder).expect("the temp folder");
+        let blocked = folder.join("blocked");
+        std::fs::create_dir_all(&blocked).expect("a directory at the temporary path");
+
+        let mut problems = Vec::new();
+        remove_temporary(&blocked, &mut problems);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("could not remove the temporary"),
+            "{problems:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_cleanup_failure_keeps_the_original_error() {
+        let error = with_cleanup(BakeError::ZeroSamples, vec!["cleanup detail".to_owned()]);
+
+        assert!(matches!(error, BakeError::OutputCleanup { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("the sample count must be above 0"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("cleanup detail"), "{error}");
     }
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);

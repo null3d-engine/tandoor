@@ -1,7 +1,8 @@
 //! The command line's own commands, run as a child process.
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
 
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
@@ -11,10 +12,10 @@ fn tandoor() -> Command {
     Command::new(env!("CARGO_BIN_EXE_tandoor"))
 }
 
-fn output(command: &mut Command) -> (bool, String, String) {
+fn output(command: &mut Command) -> (ExitStatus, String, String) {
     let output = command.output().expect("run the command");
     (
-        output.status.success(),
+        output.status,
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     )
@@ -22,12 +23,12 @@ fn output(command: &mut Command) -> (bool, String, String) {
 
 #[test]
 fn validate_reports_the_description() {
-    let (ok, stdout, stderr) = output(
+    let (status, stdout, stderr) = output(
         tandoor()
             .arg("validate")
             .arg(fixtures().join("demo/demo-room.bake.json")),
     );
-    assert!(ok, "validate failed: {stderr}");
+    assert_eq!(status.code(), Some(0), "validate failed: {stderr}");
     assert!(stdout.contains("valid: "), "the report is {stdout:?}");
     assert!(stdout.contains("page(s)"));
     assert!(stdout.contains("light(s)"));
@@ -37,25 +38,15 @@ fn validate_reports_the_description() {
 #[test]
 fn validate_names_a_missing_file() {
     let missing = std::env::temp_dir().join("tandoor-cli-missing.bake.json");
-    let (ok, _stdout, stderr) = output(tandoor().arg("validate").arg(&missing));
-    assert!(!ok, "a missing file must fail");
+    let (status, _stdout, stderr) = output(tandoor().arg("validate").arg(&missing));
+    assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
     assert!(stderr.contains("could not read"), "the error is {stderr:?}");
 }
 
 #[test]
-fn bake_is_not_implemented_yet() {
-    let (ok, _stdout, stderr) = output(tandoor().arg("bake").arg("scene.glb").arg("bake.json"));
-    assert!(!ok, "bake must fail while it is unimplemented");
-    assert!(
-        stderr.contains("not implemented"),
-        "the error is {stderr:?}"
-    );
-}
-
-#[test]
 fn devices_lists_the_adapters_or_says_there_are_none() {
-    let (ok, stdout, stderr) = output(tandoor().arg("devices"));
-    assert!(ok, "devices failed: {stderr}");
+    let (status, stdout, stderr) = output(tandoor().arg("devices"));
+    assert_eq!(status.code(), Some(0), "devices failed: {stderr}");
     assert!(
         stdout.contains("ray query:") || stdout.contains("no adapters"),
         "the output is {stdout:?}"
@@ -78,22 +69,27 @@ fn no_device(stderr: &str) -> bool {
     .any(|needle| stderr.contains(needle))
 }
 
-/// Run the analytic fixture through the software path.
-fn probe() -> (bool, String, String) {
+/// A probe command for the analytic fixture.
+fn probe_command() -> Command {
     let analytic = fixtures().join("analytic");
-    output(
-        tandoor()
-            .arg("probe")
-            .arg(analytic.join("analytic.gltf"))
-            .arg(analytic.join("analytic.bake.json"))
-            .args(["--samples", "1", "--software"]),
-    )
+    let mut command = tandoor();
+    command
+        .arg("probe")
+        .arg(analytic.join("analytic.gltf"))
+        .arg(analytic.join("analytic.bake.json"))
+        .args(["--samples", "1", "--software"]);
+    command
+}
+
+/// Run the analytic fixture through the software path.
+fn probe() -> (ExitStatus, String, String) {
+    output(&mut probe_command())
 }
 
 #[test]
 fn probe_traces_the_analytic_fixture() {
-    let (ok, stdout, stderr) = probe();
-    if !ok {
+    let (status, stdout, stderr) = probe();
+    if !status.success() {
         // CI without a device skips the GPU tests; name that rather than fail.
         assert!(
             no_device(&stderr),
@@ -106,10 +102,12 @@ fn probe_traces_the_analytic_fixture() {
         eprintln!("skipping the probe: no usable GPU adapter is available");
         return;
     }
+    assert_eq!(status.code(), Some(0));
     assert!(stdout.contains("mode: software hierarchy"), "{stdout}");
     assert!(stdout.contains("radiance:"), "{stdout}");
     assert!(stdout.contains("page analytic:"), "{stdout}");
     assert!(stdout.contains("rows "), "{stdout}");
+    assert!(stdout.contains("after "), "{stdout}");
 }
 
 #[test]
@@ -123,7 +121,7 @@ fn probe_writes_the_radiance_and_the_manifest() {
             .expect("a clock")
             .as_nanos()
     ));
-    let (ok, stdout, stderr) = output(
+    let (status, stdout, stderr) = output(
         tandoor()
             .arg("probe")
             .arg(analytic.join("analytic.gltf"))
@@ -132,7 +130,7 @@ fn probe_writes_the_radiance_and_the_manifest() {
             .arg("--out")
             .arg(&folder),
     );
-    if !ok {
+    if !status.success() {
         assert!(
             no_device(&stderr),
             "the probe failed for another reason: {stderr}"
@@ -145,6 +143,7 @@ fn probe_writes_the_radiance_and_the_manifest() {
         return;
     }
 
+    assert_eq!(status.code(), Some(0));
     assert!(stdout.contains("wrote "), "{stdout}");
     assert!(folder.join("analytic.exr").is_file());
     assert!(folder.join("manifest.json").is_file());
@@ -157,8 +156,9 @@ fn probe_writes_the_radiance_and_the_manifest() {
 
 #[test]
 fn smoke_reports_a_hit_or_skips_without_ray_queries() {
-    let (ok, stdout, stderr) = output(tandoor().arg("smoke"));
-    if ok {
+    let (status, stdout, stderr) = output(tandoor().arg("smoke"));
+    if status.success() {
+        assert_eq!(status.code(), Some(0));
         assert!(stdout.contains("hit="), "the report is {stdout:?}");
     } else {
         assert!(
@@ -180,16 +180,579 @@ fn smoke_reports_a_hit_or_skips_without_ray_queries() {
 #[test]
 fn probe_refuses_a_scene_the_description_does_not_name() {
     let analytic = fixtures().join("analytic");
-    let (ok, _stdout, stderr) = output(
+    let (status, _stdout, stderr) = output(
         tandoor()
             .arg("probe")
             .arg(fixtures().join("demo/demo-room.glb"))
             .arg(analytic.join("analytic.bake.json"))
             .args(["--samples", "1", "--software"]),
     );
-    assert!(!ok, "a different scene must be refused");
+    assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
     assert!(
         stderr.contains("but the caller gave"),
         "the error is {stderr:?}"
     );
+}
+
+#[test]
+fn probe_refuses_an_existing_output_without_force() {
+    let folder = temp_folder("probe-existing");
+    std::fs::create_dir_all(&folder).expect("the temp folder");
+    let page_file = folder.join("analytic.exr");
+    std::fs::write(&page_file, b"keep").expect("write the page file");
+
+    let (status, _stdout, stderr) = output(probe_command().arg("--out").arg(&folder));
+    assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
+    assert!(
+        stderr.contains("refusing to overwrite"),
+        "the error is {stderr:?}"
+    );
+    assert_eq!(
+        std::fs::read(&page_file).expect("read the page file"),
+        b"keep",
+        "the existing file must not change"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn probe_force_replaces_an_existing_output() {
+    let folder = temp_folder("probe-force");
+    std::fs::create_dir_all(&folder).expect("the temp folder");
+    let page_file = folder.join("analytic.exr");
+    std::fs::write(&page_file, b"old").expect("write the page file");
+
+    let (status, _stdout, stderr) =
+        output(probe_command().arg("--force").arg("--out").arg(&folder));
+    if !status.success() {
+        if skipped_for_no_device(&stderr, "the forced probe") {
+            return;
+        }
+        panic!("the forced probe failed: {stderr}");
+    }
+
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    let written = std::fs::read(&page_file).expect("read the written file");
+    assert!(
+        written.starts_with(&[0x76, 0x2f, 0x31, 0x01]),
+        "the target is not an EXR"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A path that no other test uses.
+fn temp_folder(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "tandoor-cli-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("a clock")
+            .as_nanos()
+    ))
+}
+
+fn analytic() -> PathBuf {
+    fixtures().join("analytic")
+}
+
+/// True when the run failed only because the machine has no usable GPU.
+fn skipped_for_no_device(stderr: &str, test: &str) -> bool {
+    if !no_device(stderr) {
+        return false;
+    }
+    assert!(
+        !gpu_required(),
+        "TANDOOR_GPU_REQUIRED=1 but {test} has no adapter: {stderr}"
+    );
+    eprintln!("skipping {test}: no usable GPU adapter is available");
+    true
+}
+
+/// A bake command for the analytic fixture.
+fn bake_command() -> Command {
+    let mut command = tandoor();
+    command
+        .arg("bake")
+        .arg(analytic().join("analytic.gltf"))
+        .arg(analytic().join("analytic.bake.json"))
+        .args(["--samples", "1", "--software"]);
+    command
+}
+
+#[test]
+fn bake_runs_the_analytic_fixture_and_writes_both_files() {
+    let folder = temp_folder("bake");
+    let (status, stdout, stderr) = output(
+        bake_command()
+            .args(["--page", "analytic"])
+            .arg("--out")
+            .arg(&folder),
+    );
+    if !status.success() {
+        if skipped_for_no_device(&stderr, "the analytic bake") {
+            return;
+        }
+        panic!("the analytic bake failed: {stderr}");
+    }
+
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    for line in [
+        "mode: software hierarchy",
+        "samples",
+        "bounce(s)",
+        "valid texels",
+        "charts",
+        "rays",
+        "trace:",
+        "audit: passed",
+        "footprint: ",
+        "radiance: ",
+        "manifest: ",
+    ] {
+        assert!(
+            stdout.contains(line),
+            "the summary has no {line:?}:\n{stdout}"
+        );
+    }
+    assert!(stdout.contains("100.0%) after"), "{stdout}");
+    assert!(folder.join("analytic.exr").is_file(), "{stdout}");
+    assert!(folder.join("manifest.json").is_file(), "{stdout}");
+    let manifest = std::fs::read_to_string(folder.join("manifest.json")).expect("manifest");
+    assert!(manifest.contains("\"mode\": \"software\""), "{manifest}");
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn bake_reports_the_footprint_without_output() {
+    let (status, stdout, stderr) = output(&mut bake_command());
+    if !status.success() {
+        if skipped_for_no_device(&stderr, "the no-output bake") {
+            return;
+        }
+        panic!("the no-output bake failed: {stderr}");
+    }
+
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert!(stdout.contains("footprint: not checked"), "{stdout}");
+    assert!(stdout.contains("output: none"), "{stdout}");
+}
+
+#[test]
+fn bake_writes_an_exr_named_by_the_output() {
+    let folder = temp_folder("named-exr");
+    let file = folder.join("room.exr");
+    let (status, stdout, stderr) = output(bake_command().arg("--out").arg(&file));
+    if !status.success() {
+        if skipped_for_no_device(&stderr, "the named EXR bake") {
+            return;
+        }
+        panic!("the named EXR bake failed: {stderr}");
+    }
+
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert!(file.is_file(), "the requested file is missing:\n{stdout}");
+    assert!(
+        folder.join("manifest.json").is_file(),
+        "the manifest is missing:\n{stdout}"
+    );
+    assert!(
+        !folder.join("analytic.exr").exists(),
+        "the exact-file target leaves no page-named intermediate"
+    );
+    assert!(
+        stdout.contains(&file.display().to_string()),
+        "the summary does not name the requested file:\n{stdout}"
+    );
+    let manifest = std::fs::read_to_string(folder.join("manifest.json")).expect("the manifest");
+    let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
+    assert_eq!(value["outputs"][0]["file"], "room.exr", "{manifest}");
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn bake_refuses_an_existing_file_target_without_force() {
+    let folder = temp_folder("existing-file");
+    std::fs::create_dir_all(&folder).expect("the temp folder");
+    let file = folder.join("room.exr");
+    std::fs::write(&file, b"keep").expect("write the target");
+
+    let (status, _stdout, stderr) = output(bake_command().arg("--out").arg(&file));
+    assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
+    assert!(
+        stderr.contains("refusing to overwrite"),
+        "the error is {stderr:?}"
+    );
+    assert!(stderr.contains("room.exr"), "the error is {stderr:?}");
+    assert_eq!(
+        std::fs::read(&file).expect("read the target"),
+        b"keep",
+        "the existing file must not change"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn bake_refuses_an_existing_folder_target_without_force() {
+    let folder = temp_folder("existing-folder");
+    std::fs::create_dir_all(&folder).expect("the temp folder");
+    let manifest = folder.join("manifest.json");
+    std::fs::write(&manifest, b"keep").expect("write the manifest");
+
+    let (status, _stdout, stderr) = output(bake_command().arg("--out").arg(&folder));
+    assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
+    assert!(
+        stderr.contains("refusing to overwrite"),
+        "the error is {stderr:?}"
+    );
+    assert_eq!(
+        std::fs::read(&manifest).expect("read the manifest"),
+        b"keep",
+        "the existing manifest must not change"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn bake_refuses_when_both_targets_exist() {
+    let folder = temp_folder("both-targets");
+    std::fs::create_dir_all(&folder).expect("the temp folder");
+    let radiance = folder.join("analytic.exr");
+    let manifest = folder.join("manifest.json");
+    std::fs::write(&radiance, b"keep the radiance").expect("write the radiance");
+    std::fs::write(&manifest, b"keep the manifest").expect("write the manifest");
+
+    let (status, _stdout, stderr) = output(bake_command().arg("--out").arg(&folder));
+    assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
+    assert!(
+        stderr.contains("refusing to overwrite"),
+        "the error is {stderr:?}"
+    );
+    assert!(stderr.contains("analytic.exr"), "the error is {stderr:?}");
+    assert!(stderr.contains("manifest.json"), "the error is {stderr:?}");
+    assert_eq!(
+        std::fs::read(&radiance).expect("read the radiance"),
+        b"keep the radiance",
+        "the existing radiance must not change"
+    );
+    assert_eq!(
+        std::fs::read(&manifest).expect("read the manifest"),
+        b"keep the manifest",
+        "the existing manifest must not change"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[cfg(unix)]
+static SIGINT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+#[test]
+fn probe_stops_on_sigint_without_output() {
+    let _guard = SIGINT_TESTS.lock().expect("the SIGINT test lock");
+    let folder = temp_folder("probe-sigint");
+    let child = tandoor()
+        .arg("probe")
+        .arg(fixtures().join("demo/demo-room.glb"))
+        .arg(fixtures().join("demo/demo-room.bake.json"))
+        .args(["--samples", "1", "--software"])
+        .arg("--out")
+        .arg(&folder)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the probe");
+
+    std::thread::sleep(Duration::from_secs(3));
+    let _ = Command::new("kill")
+        .arg("-INT")
+        .arg(child.id().to_string())
+        .status();
+    let output = child.wait_with_output().expect("wait for the probe");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    if no_device(&stderr) {
+        assert!(
+            !gpu_required(),
+            "TANDOOR_GPU_REQUIRED=1 but the SIGINT probe has no adapter: {stderr}"
+        );
+        eprintln!("skipping the SIGINT probe: no usable GPU adapter is available");
+        return;
+    }
+    assert_eq!(output.status.code(), Some(1), "the error is {stderr:?}");
+    assert!(
+        stderr.contains("the bake was cancelled"),
+        "the error is {stderr:?}"
+    );
+    assert!(
+        !folder.join("demo.exr").exists(),
+        "a cancelled probe writes no radiance"
+    );
+    assert!(
+        !folder.join("manifest.json").exists(),
+        "a cancelled probe writes no manifest"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bake_stops_on_sigint_without_output() {
+    let _guard = SIGINT_TESTS.lock().expect("the SIGINT test lock");
+    let folder = temp_folder("sigint");
+    let child = tandoor()
+        .arg("bake")
+        .arg(fixtures().join("demo/demo-room.glb"))
+        .arg(fixtures().join("demo/demo-room.bake.json"))
+        .args(["--samples", "1", "--software"])
+        .arg("--out")
+        .arg(&folder)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the bake");
+
+    std::thread::sleep(Duration::from_secs(3));
+    let _ = Command::new("kill")
+        .arg("-INT")
+        .arg(child.id().to_string())
+        .status();
+    let output = child.wait_with_output().expect("wait for the bake");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    if no_device(&stderr) {
+        assert!(
+            !gpu_required(),
+            "TANDOOR_GPU_REQUIRED=1 but the SIGINT bake has no adapter: {stderr}"
+        );
+        eprintln!("skipping the SIGINT bake: no usable GPU adapter is available");
+        return;
+    }
+    assert_eq!(output.status.code(), Some(1), "the error is {stderr:?}");
+    assert!(
+        stderr.contains("the bake was cancelled"),
+        "the error is {stderr:?}"
+    );
+    assert!(
+        !folder.join("demo.exr").exists(),
+        "a cancelled bake writes no radiance"
+    );
+    assert!(
+        !folder.join("manifest.json").exists(),
+        "a cancelled bake writes no manifest"
+    );
+}
+
+#[test]
+fn bake_force_replaces_an_existing_target() {
+    let folder = temp_folder("force");
+    std::fs::create_dir_all(&folder).expect("the temp folder");
+    let file = folder.join("room.exr");
+    std::fs::write(&file, b"old").expect("write the target");
+
+    let (status, _stdout, stderr) = output(bake_command().arg("--force").arg("--out").arg(&file));
+    if !status.success() {
+        if skipped_for_no_device(&stderr, "the forced bake") {
+            return;
+        }
+        panic!("the forced bake failed: {stderr}");
+    }
+
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    let written = std::fs::read(&file).expect("read the written file");
+    assert!(
+        written.starts_with(&[0x76, 0x2f, 0x31, 0x01]),
+        "the target is not an EXR"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn bake_sanitises_the_page_name_for_the_folder_output() {
+    let folder = temp_folder("sanitised");
+    std::fs::create_dir_all(&folder).expect("the temp folder");
+    let mut description: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(analytic().join("analytic.bake.json")).expect("the fixture"),
+    )
+    .expect("the fixture is JSON");
+    description["pages"][0]["name"] = serde_json::json!("wall east/1");
+    description["scene"]["file"] =
+        serde_json::json!(analytic().join("analytic.gltf").display().to_string());
+    let bake = folder.join("sanitised.bake.json");
+    std::fs::write(&bake, serde_json::to_string(&description).expect("JSON"))
+        .expect("write the description");
+
+    let (status, stdout, stderr) = output(
+        tandoor()
+            .arg("bake")
+            .arg(analytic().join("analytic.gltf"))
+            .arg(&bake)
+            .args(["--samples", "1", "--software"])
+            .arg("--out")
+            .arg(&folder),
+    );
+    if !status.success() {
+        if skipped_for_no_device(&stderr, "the sanitised-name bake") {
+            return;
+        }
+        panic!("the sanitised-name bake failed: {stderr}");
+    }
+
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert!(
+        folder.join("wall-east-1.exr").is_file(),
+        "the sanitised stem is missing:\n{stdout}"
+    );
+    assert!(folder.join("manifest.json").is_file(), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn bake_names_an_unknown_page() {
+    let (status, _stdout, stderr) = output(bake_command().args(["--page", "missing"]));
+    assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
+    assert!(
+        stderr.contains("no page named missing"),
+        "the error is {stderr:?}"
+    );
+    assert!(stderr.contains("analytic"), "the error is {stderr:?}");
+}
+
+#[test]
+fn bake_rejects_a_decimal_page_as_a_name() {
+    let (status, _stdout, stderr) = output(bake_command().args(["--page", "1.5"]));
+    assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
+    assert!(
+        stderr.contains("no page named 1.5"),
+        "the error is {stderr:?}"
+    );
+    assert!(stderr.contains("analytic"), "the error is {stderr:?}");
+}
+
+#[test]
+fn bake_rejects_a_signed_page_as_a_name() {
+    for selector in ["-1", "+7"] {
+        let (status, _stdout, stderr) = output(bake_command().args(["--page", selector]));
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "the error for {selector} is {stderr:?}"
+        );
+        assert!(
+            stderr.contains(&format!("no page named {selector}")),
+            "the error for {selector} is {stderr:?}"
+        );
+        assert!(
+            stderr.contains("analytic"),
+            "the error for {selector} names no page: {stderr:?}"
+        );
+    }
+}
+
+#[test]
+fn bake_names_a_page_index_out_of_range() {
+    let (status, _stdout, stderr) = output(bake_command().args(["--page", "99"]));
+    assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
+    assert!(
+        stderr.contains("page 99 does not exist"),
+        "the error is {stderr:?}"
+    );
+}
+
+#[test]
+fn bake_refuses_a_direction_request() {
+    let folder = temp_folder("direction");
+    std::fs::create_dir_all(&folder).expect("the temp folder");
+    let bake = folder.join("direction.bake.json");
+    let mut description: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(analytic().join("analytic.bake.json")).expect("the fixture"),
+    )
+    .expect("the fixture is JSON");
+    description["scene"]["file"] =
+        serde_json::json!(analytic().join("analytic.gltf").display().to_string());
+    description["direction"] = serde_json::json!({
+        "lights": ["lamp"],
+        "weighting": "luminance",
+        "size": 64
+    });
+    std::fs::write(&bake, serde_json::to_string(&description).expect("JSON"))
+        .expect("write the description");
+
+    let (status, _stdout, stderr) = output(
+        tandoor()
+            .arg("bake")
+            .arg(analytic().join("analytic.gltf"))
+            .arg(&bake)
+            .args(["--samples", "1", "--software"]),
+    );
+    assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
+    assert!(
+        stderr.contains("direction output is not implemented"),
+        "the error is {stderr:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn bake_refuses_an_audit_fault() {
+    let folder = temp_folder("overlap");
+    std::fs::create_dir_all(&folder).expect("the temp folder");
+    let mut gltf: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(analytic().join("analytic.gltf")).expect("the fixture"),
+    )
+    .expect("the fixture is JSON");
+    gltf["nodes"]
+        .as_array_mut()
+        .expect("the fixture's nodes")
+        .push(serde_json::json!({ "name": "floor_copy", "mesh": 0 }));
+    gltf["scenes"][0]["nodes"]
+        .as_array_mut()
+        .expect("the fixture's scene")
+        .push(serde_json::json!(1));
+    let scene = folder.join("analytic.gltf");
+    std::fs::write(&scene, serde_json::to_string(&gltf).expect("JSON")).expect("write the scene");
+    std::fs::copy(analytic().join("analytic.bin"), folder.join("analytic.bin"))
+        .expect("copy the geometry");
+
+    let mut description: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(analytic().join("analytic.bake.json")).expect("the fixture"),
+    )
+    .expect("the fixture is JSON");
+    description["pages"][0]["targets"] = serde_json::json!(["floor", "floor_copy"]);
+    let bake = folder.join("overlap.bake.json");
+    std::fs::write(&bake, serde_json::to_string(&description).expect("JSON"))
+        .expect("write the description");
+
+    let (status, _stdout, stderr) =
+        output(
+            tandoor()
+                .arg("bake")
+                .arg(&scene)
+                .arg(&bake)
+                .args(["--samples", "1", "--software"]),
+        );
+    assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
+    if skipped_for_no_device(&stderr, "the audit fault") {
+        let _ = std::fs::remove_dir_all(&folder);
+        return;
+    }
+    assert!(
+        stderr.contains("failed the input audit")
+            || stderr.contains("has light-map area but no covered texel"),
+        "the error is {stderr:?}"
+    );
+    if stderr.contains("failed the input audit") {
+        assert!(stderr.contains("claim"), "the error is {stderr:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&folder);
 }

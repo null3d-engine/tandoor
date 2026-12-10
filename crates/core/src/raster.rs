@@ -250,6 +250,23 @@ impl Rasterised {
         let index = (y * self.width + x) as usize;
         self.covered[index / 8] & (1 << (index % 8)) != 0
     }
+
+    /// The number of page texels that a packed chart covers.
+    pub fn covered_texels(&self) -> u64 {
+        self.covered
+            .iter()
+            .map(|byte| u64::from(byte.count_ones()))
+            .sum()
+    }
+
+    /// The covered texels as a share of the whole page.
+    pub fn covered_share(&self) -> f64 {
+        let page_texels = u64::from(self.width) * u64::from(self.height);
+        if page_texels == 0 {
+            return 0.0;
+        }
+        self.covered_texels() as f64 / page_texels as f64
+    }
 }
 
 /// A page that cannot be rasterised.
@@ -1387,6 +1404,16 @@ mod tests {
             images: Vec::new(),
             triangle_count: 2,
         }
+    }
+
+    #[test]
+    fn the_covered_share_counts_the_marked_texels() {
+        let raster = chart_raster(1024, 1024, &[(10, 10, 0), (13, 10, 1)]);
+        assert_eq!(raster.covered_texels(), 8, "two 2 x 2 blocks");
+        let share = raster.covered_share();
+        let expected = 8.0 / (1024.0 * 1024.0);
+        assert!((share - expected).abs() < 1e-12, "{share}");
+        assert_eq!(Rasterised::covered_share(&chart_raster(0, 0, &[])), 0.0);
     }
 
     #[test]

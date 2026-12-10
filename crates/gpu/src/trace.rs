@@ -376,10 +376,79 @@ pub struct TraceReport {
     pub rays: u64,
     pub seconds: f64,
     pub bands: Vec<BandTiming>,
+    /// The secondary-hit counts that the chart mask produced.
+    pub footprint: FootprintCounts,
+    /// The checked and outside counts for each target, in target order. Every
+    /// target the scene holds is present, including one with no hits.
+    pub targets: Vec<TargetFootprint>,
     /// The number of software hierarchy nodes, or 0 for the hardware path.
     pub bvh_nodes: usize,
     /// The software hierarchy's build time, or 0 for the hardware path.
     pub bvh_seconds: f64,
+}
+
+/// The footprint check's counts for one page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FootprintCounts {
+    /// Secondary hits on target surfaces, which the engine samples through
+    /// the page.
+    pub checked_hits: u64,
+    /// Checked hits whose light-map coordinate fell outside every packed
+    /// chart, or outside the page.
+    pub outside_chart_hits: u64,
+    /// The chart mask's bytes: one bit for each page texel.
+    pub mask_bytes: u64,
+}
+
+impl FootprintCounts {
+    /// The outside-chart hits as a share of the checked hits.
+    pub fn outside_share(&self) -> f64 {
+        if self.checked_hits == 0 {
+            0.0
+        } else {
+            self.outside_chart_hits as f64 / self.checked_hits as f64
+        }
+    }
+}
+
+/// The footprint counts for one target mesh.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TargetFootprint {
+    /// The scene mesh index of the target.
+    pub mesh: u32,
+    /// Secondary hits on the target surface.
+    pub checked_hits: u64,
+    /// Checked hits whose light-map coordinate fell outside every chart.
+    pub outside_chart_hits: u64,
+}
+
+impl TargetFootprint {
+    /// The outside-chart hits as a share of the target's checked hits.
+    pub fn outside_share(&self) -> f64 {
+        if self.checked_hits == 0 {
+            0.0
+        } else {
+            self.outside_chart_hits as f64 / self.checked_hits as f64
+        }
+    }
+}
+
+/// The most counted hits one sample path can make in one bounce: a full
+/// transparent march plus the shaded surface. It mirrors the shader's
+/// transparent-hit limit.
+const FOOTPRINT_HITS_PER_BOUNCE: u64 = 17;
+
+/// The number of compact texels one dispatch may trace so that no counted
+/// counter can pass a 32-bit word.
+fn chunk_texels(samples: u32, bounces: u32) -> Result<usize> {
+    let per_texel = u64::from(samples)
+        .saturating_mul(u64::from(bounces) + 1)
+        .saturating_mul(FOOTPRINT_HITS_PER_BOUNCE);
+    anyhow::ensure!(
+        per_texel <= u64::from(u32::MAX),
+        "the sample and bounce counts need more than one 32-bit counter for a single texel"
+    );
+    Ok((u64::from(u32::MAX) / per_texel.max(1)).max(1) as usize)
 }
 
 /// Trace every valid texel of the page, band by band.
@@ -415,6 +484,11 @@ pub fn trace_page(
         .min(inputs.bake.settings.bounces);
     let width = inputs.raster.width;
     let height = inputs.raster.height;
+    let band_rows = if software {
+        SOFTWARE_BAND_ROWS
+    } else {
+        HARDWARE_BAND_ROWS
+    };
     let page_bytes = width as u64 * height as u64 * 16;
     let output = device.create_buffer(&BufferDescriptor {
         label: Some("page radiance"),
@@ -428,12 +502,19 @@ pub fn trace_page(
         usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let rays_readback = device.create_buffer(&BufferDescriptor {
-        label: Some("ray count readback"),
-        size: 4,
+    // The ray count comes first, then one checked and one outside counter for
+    // each target in the current dispatch.
+    let counters_readback = device.create_buffer(&BufferDescriptor {
+        label: Some("dispatch counters readback"),
+        size: 4 + trace.counter_bytes,
         usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let zero_counters = vec![0_u8; trace.counter_bytes as usize];
+    // A dispatch is split so that one target's 32-bit counters cannot wrap.
+    let chunk = chunk_texels(samples, bounces)?;
+    let mut target_checked = vec![0_u64; trace.target_meshes.len()];
+    let mut target_outside = vec![0_u64; trace.target_meshes.len()];
     let probe_rays = empty_storage(device, "probe rays");
     let probe_hits = empty_storage(device, "probe hits");
     let bind_group = trace.bind_group(device, inputs.uploaded, &output, &probe_rays, &probe_hits);
@@ -441,11 +522,6 @@ pub fn trace_page(
     let started = Instant::now();
     let mut bands = Vec::new();
     let mut ray_total = 0_u64;
-    let band_rows = if software {
-        SOFTWARE_BAND_ROWS
-    } else {
-        HARDWARE_BAND_ROWS
-    };
     for row_start in (0..height).step_by(band_rows as usize) {
         let row_end = (row_start + band_rows).min(height);
         let page_start = row_start as usize * width as usize;
@@ -472,54 +548,76 @@ pub fn trace_page(
             }
             continue;
         }
-        let uniform = Uniforms {
-            width,
-            height,
-            samples,
-            seed: inputs.bake.settings.seed,
-            page_start: start as u32,
-            page_end: end as u32,
-            light_count: trace.light_count,
-            bounces,
-            cull_mask: 0,
-            direct_count: trace.direct_count,
-            reserved1: 0,
-            reserved2: 0,
-            clamp: inputs.bake.settings.indirect_clamp,
-            pad0: 0.0,
-            pad1: 0.0,
-            pad2: 0.0,
-        };
-        queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
-        queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
-
         let band_started = Instant::now();
-        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("trace band"),
-        });
-        {
-            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("trace band pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&trace.main_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(((end - start) as u32).div_ceil(WORKGROUP), 1, 1);
-        }
-        queue.submit(Some(encoder.finish()));
-        device
-            .poll(PollType::wait_indefinitely())
-            .context("a trace band did not finish")?;
+        let mut chunk_start = start;
+        while chunk_start < end {
+            let chunk_end = (chunk_start + chunk).min(end);
+            let uniform = Uniforms {
+                width,
+                height,
+                samples,
+                seed: inputs.bake.settings.seed,
+                page_start: chunk_start as u32,
+                page_end: chunk_end as u32,
+                light_count: trace.light_count,
+                bounces,
+                cull_mask: 0,
+                direct_count: trace.direct_count,
+                reserved1: 0,
+                reserved2: 0,
+                clamp: inputs.bake.settings.indirect_clamp,
+                pad0: 0.0,
+                pad1: 0.0,
+                pad2: 0.0,
+            };
+            queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
+            queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
+            queue.write_buffer(&trace.footprint_counts, 0, &zero_counters);
 
-        let mut readback = device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("ray count readback"),
-        });
-        readback.copy_buffer_to_buffer(&trace.ray_counter, 0, &rays_readback, 0, 4);
-        queue.submit(Some(readback.finish()));
-        device
-            .poll(PollType::wait_indefinitely())
-            .context("a ray count readback did not finish")?;
-        ray_total += u64::from(read_u32(device, &rays_readback)?);
+            let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("trace chunk"),
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                    label: Some("trace chunk pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&trace.main_pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(
+                    ((chunk_end - chunk_start) as u32).div_ceil(WORKGROUP),
+                    1,
+                    1,
+                );
+            }
+            queue.submit(Some(encoder.finish()));
+            device
+                .poll(PollType::wait_indefinitely())
+                .context("a trace chunk did not finish")?;
+
+            let mut readback = device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("dispatch counters readback"),
+            });
+            readback.copy_buffer_to_buffer(&trace.ray_counter, 0, &counters_readback, 0, 4);
+            readback.copy_buffer_to_buffer(
+                &trace.footprint_counts,
+                0,
+                &counters_readback,
+                4,
+                trace.counter_bytes,
+            );
+            queue.submit(Some(readback.finish()));
+            device
+                .poll(PollType::wait_indefinitely())
+                .context("a dispatch counters readback did not finish")?;
+            let counters = read_values::<u32>(device, &counters_readback, 4 + trace.counter_bytes)?;
+            ray_total += u64::from(counters[0]);
+            for (target, checked) in target_checked.iter_mut().enumerate() {
+                *checked += u64::from(counters[1 + target * 2]);
+                target_outside[target] += u64::from(counters[2 + target * 2]);
+            }
+            chunk_start = chunk_end;
+        }
 
         let timing = BandTiming {
             rows: (row_start, row_end),
@@ -544,6 +642,19 @@ pub fn trace_page(
     let radiance = read_values::<[f32; 4]>(device, &readback, page_bytes)?;
     let seconds = started.elapsed().as_secs_f64();
 
+    let targets: Vec<TargetFootprint> = trace
+        .target_meshes
+        .iter()
+        .enumerate()
+        .map(|(index, &mesh)| TargetFootprint {
+            mesh,
+            checked_hits: target_checked[index],
+            outside_chart_hits: target_outside[index],
+        })
+        .collect();
+    let checked_total = targets.iter().map(|target| target.checked_hits).sum();
+    let outside_total = targets.iter().map(|target| target.outside_chart_hits).sum();
+
     Ok(TraceReport {
         width,
         height,
@@ -554,6 +665,12 @@ pub fn trace_page(
         rays: ray_total,
         seconds,
         bands,
+        footprint: FootprintCounts {
+            checked_hits: checked_total,
+            outside_chart_hits: outside_total,
+            mask_bytes: trace.mask_bytes,
+        },
+        targets,
         bvh_nodes: trace.bvh.as_ref().map_or(0, |bvh| bvh.nodes().len()),
         bvh_seconds: trace.bvh_seconds,
     })
@@ -628,6 +745,16 @@ struct GpuTrace {
     probe_pipeline: wgpu::ComputePipeline,
     uniform: Buffer,
     ray_counter: Buffer,
+    /// The page's chart mask, one bit for each page texel.
+    chart_mask: Buffer,
+    /// One checked and one outside-chart counter for each target.
+    footprint_counts: Buffer,
+    /// The counters' bytes.
+    counter_bytes: u64,
+    /// The scene mesh index of each target, in target order.
+    target_meshes: Vec<u32>,
+    /// The chart mask's bytes.
+    mask_bytes: u64,
     texels: Buffer,
     triangles: Buffer,
     materials: Buffer,
@@ -662,7 +789,8 @@ impl GpuTrace {
         if !software && inputs.uploaded.is_none() {
             anyhow::bail!("the hardware path needs acceleration structures");
         }
-        let triangles = triangle_records(inputs.scene, inputs.raster)?;
+        let (target_indices, target_meshes) = target_order(inputs.scene);
+        let triangles = triangle_records(inputs.scene, inputs.raster, &target_indices)?;
         let textures = upload_textures(device, queue, inputs.scene)?;
         let materials = material_records(inputs.scene, &textures);
         let tables = light_records(
@@ -733,6 +861,21 @@ impl GpuTrace {
             usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let limits = device.limits();
+        let mask_words = chart_mask_words(&inputs.raster.covered);
+        let mask_bytes = mask_words.len() as u64 * 4;
+        check_storage_limit("the chart mask", mask_bytes, &limits)?;
+        let chart_mask = create_storage(device, "chart mask", bytemuck::cast_slice(&mask_words));
+        // The host reads and clears the pair for each target between
+        // dispatches. An empty target list still binds one placeholder pair.
+        let counter_bytes = (target_meshes.len() as u64 * 8).max(8);
+        check_storage_limit("the footprint counters", counter_bytes, &limits)?;
+        let footprint_counts = device.create_buffer(&BufferDescriptor {
+            label: Some("footprint counts"),
+            size: counter_bytes,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some(if software {
@@ -761,6 +904,11 @@ impl GpuTrace {
             probe_pipeline,
             uniform,
             ray_counter,
+            chart_mask,
+            footprint_counts,
+            counter_bytes,
+            target_meshes,
+            mask_bytes,
             texels: texel_buffer,
             triangles: triangle_buffer,
             materials: material_buffer,
@@ -874,6 +1022,14 @@ impl GpuTrace {
                 binding: 19,
                 resource: BindingResource::Sampler(&self.textures.sampler),
             },
+            BindGroupEntry {
+                binding: 20,
+                resource: self.chart_mask.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 21,
+                resource: self.footprint_counts.as_entire_binding(),
+            },
         ]);
         if !self.software {
             let uploaded = uploaded.expect("the hardware bind group needs structures");
@@ -894,7 +1050,44 @@ impl GpuTrace {
     }
 }
 
-fn triangle_records(scene: &Scene, raster: &Rasterised) -> Result<Vec<GpuTriangle>> {
+/// The target index of each scene mesh, and the mesh index of each target in
+/// target order. A mesh that is not a target maps to [`NO_TARGET`].
+fn target_order(scene: &Scene) -> (Vec<u32>, Vec<u32>) {
+    let mut per_mesh = vec![NO_TARGET; scene.meshes.len()];
+    let mut meshes = Vec::new();
+    for (index, mesh) in scene.meshes.iter().enumerate() {
+        if mesh.target {
+            per_mesh[index] = meshes.len() as u32;
+            meshes.push(index as u32);
+        }
+    }
+    (per_mesh, meshes)
+}
+
+/// Refuse a storage buffer that the adapter cannot bind, naming the field and
+/// its limit.
+fn check_storage_limit(label: &str, bytes: u64, limits: &wgpu::Limits) -> Result<()> {
+    let binding = limits.max_storage_buffer_binding_size;
+    anyhow::ensure!(
+        bytes <= binding,
+        "{label} needs {bytes} bytes, above the adapter's {binding}-byte storage binding limit"
+    );
+    anyhow::ensure!(
+        bytes <= limits.max_buffer_size,
+        "{label} needs {bytes} bytes, above the adapter's {}-byte buffer limit",
+        limits.max_buffer_size
+    );
+    Ok(())
+}
+
+/// The marker that an index does not name a target, matching the shader.
+const NO_TARGET: u32 = u32::MAX;
+
+fn triangle_records(
+    scene: &Scene,
+    raster: &Rasterised,
+    target_indices: &[u32],
+) -> Result<Vec<GpuTriangle>> {
     // The rasteriser flattens scene meshes in order and each mesh's indices in
     // order, so the flat triangle list lines up with a second walk here. The
     // walk supplies the texture coordinates that the raster triangle does not
@@ -939,7 +1132,8 @@ fn triangle_records(scene: &Scene, raster: &Rasterised) -> Result<Vec<GpuTriangl
         .map(|(triangle, material_uvs)| {
             // The triangle mask mirrors the mesh's TLAS instance mask, so the
             // software path filters exactly as the hardware path does.
-            let mask = if scene.meshes[triangle.mesh as usize].casts_shadow {
+            let mesh = &scene.meshes[triangle.mesh as usize];
+            let mask = if mesh.casts_shadow {
                 SHADOW_MASK
             } else {
                 NO_SHADOW_MASK
@@ -999,7 +1193,14 @@ fn triangle_records(scene: &Scene, raster: &Rasterised) -> Result<Vec<GpuTriangl
                     material_uvs[2][0],
                     material_uvs[2][1],
                 ],
-                info: [triangle.material, triangle.mesh, u32::from(mask), 0],
+                // The spare word carries the target index, which names the
+                // counter pair and marks a mesh sampled through the page.
+                info: [
+                    triangle.material,
+                    triangle.mesh,
+                    u32::from(mask),
+                    target_indices[triangle.mesh as usize],
+                ],
             }
         })
         .collect())
@@ -1614,6 +1815,8 @@ fn bind_group_entries(software: bool) -> Vec<BindGroupLayoutEntry> {
         sampler_entry(17),
         texture_entry(18),
         sampler_entry(19),
+        storage_entry(20, true),
+        storage_entry(21, false),
     ]);
     entries
 }
@@ -1653,6 +1856,18 @@ fn storage_entry(binding: u32, read_only: bool) -> BindGroupLayoutEntry {
     }
 }
 
+/// Pack the rasteriser's coverage bytes into one mask word for each 32 texels.
+///
+/// The shader reads the same little-endian word and tests the same bit, so both
+/// paths consult one mask.
+fn chart_mask_words(covered: &[u8]) -> Vec<u32> {
+    let mut words = vec![0_u32; covered.len().div_ceil(4).max(1)];
+    for (index, &byte) in covered.iter().enumerate() {
+        words[index / 4] |= u32::from(byte) << ((index % 4) * 8);
+    }
+    words
+}
+
 fn create_storage(device: &Device, label: &str, contents: &[u8]) -> Buffer {
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(label),
@@ -1682,15 +1897,134 @@ fn read_values<T: Pod>(device: &Device, buffer: &Buffer, bytes: u64) -> Result<V
     Ok(values)
 }
 
-fn read_u32(device: &Device, buffer: &Buffer) -> Result<u32> {
-    Ok(read_values::<u32>(device, buffer, 4)?[0])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tandoor_core::scene::AlphaMode;
     use tandoor_core::texture::TextureTransform;
+
+    #[test]
+    fn the_chart_mask_words_carry_each_texel_bit() {
+        let bytes = [0b0000_0001, 0, 0, 0, 0b1000_0000, 0b0000_0010];
+        let words = chart_mask_words(&bytes);
+        assert_eq!(words.len(), 2);
+        assert_ne!(words[0] & 1, 0, "texel 0");
+        assert_ne!(words[1] & (1 << 7), 0, "texel 39");
+        assert_ne!(words[1] & (1 << 9), 0, "texel 41");
+        assert_eq!(chart_mask_words(&[]), vec![0]);
+    }
+
+    /// The shader's test, mirrored for the packer tests.
+    fn mask_contains(words: &[u32], index: u32) -> bool {
+        words[(index >> 5) as usize] & (1 << (index & 31)) != 0
+    }
+
+    /// Pack a page's covered texels from a row-major predicate.
+    fn page_mask(width: usize, height: usize, covered: impl Fn(usize, usize) -> bool) -> Vec<u32> {
+        let mut bytes = vec![0_u8; (width * height).div_ceil(8)];
+        for y in 0..height {
+            for x in 0..width {
+                if covered(x, y) {
+                    let index = y * width + x;
+                    bytes[index / 8] |= 1 << (index % 8);
+                }
+            }
+        }
+        chart_mask_words(&bytes)
+    }
+
+    #[test]
+    fn the_chart_mask_words_follow_the_page_row_order() {
+        // An 8 x 8 page with a 4 x 2 block in the top-left: rows 0 and 1,
+        // columns 0 to 3.
+        let words = page_mask(8, 8, |x, y| x < 4 && y < 2);
+
+        // The off-diagonal pair separates a row-major index from a transposed
+        // one: (3, 1) is covered and (1, 3) is not. A mask indexed x * height
+        // + y would swap them.
+        assert!(mask_contains(&words, 8 + 3), "texel (3, 1) is covered");
+        assert!(!mask_contains(&words, 24 + 1), "texel (1, 3) is not");
+
+        // The block's lower edge: (1, 1) is covered and (1, 2) is not.
+        assert!(mask_contains(&words, 8 + 1));
+        assert!(!mask_contains(&words, 16 + 1));
+
+        // A mask built one row lower covers rows 1 and 2. The top edge bit
+        // (1, 0) moves from covered to uncovered, and (1, 2) from uncovered to
+        // covered; (1, 1) stays covered in both.
+        let shifted = page_mask(8, 8, |x, y| x < 4 && (1..3).contains(&y));
+        assert!(!mask_contains(&shifted, 1), "texel (1, 0) moved down");
+        assert!(mask_contains(&shifted, 16 + 1), "texel (1, 2) moved down");
+        assert!(mask_contains(&shifted, 8 + 1), "texel (1, 1) stays covered");
+
+        // A transposed mask puts the covered block's bits at the mirrored
+        // indices.
+        let transposed = page_mask(8, 8, |x, y| y < 4 && x < 2);
+        assert!(!mask_contains(&transposed, 8 + 3));
+        assert!(mask_contains(&transposed, 24 + 1));
+    }
+
+    #[test]
+    fn a_footprint_chunk_keeps_one_dispatch_inside_a_word() {
+        let per_texel = 64_u64 * (8 + 1) * FOOTPRINT_HITS_PER_BOUNCE;
+        assert_eq!(
+            chunk_texels(64, 8).expect("a production setting"),
+            (u64::from(u32::MAX) / per_texel) as usize
+        );
+        assert!(
+            chunk_texels(64, 8).expect("a production setting") * per_texel as usize
+                <= u32::MAX as usize
+        );
+        assert_eq!(
+            chunk_texels(1, 0).expect("direct only"),
+            u32::MAX as usize / FOOTPRINT_HITS_PER_BOUNCE as usize
+        );
+        assert!(chunk_texels(u32::MAX, 8).is_err(), "one texel cannot fit");
+    }
+
+    #[test]
+    fn a_footprint_buffer_over_a_limit_names_the_field() {
+        let binding_limited = wgpu::Limits {
+            max_storage_buffer_binding_size: 1024,
+            max_buffer_size: 4096,
+            ..wgpu::Limits::default()
+        };
+        assert!(check_storage_limit("the chart mask", 1024, &binding_limited).is_ok());
+
+        let error = check_storage_limit("the chart mask", 2048, &binding_limited)
+            .expect_err("the binding limit is over")
+            .to_string();
+        assert!(
+            error.contains("the chart mask") && error.contains("1024"),
+            "{error}"
+        );
+
+        let buffer_limited = wgpu::Limits {
+            max_storage_buffer_binding_size: 8192,
+            max_buffer_size: 2048,
+            ..wgpu::Limits::default()
+        };
+        let error = check_storage_limit("the footprint counters", 4096, &buffer_limited)
+            .expect_err("the buffer limit is over")
+            .to_string();
+        assert!(
+            error.contains("the footprint counters") && error.contains("2048"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_outside_share_survives_no_checked_hits() {
+        let empty = FootprintCounts::default();
+        assert_eq!(empty.outside_share(), 0.0);
+
+        let counts = FootprintCounts {
+            checked_hits: 8,
+            outside_chart_hits: 2,
+            mask_bytes: 0,
+        };
+        assert!((counts.outside_share() - 0.25).abs() < 1e-12);
+    }
 
     fn texel(data: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
         let at = (y * width + x) * 4;

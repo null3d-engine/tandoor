@@ -502,4 +502,42 @@ fn omitted_fields_take_their_defaults() {
     assert_eq!(value.settings.indirect_clamp, 1.0);
     assert_eq!(value.settings.seed, 0);
     assert_eq!(value.settings.gain, 1.0);
+    assert_eq!(value.settings.max_outside_chart_share, 0.01);
+}
+
+#[test]
+fn the_sample_and_bounce_counts_stay_inside_a_footprint_counter() {
+    let mut value = minimal();
+    value.settings.samples = 1024;
+    value.settings.bounces = 8;
+    value.settings.diffuse_bounces = 8;
+    value
+        .validate()
+        .expect("a production setting fits one counter");
+
+    value.settings.samples = u32::MAX;
+    assert_problem(&value, "32-bit footprint counter");
+}
+
+#[test]
+fn the_outside_chart_limit_lies_in_the_unit_interval() {
+    let mut value = minimal();
+    assert_eq!(value.settings.max_outside_chart_share, 0.01);
+
+    value.settings.max_outside_chart_share = 0.0;
+    value
+        .validate()
+        .expect("a zero limit refuses every outside hit");
+
+    value.settings.max_outside_chart_share = 1.0;
+    value.validate().expect("a whole-scene limit is valid");
+
+    value.settings.max_outside_chart_share = 1.5;
+    assert_problem(&value, "settings.maxOutsideChartShare");
+
+    value.settings.max_outside_chart_share = -0.1;
+    assert_problem(&value, "settings.maxOutsideChartShare");
+
+    value.settings.max_outside_chart_share = f32::NAN;
+    assert_problem(&value, "settings.maxOutsideChartShare");
 }

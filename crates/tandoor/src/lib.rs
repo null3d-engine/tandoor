@@ -15,11 +15,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod bake;
 mod device;
+mod page;
 
 pub use bake::bake;
 pub use device::{
     DeviceInfo, DeviceLimits, SmokeReport, ValidationReport, devices, smoke, validate,
 };
+pub use page::{PageSelection, page_index};
 
 /// A bake that the library could not run.
 ///
@@ -71,6 +73,24 @@ pub enum BakeError {
     },
     #[error("page {index} does not exist; the description has {count} page(s)")]
     PageOutOfRange { index: usize, count: usize },
+    #[error("no page named {name}; an index is all digits; the description names: {names}")]
+    PageNotFound { name: String, names: String },
+    #[error("{selector} is not a valid page index")]
+    InvalidPageIndex { selector: String },
+    #[error("refusing to overwrite {paths}; pass --force to replace it")]
+    OutputExists { paths: String },
+    #[error("the output file {path} has no UTF-8 file name")]
+    OutputName { path: String },
+    #[error("the outputs were only partly written: {message}")]
+    OutputPartial { message: String },
+    #[error("{original}; also failed to clean up: {cleanup}")]
+    OutputCleanup {
+        #[source]
+        original: Box<BakeError>,
+        cleanup: String,
+    },
+    #[error("the maximum outside-chart share must be from 0 to 1")]
+    InvalidFootprintShare,
     #[error("the description names scene file {description}, but the caller gave {provided}")]
     SceneFileMismatch {
         description: String,
@@ -90,8 +110,34 @@ pub enum BakeError {
     PageHasNoLights { page: String },
     #[error("page {page} has no valid texels; check its targets and UV set")]
     EmptyPage { page: String },
+    #[error(
+        "page {page} target {target} has light-map area but no covered texel; its chart is missing from the atlas"
+    )]
+    MissingTargetChart { page: String, target: String },
     #[error("page {page} failed the input audit: {message}")]
     Audit { page: String, message: String },
+    #[error(
+        "page {page} fails the footprint check: {outside} of {checked} secondary hit(s) ({share_percent:.3}%) landed outside a packed chart, above the {limit_percent:.3}% limit"
+    )]
+    Footprint {
+        page: String,
+        checked: u64,
+        outside: u64,
+        share_percent: f64,
+        limit_percent: f64,
+    },
+    #[error(
+        "page {page} fails the footprint check: target {target} has {outside} of {checked} secondary hit(s) ({share_percent:.3}%) outside a packed chart, above the {limit_percent:.3}% per-target limit once it has {min_hits} checked hits"
+    )]
+    FootprintTarget {
+        page: String,
+        target: String,
+        checked: u64,
+        outside: u64,
+        share_percent: f64,
+        limit_percent: f64,
+        min_hits: u64,
+    },
     #[error(
         "page {page} has {texels} texel(s) with a non-finite radiance; the first is texel {first_texel}"
     )]
@@ -166,6 +212,19 @@ impl BakeError {
     }
 }
 
+/// Where a bake writes its radiance and manifest.
+///
+/// The two variants differ only in the radiance file name: a folder uses the
+/// page's sanitised name, and a file uses the caller's exact path. Both write
+/// `manifest.json` in the radiance file's folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputTarget {
+    /// A folder that receives the page-named radiance EXR and `manifest.json`.
+    Folder(PathBuf),
+    /// One radiance EXR at this exact path; the manifest goes beside it.
+    File(PathBuf),
+}
+
 /// The inputs to one page bake.
 #[derive(Debug, Clone)]
 pub struct BakeOptions {
@@ -173,8 +232,8 @@ pub struct BakeOptions {
     pub scene: PathBuf,
     /// The bake description, as JSON.
     pub bake: PathBuf,
-    /// The page's index in the bake description.
-    pub page: usize,
+    /// The page to bake, by index or by name.
+    pub page: PageSelection,
     /// The shipped page side for a square map. None uses the bake page's side.
     ///
     /// The audit's per-model density is reported at this size.
@@ -193,7 +252,12 @@ pub struct BakeOptions {
     /// software path needs no ray-query feature.
     pub software: bool,
     /// Write the radiance EXR and the manifest here. None only measures.
-    pub output: Option<PathBuf>,
+    pub output: Option<OutputTarget>,
+    /// Replace existing output files instead of refusing.
+    pub force: bool,
+    /// The largest outside-chart share the footprint check tolerates, from 0 to
+    /// 1. None uses the description's value.
+    pub max_outside_chart_share: Option<f32>,
 }
 
 impl BakeOptions {
@@ -202,12 +266,14 @@ impl BakeOptions {
         Self {
             scene: scene.into(),
             bake: bake.into(),
-            page: 0,
+            page: PageSelection::Index(0),
             shipped_size: None,
             sampled_sizes: Vec::new(),
             samples: None,
             software: false,
             output: None,
+            force: false,
+            max_outside_chart_share: None,
         }
     }
 }
@@ -367,6 +433,74 @@ pub struct TraceSummary {
     pub bvh_seconds: f64,
 }
 
+/// Whether the footprint check ran and passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FootprintStatus {
+    /// No secondary hit reached a target surface, so nothing was checked.
+    NotChecked,
+    /// Every checked hit kept its light-map coordinate inside a packed chart.
+    Passed,
+    /// More hits landed outside the packed charts than the page's limit or a
+    /// target's rule allows.
+    Failed,
+}
+
+impl FootprintStatus {
+    /// A short name for messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NotChecked => "not checked",
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// The footprint check's result for one page.
+///
+/// A secondary hit on a target surface is shaded through the target's light
+/// map. The check counts such hits and the ones whose light-map coordinate
+/// lands outside every packed chart, where the map cannot hold their light.
+#[derive(Debug, Clone)]
+pub struct FootprintSummary {
+    /// Whether the page's check ran and passed. A target that fails its own
+    /// rule fails the bake with a named error before a summary is returned.
+    pub status: FootprintStatus,
+    /// Secondary hits on target surfaces.
+    pub checked_hits: u64,
+    /// Checked hits whose light-map coordinate fell outside every chart.
+    pub outside_chart_hits: u64,
+    /// The outside-chart hits as a share of the checked hits.
+    pub outside_chart_share: f64,
+    /// The page texels that a packed chart covers, as a share of the page.
+    pub page_covered_share: f64,
+    /// The largest outside-chart share the bake tolerates over the page.
+    pub max_outside_chart_share: f32,
+    /// The chart mask's bytes, one bit for each page texel.
+    pub mask_bytes: u64,
+    /// Each target's result, in mesh order. A target with no hits is present
+    /// with zero counts and a not-checked status.
+    pub targets: Vec<TargetFootprintSummary>,
+}
+
+/// One target's footprint result.
+#[derive(Debug, Clone)]
+pub struct TargetFootprintSummary {
+    /// The scene mesh index.
+    pub mesh: u32,
+    /// The target mesh's name.
+    pub name: String,
+    /// Secondary hits on the target surface.
+    pub checked_hits: u64,
+    /// Checked hits whose light-map coordinate fell outside every chart.
+    pub outside_chart_hits: u64,
+    /// The outside-chart hits as a share of the target's checked hits.
+    pub outside_chart_share: f64,
+    /// Whether the target passed its rule. A target with no hits is not
+    /// checked; one with fewer than the rule's least hits cannot fail.
+    pub status: FootprintStatus,
+}
+
 /// The measured times, in seconds.
 ///
 /// `setup` is the trace call's work outside the timed bands and the BVH build:
@@ -408,6 +542,7 @@ pub struct BakeReport {
     pub structures: Option<StructureSummary>,
     pub texels: TexelCounts,
     pub radiance: RadianceStats,
+    pub footprint: FootprintSummary,
     pub trace: TraceSummary,
     pub timings: Timings,
     pub output: Option<OutputPaths>,
@@ -474,6 +609,13 @@ mod tests {
     fn the_trace_modes_have_labels() {
         assert_eq!(TraceMode::Hardware.label(), "hardware ray query");
         assert_eq!(TraceMode::Software.label(), "software hierarchy");
+    }
+
+    #[test]
+    fn the_footprint_statuses_have_labels() {
+        assert_eq!(FootprintStatus::NotChecked.label(), "not checked");
+        assert_eq!(FootprintStatus::Passed.label(), "passed");
+        assert_eq!(FootprintStatus::Failed.label(), "failed");
     }
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);

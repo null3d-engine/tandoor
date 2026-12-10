@@ -31,7 +31,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use tandoor::{BakeOptions, CancellationToken, TraceMode, bake, devices};
+use tandoor::{
+    BakeOptions, CancellationToken, OutputTarget, PageSelection, TraceMode, bake, devices,
+};
 
 /// The fixture's page side, in texels.
 const PAGE: usize = 32;
@@ -171,12 +173,14 @@ fn a_bake_decodes_back_to_the_analytic_light() {
     let options = BakeOptions {
         scene: model.clone(),
         bake: fixture.join("analytic.bake.json"),
-        page: 0,
+        page: PageSelection::Index(0),
         shipped_size: None,
         sampled_sizes: Vec::new(),
         samples: None,
         software: true,
-        output: Some(exr_dir),
+        output: Some(OutputTarget::Folder(exr_dir)),
+        force: false,
+        max_outside_chart_share: None,
     };
     let report = bake(&options, &CancellationToken::new(), |_| {}).expect("bake the fixture");
     assert_eq!(

@@ -15,6 +15,19 @@ use thiserror::Error;
 /// The schema version this crate reads and writes.
 pub const SCHEMA_VERSION: u32 = 0;
 
+/// The most checked secondary hits one sample path can make in one bounce: a
+/// full transparent march plus the shaded surface. It mirrors the kernel's
+/// transparent-hit limit.
+pub const FOOTPRINT_HITS_PER_BOUNCE: u64 = 17;
+
+/// The largest count one 32-bit footprint counter holds before it wraps.
+///
+/// The tracer splits a dispatch so a target's real count stays inside a word.
+/// A description whose sample count alone would pass this needs more than one
+/// word for one texel, which no dispatch split can fix, so validation refuses
+/// it.
+pub const MAX_FOOTPRINT_HITS_PER_TEXEL: u64 = u32::MAX as u64;
+
 /// A bake description, as JSON beside the scene.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -292,6 +305,17 @@ pub struct Settings {
     /// True to denoise the radiance after tracing.
     #[serde(default)]
     pub denoise: bool,
+    /// The largest share of checked secondary hits that may land outside a
+    /// packed chart before the bake fails.
+    ///
+    /// A secondary hit on a target surface is shaded through the target's
+    /// light map. When the hit's light-map coordinate falls in a texel that no
+    /// chart covers, the map holds no value for the light there. Chart edges
+    /// and sub-texel slivers can land a hit just outside the covered texels, so
+    /// the default tolerates a small share; a chart missing from the atlas, or
+    /// packed at the wrong place, produces a far larger share.
+    #[serde(default = "default_max_outside_chart_share")]
+    pub max_outside_chart_share: f32,
 }
 
 impl Default for Settings {
@@ -304,6 +328,7 @@ impl Default for Settings {
             seed: default_seed(),
             gain: one(),
             denoise: false,
+            max_outside_chart_share: default_max_outside_chart_share(),
         }
     }
 }
@@ -688,11 +713,26 @@ impl BakeDescription {
         if self.settings.diffuse_bounces > self.settings.bounces {
             problems.push("settings.diffuseBounces is above settings.bounces".to_owned());
         }
+        let footprint_hits_per_texel = u64::from(self.settings.samples)
+            .saturating_mul(u64::from(self.settings.diffuse_bounces) + 1)
+            .saturating_mul(FOOTPRINT_HITS_PER_BOUNCE);
+        if footprint_hits_per_texel > MAX_FOOTPRINT_HITS_PER_TEXEL {
+            problems.push(format!(
+                "settings.samples and settings.diffuseBounces would need more than one 32-bit footprint counter for a single texel; keep samples times (diffuseBounces + 1) at most {}",
+                MAX_FOOTPRINT_HITS_PER_TEXEL / FOOTPRINT_HITS_PER_BOUNCE
+            ));
+        }
         if !(self.settings.indirect_clamp.is_finite() && self.settings.indirect_clamp >= 0.0) {
             problems.push("settings.indirectClamp must be finite and 0 or more".to_owned());
         }
         if !(self.settings.gain.is_finite() && self.settings.gain >= 0.0) {
             problems.push("settings.gain must be finite and 0 or more".to_owned());
+        }
+        if !(self.settings.max_outside_chart_share.is_finite()
+            && (0.0..=1.0).contains(&self.settings.max_outside_chart_share))
+        {
+            problems
+                .push("settings.maxOutsideChartShare must be finite and from 0 to 1".to_owned());
         }
 
         if problems.is_empty() {
@@ -741,6 +781,16 @@ fn default_clamp() -> f32 {
 
 fn default_seed() -> u32 {
     0
+}
+
+/// One per cent of checked secondary hits.
+///
+/// The reference scene's charts cover their surfaces, so its share is near
+/// zero. Chart edges and sub-texel slivers can still put a hit's interpolated
+/// coordinate in an uncovered texel. A missing or misplaced chart is a much
+/// larger fault than this allowance.
+fn default_max_outside_chart_share() -> f32 {
+    0.01
 }
 
 fn default_direction_size() -> u32 {

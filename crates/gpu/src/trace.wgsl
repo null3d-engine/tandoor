@@ -115,6 +115,13 @@ struct ProbeHit {
 @group(0) @binding(17) var material_sampler: sampler;
 @group(0) @binding(18) var metallic_texture: texture_2d_array<f32>;
 @group(0) @binding(19) var metallic_sampler: sampler;
+// One bit for each page texel, set where a packed chart covers the texel.
+@group(0) @binding(20) var<storage, read> chart_mask: array<u32>;
+// Two counters for each target, in target order: the checked secondary hits,
+// then the checked hits that landed outside the chart mask. The host reads and
+// clears the pairs between dispatches, so a pair never holds more than one
+// dispatch's hits.
+@group(0) @binding(21) var<storage, read_write> footprint_counts: array<atomic<u32>>;
 
 const PI: f32 = 3.141592653589793;
 const SHADOW_CULL: u32 = 0xFEu;
@@ -122,12 +129,17 @@ const GATHER_CULL: u32 = 0xFFu;
 const T_MIN: f32 = 1e-4;
 const NO_LIGHT: u32 = 0xFFFFFFFFu;
 const NO_TEXTURE: u32 = 0xFFFFFFFFu;
+const NO_TARGET: u32 = 0xFFFFFFFFu;
 const WRAP_REPEAT: u32 = 0u;
 const WRAP_MIRROR: u32 = 1u;
 // The most transparent surfaces one ray crosses before it is terminated.
 const TRANSPARENT_HIT_LIMIT: u32 = 16u;
 // A transmission below this share is treated as blocked.
 const TRANSMISSION_EPSILON: f32 = 1e-4;
+// A coordinate within this distance of the page's edge is the edge itself.
+// Interpolating a vertex coordinate of 0 or 1 can move it by a few units in the
+// last place, and a clamping sampler reads the edge texel there.
+const PAGE_EPSILON: f32 = 1e-6;
 
 struct Hit {
     hit: u32,
@@ -546,6 +558,46 @@ fn material_alpha(material: Material, uv: vec2f) -> f32 {
     return clamp(alpha, 0.0, 1.0);
 }
 
+/// Count a shaded secondary hit against the page's chart mask.
+///
+/// A target surface carries light-map coordinates, so the engine samples the
+/// page where the hit lands. A coordinate outside the page, or in a texel that
+/// no chart covers, has no stored value for the light the surface receives.
+/// A blocker carries no light-map coordinates and is never sampled through the
+/// page, so it is not counted.
+fn count_footprint(triangle: Triangle, bary: vec2f) {
+    let target_index = triangle.info.w;
+    if target_index == NO_TARGET {
+        return;
+    }
+    atomicAdd(&footprint_counts[target_index * 2u], 1u);
+    let h0 = 1.0 - bary.x - bary.y;
+    let uv = triangle.uv0.xy * h0 + triangle.uv1.xy * bary.x + triangle.uv2.xy * bary.y;
+    // The negated test also sends a non-finite coordinate outside, where the
+    // page cannot be read. A coordinate on the page's edge, within rounding,
+    // reads the edge texel: the lookup below clamps into the page. Anything
+    // further outside is outside.
+    let inside = uv.x >= -PAGE_EPSILON
+        && uv.x <= 1.0 + PAGE_EPSILON
+        && uv.y >= -PAGE_EPSILON
+        && uv.y <= 1.0 + PAGE_EPSILON;
+    if !inside {
+        atomicAdd(&footprint_counts[target_index * 2u + 1u], 1u);
+        return;
+    }
+    // The page texel that holds the coordinate. A coordinate on an interior
+    // texel edge names the texel to the right or below it, matching a nearest
+    // read; a covered texel beside a chart still counts covered, and the
+    // bilinear disagreement at that boundary is left to the share's allowance.
+    let x = min(u32(clamp(uv.x, 0.0, 1.0) * f32(uniforms.width)), uniforms.width - 1u);
+    let y = min(u32(clamp(uv.y, 0.0, 1.0) * f32(uniforms.height)), uniforms.height - 1u);
+    let index = y * uniforms.width + x;
+    let word = chart_mask[index >> 5u];
+    if (word & (1u << (index & 31u))) == 0u {
+        atomicAdd(&footprint_counts[target_index * 2u + 1u], 1u);
+    }
+}
+
 /// Direct light from every light that the bake owns.
 ///
 /// Each such light is sampled on its emitter; a light without an extent needs
@@ -645,6 +697,13 @@ fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> 
                 // applied, so the mean is alpha times the surface contribution
                 // plus (1 - alpha) times the pass-through contribution.
                 let alpha = material_alpha(material, material_uv);
+                // The engine samples the page for any target surface that
+                // shades light, whether this sample takes the surface branch
+                // or passes the light through. A fully clear surface shades
+                // nothing, so it is not checked.
+                if alpha > 0.0 {
+                    count_footprint(triangle, hit.bary);
+                }
                 var surface = alpha >= 1.0;
                 if alpha > 0.0 && alpha < 1.0 {
                     surface = random(state) < alpha;
@@ -716,13 +775,8 @@ fn chart_weights(point: vec2f, a: vec2f, b: vec2f, c: vec2f) -> vec3f {
     return vec3f(1.0 - l1 - l2, l1, l2);
 }
 
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-    let index = uniforms.page_start + id.x;
-    if index >= uniforms.page_end {
-        return;
-    }
-
+/// Shade one valid texel and store its radiance.
+fn shade(index: u32) {
     let texel = texels[index];
     let triangle = triangles[texel.triangle];
 
@@ -770,6 +824,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     // traces the light; an early return there is a possible later optimisation,
     // not a correctness change.
     out[texel.page] = vec4f((direct + indirect) * alpha, 1.0);
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    let index = uniforms.page_start + id.x;
+    if index >= uniforms.page_end {
+        return;
+    }
+    shade(index);
 }
 
 @compute @workgroup_size(64)

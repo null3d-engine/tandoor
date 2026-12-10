@@ -40,9 +40,14 @@ audited, because Tandoor writes radiance and does not require a map it does not
 write. `--samples` overrides the
 description's sample count, `--software` uses the software hierarchy on any
 adapter, and `--out <folder>` writes the radiance EXR and the manifest. The
-progress lines name each trace band's row range as it finishes. Ctrl-C stops the
-bake between bands. A description that sets `direction` is refused before the
-scene loads, because direction output is not implemented yet.
+probe's `--out` is always a folder, so a path that ends in `.exr` names a
+directory here, unlike `bake`. Without `--force`, it refuses to overwrite an
+existing page-named EXR or `manifest.json` in that folder.
+`--max-outside-chart-share <fraction>` overrides the description's
+`settings.maxOutsideChartShare`; the fraction must be from 0 to 1. The progress
+lines name each trace band's row range as it finishes. Ctrl-C stops the bake
+between bands. A description that sets `direction` is refused before the scene
+loads, because direction output is not implemented yet.
 
 The probe stops before tracing when the selected page fails an input audit:
 
@@ -71,15 +76,71 @@ counts, the shipped, bake and sampled sizes, the coarsest margin, each model's
 texel density and worst coarsest-size margin, the calibration (the linear E/pi
 radiance convention, the engine's near-black line and the intensity convention),
 the actual mode, diffuse bounces and samples, and the measured timings. The
-back-facing and outside-chart counts stay 0 until those measurements land; the
-footprint status is `notChecked` for the same reason. See the [manifest
+back-facing count stays 0 until that measurement lands; the footprint and
+outside-chart counts come from the traced secondary hits. See the [manifest
 reference](reference/manifest.md).
 
 ## `bake <scene> <bake>`
 
-The full bake. It lands in Phase 1.
+Runs one page end to end: it loads the scene, rasterises the page, audits it,
+traces it and writes the radiance EXR and the manifest.
+
+```sh
+tandoor bake fixtures/demo/demo-room.glb fixtures/demo/demo-room.bake.json \
+  --page demo --samples 256 --out out/room
+```
+
+The scene argument must be the file that the description's `scene.file` names,
+resolved beside the description; a mismatch is an error. The command takes the
+probe's tracing options. It adds a page name and a file target:
+
+- `--page <name-or-index>` selects the page. An all-digit value is the
+  zero-based index; every other value is the page's name. The default is index
+  0. Because an all-digit value is always an index, a page whose name is all
+  digits cannot be selected by name.
+- `--samples <n>` overrides the description's sample count.
+- `--shipped-size <n>` sets the page side for each model's texel density. It
+  defaults to the bake page's side.
+- `--sampled-size <n>` adds a page side to the audit; repeat it for each. The
+  page's own `sampledSizes` and the shipped size are always audited.
+- `--software` uses the software hierarchy instead of hardware ray queries.
+- `--max-outside-chart-share <fraction>` overrides the description's
+  `settings.maxOutsideChartShare`; the fraction must be from 0 to 1.
+- `--out <path>` writes the files. A folder receives the radiance EXR and
+  `manifest.json`; the EXR is named after the sanitised page name. A page name
+  keeps its ASCII letters, digits, `-` and `_`; each other character becomes
+  `-`; an empty stem becomes `radiance`. Two page names can share one stem, such
+  as `a/b` and `a-b`. A path that ends in `.exr`, in any letter case, names the
+  radiance file, and the manifest goes beside it as `manifest.json`.
+- `--force` replaces existing files. Without it, the command refuses to
+  overwrite the page-named EXR, `manifest.json`, or the requested `.exr`, and
+  names every file it would have replaced.
+
+Each trace band prints its completed percentage and the seconds since the bake
+started. The summary prints the mode, samples, diffuse bounces, the page's valid
+texels and charts, the ray count, the trace and wall seconds, the audit status,
+the footprint status and the paths written. The footprint status comes from the
+bake report, so a run without `--out` reports it too.
+
+The direction refusal, a description without lights, a zero sample count and an
+out-of-range index name their own value; the audit, footprint and non-finite
+errors name the page. Ctrl-C cancels the token between bands. The facade checks
+the token before it writes, so a cancel before the write writes nothing and
+exits with `the bake was cancelled`; files from an earlier bake stay in place. A
+cancel that arrives while the files are written cannot be undone: the command
+reports it and exits non-zero, and the error names any file that survived.
+
+The two files are written to temporary names in the destination folder and
+renamed into place, radiance first and manifest last. If a write or rename
+fails, the temporary files are removed and the command exits non-zero; the
+message names any file that survived. On a platform whose rename cannot replace
+an existing file, the rename fails and the old file stays; the command reports
+it, so a partial pair is never reported as success. With `--force`, a completed
+bake replaces both the radiance file and the manifest.
 
 ## Exit codes
 
-0 for success. A non-zero code for a bad input, a failed device, a failed
-validation or a failed bake. The message names the file and the fault.
+0 for success. 1 for a bad input, a failed device, a failed validation or a
+failed or refused bake or probe. The message names the file and the fault. 2 for
+a command-line usage error from the argument parser. Ctrl-C during a probe or a
+bake exits non-zero with `the bake was cancelled`.

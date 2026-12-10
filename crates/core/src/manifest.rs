@@ -168,8 +168,6 @@ pub struct TexelCounts {
     pub valid_texels: u64,
     /// Not measured yet. The rasteriser counts mirrored triangles, not texels.
     pub back_facing: u64,
-    /// Not measured yet. The footprint check is not implemented.
-    pub outside_chart: u64,
     /// Triangles whose light-map winding is reversed.
     #[serde(default)]
     pub mirrored_triangles: u64,
@@ -178,24 +176,95 @@ pub struct TexelCounts {
     pub degenerate_triangles: u64,
 }
 
-/// Whether the footprint check ran.
+/// Whether the footprint check ran and passed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FootprintStatus {
-    /// The secondary-hit test is not implemented.
+    /// The trace produced no secondary hits to check.
     #[default]
     NotChecked,
     Passed,
+    /// The page's share or one target's share was above its limit.
     Failed,
 }
 
-/// The footprint result: light that landed outside a packed chart.
+/// The footprint result: secondary hits whose light-map coordinate landed
+/// outside every packed chart.
+///
+/// A secondary hit counts when the kernel shades the hit surface through the
+/// page, which is every opaque or partial hit on a target surface along an
+/// indirect path. A shadow ray that only finds an occluder is not shaded at the
+/// hit and is not counted.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Footprint {
     pub status: FootprintStatus,
-    pub checked_texels: u64,
-    pub outside_chart_texels: u64,
+    /// Secondary hits on target surfaces.
+    pub checked_hits: u64,
+    /// Checked hits whose light-map coordinate fell in an uncovered texel, or
+    /// outside the page.
+    pub outside_chart_hits: u64,
+    /// The outside-chart hits as a share of the checked hits.
+    pub outside_chart_share: f64,
+    /// The page texels that a packed chart covers, as a share of the page.
+    pub page_covered_share: f64,
+    /// The largest outside-chart share the bake tolerates.
+    pub max_outside_chart_share: f32,
+    /// The chart mask's bytes, one bit for every page texel.
+    #[serde(default)]
+    pub chart_mask_bytes: u64,
+    /// The result for each target mesh, in mesh order. A target with no
+    /// secondary hits is present with zero counts and `notChecked`.
+    #[serde(default)]
+    pub targets: Vec<TargetFootprintRecord>,
+}
+
+/// One target's footprint result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetFootprintRecord {
+    /// The scene mesh index.
+    pub mesh: u32,
+    /// The target mesh's name.
+    pub name: String,
+    /// Secondary hits on the target surface.
+    pub checked_hits: u64,
+    /// Checked hits whose light-map coordinate fell outside every chart.
+    pub outside_chart_hits: u64,
+    /// The outside-chart hits as a share of the target's checked hits.
+    pub outside_chart_share: f64,
+    /// Whether the target passed its rule. A target with no hits is
+    /// `notChecked`; one with fewer than [`TARGET_MIN_CHECKED_HITS`] hits
+    /// cannot fail.
+    pub status: FootprintStatus,
+}
+
+/// The largest outside-chart share one target may carry before the bake fails,
+/// once it has enough checked hits for the share to mean something.
+///
+/// The demo's worst target reads 0.141 % at a 4096 page (the candlestick) and
+/// 1.93 % at a 256 page (a table leg), where chart-edge texels cover a larger
+/// share of a small surface. Five per cent leaves the coarse page its noise
+/// while a chart missing from the atlas reads as the whole share.
+pub const TARGET_MAX_OUTSIDE_CHART_SHARE: f64 = 0.05;
+
+/// The least checked hits a target needs before its share can fail a bake.
+///
+/// Below this, a few boundary hits can read as a large share on a surface whose
+/// lost light is negligible.
+pub const TARGET_MIN_CHECKED_HITS: u64 = 16;
+
+/// True when one target's footprint counts fail its rule.
+///
+/// The rule is **strictly more than** [`TARGET_MAX_OUTSIDE_CHART_SHARE`]: a
+/// share equal to the limit passes, the same equality the page rule uses for
+/// its own limit. A target with no hits, or too few hits for the share to be
+/// meaningful, never fails. A page's whole share is checked separately with the
+/// description's limit; a target whose chart covers no texel at all is refused
+/// by the chart-existence check before tracing, whatever its hit count.
+pub fn target_footprint_fails(checked_hits: u64, outside_chart_hits: u64) -> bool {
+    checked_hits >= TARGET_MIN_CHECKED_HITS
+        && outside_chart_hits as f64 > TARGET_MAX_OUTSIDE_CHART_SHARE * checked_hits as f64
 }
 
 /// One model's share of a shared page.
@@ -289,5 +358,30 @@ impl Manifest {
             footprint: Footprint::default(),
             warnings: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_fails_only_after_enough_hits_and_a_large_share() {
+        assert!(!target_footprint_fails(0, 0), "no hits is not a failure");
+        assert!(!target_footprint_fails(15, 15), "too few hits for a share");
+        assert!(!target_footprint_fails(16, 0));
+        // The rule is strictly more than five per cent: equality passes at an
+        // exact share, and one hit more fails.
+        assert!(!target_footprint_fails(100, 5), "exactly 5 % passes");
+        assert!(target_footprint_fails(100, 6), "6 % fails");
+        assert!(!target_footprint_fails(1000, 50), "exactly 5 % passes");
+        assert!(target_footprint_fails(1000, 51), "one hit above it");
+        assert!(target_footprint_fails(16, 16), "a missing chart");
+
+        // The demo's measured worst targets pass: table_top at 4096 and a
+        // table leg and the candlestick at 256.
+        assert!(!target_footprint_fails(1_785_333_365, 62_458));
+        assert!(!target_footprint_fails(35_199, 678));
+        assert!(!target_footprint_fails(17_587, 279));
     }
 }

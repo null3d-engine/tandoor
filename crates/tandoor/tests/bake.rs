@@ -3,8 +3,12 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use tandoor::{BakeError, BakeOptions, CancellationToken, Progress, TraceMode, bake, devices};
+use tandoor::{
+    BakeError, BakeOptions, CancellationToken, FootprintStatus, OutputTarget, PageSelection,
+    Progress, TraceMode, bake, devices,
+};
 use tandoor_core::bake::{BakeDescription, DirectionSpec, LightGroup, LightMode};
+use tandoor_core::manifest::TARGET_MAX_OUTSIDE_CHART_SHARE;
 
 fn demo_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo")
@@ -18,12 +22,14 @@ fn options() -> BakeOptions {
     BakeOptions {
         scene: demo_dir().join("demo-room.glb"),
         bake: description_path(),
-        page: 0,
+        page: PageSelection::Index(0),
         shipped_size: Some(2048),
         sampled_sizes: Vec::new(),
         samples: Some(1),
         software: false,
         output: None,
+        force: false,
+        max_outside_chart_share: None,
     }
 }
 
@@ -120,12 +126,14 @@ fn scale_options(
     BakeOptions {
         scene: scene.to_path_buf(),
         bake: bake.to_path_buf(),
-        page: 0,
+        page: PageSelection::Index(0),
         shipped_size: Some(32),
         sampled_sizes: vec![32],
         samples: Some(1),
         software: true,
-        output: Some(output.to_path_buf()),
+        output: Some(OutputTarget::Folder(output.to_path_buf())),
+        force: false,
+        max_outside_chart_share: None,
     }
 }
 
@@ -212,7 +220,7 @@ fn a_zero_size_is_refused() {
 #[test]
 fn a_missing_page_is_refused() {
     let mut options = options();
-    options.page = 99;
+    options.page = PageSelection::Index(99);
     let mut progress = |_: Progress| {};
     let result = bake(&options, &CancellationToken::new(), &mut progress);
     assert!(matches!(
@@ -285,7 +293,7 @@ fn a_gpu_bake_reports_the_traced_settings() {
     options.bake = description.clone();
     options.samples = Some(2);
     let output = description.with_extension("out");
-    options.output = Some(output.clone());
+    options.output = Some(OutputTarget::Folder(output.clone()));
 
     let expected_bounces = {
         let settings = BakeDescription::load(&description).expect("bake").settings;
@@ -406,11 +414,200 @@ fn a_gpu_bake_reports_the_traced_settings() {
             .expect("mirrored triangles")
             > 0
     );
-    assert_eq!(value["footprint"]["status"], "notChecked");
-    assert_eq!(value["footprint"]["checkedTexels"], 0);
+    let checked_hits = value["footprint"]["checkedHits"]
+        .as_u64()
+        .expect("checked hits");
+    let outside_hits = value["footprint"]["outsideChartHits"]
+        .as_u64()
+        .expect("outside-chart hits");
+    assert!(checked_hits > 0, "the indirect paths shade target surfaces");
+    assert!(outside_hits <= checked_hits);
+    // The hit count lives only in the footprint record, not in the texel
+    // counts where it would carry a misleading name.
+    assert!(value["texels"].get("outsideChart").is_none());
+    let targets = value["footprint"]["targets"]
+        .as_array()
+        .expect("the target records");
+    assert_eq!(targets.len(), 36, "the demo page has 36 targets");
+    assert_eq!(targets.len(), report.footprint.targets.len());
+    assert_eq!(targets[0]["name"], report.footprint.targets[0].name);
+    assert_eq!(targets[0]["mesh"], report.footprint.targets[0].mesh);
+    assert!(
+        targets.iter().all(|target| target["status"] == "passed"),
+        "every demo target passes its own rule"
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|target| target["checkedHits"].as_u64().unwrap_or(0) > 0)
+    );
+    let share = value["footprint"]["outsideChartShare"]
+        .as_f64()
+        .expect("the outside-chart share");
+    assert!((share - outside_hits as f64 / checked_hits as f64).abs() < 1e-12);
+    assert_eq!(value["footprint"]["status"], "passed");
+    let limit = value["footprint"]["maxOutsideChartShare"]
+        .as_f64()
+        .expect("the limit");
+    assert!((limit - 0.01).abs() < 1e-9, "{limit}");
+    assert_eq!(
+        value["footprint"]["chartMaskBytes"].as_u64(),
+        Some(512 * 512 / 8)
+    );
+    assert!(
+        value["footprint"]["pageCoveredShare"]
+            .as_f64()
+            .expect("covered share")
+            > 0.0
+    );
+    let written_limit = value["settings"]["maxOutsideChartShare"]
+        .as_f64()
+        .expect("the written limit");
+    assert!((written_limit - 0.01).abs() < 1e-9, "{written_limit}");
     assert_eq!(value["inputs"]["fixture"], "fixture-hash");
     assert!(value["inputs"]["scene"].is_string());
     assert!(value["inputs"]["bake"].is_string());
+
+    let _ = std::fs::remove_dir_all(&output);
+    let _ = std::fs::remove_file(&description);
+}
+
+#[test]
+fn a_file_target_writes_the_named_exr_and_the_manifest_beside_it() {
+    if devices().is_empty() {
+        tandoor_gpu::skip_without_adapter("the file target: no GPU adapter is available");
+        return;
+    }
+
+    let description = small_description();
+    let output = temp_dir("file-target");
+    let file = output.join("room.exr");
+    let mut options = options();
+    options.bake = description.clone();
+    options.software = true;
+    options.samples = Some(1);
+    options.max_outside_chart_share = Some(0.5);
+    options.output = Some(OutputTarget::File(file.clone()));
+
+    let report = bake(&options, &CancellationToken::new(), |_| {}).expect("the file target bake");
+    assert!(
+        (f64::from(report.footprint.max_outside_chart_share) - 0.5).abs() < 1e-6,
+        "the report records the override"
+    );
+    let paths = report.output.expect("an output file");
+    assert_eq!(paths.radiance, file);
+    assert_eq!(paths.manifest, output.join("manifest.json"));
+    assert!(file.is_file());
+    assert!(output.join("manifest.json").is_file());
+    assert!(
+        !output.join("demo.exr").exists(),
+        "the exact-file target leaves no page-named intermediate"
+    );
+    let manifest = std::fs::read_to_string(&paths.manifest).expect("manifest");
+    let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
+    assert_eq!(value["outputs"][0]["file"], "room.exr");
+    assert_eq!(value["page"]["name"], "demo");
+    assert!(
+        (value["settings"]["maxOutsideChartShare"]
+            .as_f64()
+            .expect("the written limit")
+            - 0.5)
+            .abs()
+            < 1e-6,
+        "the manifest records the override"
+    );
+
+    let _ = std::fs::remove_dir_all(&output);
+    let _ = std::fs::remove_file(&description);
+}
+
+#[test]
+fn a_forced_bake_replaces_the_manifest() {
+    if devices().is_empty() {
+        tandoor_gpu::skip_without_adapter("the forced manifest: no GPU adapter is available");
+        return;
+    }
+
+    let description = small_description();
+    let output = temp_dir("forced-manifest");
+    let manifest = output.join("manifest.json");
+    std::fs::write(&manifest, b"old").expect("write the old manifest");
+    let mut options = options();
+    options.bake = description.clone();
+    options.software = true;
+    options.samples = Some(1);
+    options.output = Some(OutputTarget::Folder(output.clone()));
+    options.force = true;
+
+    bake(&options, &CancellationToken::new(), |_| {}).expect("the forced bake");
+    let text = std::fs::read_to_string(&manifest).expect("read the manifest");
+    assert!(
+        text.contains("\"format\""),
+        "the manifest was replaced: {text}"
+    );
+    assert!(!text.contains("old"), "the old manifest is gone");
+
+    let _ = std::fs::remove_dir_all(&output);
+    let _ = std::fs::remove_file(&description);
+}
+
+#[test]
+fn an_out_of_range_footprint_share_is_refused() {
+    let mut options = options();
+    options.max_outside_chart_share = Some(2.0);
+    let error = bake(&options, &CancellationToken::new(), |_| {}).expect_err("above 1");
+    assert!(matches!(error, BakeError::InvalidFootprintShare), "{error}");
+
+    options.max_outside_chart_share = Some(-0.1);
+    let error = bake(&options, &CancellationToken::new(), |_| {}).expect_err("below 0");
+    assert!(matches!(error, BakeError::InvalidFootprintShare), "{error}");
+}
+
+#[test]
+fn an_existing_file_target_is_refused_before_the_device() {
+    let description = small_description();
+    let output = temp_dir("file-refusal");
+    let file = output.join("room.exr");
+    std::fs::write(&file, b"keep").expect("write the target");
+    let mut options = options();
+    options.bake = description.clone();
+    options.software = true;
+    options.output = Some(OutputTarget::File(file.clone()));
+
+    let error = bake(&options, &CancellationToken::new(), |_| {}).expect_err("an existing file");
+    assert!(matches!(error, BakeError::OutputExists { .. }), "{error}");
+    assert!(
+        error.to_string().contains("refusing to overwrite"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(&file).expect("read the target"),
+        b"keep",
+        "the existing file must not change"
+    );
+
+    let _ = std::fs::remove_dir_all(&output);
+    let _ = std::fs::remove_file(&description);
+}
+
+#[test]
+fn a_page_named_target_is_refused_before_the_device() {
+    let description = small_description();
+    let output = temp_dir("folder-refusal");
+    let manifest = output.join("manifest.json");
+    std::fs::write(&manifest, b"keep").expect("write the manifest");
+    let mut options = options();
+    options.bake = description.clone();
+    options.software = true;
+    options.output = Some(OutputTarget::Folder(output.clone()));
+
+    let error = bake(&options, &CancellationToken::new(), |_| {}).expect_err("an existing file");
+    assert!(matches!(error, BakeError::OutputExists { .. }), "{error}");
+    assert_eq!(
+        std::fs::read(&manifest).expect("read the manifest"),
+        b"keep",
+        "the existing manifest must not change"
+    );
 
     let _ = std::fs::remove_dir_all(&output);
     let _ = std::fs::remove_file(&description);
@@ -429,7 +626,7 @@ fn a_software_bake_needs_no_ray_queries() {
     options.software = true;
     options.samples = Some(1);
     let output = description.with_extension("out");
-    options.output = Some(output.clone());
+    options.output = Some(OutputTarget::Folder(output.clone()));
 
     let expected_bounces = {
         let settings = BakeDescription::load(&description).expect("bake").settings;
@@ -481,6 +678,93 @@ fn a_software_bake_needs_no_ray_queries() {
 }
 
 #[test]
+fn the_demo_page_reports_its_footprint_share() {
+    if devices().is_empty() {
+        tandoor_gpu::skip_without_adapter("the demo footprint: no GPU adapter is available");
+        return;
+    }
+
+    let mut description = BakeDescription::load(description_path()).expect("bake");
+    description.pages[0].width = 256;
+    description.pages[0].height = 256;
+    description.scene.file = demo_dir().join("demo-room.glb").display().to_string();
+    description.settings.bounces = 1;
+    description.settings.diffuse_bounces = 1;
+    description.settings.samples = 1;
+    let path = write_description(&description, "footprint");
+    let mut options = options();
+    options.bake = path.clone();
+    options.software = true;
+    options.samples = Some(4);
+    let output = path.with_extension("out");
+    options.output = Some(OutputTarget::Folder(output.clone()));
+
+    let report = bake(&options, &CancellationToken::new(), |_| {}).expect("the demo bake");
+    assert_eq!(report.footprint.max_outside_chart_share, 0.01);
+    assert!(
+        report.footprint.checked_hits > 0,
+        "one bounce must shade the demo's target surfaces"
+    );
+    assert!(report.footprint.outside_chart_hits <= report.footprint.checked_hits);
+    assert!(
+        report.footprint.outside_chart_share <= 0.01,
+        "the demo's current atlas must pass its own limit: {}",
+        report.footprint.outside_chart_share
+    );
+    assert!(report.footprint.page_covered_share > 0.0);
+    assert_eq!(report.footprint.targets.len(), 36);
+    assert!(
+        report
+            .footprint
+            .targets
+            .iter()
+            .all(|target| target.status == FootprintStatus::Passed),
+        "every demo target passes its own rule"
+    );
+    let worst = report
+        .footprint
+        .targets
+        .iter()
+        .max_by(|left, right| {
+            left.outside_chart_share
+                .total_cmp(&right.outside_chart_share)
+        })
+        .expect("a target");
+    assert_eq!(worst.status, FootprintStatus::Passed);
+    assert!(worst.outside_chart_share <= TARGET_MAX_OUTSIDE_CHART_SHARE);
+    eprintln!(
+        "demo footprint at a 256 page: {} of {} checked hits outside the chart ({:.4}%), page coverage {:.2}%; worst target {} at {:.4}%",
+        report.footprint.outside_chart_hits,
+        report.footprint.checked_hits,
+        report.footprint.outside_chart_share * 100.0,
+        report.footprint.page_covered_share * 100.0,
+        worst.name,
+        worst.outside_chart_share * 100.0
+    );
+
+    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
+    assert_eq!(value["footprint"]["status"], "passed");
+    assert_eq!(
+        value["footprint"]["checkedHits"].as_u64(),
+        Some(report.footprint.checked_hits)
+    );
+    assert_eq!(
+        value["footprint"]["outsideChartHits"].as_u64(),
+        Some(report.footprint.outside_chart_hits)
+    );
+    let targets = value["footprint"]["targets"]
+        .as_array()
+        .expect("the target records");
+    assert_eq!(targets.len(), 36);
+    assert!(targets.iter().all(|target| target["status"] == "passed"));
+    assert!(value["texels"].get("outsideChart").is_none());
+
+    let _ = std::fs::remove_dir_all(&output);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn a_page_subset_bakes_and_records_its_rig() {
     if devices().is_empty() {
         tandoor_gpu::skip_without_adapter("the page subset: no GPU adapter is available");
@@ -498,7 +782,7 @@ fn a_page_subset_bakes_and_records_its_rig() {
     options.software = true;
     options.samples = Some(1);
     let output = path.with_extension("out");
-    options.output = Some(output.clone());
+    options.output = Some(OutputTarget::Folder(output.clone()));
 
     bake(&options, &CancellationToken::new(), |_| {}).expect("subset bake");
 
@@ -536,7 +820,7 @@ fn a_non_unit_scale_runs_and_records_itself() {
     options.software = true;
     options.samples = Some(1);
     let output = scaled.with_extension("out");
-    options.output = Some(output.clone());
+    options.output = Some(OutputTarget::Folder(output.clone()));
 
     let report = bake(&options, &CancellationToken::new(), |_| {}).expect("scaled bake");
     assert!(report.texels.valid_texels > 0);
@@ -630,12 +914,14 @@ fn a_page_sampled_size_reaches_the_manifest() {
     let options = BakeOptions {
         scene: scene.clone(),
         bake: path.clone(),
-        page: 0,
+        page: PageSelection::Index(0),
         shipped_size: None,
         sampled_sizes: Vec::new(),
         samples: Some(1),
         software: true,
-        output: Some(output.clone()),
+        output: Some(OutputTarget::Folder(output.clone())),
+        force: false,
+        max_outside_chart_share: None,
     };
     let report = bake(&options, &CancellationToken::new(), |_| {}).expect("page sampled sizes");
     let manifest =

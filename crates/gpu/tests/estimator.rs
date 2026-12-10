@@ -339,6 +339,7 @@ fn fixture_bake(radius: f32, samples: u32, bounces: u32, cast_shadows: bool) -> 
             seed: 0,
             gain: 1.0,
             denoise: false,
+            max_outside_chart_share: 0.01,
         },
         sources: BTreeMap::new(),
     }
@@ -910,6 +911,638 @@ fn the_two_paths_shade_the_same_page_alike() {
             "texel {index} differs by {worst} of its value"
         );
     }
+    assert_eq!(
+        hardware.footprint.checked_hits, software.footprint.checked_hits,
+        "the chart mask must count the same hits on both paths"
+    );
+    assert_eq!(
+        hardware.footprint.outside_chart_hits, software.footprint.outside_chart_hits,
+        "the chart mask must find the same outside hits on both paths"
+    );
+}
+
+/// A ceiling that takes light, with the same full-page chart as the floor.
+fn target_ceiling() -> Mesh {
+    Mesh {
+        name: "ceiling".to_owned(),
+        positions: vec![
+            [-1.0, 2.0, 1.0],
+            [1.0, 2.0, 1.0],
+            [-1.0, 2.0, -1.0],
+            [1.0, 2.0, -1.0],
+        ],
+        normals: vec![[0.0, -1.0, 0.0]; 4],
+        light_uvs: floor_uvs(),
+        material_uvs: Vec::new(),
+        indices: vec![0, 2, 3, 0, 3, 1],
+        material: 0,
+        target: true,
+        blocker: false,
+        casts_shadow: true,
+    }
+}
+
+/// A plate above the floor whose light-map coordinates lie outside the page,
+/// so the page holds no slot for any point on it.
+fn outside_chart_plate() -> Mesh {
+    Mesh {
+        name: "plate".to_owned(),
+        positions: vec![
+            [-2.0, 1.0, 2.0],
+            [2.0, 1.0, 2.0],
+            [-2.0, 1.0, -2.0],
+            [2.0, 1.0, -2.0],
+        ],
+        normals: vec![[0.0, -1.0, 0.0]; 4],
+        light_uvs: vec![[2.0, 2.0], [3.0, 2.0], [2.0, 3.0], [3.0, 3.0]],
+        material_uvs: Vec::new(),
+        indices: vec![0, 2, 3, 0, 3, 1],
+        material: 0,
+        target: true,
+        blocker: false,
+        casts_shadow: true,
+    }
+}
+
+/// A floor whose light-map chart covers `[0, u_max] x [0, v_max]` of the page.
+fn floor_with_chart(u_max: f32, v_max: f32) -> Mesh {
+    let mut floor = fixture_floor();
+    floor.light_uvs = vec![[0.0, 0.0], [u_max, 0.0], [0.0, v_max], [u_max, v_max]];
+    floor
+}
+
+/// An inward-facing box around the floor. Every upward ray meets one face, and
+/// every face carries one constant light-map coordinate, so a single mask bit
+/// decides every hit.
+fn constant_uv_box(uv: [f32; 2], material: usize, target: bool) -> Mesh {
+    let positions = vec![
+        [-2.0, 0.0, -2.0],
+        [2.0, 0.0, -2.0],
+        [-2.0, 0.0, 2.0],
+        [2.0, 0.0, 2.0],
+        [-2.0, 2.0, -2.0],
+        [2.0, 2.0, -2.0],
+        [-2.0, 2.0, 2.0],
+        [2.0, 2.0, 2.0],
+    ];
+    let indices = vec![
+        4, 6, 7, 4, 7, 5, // ceiling
+        0, 1, 5, 0, 5, 4, // north wall
+        2, 6, 7, 2, 7, 3, // south wall
+        0, 4, 6, 0, 6, 2, // west wall
+        1, 5, 7, 1, 7, 3, // east wall
+    ];
+    Mesh {
+        name: "box".to_owned(),
+        positions,
+        normals: vec![[0.0, -1.0, 0.0]; 8],
+        light_uvs: if target {
+            vec![[uv[0], uv[1]]; 8]
+        } else {
+            Vec::new()
+        },
+        material_uvs: Vec::new(),
+        indices,
+        material,
+        target,
+        blocker: !target,
+        casts_shadow: true,
+    }
+}
+
+fn blend_material(alpha: f32) -> Material {
+    let mut material = white_material();
+    material.alpha_mode = AlphaMode::Blend;
+    material.base_color_alpha = alpha;
+    material
+}
+
+struct BoxScene {
+    scene: Scene,
+    bake: BakeDescription,
+    raster: Rasterised,
+}
+
+/// An exact counting scene: a floor chart of `[0, u_max] x [0, v_max]` and a
+/// box target whose every hit lands on `box_uv`.
+fn box_scene(u_max: f32, v_max: f32, box_uv: [f32; 2], samples: u32) -> BoxScene {
+    let scene = Scene {
+        meshes: vec![
+            floor_with_chart(u_max, v_max),
+            constant_uv_box(box_uv, 0, true),
+        ],
+        materials: vec![white_material()],
+        images: Vec::new(),
+        triangle_count: 20,
+    };
+    let mut bake = fixture_bake(0.0, samples, 1, false);
+    bake.pages[0].targets = vec!["floor".to_owned(), "box".to_owned()];
+    bake.pages[0].blockers = Vec::new();
+    let raster = raster(&bake, &scene);
+    BoxScene {
+        scene,
+        bake,
+        raster,
+    }
+}
+
+#[test]
+fn the_mask_reads_the_covered_and_uncovered_interior_texels() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the interior mask run: no GPU adapter is available");
+        return;
+    };
+    let samples = 4_u32;
+    // The chart covers texels x 0..15 and y 0..7 of a 32 x 32 page.
+    let covered_uv = [3.5 / 32.0, 1.5 / 32.0];
+    let uncovered_uv = [20.5 / 32.0, 20.5 / 32.0];
+    let covered = box_scene(0.5, 0.25, covered_uv, samples);
+    let expected = covered.raster.covered_texels() * u64::from(samples);
+    assert_eq!(expected, 128 * u64::from(samples), "the chart's texels");
+
+    let report = trace(
+        &device,
+        &queue,
+        &covered.bake,
+        &covered.scene,
+        &covered.raster,
+        samples,
+        true,
+        None,
+    );
+    assert_eq!(
+        report.footprint.checked_hits, expected,
+        "one hit for each texel and sample"
+    );
+    assert_eq!(report.footprint.outside_chart_hits, 0);
+
+    let uncovered = box_scene(0.5, 0.25, uncovered_uv, samples);
+    let report = trace(
+        &device,
+        &queue,
+        &uncovered.bake,
+        &uncovered.scene,
+        &uncovered.raster,
+        samples,
+        true,
+        None,
+    );
+    assert_eq!(report.footprint.checked_hits, expected);
+    assert_eq!(
+        report.footprint.outside_chart_hits, expected,
+        "an uncovered interior texel is a violation"
+    );
+}
+
+#[test]
+fn an_off_diagonal_edge_pair_separates_rows_from_columns() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the row-order run: no GPU adapter is available");
+        return;
+    };
+    let samples = 2_u32;
+    // (15, 7) is the chart's far covered corner; (7, 15) is uncovered. A mask
+    // indexed by column first would swap them.
+    let covered_uv = [15.5 / 32.0, 7.5 / 32.0];
+    let uncovered_uv = [7.5 / 32.0, 15.5 / 32.0];
+
+    let covered = box_scene(0.5, 0.25, covered_uv, samples);
+    let report = trace(
+        &device,
+        &queue,
+        &covered.bake,
+        &covered.scene,
+        &covered.raster,
+        samples,
+        true,
+        None,
+    );
+    assert_eq!(report.footprint.outside_chart_hits, 0);
+
+    let uncovered = box_scene(0.5, 0.25, uncovered_uv, samples);
+    let report = trace(
+        &device,
+        &queue,
+        &uncovered.bake,
+        &uncovered.scene,
+        &uncovered.raster,
+        samples,
+        true,
+        None,
+    );
+    assert_eq!(
+        report.footprint.outside_chart_hits, report.footprint.checked_hits,
+        "the column/row transposition must not read the covered bit"
+    );
+
+    // The chart's last covered row is y = 7; a mask shifted down one row would
+    // call (7, 8) covered.
+    let shifted_uv = [7.5 / 32.0, 8.5 / 32.0];
+    let shifted = box_scene(0.5, 0.25, shifted_uv, samples);
+    let report = trace(
+        &device,
+        &queue,
+        &shifted.bake,
+        &shifted.scene,
+        &shifted.raster,
+        samples,
+        true,
+        None,
+    );
+    assert_eq!(
+        report.footprint.outside_chart_hits,
+        report.footprint.checked_hits
+    );
+}
+
+#[test]
+fn a_coordinate_of_one_reads_the_last_texel() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the page-edge run: no GPU adapter is available");
+        return;
+    };
+    let samples = 2_u32;
+    // The floor's chart fills the page, so the last texel is covered. A
+    // clamping sampler reads it, so the mask accepts exactly one.
+    let report = |uv: [f32; 2]| {
+        let scene = Scene {
+            meshes: vec![fixture_floor(), constant_uv_box(uv, 0, true)],
+            materials: vec![white_material()],
+            images: Vec::new(),
+            triangle_count: 20,
+        };
+        let mut bake = fixture_bake(0.0, samples, 1, false);
+        bake.pages[0].targets = vec!["floor".to_owned(), "box".to_owned()];
+        bake.pages[0].blockers = Vec::new();
+        let raster = raster(&bake, &scene);
+        trace(&device, &queue, &bake, &scene, &raster, samples, true, None)
+    };
+
+    let edge = report([1.0, 1.0]);
+    assert_eq!(
+        edge.footprint.outside_chart_hits, 0,
+        "a coordinate of exactly one is the page's last texel"
+    );
+
+    // Two units in the last place past the edge epsilon is outside.
+    let past = report([1.0 + 2.0e-6, 1.0 + 2.0e-6]);
+    assert_eq!(
+        past.footprint.outside_chart_hits, past.footprint.checked_hits,
+        "a coordinate past the edge epsilon is outside the page"
+    );
+}
+
+#[test]
+fn a_chart_boundary_coordinate_reads_the_texel_after_it() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the boundary run: no GPU adapter is available");
+        return;
+    };
+    let samples = 2_u32;
+    // The chart ends at u = 0.5, between texels 15 and 16. A coordinate exactly
+    // on the boundary can round to either side in the last place, so almost
+    // every hit reads the uncovered texel 16 but a few may read 15. That is the
+    // boundary noise the share's allowance absorbs.
+    let boundary = box_scene(0.5, 0.25, [0.5, 1.5 / 32.0], samples);
+    let report = trace(
+        &device,
+        &queue,
+        &boundary.bake,
+        &boundary.scene,
+        &boundary.raster,
+        samples,
+        true,
+        None,
+    );
+    let checked = report.footprint.checked_hits;
+    assert_eq!(
+        checked,
+        boundary.raster.covered_texels() * u64::from(samples)
+    );
+    assert!(
+        report.footprint.outside_chart_hits * 100 >= checked * 99,
+        "the boundary must read uncovered: {} of {checked} outside",
+        report.footprint.outside_chart_hits
+    );
+
+    // Just past the boundary the reading is unambiguous.
+    let past = box_scene(0.5, 0.25, [0.501, 1.5 / 32.0], samples);
+    let report = trace(
+        &device,
+        &queue,
+        &past.bake,
+        &past.scene,
+        &past.raster,
+        samples,
+        true,
+        None,
+    );
+    assert_eq!(
+        report.footprint.outside_chart_hits, report.footprint.checked_hits,
+        "past the boundary every hit is outside"
+    );
+}
+
+#[test]
+fn an_indirect_blocker_is_shaded_but_not_checked() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the indirect blocker: no GPU adapter is available");
+        return;
+    };
+    let scene = Scene {
+        meshes: vec![fixture_floor(), constant_uv_box([0.5, 0.5], 0, false)],
+        materials: vec![white_material()],
+        images: Vec::new(),
+        triangle_count: 20,
+    };
+    // The light sits inside the box, so the floor sees it and the box's inner
+    // faces take it too.
+    let light = sized_point_light(0.0);
+    let mut light = light;
+    light.position = Some([0.0, 0.5, 0.0]);
+    let mut bake = fixture_bake(0.0, 4, 1, false);
+    bake.lights = vec![light];
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["box".to_owned()];
+    let raster = raster(&bake, &scene);
+    let bounced = trace(&device, &queue, &bake, &scene, &raster, 4, true, None);
+    assert!(bounced.rays > 0);
+    assert_eq!(
+        bounced.footprint.checked_hits, 0,
+        "a blocker is not sampled through the page"
+    );
+
+    let direct_only = {
+        let mut bake = bake.clone();
+        bake.settings.bounces = 0;
+        bake.settings.diffuse_bounces = 0;
+        trace(&device, &queue, &bake, &scene, &raster, 4, true, None)
+    };
+    let direct_sum: f64 = direct_only
+        .radiance
+        .iter()
+        .map(|pixel| f64::from(pixel[0]))
+        .sum();
+    let bounced_sum: f64 = bounced
+        .radiance
+        .iter()
+        .map(|pixel| f64::from(pixel[0]))
+        .sum();
+    assert!(
+        bounced_sum > direct_sum * 1.000_1,
+        "the indirect blocker must add light: {direct_sum} then {bounced_sum}"
+    );
+}
+
+#[test]
+fn a_partly_clear_target_counts_and_a_fully_clear_one_does_not() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the clear target run: no GPU adapter is available");
+        return;
+    };
+    let samples = 4_u32;
+    let scene = |alpha| Scene {
+        meshes: vec![fixture_floor(), constant_uv_box([0.5, 0.5], 1, true)],
+        materials: vec![white_material(), blend_material(alpha)],
+        images: Vec::new(),
+        triangle_count: 20,
+    };
+    let mut bake = fixture_bake(0.0, samples, 1, false);
+    bake.pages[0].targets = vec!["floor".to_owned(), "box".to_owned()];
+    bake.pages[0].blockers = Vec::new();
+
+    let half = scene(0.5);
+    let half_raster = raster(&bake, &half);
+    let expected = half_raster.covered_texels() * u64::from(samples);
+    let report = trace(
+        &device,
+        &queue,
+        &bake,
+        &half,
+        &half_raster,
+        samples,
+        true,
+        None,
+    );
+    assert_eq!(
+        report.footprint.checked_hits, expected,
+        "a partly clear target counts on every hit, whichever branch it takes"
+    );
+    assert_eq!(report.footprint.outside_chart_hits, 0);
+
+    let clear = scene(0.0);
+    let clear_raster = raster(&bake, &clear);
+    let report = trace(
+        &device,
+        &queue,
+        &bake,
+        &clear,
+        &clear_raster,
+        samples,
+        true,
+        None,
+    );
+    assert_eq!(
+        report.footprint.checked_hits, 0,
+        "a fully clear surface shades nothing"
+    );
+}
+
+#[test]
+#[ignore = "measures the demo page's per-target footprint shares"]
+fn measure_the_demo_target_shares() {
+    let demo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo");
+    let mut bake = BakeDescription::load(demo.join("demo-room-4096.bake.json")).expect("bake");
+    if let Ok(side) = std::env::var("TANDOOR_FOOTPRINT_PAGE") {
+        let side: u32 = side.parse().expect("a page side");
+        bake.pages[0].width = side;
+        bake.pages[0].height = side;
+    }
+    let scene = Scene::load(demo.join("demo-room.glb"), &bake.pages[0]).expect("scene");
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let Ok((_adapter, device, queue)) = open_device(true) else {
+        tandoor_gpu::skip_without_ray_query_device("the demo measurement: no ray-query adapter");
+        return;
+    };
+    let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("structures");
+    let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
+    let inputs = TraceInputs {
+        uploaded: Some(&uploaded),
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        lights: &lights,
+    };
+    let samples = 64_u32;
+    let report = trace_page(&device, &queue, &inputs, samples, false, |_, _| true).expect("trace");
+    println!(
+        "demo {}, {samples} samples, {} bounces: {} checked, {} outside ({:.6}%), covered {:.4}%",
+        bake.pages[0].width,
+        report.bounces,
+        report.footprint.checked_hits,
+        report.footprint.outside_chart_hits,
+        report.footprint.outside_share() * 100.0,
+        raster.covered_share() * 100.0
+    );
+    let mut rows: Vec<(String, u64, u64)> = report
+        .targets
+        .iter()
+        .map(|target| {
+            (
+                scene.meshes[target.mesh as usize].name.clone(),
+                target.checked_hits,
+                target.outside_chart_hits,
+            )
+        })
+        .collect();
+    rows.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+    for (name, checked, outside) in rows {
+        let share = if checked == 0 {
+            0.0
+        } else {
+            outside as f64 / checked as f64 * 100.0
+        };
+        println!("{name:24} checked {checked:12} outside {outside:8} share {share:.6}%");
+    }
+}
+
+#[test]
+fn the_target_records_follow_the_mesh_order() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the target record run: no GPU adapter is available");
+        return;
+    };
+    let samples = 4_u32;
+    let covered = box_scene(0.5, 0.25, [3.5 / 32.0, 1.5 / 32.0], samples);
+    let report = trace(
+        &device,
+        &queue,
+        &covered.bake,
+        &covered.scene,
+        &covered.raster,
+        samples,
+        true,
+        None,
+    );
+    assert_eq!(report.targets.len(), 2, "the floor and the box");
+    assert_eq!(report.targets[0].mesh, 0, "the floor");
+    assert_eq!(
+        report.targets[0].checked_hits, 0,
+        "the primary texels are not secondary hits"
+    );
+    assert_eq!(report.targets[1].mesh, 1, "the box");
+    assert_eq!(
+        report.targets[1].checked_hits,
+        covered.raster.covered_texels() * u64::from(samples)
+    );
+    assert_eq!(
+        report
+            .targets
+            .iter()
+            .map(|target| target.checked_hits)
+            .sum::<u64>(),
+        report.footprint.checked_hits
+    );
+}
+
+#[test]
+fn an_indirect_hit_outside_the_chart_counts_a_violation() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the footprint run: no GPU adapter is available");
+        return;
+    };
+    let scene = Scene {
+        meshes: vec![fixture_floor(), outside_chart_plate()],
+        materials: vec![white_material()],
+        images: Vec::new(),
+        triangle_count: 4,
+    };
+    let mut bake = fixture_bake(0.0, 8, 1, false);
+    bake.pages[0].targets = vec!["floor".to_owned(), "plate".to_owned()];
+    bake.pages[0].blockers = Vec::new();
+    let raster = raster(&bake, &scene);
+    assert!(
+        raster.covered_texels() == 32 * 32,
+        "the floor chart must cover the page"
+    );
+
+    let report = trace(&device, &queue, &bake, &scene, &raster, 8, true, None);
+    assert_eq!(report.bounces, 1);
+    assert!(
+        report.footprint.checked_hits > 0,
+        "the indirect rays must reach the plate"
+    );
+    assert_eq!(
+        report.footprint.outside_chart_hits, report.footprint.checked_hits,
+        "every shaded hit lies on the plate, whose coordinates are outside the page"
+    );
+    assert!(report.footprint.outside_share() > 0.9);
+}
+
+#[test]
+fn an_indirect_hit_inside_a_packed_chart_is_not_a_violation() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the covered footprint run: no GPU adapter is available");
+        return;
+    };
+    let scene = Scene {
+        meshes: vec![fixture_floor(), target_ceiling()],
+        materials: vec![white_material()],
+        images: Vec::new(),
+        triangle_count: 4,
+    };
+    let mut bake = fixture_bake(0.0, 8, 1, false);
+    bake.pages[0].targets = vec!["floor".to_owned(), "ceiling".to_owned()];
+    bake.pages[0].blockers = Vec::new();
+    let raster = raster(&bake, &scene);
+    assert_eq!(raster.covered_texels(), 32 * 32);
+
+    let report = trace(&device, &queue, &bake, &scene, &raster, 8, true, None);
+    assert_eq!(report.bounces, 1);
+    assert!(
+        report.footprint.checked_hits > 0,
+        "the indirect rays must reach the ceiling"
+    );
+    assert_eq!(
+        report.footprint.outside_chart_hits, 0,
+        "both charts cover the whole page"
+    );
+}
+
+#[test]
+fn a_shadow_ray_that_finds_an_occluder_is_not_counted() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the shadow footprint run: no GPU adapter is available");
+        return;
+    };
+    let scene = penumbra_scene();
+    let mut bake = fixture_bake(0.0, 1, 0, true);
+    bake.lights = vec![sized_point_light(0.0)];
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["plate".to_owned()];
+    let raster = raster(&bake, &scene);
+
+    let report = trace(&device, &queue, &bake, &scene, &raster, 1, true, None);
+    assert_eq!(report.bounces, 0);
+    assert!(report.rays > 0, "the direct pass casts shadow rays");
+    assert_eq!(
+        report.footprint.checked_hits, 0,
+        "a shadow-ray occluder is never shaded through the page"
+    );
+    assert_eq!(report.footprint.outside_chart_hits, 0);
+
+    // The plate really does block the light: the centre texel is shadowed and
+    // a texel outside the plate's shadow is lit.
+    let page = 16 * 32 + 16;
+    assert_eq!(
+        report.radiance[page][0], 0.0,
+        "the centre texel is under the plate"
+    );
+    let lit = 16 * 32 + 2;
+    assert!(
+        report.radiance[lit][0] > 0.0,
+        "a texel away from the plate must take light"
+    );
 }
 
 // ---------------------------------------------------------------------------

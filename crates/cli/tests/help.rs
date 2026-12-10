@@ -33,10 +33,39 @@ fn probe_help_names_every_option() {
         "--samples",
         "--software",
         "--out",
+        "--force",
+        "--max-outside-chart-share",
     ] {
         assert!(
             text.contains(option),
             "the probe help does not name {option}:\n{text}"
         );
     }
+}
+
+#[test]
+fn bake_help_names_every_option() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_tandoor"))
+        .args(["bake", "--help"])
+        .output()
+        .expect("run tandoor bake --help");
+    assert!(output.status.success(), "tandoor bake --help failed");
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    for option in [
+        "--page",
+        "--shipped-size",
+        "--sampled-size",
+        "--samples",
+        "--software",
+        "--out",
+        "--force",
+        "--max-outside-chart-share",
+    ] {
+        assert!(
+            text.contains(option),
+            "the bake help does not name {option}:\n{text}"
+        );
+    }
+    assert!(text.contains("name, or its zero-based index"), "{text}");
 }

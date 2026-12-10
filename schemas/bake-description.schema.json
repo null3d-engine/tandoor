@@ -178,7 +178,14 @@
 				"indirectClamp": { "type": "number", "minimum": 0, "default": 1 },
 				"seed": { "type": "integer", "minimum": 0, "default": 0 },
 				"gain": { "type": "number", "minimum": 0, "default": 1 },
-				"denoise": { "type": "boolean", "default": false }
+				"denoise": { "type": "boolean", "default": false },
+				"maxOutsideChartShare": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1,
+					"default": 0.01,
+					"description": "The largest share of secondary hits on target surfaces that may land outside a packed chart before the bake fails. A hit there means the engine's map lookup cannot hold the light that the surface receives. Chart edges and sub-texel slivers can land a hit just outside the covered texels, so the default allows one per cent; a chart missing from the atlas produces a far larger share."
+				}
 			},
 			"additionalProperties": true
 		}
