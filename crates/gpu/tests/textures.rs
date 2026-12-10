@@ -2326,7 +2326,7 @@ fn a_partial_alpha_scene_writes_the_same_exr_twice() {
 
 #[test]
 fn a_mixed_size_scene_uses_a_bucket_per_side() {
-    // Room-like proportions: ten 4096 images and the rest 1024, in both roles.
+    // Mixed proportions: ten 4096 images and the rest 1024, in both roles.
     let mut images = Vec::new();
     for index in 0..128 {
         let side = if index < 10 { 4096 } else { 1024 };

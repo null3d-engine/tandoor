@@ -2050,7 +2050,7 @@ mod tests {
     }
 
     #[test]
-    fn a_props_like_sub_texel_same_mesh_share_is_allowed() {
+    fn a_sub_texel_same_mesh_share_is_allowed() {
         // Two tiny triangles of one engine mesh, in different UV islands.
         // Neither covers a texel centre, so both centroids fall in texel
         // (4, 4) on an 8 x 8 page. The share is resolution rounding.
@@ -2440,7 +2440,7 @@ mod tests {
     }
 
     #[test]
-    fn a_room_like_margin_map_passes_each_size() {
+    fn a_per_size_margin_map_passes_each_size() {
         let scene = chart_scene();
         for (size, second, margin) in [(4096, 18, 7.0), (2048, 15, 4.0), (1024, 13, 2.0)] {
             let raster = chart_raster(size, size, &[(10, 10, 0), (second, 10, 1)]);
