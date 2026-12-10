@@ -71,28 +71,35 @@ cargo run -p tandoor-cli -- probe fixtures/demo/demo-room.glb \
 ```
 
 The probe writes a scanline 32-bit EXR and a manifest. Measured on an Apple
-M3 Max with a release build, at commit `f44ee10` plus the working tree, with
+M3 Max with a release build, at commit `323e171` with binary SHA-256
+`3ff88f8686795fcda5d1d055f8e2f289452c9d0439cb1ba9084e75a485e335f7`. The run used
 64 samples and 1 diffuse bounce:
 
 | Page | Valid texels | Charts | Rays | Trace | Wall time |
 | --- | --- | --- | --- | --- | --- |
-| 4096 x 4096 | 10,574,050 | 189 | 982,943,068 | about 1.8 s | 3.2-3.4 s |
+| 4096 x 4096 | 10,574,050 | 189 | 982,898,124 | about 2.2 s | 3.3-3.7 s |
 
-The valid texels and rays are the stable evidence: every recorded run at the
-4096 page matched them, and the manifest agreed. The chart count depends on the
-audit size: the 4096 page audits 189 chart components, and the shipped 2048
-audit has 186. The shipped runs audit the 2048 page because the 256 page's
-2.5-texel pack gap is below the default 8-texel margin. On this shared machine
-the timing varied with load. The runs used the current demo fixture (SHA-256
-`4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5`)
-on the hardware ray-query path; the load average was about 10.6 at the first
-run. Recorded runs gave 1.76-1.90 s of trace time, a manifest time sum of
-2.35-2.59 s, and 3.21-3.40 s of wall time. Treat the times as about 1.8 s trace
-and 3.2-3.4 s wall, not a bound; another run can fall outside. The run used a
-local copy of `demo-room-4096.bake.json` with `samples` 64, `bounces` 1 and
-`diffuseBounces` 1; the committed description uses 256 samples and 8 diffuse
-bounces. The wall time adds the readback and the 4096 EXR write. The chart of
-these times is in [Performance](docs/reference/performance.md).
+The valid texels and rays are the stable evidence: the recorded probes at this
+base matched them, and the manifest agreed. The ray count is 44,944 below the
+earlier base, a count change from the rasteriser's stricter UV inside test on
+edge texels; the valid-texel and chart counts did not change. The chart count
+depends on the audit size: the 4096 page audits 189 chart components, and the
+shipped 2048 audit has 186. The shipped runs audit the 2048 page because the 256
+page's 2.5-texel pack gap is below the default 8-texel margin. On this shared
+machine the timing varied with load. The runs used the current demo fixture
+(SHA-256 `4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5`)
+on the hardware ray-query path. Before every probe the gate required no
+Blender, no tandoor, cargo or test process, a one-minute load at or below 5.0
+and GPU utilisation at or below 10 per cent; the observed gate readings were
+GPU 0 per cent and load 4.13-4.83. The first probe after the idle period is a
+warm-up (trace 2.12 s, wall 3.34 s) and is excluded. The three timed probes gave
+2.11-2.46 s of trace time, a manifest time sum of 2.67-3.04 s, and 3.32-3.70 s
+of wall time. Treat the times as about 2.2 s trace and 3.3-3.7 s wall, not a
+bound; another run can fall outside. The run used a local copy of
+`demo-room-4096.bake.json` with `samples` 64, `bounces` 1 and `diffuseBounces`
+1; the committed description uses 256 samples and 8 diffuse bounces. The wall
+time adds the readback and the 4096 EXR write. The chart of these times is in
+[Performance](docs/reference/performance.md).
 
 The audit samples the page side by default. A page whose consumer samples a
 half-size direction level lists that side in `sampledSizes`; otherwise Tandoor

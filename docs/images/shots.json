@@ -26,14 +26,14 @@
 		],
 		"source": "scripted",
 		"command": "python3 scripts/visuals/benchmark_chart.py",
-		"alt": "Horizontal bar chart of the demo bake's measured time bands: trace time 1.76 to 1.90 seconds, manifest time sum 2.35 to 2.59 seconds, and wall time 3.21 to 3.40 seconds. Below the bars are the run counts: 10,574,050 valid texels, 189 charts and 982,943,068 rays.",
-		"caption": "The demo 4096 page at 64 samples and one diffuse bounce on an Apple M3 Max. Each bar spans the lowest and highest recorded value; a later run can fall outside.",
+		"alt": "Horizontal bar chart of the demo bake's measured time bands: trace time 2.11 to 2.46 seconds, manifest time sum 2.67 to 3.04 seconds, and wall time 3.32 to 3.70 seconds. Below the bars are the run counts: 10,574,050 valid texels, 189 charts and 982,898,124 rays.",
+		"caption": "The demo 4096 page at 64 samples and one diffuse bounce on an Apple M3 Max. Each bar spans the lowest and highest of the timed probes after a warm-up; a later run can fall outside.",
 		"files": [
 			"scripts/visuals/benchmark_chart.py",
 			"scripts/visuals/benchmark_measurements.json"
 		],
 		"licence": "MIT OR Apache-2.0",
 		"hash": "docs/images/reference/performance.svg",
-		"sha256": "a7d73b414ada1cc2757a6d8b62f7300587f1cb08918c511566e162af75c8b339"
+		"sha256": "14aaff17a05fffe89e05e5ba70987e7f80f49d627a39bd63a5ffcd325b0398e1"
 	}
 ]

@@ -7,35 +7,35 @@
   "machine": "Apple M3 Max",
   "build": "release",
   "traceMode": "hardware ray query",
-  "commit": "f44ee10",
-  "commitNote": "plus the working tree",
+  "commit": "323e171",
+  "commitNote": "",
   "fixture": {
     "file": "fixtures/demo/demo-room.glb",
     "sha256": "4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5"
   },
-  "machineState": "shared machine; load average about 10.6 at the first run",
+  "machineState": "shared machine; gate: no Blender, no tandoor/cargo/test, load1 <= 5.0, GPU utilisation <= 10%; observed GPU 0% and load 4.13-4.83; the first probe is a warm-up and is excluded",
   "samples": 64,
   "diffuseBounces": 1,
   "counts": {
     "validTexels": 10574050,
     "charts": 189,
-    "rays": 982943068
+    "rays": 982898124
   },
   "times": {
     "trace": {
       "label": "Trace time",
-      "min": 1.76,
-      "max": 1.90
+      "min": 2.11,
+      "max": 2.46
     },
     "manifest": {
       "label": "Manifest time sum",
-      "min": 2.35,
-      "max": 2.59
+      "min": 2.67,
+      "max": 3.04
     },
     "wall": {
       "label": "Wall time",
-      "min": 3.21,
-      "max": 3.40
+      "min": 3.32,
+      "max": 3.70
     }
   }
 }
