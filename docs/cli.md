@@ -35,7 +35,7 @@ only that page's targets are rasterised, with the page's own `uvSet`.
 `--shipped-size` sets the page side at which each model's texel density is
 reported; it defaults to the bake page's side. `--sampled-size` names a page side
 that the material samples, and repeats for each; the page's own `sampledSizes`
-and the shipped size are always audited. With neither, only the shipped size is
+and the density-report side are always audited. With neither, only that side is
 audited, because Tandoor writes radiance and does not require a map it does not
 write. `--samples` overrides the
 description's sample count, `--software` uses the software hierarchy on any
@@ -47,25 +47,42 @@ existing page-named EXR or `manifest.json` in that folder.
 `settings.maxOutsideChartShare`; the fraction must be from 0 to 1.
 `--direction [PATH]` also writes the direction EXR when the description has a
 direction block. With no value the file is `<stem>-direction.exr`; a value names
-the exact file. The progress lines name each trace band's row range as it
-finishes. Ctrl-C stops the bake between bands.
+the exact file.
+`--footprint-distance <file>` runs the footprint distance diagnostic and writes
+a text histogram to the file. For every secondary hit that lands outside a
+chart, it records how far the containing texel's centre is from the nearest
+chart texel's centre, in six buckets: below 1, 2, 3, 8 and 16 texels, then 16 or
+more. The distances are in the bake page's texels; at a half-size page they
+halve. The table covers each target and the page, with the checked and outside
+counts, the bucket counts and their shares. Use it without `--out`: the
+diagnostic writes only its own file, and the bake output and manifest do not
+change. A page that fails the footprint check still writes the histogram, then
+the command exits non-zero with the footprint error.
+The progress lines name each trace band's row range as it finishes. Ctrl-C stops
+the bake between bands.
 
 The probe stops before tracing when the selected page fails an input audit:
 
 - two charts cover the same texel at any sampled size, including two different
   models or two copies of one mesh placed at one atlas position. A pair is
-  exempt when it shares a 3D edge or its light-map areas touch at a single point
-  without positive-area overlap; a UV-only weld across non-adjacent 3D positions
-  is refused. A shared texel between different charts is a fault even when their
-  UV areas do not overlap;
+  exempt when the triangles are in one light-map island without positive-area
+  overlap, when they share a 3D edge, or when their light-map areas touch at a
+  single point. A same-mesh pair also passes when the smaller triangle is below
+  one square texel at that size and their UV interiors do not overlap; the
+  manifest counts those shares. A UV-only weld across non-adjacent 3D positions
+  fails only when its smaller triangle is at or above one square texel. A
+  positive-area UV overlap and a shared texel between different meshes are
+  faults;
 - a visible triangle has no light-map area;
 - a material's colour, metallic-roughness, normal, occlusion, emissive or
   extension texture slot reads the page's light-map coordinate set. A
   `KHR_texture_transform` `texCoord` override is honoured. A non-core slot is
   named by its extension and slot;
-- two charts are closer than Tandoor's 8-texel margin at any sampled size. The
-  margin is a deliberately conservative choice at every size, not the loader's
-  ring; a pair disjoint at a large page can collide at a coarser one.
+- two charts are closer than the margin for that sampled size. The page declares
+  margins in `chartMarginTexels`; a size the page omits uses the default of 8
+  texels. The margin is a deliberately conservative choice, not the loader's
+  ring; a pair disjoint at a large page can collide at a coarser one. Pairs whose
+  triangles belong to one mesh are not margin pairs.
 
 It also stops on a radiance texel that is not finite. Each audit error names the
 triangle and material indices and the sampled size that caused it. The
@@ -73,10 +90,11 @@ non-finite error names the page, the texel count and the first texel; validation
 rejects the input ranges that would otherwise reach it.
 
 The manifest records the page identity, the per-size audit counts, the chart
-counts, the shipped, bake and sampled sizes, the coarsest margin, each model's
-texel density and worst coarsest-size margin, the calibration (the linear E/pi
-radiance convention, the engine's near-black line and the intensity convention),
-the actual mode, diffuse bounces and samples, and the measured timings. The
+counts, the density-report, bake and sampled sizes, the coarsest margin, each
+model's texel density and worst coarsest-size margin, the calibration (the
+linear E/pi radiance convention, the consumer's near-black line and the
+intensity convention), the actual mode, diffuse bounces and samples, and the
+measured timings. The
 back-facing count stays 0 until that measurement lands; the footprint and
 outside-chart counts come from the traced secondary hits. See the [manifest
 reference](reference/manifest.md).
@@ -103,7 +121,7 @@ probe's tracing options. It adds a page name and a file target:
 - `--shipped-size <n>` sets the page side for each model's texel density. It
   defaults to the bake page's side.
 - `--sampled-size <n>` adds a page side to the audit; repeat it for each. The
-  page's own `sampledSizes` and the shipped size are always audited.
+  page's own `sampledSizes` and the density-report side are always audited.
 - `--software` uses the software hierarchy instead of hardware ray queries.
 - `--max-outside-chart-share <fraction>` overrides the description's
   `settings.maxOutsideChartShare`; the fraction must be from 0 to 1.

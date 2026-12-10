@@ -1,11 +1,13 @@
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tandoor::{
-    BakeOptions, BakeReport, CancellationToken, DirectionOutput, OutputTarget, PageSelection,
-    Progress, SmokeReport, TraceMode, ValidationReport, bake, devices, smoke, validate,
+    BakeOptions, BakeReport, CancellationToken, DirectionOutput, FootprintStatus, OutputTarget,
+    PageSelection, Progress, SmokeReport, TraceMode, ValidationReport, bake, devices, smoke,
+    validate,
 };
 
 #[derive(Debug, Parser)]
@@ -59,8 +61,10 @@ enum Command {
         /// Override the bake description's sample count.
         #[arg(long)]
         samples: Option<u32>,
-        /// The largest outside-chart share the footprint check tolerates,
-        /// from 0 to 1. Defaults to the description's value.
+        /// Set the flat outside-chart share reported for diagnostics, from 0
+        /// to 1; defaults to the description's value. The banded rule (beyond
+        /// the padding ring, with the page and per-target epsilons) decides
+        /// pass or fail, so this share never fails a bake.
         #[arg(long, value_parser = parse_share)]
         max_outside_chart_share: Option<f32>,
         /// Also write the direction EXR, when the description asks for one and
@@ -69,6 +73,11 @@ enum Command {
         /// file.
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         direction: Option<String>,
+        /// Write the outside-hit distance histogram to this file. Use it
+        /// without --out; the diagnostic leaves the bake output and manifest
+        /// unchanged.
+        #[arg(long)]
+        footprint_distance: Option<PathBuf>,
     },
     /// Bake a page and write its radiance EXR and manifest.
     Bake {
@@ -99,8 +108,10 @@ enum Command {
         /// Override the bake description's sample count.
         #[arg(long)]
         samples: Option<u32>,
-        /// The largest outside-chart share the footprint check tolerates,
-        /// from 0 to 1. Defaults to the description's value.
+        /// Set the flat outside-chart share reported for diagnostics, from 0
+        /// to 1; defaults to the description's value. The banded rule (beyond
+        /// the padding ring, with the page and per-target epsilons) decides
+        /// pass or fail, so this share never fails a bake.
         #[arg(long, value_parser = parse_share)]
         max_outside_chart_share: Option<f32>,
         /// Also write the direction EXR, when the description asks for one and
@@ -134,7 +145,11 @@ fn main() -> Result<()> {
             samples,
             max_outside_chart_share,
             direction,
+            footprint_distance,
         } => {
+            if footprint_distance.is_some() && out.is_some() {
+                anyhow::bail!("--footprint-distance writes its own file; omit --out");
+            }
             let options = BakeOptions {
                 scene,
                 bake: description,
@@ -147,12 +162,23 @@ fn main() -> Result<()> {
                 force,
                 max_outside_chart_share,
                 direction: direction_option(&direction),
+                footprint_distance: footprint_distance.is_some(),
             };
             let cancel = install_cancellation()?;
             let mut presenter = ProgressPrinter::new();
             let report = run_bake(&options, &cancel, |progress| presenter.print(progress))?;
             ensure_not_cancelled_late(&cancel)?;
             print_report(&report);
+            if let Some(path) = footprint_distance {
+                write_footprint_distance(&path, &report)?;
+                if report.footprint.status == FootprintStatus::Failed {
+                    anyhow::bail!(
+                        "page {} fails the footprint check; the distance histogram is in {}",
+                        report.page.name,
+                        path.display()
+                    );
+                }
+            }
         }
         Command::Bake {
             scene,
@@ -180,6 +206,7 @@ fn main() -> Result<()> {
                 force,
                 max_outside_chart_share,
                 direction: direction_option(&direction),
+                footprint_distance: false,
             };
             let cancel = install_cancellation()?;
             let mut presenter = ProgressPrinter::new();
@@ -362,6 +389,111 @@ fn print_validation(report: &ValidationReport) {
         "valid: {} page(s), {} light(s), {} group(s)",
         report.pages, report.lights, report.groups
     );
+}
+
+/// Write the outside-hit distance histogram as a text table.
+fn write_footprint_distance(path: &Path, report: &BakeReport) -> Result<()> {
+    let Some(distance) = &report.footprint_distance else {
+        anyhow::bail!("the footprint distance diagnostic did not run");
+    };
+    const BUCKETS: [&str; 6] = ["0-1", "1-2", "2-3", "3-8", "8-16", ">16"];
+    let checked = report.footprint.checked_hits;
+    let outside = report.footprint.outside_chart_hits;
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "page {} {}x{}, {} samples",
+        report.page.name, report.page.width, report.page.height, report.samples
+    );
+    let _ = writeln!(
+        text,
+        "checked {checked} outside {outside} share {:.4}%",
+        report.footprint.outside_chart_share * 100.0
+    );
+    let _ = writeln!(
+        text,
+        "distance metric: containing texel centre to nearest chart texel centre, in {}-page texels; buckets below 1, 2, 3, 8 and 16, else 16 or more; at half the page side these edges halve",
+        report.page.width
+    );
+    let _ = writeln!(
+        text,
+        "diagnostic memory: distance map {} bytes, buckets {} bytes",
+        u64::from(report.page.width) * u64::from(report.page.height) * 4,
+        (distance.targets.len() as u64 + 1) * distance.buckets.len() as u64 * 4
+    );
+    let _ = writeln!(text);
+    let _ = writeln!(text, "page\tcount\tshare of outside\tshare of checked");
+    for (index, bucket) in BUCKETS.iter().enumerate() {
+        let count = distance.buckets[index];
+        let share_outside = if outside == 0 {
+            0.0
+        } else {
+            count as f64 / outside as f64 * 100.0
+        };
+        let share_checked = if checked == 0 {
+            0.0
+        } else {
+            count as f64 / checked as f64 * 100.0
+        };
+        let _ = writeln!(
+            text,
+            "{bucket}\t{count}\t{share_outside:.4}%\t{share_checked:.6}%"
+        );
+    }
+    let total: u64 = distance.buckets.iter().sum();
+    let _ = writeln!(text, "total\t{total}");
+
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "target\tchecked\toutside\toutside share\t{}",
+        BUCKETS.join("\t")
+    );
+    for target in &distance.targets {
+        let Some(summary) = report
+            .footprint
+            .targets
+            .iter()
+            .find(|entry| entry.mesh == target.mesh)
+        else {
+            continue;
+        };
+        let counts: Vec<String> = target.buckets.iter().map(ToString::to_string).collect();
+        let _ = writeln!(
+            text,
+            "{}\t{}\t{}\t{:.4}%\t{}",
+            target.name,
+            summary.checked_hits,
+            summary.outside_chart_hits,
+            summary.outside_chart_share * 100.0,
+            counts.join("\t")
+        );
+    }
+
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "target bucket shares of the target's outside hits\t{}",
+        BUCKETS.join("\t")
+    );
+    for target in &distance.targets {
+        let outside: u64 = target.buckets.iter().sum();
+        let shares: Vec<String> = target
+            .buckets
+            .iter()
+            .map(|&count| {
+                if outside == 0 {
+                    "0.0000%".to_owned()
+                } else {
+                    format!("{:.4}%", count as f64 / outside as f64 * 100.0)
+                }
+            })
+            .collect();
+        let _ = writeln!(text, "{}\t{}", target.name, shares.join("\t"));
+    }
+
+    std::fs::write(path, text).with_context(|| format!("write {}", path.display()))?;
+    Ok(())
 }
 
 fn print_report(report: &BakeReport) {

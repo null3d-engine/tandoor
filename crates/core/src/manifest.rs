@@ -187,8 +187,55 @@ pub enum FootprintStatus {
     #[default]
     NotChecked,
     Passed,
-    /// The page's share or one target's share was above its limit.
+    /// The page's or a target's beyond-band share was above the epsilon.
     Failed,
+}
+
+/// How many outside-chart hits fall in each distance band from the nearest
+/// chart, measured in bake-page texels.
+///
+/// The distances are exact Euclidean distances to the nearest covered texel.
+/// Each hit counts in the first band that holds it, so the buckets partition
+/// the outside-chart hits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FootprintDistanceBuckets {
+    /// Hits less than one texel from a chart.
+    pub under_one: u64,
+    /// Hits from one texel to less than two.
+    pub under_two: u64,
+    /// Hits from two texels to less than three.
+    pub under_three: u64,
+    /// Hits from three texels to less than eight.
+    pub under_eight: u64,
+    /// Hits from eight texels to less than sixteen.
+    pub under_sixteen: u64,
+    /// Hits sixteen texels or further from a chart.
+    pub sixteen_or_more: u64,
+}
+
+impl FootprintDistanceBuckets {
+    /// Build the record from the kernel's bucket array.
+    pub fn from_counts(counts: [u64; 6]) -> Self {
+        Self {
+            under_one: counts[0],
+            under_two: counts[1],
+            under_three: counts[2],
+            under_eight: counts[3],
+            under_sixteen: counts[4],
+            sixteen_or_more: counts[5],
+        }
+    }
+
+    /// The hits across every band.
+    pub fn total(&self) -> u64 {
+        self.under_one
+            + self.under_two
+            + self.under_three
+            + self.under_eight
+            + self.under_sixteen
+            + self.sixteen_or_more
+    }
 }
 
 /// The footprint result: secondary hits whose light-map coordinate landed
@@ -198,24 +245,59 @@ pub enum FootprintStatus {
 /// page, which is every opaque or partial hit on a target surface along an
 /// indirect path. A shadow ray that only finds an occluder is not shaded at the
 /// hit and is not counted.
+///
+/// The acceptance rule is the banded rule: every outside-chart hit must lie
+/// within the loader's padding ring, except for a share of the checked hits no
+/// larger than the epsilon. The ring is given in texels at the loaded map's
+/// resolution and converted to UV, so the page side does not change the limit.
+/// The flat outside-chart shares and their statuses are diagnostics.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Footprint {
+    /// The banded rule's status.
     pub status: FootprintStatus,
+    /// The pass/fail basis, so a reader can tell which rule the status uses.
+    pub basis: String,
+    /// The loader's padding ring, in texels at the loaded map's resolution.
+    pub ring_texels: u32,
+    /// The loaded map's side, which sets the ring's UV width.
+    pub loaded_size: u32,
+    /// The share of the page's checked hits allowed beyond the ring.
+    pub epsilon: f64,
+    /// The share of one target's own checked hits allowed beyond the ring.
+    pub target_epsilon: f64,
+    /// The ring as a UV distance, `ringTexels / loadedSize`.
+    pub allowed_uv_distance: f64,
+    /// The ring in bake-page texels: the UV distance times the page side.
+    pub band_texels: f64,
     /// Secondary hits on target surfaces.
     pub checked_hits: u64,
     /// Checked hits whose light-map coordinate fell in an uncovered texel, or
     /// outside the page.
     pub outside_chart_hits: u64,
-    /// The outside-chart hits as a share of the checked hits.
+    /// The outside-chart hits as a share of the checked hits. Diagnostic.
     pub outside_chart_share: f64,
+    /// Outside-chart hits beyond the ring.
+    pub beyond_band_hits: u64,
+    /// The beyond-ring hits as a share of the checked hits.
+    pub beyond_band_share: f64,
     /// The page texels that a packed chart covers, as a share of the page.
     pub page_covered_share: f64,
-    /// The largest outside-chart share the bake tolerates.
+    /// The largest outside-chart share tolerated as a diagnostic.
     pub max_outside_chart_share: f32,
+    /// The page's flat-rule status. Diagnostic; the banded rule decides.
+    pub flat_status: FootprintStatus,
+    /// The smallest share of checked hits a target needs before its flat share
+    /// can report a failure. Diagnostic; the banded rule decides.
+    pub target_min_checked_hits: u64,
+    /// The largest flat outside-chart share one target tolerates. Diagnostic.
+    pub target_max_outside_chart_share: f64,
     /// The chart mask's bytes, one bit for every page texel.
     #[serde(default)]
     pub chart_mask_bytes: u64,
+    /// The page's outside-chart hits in each distance band.
+    #[serde(default)]
+    pub distance_buckets: FootprintDistanceBuckets,
     /// The result for each target mesh, in mesh order. A target with no
     /// secondary hits is present with zero counts and `notChecked`.
     #[serde(default)]
@@ -235,36 +317,42 @@ pub struct TargetFootprintRecord {
     /// Checked hits whose light-map coordinate fell outside every chart.
     pub outside_chart_hits: u64,
     /// The outside-chart hits as a share of the target's checked hits.
+    /// Diagnostic.
     pub outside_chart_share: f64,
-    /// Whether the target passed its rule. A target with no hits is
-    /// `notChecked`; one with fewer than [`TARGET_MIN_CHECKED_HITS`] hits
-    /// cannot fail.
+    /// Outside-chart hits beyond the ring.
+    pub beyond_band_hits: u64,
+    /// The beyond-ring hits as a share of the target's checked hits.
+    pub beyond_band_share: f64,
+    /// Whether the target passed the banded rule. A target with no hits is
+    /// `notChecked`; one with fewer than [`TARGET_MIN_CHECKED_HITS`] checked
+    /// hits cannot fail.
     pub status: FootprintStatus,
+    /// The target's flat-rule status. Diagnostic; the banded rule decides.
+    pub flat_status: FootprintStatus,
+    /// The target's outside-chart hits in each distance band.
+    #[serde(default)]
+    pub distance_buckets: FootprintDistanceBuckets,
 }
 
-/// The largest outside-chart share one target may carry before the bake fails,
-/// once it has enough checked hits for the share to mean something.
+/// The largest flat outside-chart share one target may carry in the diagnostic.
 ///
-/// The demo's worst target reads 0.141 % at a 4096 page (the candlestick) and
-/// 1.93 % at a 256 page (a table leg), where chart-edge texels cover a larger
-/// share of a small surface. Five per cent leaves the coarse page its noise
-/// while a chart missing from the atlas reads as the whole share.
+/// The banded rule decides a bake, not this share. The value stays in the
+/// manifest so a reader can compare the diagnostic with the earlier rule.
 pub const TARGET_MAX_OUTSIDE_CHART_SHARE: f64 = 0.05;
 
-/// The least checked hits a target needs before its share can fail a bake.
+/// The least checked hits a target needs before its flat share reports a
+/// failure.
 ///
-/// Below this, a few boundary hits can read as a large share on a surface whose
-/// lost light is negligible.
+/// The banded rule uses the same floor for its own per-target check.
 pub const TARGET_MIN_CHECKED_HITS: u64 = 16;
 
-/// True when one target's footprint counts fail its rule.
+/// True when one target's flat outside-chart share is above the diagnostic
+/// threshold.
 ///
 /// The rule is **strictly more than** [`TARGET_MAX_OUTSIDE_CHART_SHARE`]: a
-/// share equal to the limit passes, the same equality the page rule uses for
-/// its own limit. A target with no hits, or too few hits for the share to be
-/// meaningful, never fails. A page's whole share is checked separately with the
-/// description's limit; a target whose chart covers no texel at all is refused
-/// by the chart-existence check before tracing, whatever its hit count.
+/// share equal to the limit reports no failure. A target with no hits, or too
+/// few hits for the share to be meaningful, never reports one. This is a
+/// diagnostic: the banded rule decides whether a bake fails.
 pub fn target_footprint_fails(checked_hits: u64, outside_chart_hits: u64) -> bool {
     checked_hits >= TARGET_MIN_CHECKED_HITS
         && outside_chart_hits as f64 > TARGET_MAX_OUTSIDE_CHART_SHARE * checked_hits as f64
@@ -294,12 +382,16 @@ pub struct AuditRecord {
     pub sampled_sizes: Vec<u32>,
     pub coarsest_size: u32,
     pub chart_overlaps: u64,
+    /// The sub-texel shares allowed over every sampled size, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_texel_shares: Option<SubTexelSharesRecord>,
     pub zero_area_triangles: u64,
     /// The scene loader refuses these before a page is rasterised, so a written
     /// manifest holds zero.
     pub texture_uv_set_conflicts: u64,
     pub margin_conflicts: u64,
-    /// Tandoor's chart margin at every sampled size, in that size's texels.
+    /// The default chart margin, in texels, that a sampled size uses when the
+    /// page does not declare one for that size.
     pub margin_texels: f32,
     /// The least margin at the coarsest sampled size.
     pub worst_margin_texels: Option<f32>,
@@ -313,10 +405,37 @@ pub struct AuditRecord {
 #[serde(rename_all = "camelCase")]
 pub struct SizeAuditRecord {
     pub size: u32,
+    /// The chart margin this size was audited with, in this size's texels.
+    pub margin_texels: f32,
     pub charts: u64,
     pub chart_overlaps: u64,
+    /// The sub-texel shares allowed at this size, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_texel_shares: Option<SubTexelSharesRecord>,
     pub margin_conflicts: u64,
     pub worst_margin_texels: Option<f32>,
+}
+
+/// Shares the overlap rule allowed at one sampled size.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubTexelSharesRecord {
+    /// The shared texel centres, summed over the allowed pairs.
+    pub count: u64,
+    /// The largest smaller-triangle area among the allowed pairs, in square
+    /// texels at the sampled size named by `worst_uv_area_size`. This is the
+    /// resolution-loss value: the finer triangle of the pair.
+    pub worst_uv_area: f32,
+    /// The sampled size whose texels `worst_uv_area` counts.
+    pub worst_uv_area_size: u32,
+    /// The larger triangle's area for the pair that set `worst_uv_area`, in
+    /// square texels at the same size.
+    pub worst_larger_area: f32,
+    /// The least UV gap of an allowed pair, in texels at the sampled size named
+    /// by `worst_gap_size`.
+    pub worst_gap: f32,
+    /// The sampled size whose texels `worst_gap` counts.
+    pub worst_gap_size: u32,
 }
 
 /// The direction map a bake wrote, and what its pass measured.
@@ -345,6 +464,13 @@ pub struct DirectionRecord {
     /// pass has no random samples: one shadow ray for each light at each
     /// emitter sample, so the same inputs give the same map.
     pub deterministic: bool,
+    /// The declared page placement matrix, when it had one, including any
+    /// uniform scale and translation. The map applies its normalised rotation
+    /// from the GLB frame into the engine's world; a consumer that applies this
+    /// matrix to a direction must normalise the result. It never touched
+    /// radiance.
+    #[serde(default)]
+    pub placement: Option<[[f32; 4]; 4]>,
 }
 
 /// The page's radiance calibration.

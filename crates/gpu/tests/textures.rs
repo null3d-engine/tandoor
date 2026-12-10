@@ -42,6 +42,8 @@ fn page(width: u32, height: u32) -> Page {
         blockers: vec!["ceiling".to_owned()],
         no_shadow_cast: Vec::new(),
         light_groups: Vec::new(),
+        placement: None,
+        chart_margin_texels: Default::default(),
     }
 }
 
@@ -81,6 +83,7 @@ fn floor_mesh() -> Mesh {
         target: true,
         blocker: false,
         casts_shadow: true,
+        group: 0,
     }
 }
 
@@ -113,6 +116,7 @@ fn ceiling_mesh(material: usize) -> Mesh {
         target: false,
         blocker: true,
         casts_shadow: true,
+        group: 0,
     }
 }
 
@@ -204,6 +208,7 @@ fn furnace_bake(samples: u32, bounces: u32) -> BakeDescription {
             gain: 1.0,
             denoise: false,
             max_outside_chart_share: 0.01,
+            ..Settings::default()
         },
         sources: BTreeMap::new(),
     }
@@ -226,8 +231,10 @@ fn trace(
         scene,
         raster,
         bake,
+        page_name: bake.pages[0].name.as_str(),
         lights: &lights,
         direction: None,
+        footprint_distance: false,
     };
     trace_page(device, queue, &inputs, samples, software, |_, _| true).expect("trace")
 }
@@ -850,6 +857,58 @@ fn a_non_square_texture_matches_the_cpu_reference() {
 }
 
 #[test]
+fn a_narrow_texture_samples_its_right_padding_column() {
+    // The image is two texels wide, below the four-side layer that the filler's
+    // four-by-four image forces. The shader's rectangle then ends at layer
+    // column two, and the bilinear tap past it reads the padding column that
+    // repeats the image's last column. The CPU mirror samples the original
+    // two-wide image, so a wrong or missing padding column changes the bounce.
+    let narrow = TextureImage {
+        name: "narrow".to_owned(),
+        width: 2,
+        height: 4,
+        rgba: [
+            [0_u8, 0, 0, 255].repeat(4),       // left column
+            [255_u8, 255, 255, 255].repeat(4), // right column
+        ]
+        .concat(),
+    };
+    let filler = TextureImage {
+        name: "filler".to_owned(),
+        width: 4,
+        height: 4,
+        rgba: vec![255; 4 * 4 * 4],
+    };
+    // A cosine-weighted furnace concentrates its ceiling hits near the middle
+    // of the material coordinates. The transform moves that busy middle onto the
+    // image's right edge, where the padding column is read.
+    let mut ceiling = alpha_material("ceiling", AlphaMode::Opaque, 1.0, Some(0));
+    if let Some(texture) = &mut ceiling.base_color_texture {
+        texture.transform = TextureTransform {
+            offset: [0.9, 0.0],
+            rotation: 0.0,
+            scale: [0.2, 1.0],
+        };
+    }
+    let scene = Scene {
+        meshes: vec![floor_mesh(), ceiling_mesh(1), filler_mesh(2)],
+        materials: vec![
+            white_material(),
+            ceiling,
+            alpha_material("filler", AlphaMode::Opaque, 1.0, Some(1)),
+        ],
+        images: vec![narrow, filler],
+        triangle_count: 5,
+    };
+    compare_with_mirror(
+        &scene,
+        &furnace_bake(384, 1),
+        384,
+        "2 by 4 with a padded right column",
+    );
+}
+
+#[test]
 fn a_clamped_texture_matches_the_cpu_reference() {
     // A transform that pushes most coordinates outside the unit interval, so
     // the clamp path carries most of the albedo.
@@ -931,10 +990,16 @@ fn the_demo_page_draws_a_textured_bounce() {
     };
     let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
     let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake.pages[0]).expect("scene");
-    let memory = texture_memory(&scene);
-    assert_eq!(memory.base.layers, 4, "wood, label, marble and cloth");
-    assert_eq!(memory.base.side, 256);
-    assert_eq!(memory.metallic.layers, 1, "steel's packed image");
+    let memory = texture_memory(&scene).expect("texture memory");
+    assert_eq!(
+        memory.base.buckets.len(),
+        1,
+        "wood, label, marble and cloth share the 256 side"
+    );
+    assert_eq!(memory.base.buckets[0].layers, 4);
+    assert_eq!(memory.base.buckets[0].side, 256);
+    assert_eq!(memory.metallic.buckets.len(), 1, "steel's packed image");
+    assert_eq!(memory.metallic.buckets[0].layers, 1);
     assert_eq!(memory.bytes(), 4 * 256 * 256 * 4 + 256 * 256 * 4);
 
     let mut bake = bake;
@@ -976,14 +1041,14 @@ fn the_demo_page_draws_a_textured_bounce() {
         "demo textured bounce: {} texels, {} samples, 1 bounce, software; \
          textured mean {textured_mean:.6} in {textured_seconds:.3} s and {} rays, \
          factor-only mean {plain_mean:.6} in {plain_seconds:.3} s; \
-         textures {} bytes ({} base layers and {} metallic layers at {} texels)",
+         textures {} bytes ({} base bucket(s) and {} metallic bucket(s); largest base side {})",
         raster.texels.len(),
         8,
         textured.rays,
         memory.bytes(),
-        memory.base.layers,
-        memory.metallic.layers,
-        memory.base.side,
+        memory.base.buckets.len(),
+        memory.metallic.buckets.len(),
+        memory.base.buckets.first().map_or(0, |bucket| bucket.side),
     );
 
     // The whole textured page must agree between the two intersection paths.
@@ -1072,6 +1137,8 @@ fn direct_bake() -> BakeDescription {
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
+            placement: None,
+            chart_margin_texels: Default::default(),
         }],
         lights: vec![Light {
             name: "key".to_owned(),
@@ -1104,6 +1171,7 @@ fn direct_bake() -> BakeDescription {
             gain: 1.0,
             denoise: false,
             max_outside_chart_share: 0.01,
+            ..Settings::default()
         },
         sources: BTreeMap::new(),
     }
@@ -1134,6 +1202,7 @@ fn plane_mesh(y: f32, material: usize) -> Mesh {
         target: false,
         blocker: true,
         casts_shadow: true,
+        group: 0,
     }
 }
 
@@ -1495,6 +1564,163 @@ fn a_textured_bounce_passes_through_a_blend_label() {
     }
 }
 
+/// A floor under a textured ceiling with a half-alpha textured plane between
+/// them. Both roles carry images smaller than their bucket side, so neither
+/// rectangle covers its layer: the base rectangle is half a layer and the
+/// metallic-roughness rectangle a half by a quarter. A record read one field
+/// early takes the alpha mode from a rectangle instead, which this scene's
+/// half-alpha response exposes.
+fn padded_rectangle_scene() -> Scene {
+    let label_image = TextureImage {
+        name: "half-alpha".to_owned(),
+        width: 2,
+        height: 2,
+        rgba: [255, 255, 255, 128].repeat(4),
+    };
+    let roughness_image = TextureImage {
+        name: "flat-roughness".to_owned(),
+        width: 4,
+        height: 2,
+        rgba: [0, 0, 0, 255].repeat(8),
+    };
+    let mut label = alpha_material("label", AlphaMode::Blend, 1.0, Some(1));
+    label.metallic_roughness_texture = Some(MaterialTextureRef {
+        image: 2,
+        uv_set: 0,
+        wrap: [WrapMode::Repeat; 2],
+        transform: TextureTransform::default(),
+    });
+    Scene {
+        meshes: vec![floor_mesh(), ceiling_mesh(1), plane_mesh(1.0, 2)],
+        materials: vec![
+            white_material(),
+            alpha_material("ceiling", AlphaMode::Opaque, 1.0, Some(0)),
+            label,
+        ],
+        images: vec![varied_image(), label_image, roughness_image],
+        triangle_count: 5,
+    }
+}
+
+#[test]
+fn a_padded_rectangle_reads_the_material_record_in_order() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let scene = padded_rectangle_scene();
+    let bake = furnace_bake(384, 1);
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let mirror = Mirror::new(&scene, &raster, &bake);
+    let software = trace(&device, &queue, &bake, &scene, &raster, 384, true, None);
+    let stride = (raster.texels.len() / 12).max(1);
+    for index in (0..raster.texels.len()).step_by(stride).take(12) {
+        let expected = mirror.radiance(&raster, index, 384, 1);
+        let actual = software.radiance[raster.texels[index].page as usize];
+        let error = relative_error(&actual[..3], &expected[..3]);
+        assert!(
+            error < 2e-2,
+            "texel {index}: software {actual:?} against the mirror {expected:?} ({error})"
+        );
+    }
+
+    if let Some(hardware) = hardware_report(&scene, &bake, 384, &raster) {
+        for index in (0..raster.texels.len()).step_by(stride).take(12) {
+            let software_value = software.radiance[raster.texels[index].page as usize];
+            let hardware_value = hardware.radiance[raster.texels[index].page as usize];
+            let error = relative_error(&hardware_value[..3], &software_value[..3]);
+            assert!(
+                error < 2e-2,
+                "texel {index}: hardware {hardware_value:?} against software \
+                 {software_value:?} ({error})"
+            );
+        }
+    }
+}
+
+/// A strongly saturated warm base image. If its sRGB bytes were read as linear
+/// light, green would rise about 2.5 times and blue about 4.4 times while red
+/// stayed close to its decoded value.
+fn warm_image() -> TextureImage {
+    TextureImage {
+        name: "warm".to_owned(),
+        width: 2,
+        height: 2,
+        rgba: [210, 60, 20, 255].repeat(4),
+    }
+}
+
+/// A white floor under a warm ceiling. The direct pass does not read the
+/// target's albedo, so the stored light carries the ceiling's colour through
+/// one bounce.
+fn warm_bounce_scene() -> Scene {
+    let mut ceiling = white_material();
+    ceiling.name = "warm ceiling".to_owned();
+    ceiling.base_color_texture = Some(MaterialTextureRef {
+        image: 0,
+        uv_set: 0,
+        wrap: [WrapMode::Repeat; 2],
+        transform: TextureTransform::default(),
+    });
+    Scene {
+        meshes: vec![floor_mesh(), ceiling_mesh(1)],
+        materials: vec![white_material(), ceiling],
+        images: vec![warm_image()],
+        triangle_count: 4,
+    }
+}
+
+#[test]
+fn a_warm_texture_bounces_in_linear_light() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let scene = warm_bounce_scene();
+    let bake = furnace_bake(384, 1);
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let mirror = Mirror::new(&scene, &raster, &bake);
+    let software = trace(&device, &queue, &bake, &scene, &raster, 384, true, None);
+    let mut seen = 0;
+    let stride = (raster.texels.len() / 12).max(1);
+    for index in (0..raster.texels.len()).step_by(stride).take(12) {
+        let expected = mirror.radiance(&raster, index, 384, 1);
+        let actual = software.radiance[raster.texels[index].page as usize];
+        assert!(
+            actual[..3].iter().any(|channel| *channel > 0.0),
+            "texel {index} stored no light"
+        );
+        let error = relative_error(&actual[..3], &expected[..3]);
+        assert!(
+            error < 2e-2,
+            "texel {index}: software {actual:?} against the mirror {expected:?} ({error}); \
+             the warm texture was not decoded from sRGB to linear light"
+        );
+        // Green over red is a strong witness: decoding lowers it far below the
+        // stored byte ratio, so a linear read shows up here as well as in the
+        // luminance error.
+        let actual_ratio = actual[1] / actual[0];
+        let expected_ratio = expected[1] / expected[0];
+        assert!(
+            (actual_ratio - expected_ratio).abs() < 0.02,
+            "texel {index}: green over red {actual_ratio} against {expected_ratio}"
+        );
+        seen += 1;
+    }
+    assert_eq!(seen, 12, "the page has too few texels to sample");
+
+    if let Some(hardware) = hardware_report(&scene, &bake, 384, &raster) {
+        for index in (0..raster.texels.len()).step_by(stride).take(12) {
+            let software_value = software.radiance[raster.texels[index].page as usize];
+            let hardware_value = hardware.radiance[raster.texels[index].page as usize];
+            let error = relative_error(&hardware_value[..3], &software_value[..3]);
+            assert!(
+                error < 2e-2,
+                "texel {index}: hardware {hardware_value:?} against software \
+                 {software_value:?} ({error})"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_clear_surface_costs_a_traversal_and_passes_everything_else() {
     let Some((_adapter, device, queue)) = open() else {
@@ -1636,6 +1862,28 @@ fn probe_bake() -> BakeDescription {
     bake
 }
 
+/// A small triangle far below the furnace. It is never hit; its larger base
+/// texture only forces a texture array side above the probe image's side.
+fn filler_mesh(material: usize) -> Mesh {
+    Mesh {
+        name: "filler".to_owned(),
+        positions: vec![
+            [-10.0, -10.0, -10.0],
+            [-9.0, -10.0, -10.0],
+            [-10.0, -9.0, -10.0],
+        ],
+        normals: vec![[0.0, 0.0, 1.0]; 3],
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices: vec![0, 1, 2],
+        material,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    }
+}
+
 /// A floor whose material samples a two-by-two alpha image at the page texel
 /// centres, with a four-by-four filler image forcing the array's side.
 fn probe_scene(wrap: [WrapMode; 2]) -> Scene {
@@ -1666,24 +1914,8 @@ fn probe_scene(wrap: [WrapMode; 2]) -> Scene {
             scale: [4.0 / 3.0, 4.0 / 3.0],
         };
     }
-    let filler_mesh = Mesh {
-        name: "filler".to_owned(),
-        positions: vec![
-            [-10.0, -10.0, -10.0],
-            [-9.0, -10.0, -10.0],
-            [-10.0, -9.0, -10.0],
-        ],
-        normals: vec![[0.0, 0.0, 1.0]; 3],
-        light_uvs: Vec::new(),
-        material_uvs: Vec::new(),
-        indices: vec![0, 1, 2],
-        material: 1,
-        target: false,
-        blocker: true,
-        casts_shadow: true,
-    };
     Scene {
-        meshes: vec![floor_mesh(), filler_mesh],
+        meshes: vec![floor_mesh(), filler_mesh(1)],
         materials: vec![
             material,
             alpha_material("filler", AlphaMode::Opaque, 1.0, Some(1)),
@@ -1813,6 +2045,7 @@ fn huge_plane_mesh(y: f32, material: usize) -> Mesh {
         target: false,
         blocker: true,
         casts_shadow: true,
+        group: 0,
     }
 }
 
@@ -2091,6 +2324,163 @@ fn a_partial_alpha_scene_writes_the_same_exr_twice() {
     );
 }
 
+#[test]
+fn a_mixed_size_scene_uses_a_bucket_per_side() {
+    // Room-like proportions: ten 4096 images and the rest 1024, in both roles.
+    let mut images = Vec::new();
+    for index in 0..128 {
+        let side = if index < 10 { 4096 } else { 1024 };
+        images.push(TextureImage {
+            name: format!("base-{index}"),
+            width: side,
+            height: side,
+            rgba: Vec::new(),
+        });
+    }
+    for index in 0..123 {
+        let side = if index < 10 { 4096 } else { 1024 };
+        images.push(TextureImage {
+            name: format!("metallic-{index}"),
+            width: side,
+            height: side,
+            rgba: Vec::new(),
+        });
+    }
+    let mut materials = Vec::new();
+    for index in 0..128 {
+        let mut material = alpha_material(
+            &format!("material-{index}"),
+            AlphaMode::Opaque,
+            1.0,
+            Some(index as u32),
+        );
+        if index < 123 {
+            material.metallic_roughness_texture = Some(MaterialTextureRef {
+                image: (128 + index) as u32,
+                uv_set: 0,
+                wrap: [WrapMode::Repeat; 2],
+                transform: TextureTransform::default(),
+            });
+        }
+        materials.push(material);
+    }
+    let scene = Scene {
+        meshes: Vec::new(),
+        materials,
+        images,
+        triangle_count: 0,
+    };
+    let memory = texture_memory(&scene).expect("texture memory");
+    let shapes = |buckets: &[tandoor_gpu::TextureBucketMemory]| -> Vec<(u32, u32)> {
+        buckets
+            .iter()
+            .map(|bucket| (bucket.side, bucket.layers))
+            .collect()
+    };
+    assert_eq!(shapes(&memory.base.buckets), vec![(1024, 118), (4096, 10)]);
+    assert_eq!(
+        shapes(&memory.metallic.buckets),
+        vec![(1024, 113), (4096, 10)]
+    );
+    assert_eq!(
+        memory.base.bytes,
+        118 * 1024 * 1024 * 4 + 10 * 4096 * 4096 * 4
+    );
+    assert_eq!(
+        memory.metallic.bytes,
+        113 * 1024 * 1024 * 4 + 10 * 4096 * 4096 * 4
+    );
+    // Sizing every layer by the role's largest side was 15.7 GiB.
+    let before = 128_u64 * 4096 * 4096 * 4 + 123_u64 * 4096 * 4096 * 4;
+    let after = memory.bytes();
+    eprintln!("mixed sizes: {before} bytes before, {after} bytes after");
+    assert_eq!(after, 2_311_061_504);
+    assert!(
+        after * 7 < before,
+        "the buckets saved less than seven eighths"
+    );
+}
+
+#[test]
+fn textures_from_two_sides_sample_in_one_bounce() {
+    // The floor's primary alpha samples a 256-side image; the bounce hits the
+    // ceiling's 128-side image. Each lives in its own array.
+    let alpha = TextureImage {
+        name: "alpha-256".to_owned(),
+        width: 256,
+        height: 256,
+        rgba: [255_u8, 255, 255, 128].repeat(256 * 256),
+    };
+    let scene = Scene {
+        meshes: vec![floor_mesh(), ceiling_mesh(1)],
+        materials: vec![
+            alpha_material("floor", AlphaMode::Blend, 1.0, Some(0)),
+            alpha_material("ceiling", AlphaMode::Opaque, 1.0, Some(1)),
+        ],
+        images: vec![alpha, gradient_image(128, 128)],
+        triangle_count: 4,
+    };
+    let memory = texture_memory(&scene).expect("texture memory");
+    assert_eq!(memory.base.buckets.len(), 2, "128 and 256 are two classes");
+    compare_with_mirror(
+        &scene,
+        &furnace_bake(384, 1),
+        384,
+        "128 and 256 side buckets",
+    );
+}
+
+#[test]
+fn the_texture_array_fixtures_bake_non_zero() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/texture-array");
+    for (glb, bake_file, metallic_buckets) in [
+        ("array.glb", "array.bake.json", 0_usize),
+        ("array16.glb", "array16.bake.json", 2),
+    ] {
+        let bake = BakeDescription::load(folder.join(bake_file)).expect("bake");
+        let scene = Scene::load(folder.join(glb), &bake.pages[0]).expect("scene");
+        let memory = texture_memory(&scene).expect("texture memory");
+        assert_eq!(memory.base.buckets.len(), 2);
+        assert_eq!(memory.base.buckets[0].side, 1);
+        assert_eq!(memory.base.buckets[0].layers, 127);
+        assert_eq!(memory.base.buckets[1].side, 4096);
+        assert_eq!(memory.base.buckets[1].layers, 1);
+        assert_eq!(memory.metallic.buckets.len(), metallic_buckets, "{glb}");
+        if metallic_buckets == 2 {
+            assert_eq!(memory.metallic.buckets[0].side, 1);
+            assert_eq!(memory.metallic.buckets[1].side, 4096);
+            assert_eq!(memory.metallic.buckets[1].layers, 1);
+        }
+        assert!(
+            memory.bytes() <= 135 * 1024 * 1024,
+            "{glb} arrays need {} bytes",
+            memory.bytes()
+        );
+
+        let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+        let report = trace(&device, &queue, &bake, &scene, &raster, 1, true, None);
+        assert!(
+            report.radiance.iter().any(|value| value[0] > 0.0),
+            "{glb} baked dark"
+        );
+        if let Some(hardware) = hardware_report(&scene, &bake, 1, &raster) {
+            assert!(
+                hardware.radiance.iter().any(|value| value[0] > 0.0),
+                "{glb} baked dark on the hardware path"
+            );
+        }
+        eprintln!(
+            "{glb}: base buckets {:?}, metallic buckets {:?}, {} bytes",
+            memory.base.buckets.len(),
+            memory.metallic.buckets.len(),
+            memory.bytes()
+        );
+    }
+}
+
 /// The production measurement. Run it explicitly:
 ///
 /// ```sh
@@ -2101,15 +2491,23 @@ fn a_partial_alpha_scene_writes_the_same_exr_twice() {
 fn measure_the_demo_page_in_both_paths() {
     let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
     let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake.pages[0]).expect("scene");
-    let memory = texture_memory(&scene);
+    let memory = texture_memory(&scene).expect("texture memory");
+    let base_shapes: Vec<(u32, u32)> = memory
+        .base
+        .buckets
+        .iter()
+        .map(|bucket| (bucket.side, bucket.layers))
+        .collect();
+    let metallic_shapes: Vec<(u32, u32)> = memory
+        .metallic
+        .buckets
+        .iter()
+        .map(|bucket| (bucket.side, bucket.layers))
+        .collect();
     eprintln!(
-        "textures: base {} layers at {} texels ({} bytes), metallic {} layers at {} texels \
-         ({} bytes), total {} bytes",
-        memory.base.layers,
-        memory.base.side,
+        "textures: base buckets (side, layers) {base_shapes:?} ({} bytes), metallic buckets \
+         {metallic_shapes:?} ({} bytes), total {} bytes",
         memory.base.bytes,
-        memory.metallic.layers,
-        memory.metallic.side,
         memory.metallic.bytes,
         memory.bytes(),
     );

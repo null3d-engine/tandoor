@@ -26,9 +26,9 @@ use wgpu::util::DeviceExt;
 use wgpu::{
     BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
     BindingResource, BindingType, Buffer, BufferBindingType, BufferDescriptor, BufferUsages,
-    CommandEncoderDescriptor, ComputePassDescriptor, ComputePipelineDescriptor, Device, Extent3d,
-    Origin3d, PipelineLayoutDescriptor, PollType, Queue, SamplerBindingType, SamplerDescriptor,
-    ShaderModuleDescriptor, ShaderSource, ShaderStages, TexelCopyBufferLayout,
+    CommandEncoderDescriptor, ComputePassDescriptor, ComputePipelineDescriptor, Device,
+    ErrorFilter, Extent3d, Origin3d, PipelineLayoutDescriptor, PollType, Queue, SamplerBindingType,
+    SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages, TexelCopyBufferLayout,
     TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureSampleType,
     TextureUsages, TextureView, TextureViewDimension,
 };
@@ -272,6 +272,8 @@ struct GpuMaterial {
     /// The alpha mode (0 opaque, 1 mask, 2 blend), the mask cutoff and the
     /// base colour factor's alpha.
     alpha: [f32; 4],
+    /// The base and metallic-roughness bucket indices, then two spare words.
+    buckets: [u32; 4],
 }
 
 #[repr(C)]
@@ -307,10 +309,12 @@ struct Uniforms {
     cull_mask: u32,
     direct_count: u32,
     direction_count: u32,
-    reserved2: u32,
+    /// Nonzero when the outside-hit distance histogram runs.
+    footprint_distance: u32,
     clamp: f32,
     direction_offset: f32,
-    pad1: f32,
+    /// The squared radius of the loader's padding ring, in bake-page texels.
+    band_squared: f32,
     pad2: f32,
 }
 
@@ -362,11 +366,17 @@ pub struct TraceInputs<'a> {
     pub scene: &'a Scene,
     pub raster: &'a Rasterised,
     pub bake: &'a BakeDescription,
+    /// The page's name, used by the fault labels.
+    pub page_name: &'a str,
     /// The page's resolved lights, after its group filter and each light's
     /// mode. The kernel uploads exactly these records.
     pub lights: &'a PageLights<'a>,
     /// The direction map, when the bake makes one.
     pub direction: Option<DirectionInputs<'a>>,
+    /// Record the distance bands and the beyond-ring counts. A production bake
+    /// sets this so the manifest can state the banded footprint rule; the
+    /// facade keeps the per-hit histogram in its report only when asked.
+    pub footprint_distance: bool,
 }
 
 /// The direction page and the lights that build it.
@@ -408,6 +418,10 @@ pub struct TraceReport {
     pub samples: u32,
     /// The diffuse bounces the kernel traced.
     pub bounces: u32,
+    /// The page lights the kernel uploaded.
+    pub light_count: u32,
+    /// The lights the direct pass sampled.
+    pub direct_count: u32,
     pub software: bool,
     pub radiance: Vec<[f32; 4]>,
     pub rays: u64,
@@ -424,6 +438,8 @@ pub struct TraceReport {
     pub bvh_seconds: f64,
     /// The direction map, when the bake made one.
     pub direction: Option<DirectionTrace>,
+    /// The outside-hit distance histogram, when the diagnostic was asked for.
+    pub footprint_distance: Option<FootprintDistance>,
 }
 
 /// What one direction pass measured and produced.
@@ -491,6 +507,37 @@ impl TargetFootprint {
     }
 }
 
+/// The number of distance buckets: below 1, 2, 3, 8 and 16 texels, then 16 or
+/// more.
+pub const FOOTPRINT_DISTANCE_BUCKETS: usize = 6;
+
+/// The bucket words plus the beyond-band counter for one target or the page.
+pub const FOOTPRINT_DISTANCE_WORDS: usize = FOOTPRINT_DISTANCE_BUCKETS + 1;
+
+/// The outside-hit distance histogram for one page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FootprintDistance {
+    /// One record for each target, in target order.
+    pub targets: Vec<TargetFootprintDistance>,
+    /// The page's counts over every target.
+    pub buckets: [u64; FOOTPRINT_DISTANCE_BUCKETS],
+    /// The page's outside hits beyond the loader's padding ring.
+    pub beyond_band_hits: u64,
+}
+
+/// One target's outside-hit distance buckets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetFootprintDistance {
+    /// The scene mesh index of the target.
+    pub mesh: u32,
+    /// The target's name.
+    pub name: String,
+    /// Counts for distances below 1, 2, 3, 8 and 16 texels, then 16 or more.
+    pub buckets: [u64; FOOTPRINT_DISTANCE_BUCKETS],
+    /// The target's outside hits beyond the loader's padding ring.
+    pub beyond_band_hits: u64,
+}
+
 /// The most counted hits one sample path can make in one bounce: a full
 /// transparent march plus the shaded surface. It mirrors the shader's
 /// transparent-hit limit.
@@ -547,51 +594,79 @@ pub fn trace_page(
         .min(inputs.bake.settings.bounces);
     let width = inputs.raster.width;
     let height = inputs.raster.height;
+    // The loader's ring is a UV distance; the kernel compares it against the
+    // squared distance map, which is in this page's texels.
+    let band_squared = tandoor_core::footprint::band_squared(
+        inputs.bake.settings.footprint_ring_texels,
+        inputs.bake.settings.footprint_loaded_size,
+        width,
+    );
+    let page_name = inputs.page_name;
     let band_rows = if software {
         SOFTWARE_BAND_ROWS
     } else {
         HARDWARE_BAND_ROWS
     };
     let page_bytes = width as u64 * height as u64 * 16;
-    let output = device.create_buffer(&BufferDescriptor {
-        label: Some("page radiance"),
-        size: page_bytes,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let readback = device.create_buffer(&BufferDescriptor {
-        label: Some("page radiance readback"),
-        size: page_bytes,
-        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    // The ray count comes first, then one checked and one outside counter for
-    // each target in the current dispatch.
-    let counters_readback = device.create_buffer(&BufferDescriptor {
-        label: Some("dispatch counters readback"),
-        size: 4 + trace.counter_bytes,
-        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let (
+        output,
+        readback,
+        counters_readback,
+        probe_rays,
+        probe_hits,
+        direction_page_bytes,
+        direction_output,
+    ) = gpu_scope(device, "the page buffers", || {
+        let output = device.create_buffer(&BufferDescriptor {
+            label: Some("page radiance"),
+            size: page_bytes,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&BufferDescriptor {
+            label: Some("page radiance readback"),
+            size: page_bytes,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // The ray count comes first, then one checked and one outside
+        // counter for each target in the current dispatch, then the
+        // shaded-texel count.
+        let counters_readback = device.create_buffer(&BufferDescriptor {
+            label: Some("dispatch counters readback"),
+            size: 4 + trace.counter_bytes + 4,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let probe_rays = empty_storage(device, "probe rays");
+        let probe_hits = empty_storage(device, "probe hits");
+        let direction_page_bytes = inputs.direction.map(|direction| {
+            u64::from(direction.raster.width) * u64::from(direction.raster.height) * 16
+        });
+        let direction_output = match direction_page_bytes {
+            Some(bytes) => device.create_buffer(&BufferDescriptor {
+                label: Some("page direction"),
+                size: bytes,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            None => empty_storage(device, "page direction"),
+        };
+        Ok((
+            output,
+            readback,
+            counters_readback,
+            probe_rays,
+            probe_hits,
+            direction_page_bytes,
+            direction_output,
+        ))
+    })?;
     let zero_counters = vec![0_u8; trace.counter_bytes as usize];
     // A dispatch is split so that one target's 32-bit counters cannot wrap.
     let chunk = chunk_texels(samples, bounces)?;
     let mut target_checked = vec![0_u64; trace.target_meshes.len()];
     let mut target_outside = vec![0_u64; trace.target_meshes.len()];
-    let probe_rays = empty_storage(device, "probe rays");
-    let probe_hits = empty_storage(device, "probe hits");
-    let direction_page_bytes = inputs.direction.map(|direction| {
-        u64::from(direction.raster.width) * u64::from(direction.raster.height) * 16
-    });
-    let direction_output = match direction_page_bytes {
-        Some(bytes) => device.create_buffer(&BufferDescriptor {
-            label: Some("page direction"),
-            size: bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        }),
-        None => empty_storage(device, "page direction"),
-    };
     let bind_group = trace.bind_group(
         device,
         inputs.uploaded,
@@ -599,11 +674,21 @@ pub fn trace_page(
         &probe_rays,
         &probe_hits,
         &direction_output,
-    );
+    )?;
 
     let started = Instant::now();
     let mut bands = Vec::new();
     let mut ray_total = 0_u64;
+    let mut shaded_total = 0_u64;
+    let mut expected_texels = 0_u64;
+    let progress_index = 1 + (trace.counter_bytes / 4) as usize;
+    if trace.footprint_distance {
+        queue.write_buffer(
+            &trace.footprint_distance_buckets,
+            0,
+            &vec![0_u8; trace.distance_bucket_bytes as usize],
+        );
+    }
     for row_start in (0..height).step_by(band_rows as usize) {
         let row_end = (row_start + band_rows).min(height);
         let page_start = row_start as usize * width as usize;
@@ -646,54 +731,79 @@ pub fn trace_page(
                 cull_mask: 0,
                 direct_count: trace.direct_count,
                 direction_count: trace.direction_count,
-                reserved2: 0,
+                footprint_distance: u32::from(inputs.footprint_distance),
                 clamp: inputs.bake.settings.indirect_clamp,
                 direction_offset: trace.direction_offset,
-                pad1: 0.0,
+                band_squared,
                 pad2: 0.0,
             };
-            queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
-            queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
-            queue.write_buffer(&trace.footprint_counts, 0, &zero_counters);
+            expected_texels += (chunk_end - chunk_start) as u64;
 
-            let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("trace chunk"),
-            });
-            {
-                let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                    label: Some("trace chunk pass"),
-                    timestamp_writes: None,
+            gpu_scope(device, "a trace dispatch", || {
+                queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
+                queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
+                queue.write_buffer(&trace.progress, 0, &0_u32.to_le_bytes());
+                queue.write_buffer(&trace.footprint_counts, 0, &zero_counters);
+                let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("trace chunk"),
                 });
-                pass.set_pipeline(&trace.main_pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(
-                    ((chunk_end - chunk_start) as u32).div_ceil(WORKGROUP),
-                    1,
-                    1,
-                );
-            }
-            queue.submit(Some(encoder.finish()));
-            device
-                .poll(PollType::wait_indefinitely())
-                .context("a trace chunk did not finish")?;
+                {
+                    let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                        label: Some("trace chunk pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&trace.main_pipeline);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.dispatch_workgroups(
+                        ((chunk_end - chunk_start) as u32).div_ceil(WORKGROUP),
+                        1,
+                        1,
+                    );
+                }
+                queue.submit(Some(encoder.finish()));
+                device
+                    .poll(PollType::wait_indefinitely())
+                    .context("a trace chunk did not finish")?;
+                Ok(())
+            })?;
 
-            let mut readback = device.create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("dispatch counters readback"),
-            });
-            readback.copy_buffer_to_buffer(&trace.ray_counter, 0, &counters_readback, 0, 4);
-            readback.copy_buffer_to_buffer(
-                &trace.footprint_counts,
-                0,
-                &counters_readback,
-                4,
-                trace.counter_bytes,
+            let counters = gpu_scope(device, "the dispatch counters readback", || {
+                let mut readback = device.create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("dispatch counters readback"),
+                });
+                readback.copy_buffer_to_buffer(&trace.ray_counter, 0, &counters_readback, 0, 4);
+                readback.copy_buffer_to_buffer(
+                    &trace.footprint_counts,
+                    0,
+                    &counters_readback,
+                    4,
+                    trace.counter_bytes,
+                );
+                readback.copy_buffer_to_buffer(
+                    &trace.progress,
+                    0,
+                    &counters_readback,
+                    4 + trace.counter_bytes,
+                    4,
+                );
+                queue.submit(Some(readback.finish()));
+                device
+                    .poll(PollType::wait_indefinitely())
+                    .context("a dispatch counters readback did not finish")?;
+                read_values::<u32>(device, &counters_readback, 4 + trace.counter_bytes + 4)
+            })?;
+            let chunk_shaded = u64::from(counters[progress_index]);
+            let label = format!(
+                "the radiance pass, page {page_name} ({width}x{height}), rows {row_start}..{row_end}, chunk {chunk_start}..{chunk_end}"
             );
-            queue.submit(Some(readback.finish()));
-            device
-                .poll(PollType::wait_indefinitely())
-                .context("a dispatch counters readback did not finish")?;
-            let counters = read_values::<u32>(device, &counters_readback, 4 + trace.counter_bytes)?;
+            check_shaded(
+                &label,
+                chunk_shaded,
+                (chunk_end - chunk_start) as u64,
+                &trace.textures_memory,
+            )?;
             ray_total += u64::from(counters[0]);
+            shaded_total += chunk_shaded;
             for (target, checked) in target_checked.iter_mut().enumerate() {
                 *checked += u64::from(counters[1 + target * 2]);
                 target_outside[target] += u64::from(counters[2 + target * 2]);
@@ -712,27 +822,72 @@ pub fn trace_page(
         bands.push(timing);
     }
 
-    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-        label: Some("trace readback"),
-    });
-    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, page_bytes);
-    queue.submit(Some(encoder.finish()));
-    device
-        .poll(PollType::wait_indefinitely())
-        .context("the page readback did not finish")?;
+    let label = format!("the radiance pass, page {page_name} ({width}x{height})");
+    check_shaded(
+        &label,
+        shaded_total,
+        expected_texels,
+        &trace.textures_memory,
+    )?;
 
-    let radiance = read_values::<[f32; 4]>(device, &readback, page_bytes)?;
+    let radiance = gpu_scope(device, "the page readback", || {
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("trace readback"),
+        });
+        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, page_bytes);
+        queue.submit(Some(encoder.finish()));
+        device
+            .poll(PollType::wait_indefinitely())
+            .context("the page readback did not finish")?;
+        read_values::<[f32; 4]>(device, &readback, page_bytes)
+    })?;
     let seconds = started.elapsed().as_secs_f64();
+
+    let footprint_distance = if trace.footprint_distance {
+        let values = gpu_scope(device, "the footprint distance readback", || {
+            let readback = device.create_buffer(&BufferDescriptor {
+                label: Some("footprint distance readback"),
+                size: trace.distance_bucket_bytes,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("footprint distance readback"),
+            });
+            encoder.copy_buffer_to_buffer(
+                &trace.footprint_distance_buckets,
+                0,
+                &readback,
+                0,
+                trace.distance_bucket_bytes,
+            );
+            queue.submit(Some(encoder.finish()));
+            device
+                .poll(PollType::wait_indefinitely())
+                .context("the footprint distance readback did not finish")?;
+            read_values::<u32>(device, &readback, trace.distance_bucket_bytes)
+        })?;
+        Some(footprint_distance_report(
+            inputs,
+            &trace.target_meshes,
+            &values,
+        ))
+    } else {
+        None
+    };
 
     let direction = match (&inputs.direction, direction_page_bytes) {
         (Some(direction), Some(bytes)) => Some(trace_direction(
             device,
             queue,
             &trace,
-            &bind_group,
-            &direction_output,
-            direction,
-            bytes,
+            DirectionPage {
+                bind_group: &bind_group,
+                output: &direction_output,
+                inputs: *direction,
+                page_name: inputs.page_name,
+                page_bytes: bytes,
+            },
         )?),
         _ => None,
     };
@@ -755,6 +910,8 @@ pub fn trace_page(
         height,
         samples,
         bounces,
+        light_count: trace.light_count,
+        direct_count: trace.direct_count,
         software,
         radiance,
         rays: ray_total,
@@ -769,7 +926,72 @@ pub fn trace_page(
         bvh_nodes: trace.bvh.as_ref().map_or(0, |bvh| bvh.nodes().len()),
         bvh_seconds: trace.bvh_seconds,
         direction,
+        footprint_distance,
     })
+}
+
+/// Build the outside-hit distance histogram from the words the kernel wrote.
+///
+/// The target records come first, seven words each, then the page's seven.
+fn footprint_distance_report(
+    inputs: &TraceInputs<'_>,
+    target_meshes: &[u32],
+    values: &[u32],
+) -> FootprintDistance {
+    let (bucket_counts, page) = distance_bucket_words(values, target_meshes.len());
+    let targets = target_meshes
+        .iter()
+        .zip(bucket_counts)
+        .map(|(&mesh, words)| TargetFootprintDistance {
+            mesh,
+            name: inputs
+                .scene
+                .meshes
+                .get(mesh as usize)
+                .map_or_else(String::new, |entry| entry.name.clone()),
+            buckets: words[..FOOTPRINT_DISTANCE_BUCKETS]
+                .try_into()
+                .expect("six buckets"),
+            beyond_band_hits: words[FOOTPRINT_DISTANCE_BUCKETS],
+        })
+        .collect();
+    FootprintDistance {
+        targets,
+        buckets: page[..FOOTPRINT_DISTANCE_BUCKETS]
+            .try_into()
+            .expect("six buckets"),
+        beyond_band_hits: page[FOOTPRINT_DISTANCE_BUCKETS],
+    }
+}
+
+/// Split the distance words into one record for each target and one for the
+/// page.
+///
+/// The target records come first, seven words each (six buckets then the
+/// beyond-band counter), then the page's seven.
+fn distance_bucket_words(
+    values: &[u32],
+    target_count: usize,
+) -> (
+    Vec<[u64; FOOTPRINT_DISTANCE_WORDS]>,
+    [u64; FOOTPRINT_DISTANCE_WORDS],
+) {
+    let words = FOOTPRINT_DISTANCE_WORDS;
+    let targets = (0..target_count)
+        .map(|index| {
+            let mut record = [0_u64; FOOTPRINT_DISTANCE_WORDS];
+            for (offset, word) in record.iter_mut().enumerate() {
+                *word = u64::from(values.get(index * words + offset).copied().unwrap_or(0));
+            }
+            record
+        })
+        .collect();
+    let page_base = target_count * words;
+    let mut page = [0_u64; FOOTPRINT_DISTANCE_WORDS];
+    for (offset, word) in page.iter_mut().enumerate() {
+        *word = u64::from(values.get(page_base + offset).copied().unwrap_or(0));
+    }
+    (targets, page)
 }
 
 /// Trace the direction page and read its vectors back.
@@ -778,15 +1000,28 @@ pub fn trace_page(
 /// scene, structures, triangle list and shadow rule, so the radiance and
 /// direction maps cannot disagree about the world. Each dispatch is bounded so
 /// its 32-bit ray counter cannot wrap.
+/// The direction page's buffers, valid texels, lights and fault label.
+struct DirectionPage<'a> {
+    bind_group: &'a wgpu::BindGroup,
+    output: &'a Buffer,
+    inputs: DirectionInputs<'a>,
+    page_name: &'a str,
+    page_bytes: u64,
+}
+
 fn trace_direction(
     device: &Device,
     queue: &Queue,
     trace: &GpuTrace,
-    bind_group: &wgpu::BindGroup,
-    output: &Buffer,
-    inputs: &DirectionInputs<'_>,
-    page_bytes: u64,
+    page: DirectionPage<'_>,
 ) -> Result<DirectionTrace> {
+    let DirectionPage {
+        bind_group,
+        output,
+        inputs,
+        page_name,
+        page_bytes,
+    } = page;
     let width = inputs.raster.width;
     let height = inputs.raster.height;
     let band_rows = if trace.software {
@@ -795,15 +1030,19 @@ fn trace_direction(
         HARDWARE_BAND_ROWS
     };
     let chunk = direction_chunk(trace.direction_count);
-    let ray_readback = device.create_buffer(&BufferDescriptor {
-        label: Some("direction ray readback"),
-        size: 4,
-        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let ray_readback = gpu_scope(device, "the direction buffers", || {
+        Ok(device.create_buffer(&BufferDescriptor {
+            label: Some("direction ray readback"),
+            size: 8,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }))
+    })?;
 
     let started = Instant::now();
     let mut rays = 0_u64;
+    let mut shaded = 0_u64;
+    let mut expected = 0_u64;
     for row_start in (0..height).step_by(band_rows as usize) {
         let row_end = (row_start + band_rows).min(height);
         let page_start = row_start as usize * width as usize;
@@ -831,61 +1070,93 @@ fn trace_direction(
                 cull_mask: 0,
                 direct_count: 0,
                 direction_count: trace.direction_count,
-                reserved2: 0,
+                footprint_distance: 0,
                 clamp: 0.0,
                 direction_offset: trace.direction_offset,
-                pad1: 0.0,
+                band_squared: 0.0,
                 pad2: 0.0,
             };
-            queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
-            queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
+            expected += (chunk_end - chunk_start) as u64;
 
-            let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("direction chunk"),
-            });
-            {
-                let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                    label: Some("direction chunk pass"),
-                    timestamp_writes: None,
+            gpu_scope(device, "a direction dispatch", || {
+                queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
+                queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
+                queue.write_buffer(&trace.progress, 0, &0_u32.to_le_bytes());
+                let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("direction chunk"),
                 });
-                pass.set_pipeline(&trace.direction_pipeline);
-                pass.set_bind_group(0, bind_group, &[]);
-                pass.dispatch_workgroups(
-                    ((chunk_end - chunk_start) as u32).div_ceil(WORKGROUP),
-                    1,
-                    1,
-                );
-            }
-            encoder.copy_buffer_to_buffer(&trace.ray_counter, 0, &ray_readback, 0, 4);
-            queue.submit(Some(encoder.finish()));
-            device
-                .poll(PollType::wait_indefinitely())
-                .context("a direction chunk did not finish")?;
-            let counts = read_values::<u32>(device, &ray_readback, 4)?;
+                {
+                    let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                        label: Some("direction chunk pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&trace.direction_pipeline);
+                    pass.set_bind_group(0, bind_group, &[]);
+                    pass.dispatch_workgroups(
+                        ((chunk_end - chunk_start) as u32).div_ceil(WORKGROUP),
+                        1,
+                        1,
+                    );
+                }
+                encoder.copy_buffer_to_buffer(&trace.ray_counter, 0, &ray_readback, 0, 4);
+                encoder.copy_buffer_to_buffer(&trace.progress, 0, &ray_readback, 4, 4);
+                queue.submit(Some(encoder.finish()));
+                device
+                    .poll(PollType::wait_indefinitely())
+                    .context("a direction chunk did not finish")?;
+                Ok(())
+            })?;
+            let counts = gpu_scope(device, "the direction counters readback", || {
+                read_values::<u32>(device, &ray_readback, 8)
+            })?;
+            let chunk_shaded = u64::from(counts[1]);
+            let label = format!(
+                "the direction pass, page {page_name} ({width}x{height}), rows {row_start}..{row_end}, chunk {chunk_start}..{chunk_end}"
+            );
+            check_shaded(
+                &label,
+                chunk_shaded,
+                (chunk_end - chunk_start) as u64,
+                &trace.textures_memory,
+            )?;
             rays += u64::from(counts[0]);
+            shaded += chunk_shaded;
             chunk_start = chunk_end;
         }
     }
 
-    let readback = device.create_buffer(&BufferDescriptor {
-        label: Some("page direction readback"),
-        size: page_bytes,
-        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-        label: Some("direction readback"),
-    });
-    encoder.copy_buffer_to_buffer(output, 0, &readback, 0, page_bytes);
-    queue.submit(Some(encoder.finish()));
-    device
-        .poll(PollType::wait_indefinitely())
-        .context("the direction readback did not finish")?;
-    let directions = read_values::<[f32; 4]>(device, &readback, page_bytes)?;
+    let label = format!("the direction pass, page {page_name} ({width}x{height})");
+    check_shaded(&label, shaded, expected, &trace.textures_memory)?;
+
+    let directions = gpu_scope(device, "the direction readback", || {
+        let readback = device.create_buffer(&BufferDescriptor {
+            label: Some("page direction readback"),
+            size: page_bytes,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("direction readback"),
+        });
+        encoder.copy_buffer_to_buffer(output, 0, &readback, 0, page_bytes);
+        queue.submit(Some(encoder.finish()));
+        device
+            .poll(PollType::wait_indefinitely())
+            .context("the direction readback did not finish")?;
+        read_values::<[f32; 4]>(device, &readback, page_bytes)
+    })?;
     let seconds = started.elapsed().as_secs_f64();
 
     let mut zero_vectors = 0_u64;
     for texel in &inputs.raster.texels {
+        // Only chart texels are part of the map. A sub-sample-only edge texel
+        // is outside every chart and the encoder ignores it, so it must not
+        // join the share's numerator while the chart count is the denominator.
+        let x = texel.page % width;
+        let y = texel.page / width;
+        if !inputs.raster.is_covered(x, y) {
+            continue;
+        }
         let vector = directions[texel.page as usize];
         if vector[0] == 0.0 && vector[1] == 0.0 && vector[2] == 0.0 {
             zero_vectors += 1;
@@ -986,22 +1257,26 @@ pub fn probe_ray_hits(
     }
 
     let trace = GpuTrace::new(device, queue, inputs, software)?;
-    let output = empty_storage(device, "probe radiance");
-    let ray_buffer = create_storage(device, "probe rays", bytemuck::cast_slice(rays));
     let hit_bytes = (rays.len() * std::mem::size_of::<ProbeHit>()) as u64;
-    let hit_buffer = device.create_buffer(&BufferDescriptor {
-        label: Some("probe hits"),
-        size: hit_bytes,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let readback = device.create_buffer(&BufferDescriptor {
-        label: Some("probe hits readback"),
-        size: hit_bytes,
-        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let direction_output = empty_storage(device, "probe direction");
+    let (output, ray_buffer, hit_buffer, readback, direction_output) =
+        gpu_scope(device, "the probe buffers", || {
+            let output = empty_storage(device, "probe radiance");
+            let ray_buffer = create_storage(device, "probe rays", bytemuck::cast_slice(rays));
+            let hit_buffer = device.create_buffer(&BufferDescriptor {
+                label: Some("probe hits"),
+                size: hit_bytes,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let readback = device.create_buffer(&BufferDescriptor {
+                label: Some("probe hits readback"),
+                size: hit_bytes,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let direction_output = empty_storage(device, "probe direction");
+            Ok((output, ray_buffer, hit_buffer, readback, direction_output))
+        })?;
     let bind_group = trace.bind_group(
         device,
         inputs.uploaded,
@@ -1009,34 +1284,38 @@ pub fn probe_ray_hits(
         &ray_buffer,
         &hit_buffer,
         &direction_output,
-    );
+    )?;
 
     let uniform = Uniforms {
         cull_mask,
         ..Uniforms::zeroed()
     };
-    queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
-    queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
-
-    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-        label: Some("probe rays"),
-    });
-    {
-        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-            label: Some("probe rays pass"),
-            timestamp_writes: None,
+    gpu_scope(device, "the probe dispatch", || {
+        queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
+        queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("probe rays"),
         });
-        pass.set_pipeline(&trace.probe_pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups((rays.len() as u32).div_ceil(WORKGROUP), 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&hit_buffer, 0, &readback, 0, hit_bytes);
-    queue.submit(Some(encoder.finish()));
-    device
-        .poll(PollType::wait_indefinitely())
-        .context("the probe rays did not finish")?;
+        {
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("probe rays pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&trace.probe_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups((rays.len() as u32).div_ceil(WORKGROUP), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&hit_buffer, 0, &readback, 0, hit_bytes);
+        queue.submit(Some(encoder.finish()));
+        device
+            .poll(PollType::wait_indefinitely())
+            .context("the probe rays did not finish")?;
+        Ok(())
+    })?;
 
-    read_values::<ProbeHit>(device, &readback, hit_bytes)
+    gpu_scope(device, "the probe readback", || {
+        read_values::<ProbeHit>(device, &readback, hit_bytes)
+    })
 }
 
 /// The GPU resources that both entry points share.
@@ -1047,10 +1326,24 @@ struct GpuTrace {
     direction_pipeline: wgpu::ComputePipeline,
     uniform: Buffer,
     ray_counter: Buffer,
+    /// One for each valid texel whose invocation reached the shading code.
+    progress: Buffer,
+    /// The material arrays' shape, named by the progress check on a fault.
+    textures_memory: TextureMemory,
     /// The page's chart mask, one bit for each page texel.
     chart_mask: Buffer,
     /// One checked and one outside-chart counter for each target.
     footprint_counts: Buffer,
+    /// The squared distance from each page texel to the nearest chart texel,
+    /// or a one-word placeholder when the diagnostic is off.
+    chart_distance: Buffer,
+    /// The distance buckets and beyond-band counter: seven words for each
+    /// target and seven for the page.
+    footprint_distance_buckets: Buffer,
+    /// The bucket buffer's bytes.
+    distance_bucket_bytes: u64,
+    /// True when the distance histogram runs.
+    footprint_distance: bool,
     /// The counters' bytes.
     counter_bytes: u64,
     /// The scene mesh index of each target, in target order.
@@ -1096,12 +1389,24 @@ impl GpuTrace {
         inputs: &TraceInputs<'_>,
         software: bool,
     ) -> Result<Self> {
+        gpu_scope(device, "the trace setup", || {
+            Self::new_inner(device, queue, inputs, software)
+        })
+    }
+
+    fn new_inner(
+        device: &Device,
+        queue: &Queue,
+        inputs: &TraceInputs<'_>,
+        software: bool,
+    ) -> Result<Self> {
         if !software && inputs.uploaded.is_none() {
             anyhow::bail!("the hardware path needs acceleration structures");
         }
         let (target_indices, target_meshes) = target_order(inputs.scene);
         let triangles = triangle_records(inputs.scene, inputs.raster, &target_indices)?;
         let textures = upload_textures(device, queue, inputs.scene)?;
+        let textures_memory = texture_memory(inputs.scene)?;
         let materials = material_records(inputs.scene, &textures);
         let tables = light_records(
             inputs.lights,
@@ -1193,6 +1498,15 @@ impl GpuTrace {
             usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // One for each valid texel whose invocation reached the shading code.
+        // The host compares it with the dispatched count, so a command the
+        // device dropped is a named error rather than an all-zero map.
+        let progress = device.create_buffer(&BufferDescriptor {
+            label: Some("shaded texel count"),
+            size: 4,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let limits = device.limits();
         let mask_words = chart_mask_words(&inputs.raster.covered);
         let mask_bytes = mask_words.len() as u64 * 4;
@@ -1208,6 +1522,43 @@ impl GpuTrace {
             usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+
+        // The distance diagnostic is off for every production bake, so it
+        // keeps only a one-word placeholder and one lookup does nothing.
+        let footprint_distance = inputs.footprint_distance;
+        let chart_distance = if footprint_distance {
+            let distance = crate::footprint_distance::chart_distance_squared(
+                &inputs.raster.covered,
+                inputs.raster.width,
+                inputs.raster.height,
+            );
+            check_storage_limit("the chart distance map", distance.len() as u64 * 4, &limits)?;
+            create_storage(device, "chart distance", bytemuck::cast_slice(&distance))
+        } else {
+            create_storage(device, "chart distance placeholder", &[0_u8; 4])
+        };
+        let distance_bucket_bytes = if footprint_distance {
+            (target_meshes.len() as u64 + 1) * FOOTPRINT_DISTANCE_WORDS as u64 * 4
+        } else {
+            4
+        };
+        check_storage_limit(
+            "the footprint distance buckets",
+            distance_bucket_bytes,
+            &limits,
+        )?;
+        let footprint_distance_buckets = if footprint_distance {
+            let buffer = device.create_buffer(&BufferDescriptor {
+                label: Some("footprint distance buckets"),
+                size: distance_bucket_bytes,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buffer, 0, &vec![0_u8; distance_bucket_bytes as usize]);
+            buffer
+        } else {
+            create_storage(device, "footprint distance placeholder", &[0_u8; 4])
+        };
 
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some(if software {
@@ -1239,8 +1590,14 @@ impl GpuTrace {
             direction_pipeline,
             uniform,
             ray_counter,
+            progress,
+            textures_memory,
             chart_mask,
             footprint_counts,
+            chart_distance,
+            footprint_distance_buckets,
+            distance_bucket_bytes,
+            footprint_distance,
             counter_bytes,
             target_meshes,
             mask_bytes,
@@ -1275,129 +1632,155 @@ impl GpuTrace {
         probe_rays: &Buffer,
         probe_hits: &Buffer,
         direction_output: &Buffer,
-    ) -> wgpu::BindGroup {
-        let mut entries = vec![
-            BindGroupEntry {
-                binding: 0,
-                resource: self.texels.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 1,
-                resource: self.triangles.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 2,
-                resource: self.materials.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 3,
-                resource: self.lights.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 4,
-                resource: output.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 5,
-                resource: self.uniform.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 6,
-                resource: self.ray_counter.as_entire_binding(),
-            },
-        ];
-        if self.software {
-            // The hierarchy buffers exist only when the software path runs.
+    ) -> Result<wgpu::BindGroup> {
+        gpu_scope(device, "the trace bind group", || {
+            let mut entries = vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: self.texels.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: self.triangles.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: self.materials.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: self.lights.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: output.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 5,
+                    resource: self.uniform.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 6,
+                    resource: self.ray_counter.as_entire_binding(),
+                },
+            ];
+            if self.software {
+                // The hierarchy buffers exist only when the software path runs.
+                entries.push(BindGroupEntry {
+                    binding: 7,
+                    resource: self
+                        .bvh_nodes
+                        .as_ref()
+                        .expect("the software path keeps its hierarchy nodes")
+                        .as_entire_binding(),
+                });
+                entries.push(BindGroupEntry {
+                    binding: 8,
+                    resource: self
+                        .bvh_order
+                        .as_ref()
+                        .expect("the software path keeps its triangle order")
+                        .as_entire_binding(),
+                });
+            }
+            entries.extend([
+                BindGroupEntry {
+                    binding: 9,
+                    resource: probe_rays.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 10,
+                    resource: probe_hits.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 13,
+                    resource: self.kind_info.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 14,
+                    resource: self.kind_order.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 15,
+                    resource: self.direct_lights.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 20,
+                    resource: self.chart_mask.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 21,
+                    resource: self.footprint_counts.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 22,
+                    resource: self.direction_texels.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 23,
+                    resource: self.direction_lights.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 24,
+                    resource: direction_output.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 25,
+                    resource: self.progress.as_entire_binding(),
+                },
+            ]);
+            for slot in 0..MAX_TEXTURE_BUCKETS {
+                let view = self
+                    .textures
+                    .base
+                    .buckets
+                    .get(slot)
+                    .map_or(&self.textures.base.dummy, |bucket| &bucket.view);
+                entries.push(BindGroupEntry {
+                    binding: 26 + slot as u32,
+                    resource: BindingResource::TextureView(view),
+                });
+            }
+            for slot in 0..MAX_TEXTURE_BUCKETS {
+                let view = self
+                    .textures
+                    .metallic
+                    .buckets
+                    .get(slot)
+                    .map_or(&self.textures.metallic.dummy, |bucket| &bucket.view);
+                entries.push(BindGroupEntry {
+                    binding: 34 + slot as u32,
+                    resource: BindingResource::TextureView(view),
+                });
+            }
             entries.push(BindGroupEntry {
-                binding: 7,
-                resource: self
-                    .bvh_nodes
-                    .as_ref()
-                    .expect("the software path keeps its hierarchy nodes")
-                    .as_entire_binding(),
-            });
-            entries.push(BindGroupEntry {
-                binding: 8,
-                resource: self
-                    .bvh_order
-                    .as_ref()
-                    .expect("the software path keeps its triangle order")
-                    .as_entire_binding(),
-            });
-        }
-        entries.extend([
-            BindGroupEntry {
-                binding: 9,
-                resource: probe_rays.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 10,
-                resource: probe_hits.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 13,
-                resource: self.kind_info.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 14,
-                resource: self.kind_order.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 15,
-                resource: self.direct_lights.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 16,
-                resource: BindingResource::TextureView(&self.textures.base_view),
-            },
-            BindGroupEntry {
-                binding: 17,
+                binding: 42,
                 resource: BindingResource::Sampler(&self.textures.sampler),
-            },
-            BindGroupEntry {
-                binding: 18,
-                resource: BindingResource::TextureView(&self.textures.metallic_view),
-            },
-            BindGroupEntry {
-                binding: 19,
-                resource: BindingResource::Sampler(&self.textures.sampler),
-            },
-            BindGroupEntry {
-                binding: 20,
-                resource: self.chart_mask.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 21,
-                resource: self.footprint_counts.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 22,
-                resource: self.direction_texels.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 23,
-                resource: self.direction_lights.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 24,
-                resource: direction_output.as_entire_binding(),
-            },
-        ]);
-        if !self.software {
-            let uploaded = uploaded.expect("the hardware bind group needs structures");
-            entries.push(BindGroupEntry {
-                binding: 11,
-                resource: self.starts.as_entire_binding(),
             });
             entries.push(BindGroupEntry {
-                binding: 12,
-                resource: BindingResource::AccelerationStructure(&uploaded.tlas),
+                binding: 43,
+                resource: self.chart_distance.as_entire_binding(),
             });
-        }
-        device.create_bind_group(&BindGroupDescriptor {
-            label: Some("trace bind group"),
-            layout: &self.bind_group_layout,
-            entries: &entries,
+            entries.push(BindGroupEntry {
+                binding: 44,
+                resource: self.footprint_distance_buckets.as_entire_binding(),
+            });
+            if !self.software {
+                let uploaded = uploaded.expect("the hardware bind group needs structures");
+                entries.push(BindGroupEntry {
+                    binding: 11,
+                    resource: self.starts.as_entire_binding(),
+                });
+                entries.push(BindGroupEntry {
+                    binding: 12,
+                    resource: BindingResource::AccelerationStructure(&uploaded.tlas),
+                });
+            }
+            Ok(device.create_bind_group(&BindGroupDescriptor {
+                label: Some("trace bind group"),
+                layout: &self.bind_group_layout,
+                entries: &entries,
+            }))
         })
     }
 }
@@ -1579,6 +1962,80 @@ fn soft_structure(
     (Some(nodes), Some(order), Some(bvh), seconds)
 }
 
+/// Run `action` inside GPU error scopes and turn any captured fault into a
+/// named error.
+///
+/// Without the scopes a validation or out-of-memory fault can leave a dispatch
+/// with zeroed counters and no message, which reads like a lighting bug.
+pub(crate) fn gpu_scope<T>(
+    device: &Device,
+    label: &str,
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let validation = device.push_error_scope(ErrorFilter::Validation);
+    let out_of_memory = device.push_error_scope(ErrorFilter::OutOfMemory);
+    let internal = device.push_error_scope(ErrorFilter::Internal);
+    let value = action();
+    let mut errors = Vec::new();
+    for scope in [internal, out_of_memory, validation] {
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            errors.push(error.to_string());
+        }
+    }
+    if errors.is_empty() {
+        return value;
+    }
+    let scope_errors = errors.join("; ");
+    match value {
+        // Name both faults: the scope's report alone can hide the operation's
+        // own error, and the operation alone can hide the device's.
+        Err(action) => {
+            anyhow::bail!("{label} failed: {scope_errors}; the operation also reported: {action}")
+        }
+        Ok(_) => anyhow::bail!("{label} failed: {scope_errors}"),
+    }
+}
+
+/// Refuse a trace whose dispatches did not shade exactly the dispatched
+/// texels.
+///
+/// The progress counter is independent of the light and hit results, so a
+/// command that the device dropped shows as a shortfall even when no API error
+/// was raised, and a command that ran outside its range shows as an excess.
+/// The texture sizes are named because oversized material arrays are the known
+/// way to starve the command.
+fn check_shaded(label: &str, shaded: u64, expected: u64, textures: &TextureMemory) -> Result<()> {
+    if shaded == expected {
+        return Ok(());
+    }
+    let detail = texture_fault_detail(textures);
+    if shaded < expected {
+        anyhow::bail!(
+            "{label}: the trace shaded {shaded} of {expected} valid texels, so a GPU command did not complete. {detail}"
+        )
+    }
+    anyhow::bail!(
+        "{label}: the trace shaded {shaded} valid texels but dispatched only {expected}, so a GPU command ran outside its range. {detail}"
+    )
+}
+
+fn texture_fault_detail(textures: &TextureMemory) -> String {
+    let largest_side = textures
+        .base
+        .buckets
+        .iter()
+        .chain(&textures.metallic.buckets)
+        .map(|bucket| bucket.side)
+        .max()
+        .unwrap_or(1);
+    format!(
+        "The material arrays need {:.2} GiB (base buckets: {}, metallic-roughness buckets: {}), largest side {largest_side}",
+        textures.bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        textures.base.buckets.len(),
+        textures.metallic.buckets.len()
+    )
+}
+
 fn create_pipeline(
     device: &Device,
     layout: &wgpu::PipelineLayout,
@@ -1663,6 +2120,10 @@ fn light_records(selection: &PageLights<'_>, gain: f32, reference: [f32; 3]) -> 
         kind_info[2 * kind] = start;
         kind_info[2 * kind + 1] = kind_order.len() as u32 - start;
     }
+    // A direct-mode light with no power contributes nothing, so the kernel
+    // skips it. [`PageLights::direct_indices`] still names it: it reports the
+    // mode, not the power. A test that compares the two must apply the same
+    // power filter.
     let direct_lights = set
         .lights
         .iter()
@@ -1679,123 +2140,250 @@ fn light_records(selection: &PageLights<'_>, gain: f32, reference: [f32; 3]) -> 
     }
 }
 
-/// The two material texture arrays and the layer that each image reads.
-struct UploadedTextures {
-    base_view: TextureView,
-    metallic_view: TextureView,
-    sampler: wgpu::Sampler,
-    /// The base array's square side, in texels.
-    base_side: u32,
-    /// The metallic-roughness array's square side, in texels.
-    metallic_side: u32,
-    /// The base colour layer of each decoded image, or [`NO_TEXTURE`].
-    base_layers: Vec<u32>,
-    /// The metallic-roughness layer of each decoded image, or [`NO_TEXTURE`].
-    metallic_layers: Vec<u32>,
+/// The fixed side ladder for the material texture buckets.
+///
+/// Each role groups its images into these size classes: an image belongs to the
+/// smallest class at or above its side, and each non-empty class becomes one
+/// texture array whose side is the largest image side in that class. An image
+/// above the top rung is refused, because no class can hold it without
+/// resampling. The ladder's length is the named bucket cap: there is one class
+/// per rung, so the number of arrays cannot exceed it, and no runtime count
+/// check is needed. The shader binds one array per rung for each of the two
+/// roles, sixteen sampled arrays in all, which is exactly the WebGPU default
+/// limit on sampled textures per stage.
+const TEXTURE_BUCKET_SIDES: [u32; 8] = [128, 256, 512, 1024, 2048, 4096, 8192, 16384];
+
+/// The largest side the texture ladder can hold.
+const TEXTURE_LADDER_TOP: u32 = TEXTURE_BUCKET_SIDES[MAX_TEXTURE_BUCKETS - 1];
+
+/// The most texture arrays one colour role can use.
+pub const MAX_TEXTURE_BUCKETS: usize = TEXTURE_BUCKET_SIDES.len();
+
+/// One colour role and the texture format its arrays use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextureRole {
+    /// The base colour role, encoded in sRGB, so the sampler converts every
+    /// texel to linear light before filtering.
+    Base,
+    /// The metallic-roughness role, whose green and blue channels are linear
+    /// data and must not be converted.
+    Metallic,
 }
 
-/// One created texture array.
-struct BuiltTexture {
-    view: TextureView,
+impl TextureRole {
+    /// The array format for the role.
+    fn format(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Base => wgpu::TextureFormat::Rgba8UnormSrgb,
+            Self::Metallic => wgpu::TextureFormat::Rgba8Unorm,
+        }
+    }
+
+    /// The role's name in errors and memory reports.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Base => "base colour",
+            Self::Metallic => "metallic-roughness",
+        }
+    }
+}
+
+/// One planned texture array: its side and the images it holds, in layer order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlannedBucket {
     side: u32,
+    images: Vec<u32>,
 }
 
-/// One material texture array's shape and size.
+/// One role's plan: where each image lives and the arrays to build.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RolePlan {
+    /// The bucket and layer of each image, or none.
+    placements: Vec<Option<(u32, u32)>>,
+    buckets: Vec<PlannedBucket>,
+}
+
+impl RolePlan {
+    /// The role's arrays' shapes and byte size.
+    fn memory(&self) -> TextureRoleMemory {
+        let buckets: Vec<TextureBucketMemory> = self
+            .buckets
+            .iter()
+            .map(|bucket| {
+                let layers = bucket.images.len() as u32;
+                TextureBucketMemory {
+                    side: bucket.side,
+                    layers,
+                    bytes: u64::from(bucket.side) * u64::from(bucket.side) * 4 * u64::from(layers),
+                }
+            })
+            .collect();
+        let bytes = buckets.iter().map(|bucket| bucket.bytes).sum();
+        TextureRoleMemory { buckets, bytes }
+    }
+}
+
+/// Plan one role's buckets.
+///
+/// Images are grouped by the smallest ladder class at or above their side; a
+/// class with no images makes no array. The bucket side is the largest actual
+/// image side in the class, so a class of small images stays small. Each image
+/// keeps its native resolution: the bucket never resamples, so an image above
+/// the ladder's top rung is a named error rather than a larger array.
+fn plan_role(
+    scene: &Scene,
+    slot: impl Fn(&Material) -> Option<MaterialTextureRef>,
+    label: &str,
+) -> Result<RolePlan> {
+    let mut placements = vec![None; scene.images.len()];
+    let mut referenced = vec![false; scene.images.len()];
+    for material in &scene.materials {
+        if let Some(texture) = slot(material) {
+            referenced[texture.image as usize] = true;
+        }
+    }
+
+    let mut classes: Vec<Vec<u32>> = vec![Vec::new(); MAX_TEXTURE_BUCKETS];
+    for (image, used) in referenced.iter().enumerate() {
+        if !used {
+            continue;
+        }
+        let source = &scene.images[image];
+        let side = source.width.max(source.height).max(1);
+        let class = TEXTURE_BUCKET_SIDES
+            .iter()
+            .position(|capacity| *capacity >= side)
+            .with_context(|| {
+                format!(
+                    "the {label} image \"{}\" is {side} texels across, above the baker's \
+                     texture ladder top of {TEXTURE_LADDER_TOP}",
+                    source.name
+                )
+            })?;
+        classes[class].push(image as u32);
+    }
+
+    let mut buckets = Vec::new();
+    for images in classes {
+        if images.is_empty() {
+            continue;
+        }
+        let side = images
+            .iter()
+            .map(|image| {
+                let image = &scene.images[*image as usize];
+                image.width.max(image.height).max(1)
+            })
+            .max()
+            .unwrap_or(1);
+        let bucket = buckets.len() as u32;
+        for (layer, image) in images.iter().enumerate() {
+            placements[*image as usize] = Some((bucket, layer as u32));
+        }
+        buckets.push(PlannedBucket { side, images });
+    }
+    // The class list has one slot per rung and every array fills one slot.
+    debug_assert!(buckets.len() <= MAX_TEXTURE_BUCKETS);
+    Ok(RolePlan {
+        placements,
+        buckets,
+    })
+}
+
+/// One class's array shape and size.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TextureArrayMemory {
+pub struct TextureBucketMemory {
+    /// The array's side, in texels.
+    pub side: u32,
     /// The array's layers.
     pub layers: u32,
-    /// The square side of every layer, in texels.
-    pub side: u32,
     /// The array's bytes.
     pub bytes: u64,
 }
 
+/// One colour role's array buckets and total size.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextureRoleMemory {
+    /// The non-empty buckets, ascending by side class.
+    pub buckets: Vec<TextureBucketMemory>,
+    /// The role's total bytes.
+    pub bytes: u64,
+}
+
 /// The material texture arrays that a scene needs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextureMemory {
-    /// The sRGB base colour array.
-    pub base: TextureArrayMemory,
-    /// The linear metallic-roughness array.
-    pub metallic: TextureArrayMemory,
+    /// The sRGB base colour role.
+    pub base: TextureRoleMemory,
+    /// The linear metallic-roughness role.
+    pub metallic: TextureRoleMemory,
 }
 
 impl TextureMemory {
-    /// The two arrays' total size in bytes.
+    /// The two roles' total size in bytes.
     pub fn bytes(&self) -> u64 {
         self.base.bytes + self.metallic.bytes
     }
 }
 
 /// The material texture arrays that a scene would upload.
-///
-/// The size follows the upload rule: one array for each colour role, its side
-/// the largest image side in that role, and one layer for each image.
-pub fn texture_memory(scene: &Scene) -> TextureMemory {
-    let base_layers = role_layers(scene, |material| material.base_color_texture);
-    let metallic_layers = role_layers(scene, |material| material.metallic_roughness_texture);
-    TextureMemory {
-        base: array_memory(scene, &base_layers),
-        metallic: array_memory(scene, &metallic_layers),
-    }
+pub fn texture_memory(scene: &Scene) -> Result<TextureMemory> {
+    Ok(TextureMemory {
+        base: plan_role(scene, |material| material.base_color_texture, "base colour")?.memory(),
+        metallic: plan_role(
+            scene,
+            |material| material.metallic_roughness_texture,
+            "metallic-roughness",
+        )?
+        .memory(),
+    })
 }
 
-/// The shape of one array and its byte size.
-fn array_memory(scene: &Scene, layers: &[u32]) -> TextureArrayMemory {
-    let referenced: Vec<(usize, u32)> = layers
-        .iter()
-        .enumerate()
-        .filter_map(|(image, &layer)| (layer != NO_TEXTURE).then_some((image, layer)))
-        .collect();
-    let layer_count = referenced
-        .iter()
-        .map(|(_, layer)| *layer + 1)
-        .max()
-        .unwrap_or(1);
-    let side = referenced
-        .iter()
-        .map(|(image, _)| {
-            let image = &scene.images[*image];
-            image.width.max(image.height).max(1)
-        })
-        .max()
-        .unwrap_or(1);
-    TextureArrayMemory {
-        layers: layer_count,
-        side,
-        bytes: u64::from(side) * u64::from(side) * 4 * u64::from(layer_count),
-    }
+/// One built texture array.
+struct BuiltBucket {
+    view: TextureView,
+    side: u32,
 }
 
-/// Upload every sampled image into one array for each colour role.
+/// One built colour role: the image placements, the arrays and a stand-in for
+/// the shader slots that no bucket fills.
+struct UploadedRole {
+    placements: Vec<Option<(u32, u32)>>,
+    buckets: Vec<BuiltBucket>,
+    dummy: TextureView,
+}
+
+/// The two material texture roles and the layer that each image reads.
+struct UploadedTextures {
+    base: UploadedRole,
+    metallic: UploadedRole,
+    sampler: wgpu::Sampler,
+}
+
+/// Upload every sampled image into the per-side bucket arrays of each role.
 ///
-/// An array's side is the largest side among its images. Each image sits at its
-/// layer's origin at its native resolution; a rectangle narrower or shorter
-/// than the side is padded with a one-texel border that repeats the edge, so
-/// the bilinear tap that falls outside the rectangle reads the edge value. The
-/// image's rectangle travels in the material record, and the shader maps the
-/// wrapped coordinate into it. No image is resampled: a source texel keeps its
-/// value and its centre.
+/// An image sits at its bucket layer's origin at its native resolution; a
+/// rectangle narrower or shorter than the bucket's side is padded with a
+/// one-texel border that repeats the edge, so the bilinear tap that falls
+/// outside the rectangle reads the edge value. The image's rectangle travels in
+/// the material record, and the shader maps the wrapped coordinate into it. No
+/// image is resampled: a source texel keeps its value and its centre.
 fn upload_textures(device: &Device, queue: &Queue, scene: &Scene) -> Result<UploadedTextures> {
-    let base_layers = role_layers(scene, |material| material.base_color_texture);
-    let metallic_layers = role_layers(scene, |material| material.metallic_roughness_texture);
     let limits = device.limits();
-    let base = texture_array(
+    let base = upload_role(
         device,
         queue,
         scene,
-        &base_layers,
-        true,
-        "base colour",
+        |material| material.base_color_texture,
+        TextureRole::Base,
         &limits,
     )?;
-    let metallic = texture_array(
+    let metallic = upload_role(
         device,
         queue,
         scene,
-        &metallic_layers,
-        false,
-        "metallic-roughness",
+        |material| material.metallic_roughness_texture,
+        TextureRole::Metallic,
         &limits,
     )?;
     // Wrapping happens in the shader, so the sampler only clamps. Filtering is
@@ -1814,89 +2402,89 @@ fn upload_textures(device: &Device, queue: &Queue, scene: &Scene) -> Result<Uplo
         ..Default::default()
     });
     Ok(UploadedTextures {
-        base_view: base.view,
-        metallic_view: metallic.view,
+        base,
+        metallic,
         sampler,
-        base_side: base.side,
-        metallic_side: metallic.side,
-        base_layers,
-        metallic_layers,
     })
 }
 
-/// The layer of each image for one slot, or [`NO_TEXTURE`] when unused.
-fn role_layers(scene: &Scene, slot: impl Fn(&Material) -> Option<MaterialTextureRef>) -> Vec<u32> {
-    let mut layers = vec![NO_TEXTURE; scene.images.len()];
-    let mut next = 0_u32;
-    for material in &scene.materials {
-        let Some(texture) = slot(material) else {
-            continue;
-        };
-        let layer = &mut layers[texture.image as usize];
-        if *layer == NO_TEXTURE {
-            *layer = next;
-            next += 1;
-        }
-    }
-    layers
-}
-
-/// Refuse an array that the adapter cannot hold, naming the field and its
-/// limit.
-fn check_array_limits(
-    memory: TextureArrayMemory,
-    label: &str,
-    max_dimension: u32,
-    max_layers: u32,
-) -> Result<()> {
-    anyhow::ensure!(
-        memory.side <= max_dimension,
-        "a {label} texture is {} texels wide, above the adapter's {max_dimension} limit",
-        memory.side
-    );
-    anyhow::ensure!(
-        memory.layers <= max_layers,
-        "the {label} array needs {} layers, above the adapter's {max_layers} limit",
-        memory.layers
-    );
-    Ok(())
-}
-
-/// Create one array and write every referenced image into its layer.
-fn texture_array(
+/// Upload one colour role's buckets.
+fn upload_role(
     device: &Device,
     queue: &Queue,
     scene: &Scene,
-    layers: &[u32],
-    srgb: bool,
-    label: &str,
+    slot: impl Fn(&Material) -> Option<MaterialTextureRef>,
+    role: TextureRole,
     limits: &wgpu::Limits,
-) -> Result<BuiltTexture> {
-    let referenced: Vec<(usize, u32)> = layers
-        .iter()
-        .enumerate()
-        .filter_map(|(image, &layer)| (layer != NO_TEXTURE).then_some((image, layer)))
-        .collect();
-    let memory = array_memory(scene, layers);
-    let (side, layer_count) = (memory.side, memory.layers);
-    check_array_limits(
-        memory,
-        label,
-        limits.max_texture_dimension_2d,
-        limits.max_texture_array_layers,
-    )?;
+) -> Result<UploadedRole> {
+    let label = role.label();
+    let plan = plan_role(scene, slot, label)?;
+    let format = role.format();
+    let mut buckets = Vec::with_capacity(plan.buckets.len());
+    for planned in &plan.buckets {
+        let layers = planned.images.len() as u32;
+        check_bucket_limits(
+            planned.side,
+            layers,
+            label,
+            limits.max_texture_dimension_2d,
+            limits.max_texture_array_layers,
+        )?;
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some(&format!("{label} bucket {}", buckets.len())),
+            size: Extent3d {
+                width: planned.side,
+                height: planned.side,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (layer, image) in planned.images.iter().enumerate() {
+            let image = &scene.images[*image as usize];
+            match place_layer(image, planned.side) {
+                None => write_layer(queue, &texture, planned.side, layer as u32, &image.rgba),
+                Some(pixels) => {
+                    write_layer(queue, &texture, planned.side, layer as u32, &pixels);
+                }
+            }
+        }
+        // A one-layer array still binds as an array, so the view dimension is
+        // stated rather than inferred.
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        buckets.push(BuiltBucket {
+            view,
+            side: planned.side,
+        });
+    }
+    let dummy = dummy_array(device, queue, format, label);
+    Ok(UploadedRole {
+        placements: plan.placements,
+        buckets,
+        dummy,
+    })
+}
 
-    let format = if srgb {
-        wgpu::TextureFormat::Rgba8UnormSrgb
-    } else {
-        wgpu::TextureFormat::Rgba8Unorm
-    };
+/// A white one-layer array for the shader slots that no bucket fills.
+fn dummy_array(
+    device: &Device,
+    queue: &Queue,
+    format: wgpu::TextureFormat,
+    label: &str,
+) -> TextureView {
     let texture = device.create_texture(&TextureDescriptor {
-        label: Some(&format!("{label} array")),
+        label: Some(&format!("{label} dummy array")),
         size: Extent3d {
-            width: side,
-            height: side,
-            depth_or_array_layers: layer_count,
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
@@ -1905,27 +2493,31 @@ fn texture_array(
         usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
         view_formats: &[],
     });
-
-    if referenced.is_empty() {
-        // The layout always binds both arrays; a white layer stands in for one
-        // that no material reads.
-        write_layer(queue, &texture, 1, 0, &[255, 255, 255, 255]);
-    }
-    for (image, layer) in &referenced {
-        let image = &scene.images[*image];
-        match place_layer(image, side) {
-            None => write_layer(queue, &texture, side, *layer, &image.rgba),
-            Some(pixels) => write_layer(queue, &texture, side, *layer, &pixels),
-        }
-    }
-
-    // A one-layer array still binds as an array, so the layout needs the view
-    // dimension stated rather than inferred.
-    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+    write_layer(queue, &texture, 1, 0, &[255, 255, 255, 255]);
+    texture.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(TextureViewDimension::D2Array),
         ..Default::default()
-    });
-    Ok(BuiltTexture { view, side })
+    })
+}
+
+/// Refuse a bucket that the adapter cannot hold, naming the field and its
+/// limit.
+fn check_bucket_limits(
+    side: u32,
+    layers: u32,
+    label: &str,
+    max_dimension: u32,
+    max_layers: u32,
+) -> Result<()> {
+    anyhow::ensure!(
+        side <= max_dimension,
+        "a {label} texture is {side} texels wide, above the adapter's {max_dimension} limit"
+    );
+    anyhow::ensure!(
+        layers <= max_layers,
+        "the {label} array needs {layers} layers, above the adapter's {max_layers} limit"
+    );
+    Ok(())
 }
 
 /// Place an image at its layer's origin and pad the taps a bilinear filter can
@@ -1967,7 +2559,7 @@ fn place_layer(image: &TextureImage, side: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// An image's rectangle in its layer, as origin and size in layer fractions.
+/// An image's rectangle in its bucket, as origin and size in layer fractions.
 fn texture_rect(image: &TextureImage, side: u32) -> [f32; 4] {
     [
         0.0,
@@ -2010,28 +2602,13 @@ fn material_records(scene: &Scene, textures: &UploadedTextures) -> Vec<GpuMateri
         .materials
         .iter()
         .map(|material| {
-            let base_layer = material.base_color_texture.map_or(NO_TEXTURE, |texture| {
-                textures.base_layers[texture.image as usize]
-            });
-            let metallic_layer = material
-                .metallic_roughness_texture
-                .map_or(NO_TEXTURE, |texture| {
-                    textures.metallic_layers[texture.image as usize]
-                });
-            let base_rect = material
-                .base_color_texture
-                .map_or([0.0, 0.0, 1.0, 1.0], |texture| {
-                    texture_rect(&scene.images[texture.image as usize], textures.base_side)
-                });
-            let metallic_rect =
-                material
-                    .metallic_roughness_texture
-                    .map_or([0.0, 0.0, 1.0, 1.0], |texture| {
-                        texture_rect(
-                            &scene.images[texture.image as usize],
-                            textures.metallic_side,
-                        )
-                    });
+            let (base_layer, base_bucket, base_rect) =
+                texture_record(scene, &textures.base, material.base_color_texture);
+            let (metallic_layer, metallic_bucket, metallic_rect) = texture_record(
+                scene,
+                &textures.metallic,
+                material.metallic_roughness_texture,
+            );
             GpuMaterial {
                 base: [
                     material.base_color[0],
@@ -2051,6 +2628,7 @@ fn material_records(scene: &Scene, textures: &UploadedTextures) -> Vec<GpuMateri
                     pack_wrap(material.base_color_texture),
                     pack_wrap(material.metallic_roughness_texture),
                 ],
+                buckets: [base_bucket, metallic_bucket, 0, 0],
                 base_transform: transform_record(material.base_color_texture),
                 base_scale: scale_record(material.base_color_texture),
                 metallic_transform: transform_record(material.metallic_roughness_texture),
@@ -2066,6 +2644,26 @@ fn material_records(scene: &Scene, textures: &UploadedTextures) -> Vec<GpuMateri
             }
         })
         .collect()
+}
+
+/// One material texture's layer, bucket and rectangle.
+fn texture_record(
+    scene: &Scene,
+    role: &UploadedRole,
+    texture: Option<MaterialTextureRef>,
+) -> (u32, u32, [f32; 4]) {
+    let Some(texture) = texture else {
+        return (NO_TEXTURE, 0, [0.0, 0.0, 1.0, 1.0]);
+    };
+    let Some((bucket, layer)) = role.placements[texture.image as usize] else {
+        return (NO_TEXTURE, 0, [0.0, 0.0, 1.0, 1.0]);
+    };
+    let side = role.buckets[bucket as usize].side;
+    (
+        layer,
+        bucket,
+        texture_rect(&scene.images[texture.image as usize], side),
+    )
 }
 
 /// The transform's translation and rotation, as the shader reads them.
@@ -2163,16 +2761,22 @@ fn bind_group_entries(software: bool) -> Vec<BindGroupLayoutEntry> {
         storage_entry(13, true),
         storage_entry(14, true),
         storage_entry(15, true),
-        texture_entry(16),
-        sampler_entry(17),
-        texture_entry(18),
-        sampler_entry(19),
         storage_entry(20, true),
         storage_entry(21, false),
         storage_entry(22, true),
         storage_entry(23, true),
         storage_entry(24, false),
+        storage_entry(25, false),
     ]);
+    for slot in 0..MAX_TEXTURE_BUCKETS as u32 {
+        entries.push(texture_entry(26 + slot));
+    }
+    for slot in 0..MAX_TEXTURE_BUCKETS as u32 {
+        entries.push(texture_entry(34 + slot));
+    }
+    entries.push(sampler_entry(42));
+    entries.push(storage_entry(43, true));
+    entries.push(storage_entry(44, false));
     entries
 }
 
@@ -2257,6 +2861,129 @@ mod tests {
     use super::*;
     use tandoor_core::scene::AlphaMode;
     use tandoor_core::texture::TextureTransform;
+
+    #[test]
+    fn the_distance_bucket_words_split_targets_then_the_page() {
+        let values: Vec<u32> = (1..=21).collect();
+        let (targets, page) = distance_bucket_words(&values, 2);
+        assert_eq!(
+            targets,
+            vec![[1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13, 14]]
+        );
+        assert_eq!(page, [15, 16, 17, 18, 19, 20, 21]);
+
+        let (targets, page) = distance_bucket_words(&[], 0);
+        assert!(targets.is_empty());
+        assert_eq!(page, [0; FOOTPRINT_DISTANCE_WORDS]);
+    }
+
+    /// The shader's `Material` fields, as name, byte offset and byte size, laid
+    /// out by WGSL's uniform rules.
+    fn wgsl_material_layout(source: &str) -> Vec<(String, usize, usize)> {
+        let header = "struct Material {";
+        let start = source
+            .find(header)
+            .expect("the shader declares the material record")
+            + header.len();
+        let end = source[start..]
+            .find('}')
+            .expect("the material record closes")
+            + start;
+        let mut fields = Vec::new();
+        let mut offset = 0_usize;
+        for line in source[start..end].lines() {
+            let line = line.split("//").next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (name, ty) = line
+                .trim_end_matches(',')
+                .split_once(':')
+                .expect("a field has a name and a type");
+            // Every material member is a four-component vector, aligned to 16
+            // bytes, which is the whole uniform layout rule this record needs.
+            let size = match ty.trim() {
+                "vec4f" | "vec4u" => 16,
+                other => panic!("the material record test does not know {other}"),
+            };
+            offset = offset.div_ceil(16) * 16;
+            fields.push((name.trim().to_owned(), offset, size));
+            offset += size;
+        }
+        fields
+    }
+
+    /// A field added to one side only, or moved on one side, shifts every later
+    /// field. The shader reads the same bytes, so the two declarations must
+    /// name the same fields at the same offsets.
+    #[test]
+    fn the_material_record_offsets_match_the_shader() {
+        let shader = wgsl_material_layout(&shader_source(false));
+        let record: &[(&str, usize)] = &[
+            ("base", std::mem::offset_of!(GpuMaterial, base)),
+            ("params", std::mem::offset_of!(GpuMaterial, params)),
+            ("texture", std::mem::offset_of!(GpuMaterial, texture)),
+            (
+                "base_transform",
+                std::mem::offset_of!(GpuMaterial, base_transform),
+            ),
+            ("base_scale", std::mem::offset_of!(GpuMaterial, base_scale)),
+            (
+                "metallic_transform",
+                std::mem::offset_of!(GpuMaterial, metallic_transform),
+            ),
+            (
+                "metallic_scale",
+                std::mem::offset_of!(GpuMaterial, metallic_scale),
+            ),
+            ("base_rect", std::mem::offset_of!(GpuMaterial, base_rect)),
+            (
+                "metallic_rect",
+                std::mem::offset_of!(GpuMaterial, metallic_rect),
+            ),
+            ("alpha", std::mem::offset_of!(GpuMaterial, alpha)),
+            ("buckets", std::mem::offset_of!(GpuMaterial, buckets)),
+        ];
+        assert_eq!(
+            shader.len(),
+            record.len(),
+            "the shader and the record declare a different number of fields"
+        );
+        for (index, ((name, offset, size), (expected, expected_offset))) in
+            shader.iter().zip(record).enumerate()
+        {
+            assert_eq!(
+                name.as_str(),
+                *expected,
+                "field {index} is {} in the shader and {expected} in the record",
+                name
+            );
+            assert_eq!(*offset, *expected_offset, "field {name}");
+            assert_eq!(*size, 16, "field {name}");
+        }
+        let last = shader.last().expect("the record is not empty");
+        assert_eq!(
+            std::mem::size_of::<GpuMaterial>(),
+            last.1 + last.2,
+            "the record's size does not match the shader's struct"
+        );
+    }
+
+    #[test]
+    fn the_colour_roles_use_their_encode_formats() {
+        assert_eq!(
+            TextureRole::Base.format(),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            "the base colour role must decode sRGB texels to linear light"
+        );
+        assert_eq!(
+            TextureRole::Metallic.format(),
+            wgpu::TextureFormat::Rgba8Unorm,
+            "the metallic-roughness channels are linear data"
+        );
+        assert_eq!(TextureRole::Base.label(), "base colour");
+        assert_eq!(TextureRole::Metallic.label(), "metallic-roughness");
+    }
 
     #[test]
     fn the_chart_mask_words_carry_each_texel_bit() {
@@ -2553,31 +3280,76 @@ mod tests {
     #[test]
     fn a_shared_image_holds_one_layer() {
         let scene = scene_with_base_images(vec![striped(4, 2), striped(8, 4)], &[0, 0, 1]);
-        let layers = role_layers(&scene, |material| material.base_color_texture);
-        assert_eq!(layers, vec![0, 1], "image 0 is shared by two materials");
-        let memory = texture_memory(&scene);
-        assert_eq!(memory.base.layers, 2);
-        assert_eq!(memory.base.side, 8, "the largest side wins");
+        let plan = plan_role(
+            &scene,
+            |material| material.base_color_texture,
+            "base colour",
+        )
+        .expect("the images sit on the ladder");
+        assert_eq!(
+            plan.placements,
+            vec![Some((0, 0)), Some((0, 1))],
+            "image 0 is shared and both images share the small class"
+        );
+        let memory = texture_memory(&scene).expect("the images sit on the ladder");
+        assert_eq!(memory.base.buckets.len(), 1);
+        assert_eq!(memory.base.buckets[0].layers, 2);
+        assert_eq!(
+            memory.base.buckets[0].side, 8,
+            "the bucket side is the largest actual image side"
+        );
     }
 
     #[test]
-    fn an_array_over_a_limit_names_the_field() {
-        let memory = TextureArrayMemory {
-            layers: 300,
-            side: 9000,
-            bytes: 0,
+    fn an_image_above_the_ladder_top_is_a_named_error() {
+        let huge = TextureImage {
+            name: "huge".to_owned(),
+            width: 20_000,
+            height: 8,
+            rgba: vec![0; 4],
         };
-        let error = check_array_limits(memory, "base colour", 8192, 256)
+        let scene = scene_with_base_images(vec![huge], &[0]);
+        let error = plan_role(
+            &scene,
+            |material| material.base_color_texture,
+            "base colour",
+        )
+        .expect_err("no ladder class can hold the image without resampling")
+        .to_string();
+        assert!(error.contains("huge"), "{error}");
+        assert!(error.contains("20000"), "{error}");
+        assert!(error.contains("16384"), "{error}");
+        assert!(error.contains("base colour"), "{error}");
+
+        let error = texture_memory(&scene)
+            .expect_err("the memory report refuses the image too")
+            .to_string();
+        assert!(
+            error.contains("base colour") && error.contains("20000"),
+            "{error}"
+        );
+
+        // An image at the top rung still plans, so the refusal starts above it.
+        let top = TextureImage {
+            name: "top".to_owned(),
+            width: 16_384,
+            height: 16_384,
+            rgba: vec![0; 4],
+        };
+        let scene = scene_with_base_images(vec![top], &[0]);
+        let memory = texture_memory(&scene).expect("the top rung holds the image");
+        assert_eq!(memory.base.buckets.len(), 1);
+        assert_eq!(memory.base.buckets[0].side, 16_384);
+    }
+
+    #[test]
+    fn a_bucket_over_a_limit_names_the_field() {
+        let error = check_bucket_limits(9000, 300, "base colour", 8192, 256)
             .expect_err("the side and the layer count are both over")
             .to_string();
         assert!(error.contains("9000") && error.contains("8192"), "{error}");
 
-        let memory = TextureArrayMemory {
-            layers: 300,
-            side: 64,
-            bytes: 0,
-        };
-        let error = check_array_limits(memory, "metallic-roughness", 8192, 256)
+        let error = check_bucket_limits(64, 300, "metallic-roughness", 8192, 256)
             .expect_err("the layer count is over")
             .to_string();
         assert!(
@@ -2585,18 +3357,55 @@ mod tests {
             "{error}"
         );
 
-        assert!(
-            check_array_limits(
-                TextureArrayMemory {
-                    layers: 256,
-                    side: 8192,
-                    bytes: 0,
-                },
-                "base colour",
-                8192,
-                256,
-            )
-            .is_ok()
-        );
+        assert!(check_bucket_limits(8192, 256, "base colour", 8192, 256).is_ok());
+    }
+
+    #[test]
+    fn a_trace_that_shaded_nothing_is_a_named_error() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let memory = TextureMemory {
+            base: TextureRoleMemory {
+                buckets: vec![TextureBucketMemory {
+                    side: 4096,
+                    layers: 128,
+                    bytes: 8 * gib,
+                }],
+                bytes: 8 * gib,
+            },
+            metallic: TextureRoleMemory {
+                buckets: vec![TextureBucketMemory {
+                    side: 128,
+                    layers: 127,
+                    bytes: gib,
+                }],
+                bytes: gib,
+            },
+        };
+
+        let label = "the radiance pass, page room (8x8), chunk 0..64";
+        let error = check_shaded(label, 0, 64, &memory).expect_err("a dropped command must fail");
+        let text = error.to_string();
+        assert!(text.contains(label), "{text}");
+        assert!(text.contains("shaded 0 of 64"), "{text}");
+        assert!(text.contains("did not complete"), "{text}");
+        assert!(text.contains("9.00 GiB"), "{text}");
+        assert!(text.contains("base buckets: 1"), "{text}");
+        assert!(text.contains("metallic-roughness buckets: 1"), "{text}");
+        assert!(text.contains("largest side 4096"), "{text}");
+
+        assert!(check_shaded(label, 64, 64, &memory).is_ok());
+        assert!(check_shaded(label, 63, 64, &memory).is_err());
+        assert!(check_shaded(label, 0, 0, &memory).is_ok());
+
+        let error = check_shaded(label, 65, 64, &memory).expect_err("an over-count must fail");
+        let text = error.to_string();
+        assert!(text.contains(label), "{text}");
+        assert!(text.contains("shaded 65 valid texels"), "{text}");
+        assert!(text.contains("dispatched only 64"), "{text}");
+        assert!(text.contains("outside its range"), "{text}");
+        assert!(text.contains("9.00 GiB"), "{text}");
+        assert!(text.contains("base buckets: 1"), "{text}");
+        assert!(text.contains("metallic-roughness buckets: 1"), "{text}");
+        assert!(text.contains("largest side 4096"), "{text}");
     }
 }

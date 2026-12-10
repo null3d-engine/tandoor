@@ -26,10 +26,12 @@ fn fixture_page() -> Page {
         height: 32,
         uv_set: 1,
         sampled_sizes: Vec::new(),
+        chart_margin_texels: Default::default(),
         targets: vec!["floor".to_owned()],
         blockers: vec!["ceiling".to_owned()],
         no_shadow_cast: Vec::new(),
         light_groups: Vec::new(),
+        placement: None,
     }
 }
 
@@ -69,6 +71,7 @@ fn fixture_floor() -> Mesh {
         target: true,
         blocker: false,
         casts_shadow: true,
+        group: 0,
     }
 }
 
@@ -89,6 +92,7 @@ fn fixture_scene() -> Scene {
         target: false,
         blocker: true,
         casts_shadow: true,
+        group: 0,
     };
     Scene {
         meshes: vec![fixture_floor(), ceiling],
@@ -126,6 +130,7 @@ fn furnace_scene(half: f32) -> Scene {
         target: false,
         blocker: true,
         casts_shadow: true,
+        group: 0,
     };
     Scene {
         meshes: vec![fixture_floor(), ceiling],
@@ -154,6 +159,7 @@ fn penumbra_scene() -> Scene {
         target: false,
         blocker: true,
         casts_shadow: true,
+        group: 0,
     };
     Scene {
         meshes: vec![fixture_floor(), plate],
@@ -340,6 +346,7 @@ fn fixture_bake(radius: f32, samples: u32, bounces: u32, cast_shadows: bool) -> 
             gain: 1.0,
             denoise: false,
             max_outside_chart_share: 0.01,
+            ..Settings::default()
         },
         sources: BTreeMap::new(),
     }
@@ -366,10 +373,53 @@ fn trace(
         scene,
         raster,
         bake,
+        page_name: bake.pages[0].name.as_str(),
         lights: &lights,
         direction: None,
+        footprint_distance: false,
     };
-    trace_page(device, queue, &inputs, samples, software, |_, _| true).expect("trace")
+    let report = trace_page(device, queue, &inputs, samples, software, |_, _| true).expect("trace");
+    assert_eq!(
+        report.light_count as usize,
+        lights.len(),
+        "the GPU light count must equal the page's selected lights"
+    );
+    // The GPU direct table skips a zero-power direct light; direct_indices
+    // names it by mode alone, so apply the same power filter here.
+    let direct_with_power = lights
+        .direct_indices()
+        .into_iter()
+        .filter(|&index| lights.lights[index].watts * bake.settings.gain > 0.0)
+        .count();
+    assert_eq!(
+        report.direct_count as usize, direct_with_power,
+        "the GPU direct count must equal the page's powered direct lights"
+    );
+    report
+}
+
+/// Trace with the footprint distance map on, so the band and its buckets are
+/// recorded.
+fn trace_distance(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bake: &BakeDescription,
+    scene: &Scene,
+    raster: &Rasterised,
+    samples: u32,
+) -> tandoor_gpu::TraceReport {
+    let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene,
+        raster,
+        bake,
+        page_name: bake.pages[0].name.as_str(),
+        lights: &lights,
+        direction: None,
+        footprint_distance: true,
+    };
+    trace_page(device, queue, &inputs, samples, true, |_, _| true).expect("trace")
 }
 
 fn texel_point(raster: &Rasterised, index: usize) -> ([f32; 3], [f32; 3]) {
@@ -671,8 +721,10 @@ fn an_empty_selection_is_refused_before_tracing() {
         scene: &scene,
         raster: &raster,
         bake: &bake,
+        page_name: bake.pages[0].name.as_str(),
         lights: &empty,
         direction: None,
+        footprint_distance: false,
     };
     let error = trace_page(&device, &queue, &inputs, 1, true, |_, _| true)
         .expect_err("an empty selection must not trace");
@@ -705,8 +757,10 @@ fn the_progress_finishes_the_page_when_the_last_rows_are_empty() {
         scene: &scene,
         raster: &raster,
         bake: &bake,
+        page_name: bake.pages[0].name.as_str(),
         lights: &lights,
         direction: None,
+        footprint_distance: false,
     };
     let mut events = Vec::new();
     let report = trace_page(&device, &queue, &inputs, 1, true, |band, fraction| {
@@ -942,6 +996,7 @@ fn target_ceiling() -> Mesh {
         target: true,
         blocker: false,
         casts_shadow: true,
+        group: 0,
     }
 }
 
@@ -964,6 +1019,7 @@ fn outside_chart_plate() -> Mesh {
         target: true,
         blocker: false,
         casts_shadow: true,
+        group: 0,
     }
 }
 
@@ -1010,6 +1066,7 @@ fn constant_uv_box(uv: [f32; 2], material: usize, target: bool) -> Mesh {
         target,
         blocker: !target,
         casts_shadow: true,
+        group: 0,
     }
 }
 
@@ -1060,7 +1117,15 @@ fn the_mask_reads_the_covered_and_uncovered_interior_texels() {
     let covered_uv = [3.5 / 32.0, 1.5 / 32.0];
     let uncovered_uv = [20.5 / 32.0, 20.5 / 32.0];
     let covered = box_scene(0.5, 0.25, covered_uv, samples);
-    let expected = covered.raster.covered_texels() * u64::from(samples);
+    // The tracer visits the shading list, not the chart mask. This scene has
+    // no sub-sample-only edge texels, so the two counts coincide; assert that
+    // rather than assuming it.
+    assert_eq!(
+        covered.raster.shading_texels(),
+        covered.raster.covered_texels(),
+        "this scene has no sub-sample-only edge texels"
+    );
+    let expected = covered.raster.shading_texels() * u64::from(samples);
     assert_eq!(expected, 128 * u64::from(samples), "the chart's texels");
 
     let report = trace(
@@ -1095,6 +1160,61 @@ fn the_mask_reads_the_covered_and_uncovered_interior_texels() {
         report.footprint.outside_chart_hits, expected,
         "an uncovered interior texel is a violation"
     );
+}
+
+#[test]
+fn the_band_marks_hits_inside_and_beyond_the_ring() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the band run: no GPU adapter is available");
+        return;
+    };
+    let samples = 4_u32;
+    // The chart covers texels x 0..15 and y 0..7 of a 32 x 32 page. A ring of 8
+    // texels at a 128-texel loaded map is 1/16 of the page, which is 2 page
+    // texels at this side.
+    let banded = |uv: [f32; 2]| {
+        let scene = box_scene(0.5, 0.25, uv, samples);
+        let mut bake = scene.bake.clone();
+        bake.settings.footprint_ring_texels = 8;
+        bake.settings.footprint_loaded_size = 128;
+        bake.settings.footprint_epsilon = 0.0;
+        (scene, bake)
+    };
+
+    // Texel 17 is two texels from the chart's last column, texel 15: inside the
+    // ring, and exactly on its boundary.
+    let (scene, bake) = banded([17.5 / 32.0, 3.5 / 32.0]);
+    let report = trace_distance(&device, &queue, &bake, &scene.scene, &scene.raster, samples);
+    let expected = scene.raster.shading_texels() * u64::from(samples);
+    assert_eq!(report.footprint.checked_hits, expected);
+    assert_eq!(report.footprint.outside_chart_hits, expected);
+    let distance = report
+        .footprint_distance
+        .as_ref()
+        .expect("the distance report");
+    assert_eq!(distance.buckets, [0, 0, expected, 0, 0, 0], "under-three");
+    assert_eq!(distance.beyond_band_hits, 0, "distance two is inside");
+    assert_eq!(distance.targets[1].buckets, [0, 0, expected, 0, 0, 0]);
+    assert_eq!(distance.targets[1].beyond_band_hits, 0);
+    assert_eq!(distance.targets[0].buckets, [0; 6]);
+    assert_eq!(report.targets[1].checked_hits, expected);
+
+    // Texel 18 is three texels from the chart: beyond the ring, and in the
+    // under-eight band.
+    let (scene, bake) = banded([18.5 / 32.0, 3.5 / 32.0]);
+    let report = trace_distance(&device, &queue, &bake, &scene.scene, &scene.raster, samples);
+    let expected = scene.raster.shading_texels() * u64::from(samples);
+    let distance = report
+        .footprint_distance
+        .as_ref()
+        .expect("the distance report");
+    assert_eq!(distance.buckets, [0, 0, 0, expected, 0, 0], "under-eight");
+    assert_eq!(
+        distance.beyond_band_hits, expected,
+        "distance three is beyond"
+    );
+    assert_eq!(distance.targets[1].buckets, [0, 0, 0, expected, 0, 0]);
+    assert_eq!(distance.targets[1].beyond_band_hits, expected);
 }
 
 #[test]
@@ -1231,7 +1351,11 @@ fn a_chart_boundary_coordinate_reads_one_of_the_adjacent_texels() {
     // and each one lands on one of the two adjacent in-page texels.
     let (report, raster) = box_report(&device, &queue, [0.5, 1.5 / 32.0], samples);
     let checked = report.footprint.checked_hits;
-    assert_eq!(checked, raster.covered_texels() * u64::from(samples));
+    assert_eq!(
+        checked,
+        raster.shading_texels() * u64::from(samples),
+        "every shading point is sampled"
+    );
     assert!(
         report.footprint.outside_chart_hits <= checked,
         "each hit reads one of the two adjacent texels"
@@ -1339,7 +1463,12 @@ fn a_partly_clear_target_counts_and_a_fully_clear_one_does_not() {
 
     let half = scene(0.5);
     let half_raster = raster(&bake, &half);
-    let expected = half_raster.covered_texels() * u64::from(samples);
+    assert_eq!(
+        half_raster.shading_texels(),
+        half_raster.covered_texels(),
+        "this scene has no sub-sample-only edge texels"
+    );
+    let expected = half_raster.shading_texels() * u64::from(samples);
     let report = trace(
         &device,
         &queue,
@@ -1397,8 +1526,10 @@ fn measure_the_demo_target_shares() {
         scene: &scene,
         raster: &raster,
         bake: &bake,
+        page_name: bake.pages[0].name.as_str(),
         lights: &lights,
         direction: None,
+        footprint_distance: false,
     };
     let samples = 64_u32;
     let report = trace_page(&device, &queue, &inputs, samples, false, |_, _| true).expect("trace");
@@ -1460,7 +1591,7 @@ fn the_target_records_follow_the_mesh_order() {
     assert_eq!(report.targets[1].mesh, 1, "the box");
     assert_eq!(
         report.targets[1].checked_hits,
-        covered.raster.covered_texels() * u64::from(samples)
+        covered.raster.shading_texels() * u64::from(samples)
     );
     assert_eq!(
         report
@@ -1470,6 +1601,60 @@ fn the_target_records_follow_the_mesh_order() {
             .sum::<u64>(),
         report.footprint.checked_hits
     );
+}
+
+#[test]
+fn the_tracer_visits_sub_sample_only_edge_texels() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the shading-list run: no GPU adapter is available");
+        return;
+    };
+    let samples = 2_u32;
+    // The floor's chart ends at u = v = 0.585 of a 16 x 16 page. Texels 0..8
+    // hold a centre; texel 9 is outside by its centre but holds a left or
+    // bottom sub-sample, so the rasteriser emits it for shading without making
+    // it chart.
+    let scene = Scene {
+        meshes: vec![
+            floor_with_chart(0.585, 0.585),
+            constant_uv_box([0.5, 0.5], 0, true),
+        ],
+        materials: vec![white_material()],
+        images: Vec::new(),
+        triangle_count: 20,
+    };
+    let mut bake = fixture_bake(0.0, samples, 1, false);
+    bake.pages[0].width = 16;
+    bake.pages[0].height = 16;
+    bake.pages[0].targets = vec!["floor".to_owned(), "box".to_owned()];
+    bake.pages[0].blockers = Vec::new();
+    let raster = raster(&bake, &scene);
+    assert!(
+        raster.shading_texels() > raster.covered_texels(),
+        "the fixture must hold a sub-sample-only edge texel: chart {}, shading {}",
+        raster.covered_texels(),
+        raster.shading_texels()
+    );
+
+    let report = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
+    let expected = raster.shading_texels() * u64::from(samples);
+    assert_eq!(
+        report.footprint.checked_hits, expected,
+        "the tracer visits every shading texel"
+    );
+    println!(
+        "shading-list fixture: chart texels {}, shading texels {}, traced hits {} at {samples} samples",
+        raster.covered_texels(),
+        raster.shading_texels(),
+        report.footprint.checked_hits
+    );
+    // A dispatch over the chart list would count chart * samples, which is
+    // lower here, so the equality above would fail for it.
+    assert!(
+        report.footprint.checked_hits > raster.covered_texels() * u64::from(samples),
+        "the sub-sample-only texels are visited"
+    );
+    assert_eq!(report.footprint.outside_chart_hits, 0);
 }
 
 #[test]

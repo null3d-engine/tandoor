@@ -350,7 +350,12 @@
 		"indirectClamp": 1.0,
 		"seed": 1,
 		"gain": 1.0,
-		"denoise": false
+		"denoise": false,
+		"maxOutsideChartShare": 0.01,
+		"footprintRingTexels": 8,
+		"footprintLoadedSize": 2048,
+		"footprintEpsilon": 0.0,
+		"footprintTargetEpsilon": 0.001
 	},
 	"sources": {}
 }

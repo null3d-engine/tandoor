@@ -35,8 +35,8 @@ The cap bounds the loop on a deep stack, where the remaining transmission is
 small.
 
 A bake has no ray differentials, so a mip would blur the albedo by the light-map
-density rather than the surface. Eight bits match the glTF images the engine
-reads; a higher-precision source gains no precision after the engine's
+density rather than the surface. Eight bits match the glTF images the consumer
+reads; a higher-precision source gains no precision after the consumer's
 eight-bit map.
 
 ## Consequence
@@ -60,3 +60,21 @@ intensity. A comparison must apply the same floor to both sides, or exclude the
 below-floor texels with a registered mask. It must never compare a floored texel
 as if it were lit. The harness reports both below-floor shares before flooring,
 so the gate sees what the floor hid.
+
+## Amendment (2026-12-10)
+
+This amendment does not change the accepted decision. It records two later
+clarifications, and it replaces the original rationale's product-specific term
+for the consumer with neutral wording; the accepted decision is unchanged.
+
+The eight-bit store is a cost trade-off, not a match to a consumer's images. A
+consumer's image precision is its own choice. The bake quantizes every source to
+eight bits today, so a higher-precision source gains no precision after that
+store.
+
+The bake does not yet read emission as a light source or normal maps. The
+emissive image is not loaded; the emissive factor is read and uploaded but not
+traced. Sun angular size, emitter radius in the direction pass, and glossy or
+glass bounce transport are also not implemented. These are planned work, not
+permanent limits. The cost bounds, their behaviour today and the detection
+methods are in [fidelity limits](../concepts/fidelity-limits.md).

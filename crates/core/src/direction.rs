@@ -739,6 +739,8 @@ mod tests {
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
+            chart_margin_texels: BTreeMap::new(),
+            placement: None,
         }];
         let page_lights = bake
             .lights_for_page(&bake.pages[0])

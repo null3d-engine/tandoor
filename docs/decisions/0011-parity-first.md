@@ -5,9 +5,10 @@
 
 ## Decision
 
-The room's estimator parity at the production bounces, 1024 samples and no
-denoiser is Phase 1's first gate. Denoise and speed work start only after it
-passes. Production parity at 256 samples plus the denoiser is the later sign-off.
+Parity at the reference renderer's bounce depth, at a high sample count and
+without a denoiser, is Phase 1's first gate. Denoise and speed work start only
+after it passes. A later sign-off may use fewer samples with the denoiser, once
+the bias gate has passed.
 
 ## Reason
 

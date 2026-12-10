@@ -1,0 +1,37 @@
+{
+ "schemaVersion": 0,
+ "scene": {
+  "file": "array16.glb",
+  "unitScale": 1
+ },
+ "pages": [
+  {
+   "name": "array16",
+   "width": 8,
+   "height": 8,
+   "uvSet": 1,
+   "targets": [
+    "quad"
+   ],
+   "blockers": []
+  }
+ ],
+ "lights": [
+  {
+   "name": "key",
+   "kind": "point",
+   "position": [
+    0.5,
+    0.5,
+    1.0
+   ],
+   "watts": 100.0,
+   "mode": "direct-indirect"
+  }
+ ],
+ "settings": {
+  "samples": 1,
+  "bounces": 0,
+  "diffuseBounces": 0
+ }
+}

@@ -6,3 +6,5 @@
 # everyone who runs the test benefits from these saved cases.
 cc c61999dfd23fbb0b0bff1ef09c5cab22c15f4f8ceef34ddce505d3efb6fb3cd6 # shrinks to width = 8, height = 13, uv = [[0.961045, 0.02], [0.02, 0.749911], [0.6845201, 0.6279915]]
 cc ab21e2bbdbc3c31c95b1c6c5770153daf1b3ed56eb40cd86396df9c59577f55c # shrinks to width = 10, height = 10, uv = [[0.10982172, 0.35830268], [0.71726084, 0.22699733], [0.25858688, 0.31797126]]
+cc 496c96615d62b90ca6f40b3d0b3d944a58ebb97590a92583892ae7b7615ac454 # shrinks to width = 12, height = 10, uv = [[0.9471769, 0.72234315], [0.7949431, 0.36202723], [0.74971515, 0.11673929]]
+cc 75703510f64fd85d083aa5af9a613434f299f4107ee6e7cca99566fb830a6f81 # shrinks to width = 14, height = 12, uv = [[0.6712957, 0.08989673], [0.02, 0.56125593], [0.6218827, 0.15834466]]

@@ -7,8 +7,7 @@ summary: "How the bake samples a material's textures and how it transports opaqu
 # Materials and alpha
 
 A material gives a surface its colour and its coverage. The bake reads two of a
-material's textures, treats alpha as coverage, and leaves normal maps and
-emission to the engine.
+material's textures and treats alpha as coverage.
 
 ## Textures
 
@@ -29,14 +28,11 @@ The sampler reads mip level 0 with bilinear filtering. A bake shades a light-map
 texel centre and has no ray differentials to choose a mip, so a mip would blur
 the albedo by the light-map density instead of the surface.
 
-Only the base-colour and metallic-roughness images are read. Normal maps,
-occlusion maps and emission textures do not change the baked light. The bake
-does not add an emissive material's own light; a light source is a light in the
-bake description.
-
-Every image is converted to eight-bit RGBA before sampling. A 16-bit or
-floating-point source is quantized to eight bits, so fine gradients lose
-precision. The bake has no higher-precision texture path today.
+The bake reads the base-colour and metallic-roughness images. Every image is
+converted to eight-bit RGBA before sampling; a 16-bit or floating-point source
+is quantized at that step. The bake has no higher-precision texture path today.
+The [fidelity limits](fidelity-limits.md#eight-bit-texture-store) page gives the
+cause, the failure mode and how to detect it.
 
 ## Alpha
 
@@ -48,7 +44,7 @@ reduced by its glTF alpha mode:
   where alpha reaches the cutoff and absent below it.
 - `BLEND` keeps alpha as a coverage weight.
 
-The transport uses that weight in three places:
+The transport uses that weight as follows:
 
 - The primary diffuse light is multiplied by the surface alpha, so a translucent
   surface reflects the light in proportion to its coverage.
@@ -59,13 +55,14 @@ The transport uses that weight in three places:
 - A shadow ray marches through transparent hits. At each transparent hit it
   multiplies the transmission by one minus alpha and continues; it stops at the
   first opaque hit. The march crosses at most 16 transparent surfaces; the 17th
-  transparent hit is treated as blocked, which bounds the loop on a deep stack.
+  counts as blocked. The [fidelity
+  limits](fidelity-limits.md#sixteen-transparent-crossings-on-a-shadow-ray) page
+  gives the cause, the failure mode and how to detect it.
 - An indirect ray bounds pass-through crossings, not surface hits. All surfaces
   up to and including the 17th keep their probabilities, and the surface branch
-  at the 17th is still shaded if chosen. Only the pass-through branch stops, so
-  the light beyond the 17th crossing is dropped. A stack deeper than that is
-  truncated, so it is an approximation; a stack within the bound is exact in the
-  mean.
+  at the 17th is still shaded if chosen. Only the pass-through branch stops. The
+  [fidelity limits](fidelity-limits.md#sixteen-transparent-crossings-on-a-shadow-ray)
+  page gives the failure mode and how to detect it.
 
 The blend branch matches a consumer's `DIFFUSE` pass, which stores alpha times
 the opaque result. A consumer that compares against such a pass compares the
@@ -90,5 +87,6 @@ shares before flooring, so the gate sees what the floor hid.
 ## Next
 
 - [Light maps](light-maps.md)
+- [Fidelity limits](fidelity-limits.md)
 - [Manifest](../reference/manifest.md)
 - [D-0016: Alpha transport and texture limits](../decisions/0016-alpha-transport.md)

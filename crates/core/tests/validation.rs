@@ -41,10 +41,12 @@ fn minimal() -> BakeDescription {
             height: 256,
             uv_set: 1,
             sampled_sizes: Vec::new(),
+            chart_margin_texels: Default::default(),
             targets: vec!["floor".to_owned()],
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
+            placement: None,
         }],
         lights: vec![point_light("key")],
         groups: Vec::new(),
@@ -499,6 +501,7 @@ fn omitted_fields_take_their_defaults() {
     assert_eq!(value.scene.unit_scale, 1.0);
     assert_eq!(value.pages[0].uv_set, 1);
     assert!(value.pages[0].light_groups.is_empty());
+    assert!(value.pages[0].placement.is_none());
     assert!(value.lights[0].cast_shadows);
     assert_eq!(value.lights[0].color, [1.0, 1.0, 1.0]);
     let direction = value.direction.as_ref().expect("a direction spec");
@@ -513,6 +516,86 @@ fn omitted_fields_take_their_defaults() {
     assert_eq!(value.settings.seed, 0);
     assert_eq!(value.settings.gain, 1.0);
     assert_eq!(value.settings.max_outside_chart_share, 0.01);
+    assert_eq!(value.settings.footprint_ring_texels, 8);
+    assert_eq!(value.settings.footprint_loaded_size, 2048);
+    assert_eq!(value.settings.footprint_epsilon, 0.000002);
+    assert_eq!(value.settings.footprint_target_epsilon, 0.001);
+}
+
+#[test]
+fn an_unknown_setting_is_refused() {
+    let document = serde_json::json!({
+        "schemaVersion": 0,
+        "scene": { "file": "demo.glb" },
+        "pages": [{
+            "name": "demo",
+            "width": 8,
+            "height": 8,
+            "targets": ["floor"]
+        }],
+        "settings": { "footprintRingTexel": 8 }
+    });
+    let error = serde_json::from_value::<BakeDescription>(document)
+        .expect_err("a misspelled setting must not pass");
+    assert!(error.to_string().contains("unknown field"), "{error}");
+}
+
+#[test]
+fn the_footprint_rule_settings_stay_in_range() {
+    let mut value = minimal();
+
+    value.settings.footprint_ring_texels = 4096;
+    value
+        .validate()
+        .expect("a ring as wide as the loaded map is valid");
+    value.settings.footprint_ring_texels = 4097;
+    assert_problem(&value, "settings.footprintRingTexels");
+    value.settings.footprint_ring_texels = 8;
+
+    value.settings.footprint_loaded_size = 1;
+    value.validate().expect("a one-texel map is valid");
+    value.settings.footprint_loaded_size = 0;
+    assert_problem(&value, "settings.footprintLoadedSize");
+    value.settings.footprint_loaded_size = 4097;
+    assert_problem(&value, "settings.footprintLoadedSize");
+    value.settings.footprint_loaded_size = 2048;
+
+    value.settings.footprint_epsilon = 0.0;
+    value.validate().expect("a zero epsilon is valid");
+    value.settings.footprint_epsilon = 1.0;
+    value.validate().expect("a whole-share epsilon is valid");
+    value.settings.footprint_epsilon = 1.5;
+    assert_problem(&value, "settings.footprintEpsilon");
+    value.settings.footprint_epsilon = -0.1;
+    assert_problem(&value, "settings.footprintEpsilon");
+    value.settings.footprint_epsilon = f64::NAN;
+    assert_problem(&value, "settings.footprintEpsilon");
+
+    value.settings.footprint_epsilon = 0.000002;
+    value.settings.footprint_target_epsilon = 0.0;
+    value.validate().expect("a zero target epsilon is valid");
+    value.settings.footprint_target_epsilon = 1.0;
+    value
+        .validate()
+        .expect("a whole-share target epsilon is valid");
+    value.settings.footprint_target_epsilon = 1.5;
+    assert_problem(&value, "settings.footprintTargetEpsilon");
+    value.settings.footprint_target_epsilon = -0.1;
+    assert_problem(&value, "settings.footprintTargetEpsilon");
+    value.settings.footprint_target_epsilon = f64::NAN;
+    assert_problem(&value, "settings.footprintTargetEpsilon");
+}
+
+#[test]
+fn a_non_square_page_is_refused() {
+    let mut value = minimal();
+    value.pages[0].width = 256;
+    value.pages[0].height = 512;
+    assert_problem(&value, "page demo must be square");
+
+    value.pages[0].width = 256;
+    value.pages[0].height = 256;
+    value.validate().expect("a square page is valid");
 }
 
 #[test]
@@ -550,4 +633,81 @@ fn the_outside_chart_limit_lies_in_the_unit_interval() {
 
     value.settings.max_outside_chart_share = f32::NAN;
     assert_problem(&value, "settings.maxOutsideChartShare");
+}
+
+#[test]
+fn a_page_placement_must_be_a_uniformly_scaled_rotation() {
+    let mut value = minimal();
+    value.pages[0].placement = Some([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    value.validate().expect("the identity placement");
+
+    // A quarter turn about z, a uniform scale of two and a translation.
+    value.pages[0].placement = Some([
+        [0.0, -2.0, 0.0, 5.0],
+        [2.0, 0.0, 0.0, -3.0],
+        [0.0, 0.0, 2.0, 7.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    value
+        .validate()
+        .expect("a rigid placement with a uniform scale");
+
+    value.pages[0].placement = Some([
+        [1.0, 0.1, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    assert_problem(&value, "page demo placement contains shear");
+
+    value.pages[0].placement = Some([
+        [2.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    assert_problem(
+        &value,
+        "page demo placement changes the scale differently along its axes",
+    );
+
+    value.pages[0].placement = Some([
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    assert_problem(&value, "page demo placement is a reflection");
+
+    value.pages[0].placement = Some([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, f32::NAN],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    assert_problem(&value, "page demo placement has a value that is not finite");
+
+    value.pages[0].placement = Some([
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    assert_problem(&value, "page demo placement has a zero or near-zero scale");
+
+    value.pages[0].placement = Some([
+        [2.0e19, 0.0, 0.0, 0.0],
+        [0.0, 2.0e19, 0.0, 0.0],
+        [0.0, 0.0, 2.0e19, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    assert_problem(
+        &value,
+        "page demo placement has a scale so large that its squared column length overflows a 32-bit float",
+    );
 }

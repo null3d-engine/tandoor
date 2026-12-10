@@ -51,7 +51,7 @@ pub struct BakeDescription {
     /// The sampling and tracing settings.
     #[serde(default)]
     pub settings: Settings,
-    /// Source hashes the game's pipeline records and checks.
+    /// Source hashes that a pipeline records and checks.
     #[serde(default)]
     pub sources: BTreeMap<String, String>,
 }
@@ -69,9 +69,9 @@ pub struct SceneRef {
 
 /// One light-map page.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Page {
-    /// The page's name, such as `room` or `props`.
+    /// The page's name, such as `atlas` or `detail`.
     pub name: String,
     /// The radiance atlas's texels across.
     pub width: u32,
@@ -84,6 +84,12 @@ pub struct Page {
     /// direction level. Empty audits only the shipped size.
     #[serde(default)]
     pub sampled_sizes: Vec<u32>,
+    /// The chart margin required at each sampled page size, in that size's
+    /// texel steps. A size not listed uses the audit's default margin; an empty
+    /// map uses the default at every size. A repeated size and an unknown page
+    /// field are refused when the description is read.
+    #[serde(default, deserialize_with = "deserialize_chart_margin_texels")]
+    pub chart_margin_texels: BTreeMap<u32, f32>,
     /// The glTF node names that take light.
     #[serde(default)]
     pub targets: Vec<String>,
@@ -102,6 +108,63 @@ pub struct Page {
     /// selected; the selection records it so the bake can report the loss.
     #[serde(default)]
     pub light_groups: Vec<String>,
+    /// The placement that maps this page's GLB frame to the engine's world, as
+    /// one row-major 4x4 matrix with the translation in the last column. It
+    /// applies to the direction map only: radiance is UV-based and needs no
+    /// frame. It composes after every per-prop placement the GLB already
+    /// carries. The map applies the normalised rotation, because a uniform
+    /// scale in the matrix must not scale the vector; a consumer that applies
+    /// the raw matrix must normalise the result. None is the identity.
+    #[serde(default)]
+    pub placement: Option<[[f32; 4]; 4]>,
+}
+
+impl Page {
+    /// The chart margin this page requires at one sampled size, in that size's
+    /// texels. A size the page does not list uses the audit's default.
+    pub fn chart_margin_at(&self, size: u32) -> f32 {
+        self.chart_margin_texels
+            .get(&size)
+            .copied()
+            .unwrap_or(crate::raster::MARGIN_TEXELS)
+    }
+}
+
+/// Read the per-size chart margin, refusing a size named twice.
+///
+/// The map is a JSON object whose keys are page sizes. A standard map read
+/// keeps the last value of a repeated key without saying so, which would make
+/// a duplicate silent.
+fn deserialize_chart_margin_texels<'de, D>(deserializer: D) -> Result<BTreeMap<u32, f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct MarginVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for MarginVisitor {
+        type Value = BTreeMap<u32, f32>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map from sampled page size to a margin in texels")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut margins = BTreeMap::new();
+            while let Some((size, margin)) = map.next_entry::<u32, f32>()? {
+                if margins.insert(size, margin).is_some() {
+                    return Err(serde::de::Error::custom(format!(
+                        "chartMarginTexels names size {size} more than once"
+                    )));
+                }
+            }
+            Ok(margins)
+        }
+    }
+
+    deserializer.deserialize_map(MarginVisitor)
 }
 
 /// A light, with Blender-equivalent values so a Cycles bake can be reproduced.
@@ -237,10 +300,12 @@ impl PageLights<'_> {
         self.lights.is_empty()
     }
 
-    /// The selected light indices that bake direct light.
+    /// The selected light indices whose mode bakes direct light.
     ///
-    /// This is the only set the direct pass samples. An indirect-only light is
-    /// never in this list, but it stays in `lights` for the bounces.
+    /// An indirect-only light is never in this list, but it stays in `lights`
+    /// for the bounces. A zero-power light is named here by its mode, but the
+    /// tracer skips it because it contributes nothing; a comparison with the
+    /// GPU's direct table must apply the same power filter.
     pub fn direct_indices(&self) -> Vec<usize> {
         self.modes
             .iter()
@@ -295,9 +360,12 @@ impl DirectionSpec {
     }
 }
 
-/// The sampling and tracing settings, with the game's Cycles values as defaults.
+/// The sampling and tracing settings, with Cycles-compatible values as defaults.
+///
+/// The object refuses an unknown member: a misspelled or snake_case setting is
+/// a named parse error, never a silent default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
     /// Samples for each texel.
     #[serde(default = "default_samples")]
@@ -320,17 +388,45 @@ pub struct Settings {
     /// True to denoise the radiance after tracing.
     #[serde(default)]
     pub denoise: bool,
-    /// The largest share of checked secondary hits that may land outside a
-    /// packed chart before the bake fails.
+    /// The largest flat share of checked secondary hits that may land outside
+    /// a packed chart, kept as a diagnostic.
     ///
     /// A secondary hit on a target surface is shaded through the target's
     /// light map. When the hit's light-map coordinate falls in a texel that no
-    /// chart covers, the map holds no value for the light there. Chart edges
-    /// and sub-texel slivers can land a hit just outside the covered texels, so
-    /// the default tolerates a small share; a chart missing from the atlas, or
-    /// packed at the wrong place, produces a far larger share.
+    /// chart covers, the map holds no value for the light there. The banded
+    /// footprint rule decides a bake; this value and its status stay in the
+    /// manifest for comparison.
     #[serde(default = "default_max_outside_chart_share")]
     pub max_outside_chart_share: f32,
+    /// The loader's padding ring, in texels at [`footprint_loaded_size`].
+    ///
+    /// A hit outside a packed chart is harmless while its light-map coordinate
+    /// lies within this distance: the loader's padded edge supplies a value.
+    #[serde(default = "default_footprint_ring_texels")]
+    pub footprint_ring_texels: u32,
+    /// The loaded map side, in texels, that the ring is measured at.
+    ///
+    /// The allowance is a UV distance, so the ring converts to a different
+    /// number of bake-page texels at every page size.
+    #[serde(default = "default_footprint_loaded_size")]
+    pub footprint_loaded_size: u32,
+    /// The share of the page's checked hits allowed beyond the ring, from 0 to
+    /// 1.
+    ///
+    /// A page share at this epsilon passes; one beyond it fails the page. A
+    /// small target can concentrate a page's whole residual on its own hits, so
+    /// [`footprint_target_epsilon`] judges a target.
+    #[serde(default = "default_footprint_epsilon")]
+    pub footprint_epsilon: f64,
+    /// The share of one target's own checked hits allowed beyond the ring, from
+    /// 0 to 1.
+    ///
+    /// The per-target floor of [`crate::manifest::TARGET_MIN_CHECKED_HITS`]
+    /// still applies. A value above the page epsilon is deliberate: a page-wide
+    /// residual can sit on one small target, and the target's own hits make the
+    /// share larger.
+    #[serde(default = "default_footprint_target_epsilon")]
+    pub footprint_target_epsilon: f64,
 }
 
 impl Default for Settings {
@@ -344,6 +440,10 @@ impl Default for Settings {
             gain: one(),
             denoise: false,
             max_outside_chart_share: default_max_outside_chart_share(),
+            footprint_ring_texels: default_footprint_ring_texels(),
+            footprint_loaded_size: default_footprint_loaded_size(),
+            footprint_epsilon: default_footprint_epsilon(),
+            footprint_target_epsilon: default_footprint_target_epsilon(),
         }
     }
 }
@@ -576,6 +676,12 @@ impl BakeDescription {
             if page.width == 0 || page.height == 0 {
                 problems.push(format!("page {} has a zero side", page.name));
             }
+            if page.width != page.height {
+                problems.push(format!(
+                    "page {} must be square; the footprint ring converts one UV distance with one page side",
+                    page.name
+                ));
+            }
             if page.width > 4096 || page.height > 4096 {
                 problems.push(format!("page {} is larger than 4096 x 4096", page.name));
             }
@@ -585,10 +691,29 @@ impl BakeDescription {
                     page.name, page.uv_set
                 ));
             }
+            if let Some(placement) = page.placement
+                && let Err(error) = crate::placement::Placement::from_matrix(placement)
+            {
+                problems.push(format!("page {} placement {error}", page.name));
+            }
             for &size in &page.sampled_sizes {
                 if size == 0 || size > 4096 {
                     problems.push(format!(
                         "page {} has sampled size {size}, outside 1 to 4096",
+                        page.name
+                    ));
+                }
+            }
+            for (&size, &margin) in &page.chart_margin_texels {
+                if size == 0 || size > 4096 {
+                    problems.push(format!(
+                        "page {} has chart margin size {size}, outside 1 to 4096",
+                        page.name
+                    ));
+                }
+                if !(margin.is_finite() && margin > 0.0) {
+                    problems.push(format!(
+                        "page {} has chart margin {margin}, which is not above 0",
                         page.name
                     ));
                 }
@@ -751,6 +876,23 @@ impl BakeDescription {
             problems
                 .push("settings.maxOutsideChartShare must be finite and from 0 to 1".to_owned());
         }
+        if self.settings.footprint_ring_texels > 4096 {
+            problems.push("settings.footprintRingTexels must be at most 4096".to_owned());
+        }
+        if !(1..=4096).contains(&self.settings.footprint_loaded_size) {
+            problems.push("settings.footprintLoadedSize must be from 1 to 4096".to_owned());
+        }
+        if !(self.settings.footprint_epsilon.is_finite()
+            && (0.0..=1.0).contains(&self.settings.footprint_epsilon))
+        {
+            problems.push("settings.footprintEpsilon must be finite and from 0 to 1".to_owned());
+        }
+        if !(self.settings.footprint_target_epsilon.is_finite()
+            && (0.0..=1.0).contains(&self.settings.footprint_target_epsilon))
+        {
+            problems
+                .push("settings.footprintTargetEpsilon must be finite and from 0 to 1".to_owned());
+        }
 
         if problems.is_empty() {
             Ok(())
@@ -810,6 +952,32 @@ fn default_max_outside_chart_share() -> f32 {
     0.01
 }
 
+/// The loader's padding ring at the shipped 2048 map.
+///
+/// The loader pads eight texels; the same UV band is two texels at a 512 page,
+/// eight at 2048 and sixteen at 4096.
+fn default_footprint_ring_texels() -> u32 {
+    crate::footprint::DEFAULT_RING_TEXELS
+}
+
+fn default_footprint_loaded_size() -> u32 {
+    crate::footprint::DEFAULT_LOADED_SIZE
+}
+
+/// A page's beyond-ring share is a few hits in its millions of checked hits, so
+/// the default accepts a small gutter residual while a lost chart stays far
+/// above it.
+fn default_footprint_epsilon() -> f64 {
+    crate::footprint::DEFAULT_EPSILON
+}
+
+/// A page's residual can sit on one target, where its own checked hits make the
+/// share larger. One per thousand accepts that concentration while a whole
+/// chart's loss stays far above it.
+fn default_footprint_target_epsilon() -> f64 {
+    crate::footprint::DEFAULT_TARGET_EPSILON
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -827,10 +995,12 @@ mod tests {
                 height: 256,
                 uv_set: 1,
                 sampled_sizes: Vec::new(),
+                chart_margin_texels: Default::default(),
                 targets: vec!["floor".to_owned()],
                 blockers: Vec::new(),
                 no_shadow_cast: Vec::new(),
                 light_groups: Vec::new(),
+                placement: None,
             }],
             lights: vec![Light {
                 name: "key".to_owned(),
@@ -1114,6 +1284,89 @@ mod tests {
         assert!(value.validate().is_err());
 
         value.pages[0].sampled_sizes = vec![4096];
+        assert!(value.validate().is_ok());
+    }
+
+    #[test]
+    fn a_chart_margin_map_resolves_each_sampled_size() {
+        let mut value = minimal();
+        value.pages[0].chart_margin_texels =
+            BTreeMap::from([(4096, 7.0), (2048, 4.0), (1024, 2.0)]);
+        let page = &value.pages[0];
+        assert_eq!(page.chart_margin_at(4096), 7.0);
+        assert_eq!(page.chart_margin_at(2048), 4.0);
+        assert_eq!(page.chart_margin_at(1024), 2.0);
+        assert_eq!(page.chart_margin_at(512), crate::raster::MARGIN_TEXELS);
+        assert_eq!(
+            minimal().pages[0].chart_margin_at(2048),
+            crate::raster::MARGIN_TEXELS
+        );
+    }
+
+    #[test]
+    fn a_chart_margin_map_reads_camel_case_json() {
+        let page: Page = serde_json::from_str(
+            r#"{"name":"room","width":8,"height":8,"chartMarginTexels":{"4096":7.5}}"#,
+        )
+        .expect("page");
+        assert_eq!(page.chart_margin_at(4096), 7.5);
+        assert_eq!(page.chart_margin_at(2048), crate::raster::MARGIN_TEXELS);
+    }
+
+    #[test]
+    fn a_margin_map_rejects_a_typo_or_a_snake_case_name() {
+        let typo = serde_json::from_str::<Page>(
+            r#"{"name":"room","width":8,"height":8,"chartMarginsTexels":{"4096":7.5}}"#,
+        )
+        .expect_err("a misspelled field");
+        assert!(typo.to_string().contains("unknown field"), "{typo}");
+
+        let snake = serde_json::from_str::<Page>(
+            r#"{"name":"room","width":8,"height":8,"chart_margin_texels":{"4096":7.5}}"#,
+        )
+        .expect_err("a snake_case field");
+        assert!(snake.to_string().contains("unknown field"), "{snake}");
+    }
+
+    #[test]
+    fn a_margin_map_rejects_a_repeated_size() {
+        let error = serde_json::from_str::<Page>(
+            r#"{"name":"room","width":8,"height":8,"chartMarginTexels":{"4096":7.5,"4096":4.0}}"#,
+        )
+        .expect_err("a repeated size");
+        let message = error.to_string();
+        assert!(
+            message.contains("4096") && message.contains("more than once"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_chart_margin_must_be_positive_and_on_a_page_size() {
+        let mut value = minimal();
+
+        value.pages[0].chart_margin_texels = BTreeMap::from([(0, 4.0)]);
+        let error = value.validate().expect_err("a zero size");
+        assert!(error.to_string().contains("chart margin size 0"), "{error}");
+
+        value.pages[0].chart_margin_texels = BTreeMap::from([(8192, 4.0)]);
+        let error = value.validate().expect_err("a size above the page limit");
+        assert!(
+            error.to_string().contains("chart margin size 8192"),
+            "{error}"
+        );
+
+        value.pages[0].chart_margin_texels = BTreeMap::from([(4096, 0.0)]);
+        let error = value.validate().expect_err("a zero margin");
+        assert!(error.to_string().contains("chart margin 0"), "{error}");
+
+        value.pages[0].chart_margin_texels = BTreeMap::from([(4096, -1.0)]);
+        assert!(value.validate().is_err());
+
+        value.pages[0].chart_margin_texels = BTreeMap::from([(4096, f32::NAN)]);
+        assert!(value.validate().is_err());
+
+        value.pages[0].chart_margin_texels = BTreeMap::from([(4096, 7.0)]);
         assert!(value.validate().is_ok());
     }
 

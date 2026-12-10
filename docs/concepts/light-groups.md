@@ -24,8 +24,8 @@ The selected rig drives two passes. The direct pass uses only the
 `direct-indirect` lights with positive power. The bounces use every selected
 light, including the `indirect` ones. A scene can therefore split a page's work
 into A/B passes by selecting different groups on different pages: one page bakes
-the indirect light of the live lights, and another bakes the direct and indirect
-light of a bake-only group.
+a group's indirect light, and another bakes the direct and indirect light of a
+bake-only group.
 
 ## Next
 

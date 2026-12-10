@@ -11,7 +11,8 @@ colour and it is not normalised.
 
 ## Reason
 
-Null3D's encoder normalises the atlas, sets the file's `scale`, and keeps every
-covered texel above the near-black line. The material uses `lightMapIntensity`
-of pi. The baker must not copy the game's hand-set strength or its
-`normalisationScale` member.
+A consumer's encoder may normalise the atlas, record a scale, and keep every
+covered texel above its near-black line; the material then applies the
+reciprocal scale. The baker must not copy a consumer's hand-set strength or its
+normalisation member. It writes unnormalised E/pi, so any consumer can apply its
+own scale without undoing one.

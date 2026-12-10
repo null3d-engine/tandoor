@@ -8,7 +8,6 @@ use tandoor::{
     Progress, TraceMode, bake, devices,
 };
 use tandoor_core::bake::{BakeDescription, LightGroup, LightMode};
-use tandoor_core::manifest::TARGET_MAX_OUTSIDE_CHART_SHARE;
 
 fn demo_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo")
@@ -31,6 +30,7 @@ fn options() -> BakeOptions {
         force: false,
         max_outside_chart_share: None,
         direction: tandoor::DirectionOutput::Description,
+        footprint_distance: false,
     }
 }
 
@@ -136,6 +136,7 @@ fn scale_options(
         force: false,
         max_outside_chart_share: None,
         direction: tandoor::DirectionOutput::Description,
+        footprint_distance: false,
     }
 }
 
@@ -381,6 +382,7 @@ fn a_gpu_bake_reports_the_traced_settings() {
     );
     assert_eq!(value["audit"]["sizes"][0]["chartOverlaps"], 0);
     assert_eq!(value["audit"]["sizes"][0]["marginConflicts"], 0);
+    assert_eq!(value["audit"]["sizes"][0]["marginTexels"], 8.0);
     assert!(
         value["audit"]["models"]
             .as_array()
@@ -660,6 +662,7 @@ fn a_software_bake_needs_no_ray_queries() {
     assert!(report.texels.charts > 0);
     assert_eq!(value["audit"]["marginConflicts"], 0);
     assert_eq!(value["audit"]["marginTexels"], 8.0);
+    assert_eq!(value["audit"]["sizes"][0]["marginTexels"], 8.0);
     assert_eq!(value["audit"]["shippedSize"], 2048);
     assert_eq!(value["audit"]["bakeSize"], 512);
     assert_eq!(value["audit"]["sampledSizes"], serde_json::json!([2048]));
@@ -683,9 +686,9 @@ fn the_demo_page_reports_its_footprint_share() {
         return;
     }
 
+    // The demo's shipping page. The ring converts to bake-page texels through
+    // the page side, so this page states the same UV band as any other.
     let mut description = BakeDescription::load(description_path()).expect("bake");
-    description.pages[0].width = 256;
-    description.pages[0].height = 256;
     description.scene.file = demo_dir().join("demo-room.glb").display().to_string();
     description.settings.bounces = 1;
     description.settings.diffuse_bounces = 1;
@@ -694,69 +697,113 @@ fn the_demo_page_reports_its_footprint_share() {
     let mut options = options();
     options.bake = path.clone();
     options.software = true;
-    options.samples = Some(4);
+    // One sample keeps the shipping-page run short. The shares are a
+    // one-sample measurement, not the whole bake.
+    options.samples = Some(1);
     let output = path.with_extension("out");
     options.output = Some(OutputTarget::Folder(output.clone()));
 
     let report = bake(&options, &CancellationToken::new(), |_| {}).expect("the demo bake");
-    assert_eq!(report.footprint.max_outside_chart_share, 0.01);
+    let footprint = &report.footprint;
+    assert_eq!(footprint.basis, "paddingRing");
+    assert_eq!(footprint.ring_texels, 8);
+    assert_eq!(footprint.loaded_size, 2048);
+    assert_eq!(footprint.epsilon, 0.0);
+    assert_eq!(footprint.target_epsilon, 1e-3);
+    assert!((footprint.allowed_uv_distance - 8.0 / 2048.0).abs() < 1e-12);
     assert!(
-        report.footprint.checked_hits > 0,
+        (footprint.band_texels - 8.0).abs() < 1e-9,
+        "the 2048 page turns the ring into eight page texels: {}",
+        footprint.band_texels
+    );
+    assert!(
+        footprint.checked_hits > 0,
         "one bounce must shade the demo's target surfaces"
     );
-    assert!(report.footprint.outside_chart_hits <= report.footprint.checked_hits);
-    assert!(
-        report.footprint.outside_chart_share <= 0.01,
-        "the demo's current atlas must pass its own limit: {}",
-        report.footprint.outside_chart_share
+    assert!(footprint.outside_chart_hits <= footprint.checked_hits);
+    assert!(footprint.beyond_band_hits <= footprint.outside_chart_hits);
+    assert_eq!(footprint.status, FootprintStatus::Passed);
+    assert_eq!(
+        footprint.distance_buckets.total(),
+        footprint.outside_chart_hits,
+        "the distance bands partition the outside-chart hits"
     );
-    assert!(report.footprint.page_covered_share > 0.0);
-    assert_eq!(report.footprint.targets.len(), 36);
+    assert!(footprint.page_covered_share > 0.0);
+    assert_eq!(footprint.targets.len(), 36);
     assert!(
-        report
-            .footprint
+        footprint
+            .targets
+            .iter()
+            .all(|target| target.beyond_band_hits == 0),
+        "every demo target stays inside the ring"
+    );
+    assert!(
+        footprint
             .targets
             .iter()
             .all(|target| target.status == FootprintStatus::Passed),
-        "every demo target passes its own rule"
+        "every demo target passes the ring: {:?}",
+        footprint
+            .targets
+            .iter()
+            .filter(|target| target.status == FootprintStatus::Failed)
+            .map(|target| (
+                target.name.as_str(),
+                target.beyond_band_hits,
+                target.checked_hits
+            ))
+            .collect::<Vec<_>>()
     );
-    let worst = report
-        .footprint
+    let worst = footprint
         .targets
         .iter()
-        .max_by(|left, right| {
-            left.outside_chart_share
-                .total_cmp(&right.outside_chart_share)
-        })
+        .max_by(|left, right| left.beyond_band_share.total_cmp(&right.beyond_band_share))
         .expect("a target");
-    assert_eq!(worst.status, FootprintStatus::Passed);
-    assert!(worst.outside_chart_share <= TARGET_MAX_OUTSIDE_CHART_SHARE);
     eprintln!(
-        "demo footprint at a 256 page: {} of {} checked hits outside the chart ({:.4}%), page coverage {:.2}%; worst target {} at {:.4}%",
-        report.footprint.outside_chart_hits,
-        report.footprint.checked_hits,
-        report.footprint.outside_chart_share * 100.0,
-        report.footprint.page_covered_share * 100.0,
+        "demo footprint at the 2048 page: {} of {} checked hits outside the chart ({:.4}%), {} beyond the {:.1}-texel ring ({:.3e}); bands {:?}; page coverage {:.2}%; worst target {} at {:.3e} beyond",
+        footprint.outside_chart_hits,
+        footprint.checked_hits,
+        footprint.outside_chart_share * 100.0,
+        footprint.beyond_band_hits,
+        footprint.band_texels,
+        footprint.beyond_band_share,
+        footprint.distance_buckets,
+        footprint.page_covered_share * 100.0,
         worst.name,
-        worst.outside_chart_share * 100.0
+        worst.beyond_band_share
     );
 
     let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(value["footprint"]["status"], "passed");
+    assert_eq!(value["footprint"]["basis"], "paddingRing");
+    assert_eq!(value["footprint"]["ringTexels"].as_u64(), Some(8));
+    assert_eq!(value["footprint"]["loadedSize"].as_u64(), Some(2048));
+    assert_eq!(value["footprint"]["epsilon"].as_f64(), Some(0.0));
+    assert_eq!(value["footprint"]["targetEpsilon"].as_f64(), Some(1e-3));
     assert_eq!(
         value["footprint"]["checkedHits"].as_u64(),
-        Some(report.footprint.checked_hits)
+        Some(footprint.checked_hits)
     );
     assert_eq!(
         value["footprint"]["outsideChartHits"].as_u64(),
-        Some(report.footprint.outside_chart_hits)
+        Some(footprint.outside_chart_hits)
     );
+    assert_eq!(
+        value["footprint"]["beyondBandHits"].as_u64(),
+        Some(footprint.beyond_band_hits)
+    );
+    assert_eq!(
+        value["footprint"]["distanceBuckets"]["underOne"].as_u64(),
+        Some(footprint.distance_buckets.under_one)
+    );
+    assert_eq!(value["footprint"]["flatStatus"], "passed");
     let targets = value["footprint"]["targets"]
         .as_array()
         .expect("the target records");
     assert_eq!(targets.len(), 36);
     assert!(targets.iter().all(|target| target["status"] == "passed"));
+    assert!(targets[0]["distanceBuckets"].is_object());
     assert!(value["texels"].get("outsideChart").is_none());
 
     let _ = std::fs::remove_dir_all(&output);
@@ -779,6 +826,8 @@ fn a_page_subset_bakes_and_records_its_rig() {
     let mut options = options();
     options.bake = path.clone();
     options.software = true;
+    // One sample keeps the shipping-page run short. The shares are a
+    // one-sample measurement, not the whole bake.
     options.samples = Some(1);
     let output = path.with_extension("out");
     options.output = Some(OutputTarget::Folder(output.clone()));
@@ -922,6 +971,7 @@ fn a_page_sampled_size_reaches_the_manifest() {
         force: false,
         max_outside_chart_share: None,
         direction: tandoor::DirectionOutput::Description,
+        footprint_distance: false,
     };
     let report = bake(&options, &CancellationToken::new(), |_| {}).expect("page sampled sizes");
     let manifest =

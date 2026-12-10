@@ -153,6 +153,11 @@ pub struct Mesh {
     pub target: bool,
     pub blocker: bool,
     pub casts_shadow: bool,
+    /// The glTF node instance that owns this primitive. Primitives of one node
+    /// share a group and are one engine mesh; two nodes that reference one glTF
+    /// mesh are separate instances. The chart margin does not separate
+    /// primitives of one group.
+    pub group: u32,
 }
 
 /// The flattened scene.
@@ -420,6 +425,7 @@ impl Scene {
                     target: is_target,
                     blocker: is_blocker,
                     casts_shadow,
+                    group: node.index() as u32,
                 });
             }
         }
@@ -614,10 +620,13 @@ fn load_texture_ref(
 
 /// Decode one glTF image into straight eight-bit RGBA.
 ///
-/// The store is eight bits a channel: a 16-bit PNG or TIFF, or a float image,
-/// is quantized here and uploaded as eight-bit RGBA. The public docs record the
-/// exclusion; a higher-precision base colour or metallic-roughness source is
-/// outside a bit-exact match.
+/// The store is eight bits a channel. A 16-bit sample converts by
+/// `value / 257`, rounded, which is the sixteen-to-eight-bit UNORM mapping; a
+/// sample stored as two identical bytes returns that byte exactly, which is
+/// how the reference assets store their 16-bit images. A float sample is
+/// clamped to the unit interval and scaled by 255 with rounding. A
+/// higher-precision source generally loses precision in this store; the public
+/// docs record the limit.
 fn decode_image(name: &str, data: &mut gltf::image::Data) -> Result<TextureImage, SceneError> {
     use gltf::image::Format;
 
@@ -625,19 +634,22 @@ fn decode_image(name: &str, data: &mut gltf::image::Data) -> Result<TextureImage
     let pixels = std::mem::take(&mut data.pixels);
     let (width, height, format) = (data.width, data.height, data.format);
     let texels = width as usize * height as usize;
-    let channels = match format {
-        Format::R8 => 1,
-        Format::R8G8 => 2,
-        Format::R8G8B8 => 3,
-        Format::R8G8B8A8 => 4,
-        Format::R16 => 2,
-        Format::R16G16 => 4,
-        Format::R16G16B16 => 6,
-        Format::R16G16B16A16 => 8,
-        Format::R32G32B32FLOAT => 12,
-        Format::R32G32B32A32FLOAT => 16,
+    // Components per texel and bytes per texel are different measures for the
+    // wider formats: a two-channel 16-bit texel holds two components in four
+    // bytes. The size check counts bytes; the decode loop counts components.
+    let (components, bytes_per_texel) = match format {
+        Format::R8 => (1, 1),
+        Format::R8G8 => (2, 2),
+        Format::R8G8B8 => (3, 3),
+        Format::R8G8B8A8 => (4, 4),
+        Format::R16 => (1, 2),
+        Format::R16G16 => (2, 4),
+        Format::R16G16B16 => (3, 6),
+        Format::R16G16B16A16 => (4, 8),
+        Format::R32G32B32FLOAT => (3, 12),
+        Format::R32G32B32A32FLOAT => (4, 16),
     };
-    let expected = texels * channels;
+    let expected = texels * bytes_per_texel;
     if pixels.len() != expected {
         return Err(SceneError::TextureSize {
             name: name.to_owned(),
@@ -656,14 +668,13 @@ fn decode_image(name: &str, data: &mut gltf::image::Data) -> Result<TextureImage
         let mut rgba = vec![0_u8; texels * 4];
         for texel in 0..texels {
             for channel in 0..4 {
-                let value = if channel < channels {
-                    channel_value(format, &pixels, texel, channel, channels)
+                rgba[texel * 4 + channel] = if channel < components {
+                    channel_byte(format, &pixels, texel, channel, bytes_per_texel)
                 } else if channel == 3 {
-                    1.0
+                    255
                 } else {
-                    0.0
+                    0
                 };
-                rgba[texel * 4 + channel] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         }
         rgba
@@ -677,27 +688,35 @@ fn decode_image(name: &str, data: &mut gltf::image::Data) -> Result<TextureImage
     })
 }
 
-/// One channel of one texel, in the unit interval.
-fn channel_value(
+/// One channel of one texel, as an eight-bit sample.
+///
+/// `bytes_per_texel` locates the texel's first byte; the component's own width
+/// locates its value within the texel. The decoded buffer is native endian, as
+/// the image crate produces it.
+fn channel_byte(
     format: gltf::image::Format,
     pixels: &[u8],
     texel: usize,
     channel: usize,
-    channels: usize,
-) -> f32 {
+    bytes_per_texel: usize,
+) -> u8 {
     use gltf::image::Format;
 
+    let texel_at = texel * bytes_per_texel;
     match format {
-        Format::R8 | Format::R8G8 | Format::R8G8B8 | Format::R8G8B8A8 => {
-            f32::from(pixels[texel * channels + channel]) / 255.0
-        }
+        Format::R8 | Format::R8G8 | Format::R8G8B8 | Format::R8G8B8A8 => pixels[texel_at + channel],
         Format::R16 | Format::R16G16 | Format::R16G16B16 | Format::R16G16B16A16 => {
-            let at = (texel * channels + channel) * 2;
-            f32::from(u16::from_le_bytes([pixels[at], pixels[at + 1]])) / 65_535.0
+            let at = texel_at + channel * 2;
+            let sample = u16::from_ne_bytes([pixels[at], pixels[at + 1]]);
+            // Sixteen-bit UNORM to eight-bit: value / 257, rounded. A sample
+            // duplicated into both bytes returns that byte exactly.
+            (f32::from(sample) / 257.0).round() as u8
         }
         Format::R32G32B32FLOAT | Format::R32G32B32A32FLOAT => {
-            let at = (texel * channels + channel) * 4;
-            f32::from_le_bytes([pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]])
+            let at = texel_at + channel * 4;
+            let sample =
+                f32::from_ne_bytes([pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]);
+            (sample.clamp(0.0, 1.0) * 255.0).round() as u8
         }
     }
 }
@@ -900,6 +919,220 @@ mod tests {
     }
 
     #[test]
+    fn a_sixteen_bit_rgba_image_decodes_its_channels() {
+        use gltf::image::Format;
+
+        // A 2 x 2 RGBA16 image. The byte count is four times the component
+        // count here, which the decode once mistook for the channel count and
+        // read past the buffer.
+        let values = [
+            0_u16, 65_535, 32_768, 65_535, // texel 0
+            65_535, 0, 0, 65_535, // texel 1
+            1_000, 2_000, 3_000, 4_000, // texel 2
+            65_535, 65_535, 65_535, 65_535, // texel 3
+        ];
+        let pixels = values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect();
+        let mut data = gltf::image::Data {
+            pixels,
+            format: Format::R16G16B16A16,
+            width: 2,
+            height: 2,
+        };
+        let image = decode_image("rgba16", &mut data).expect("decode");
+        assert_eq!((image.width, image.height), (2, 2));
+        assert_eq!(&image.rgba[0..4], &[0, 255, 128, 255]);
+        assert_eq!(&image.rgba[4..8], &[255, 0, 0, 255]);
+        assert_eq!(&image.rgba[8..12], &[4, 8, 12, 16]);
+        assert_eq!(&image.rgba[12..16], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_byte_duplicated_sixteen_bit_image_matches_its_eight_bit_store() {
+        use gltf::image::Format;
+
+        // The reference assets store 16-bit samples as two identical bytes.
+        // The sixteen-to-eight-bit conversion must return that byte exactly.
+        let duplicated = [
+            0x0000_u16, 0x8080, 0x0101, 0xFFFF, 0x7F7F, 0x0000, 0xFFFF, 0x8080,
+        ];
+        let expected = [0x00_u8, 0x80, 0x01, 0xFF, 0x7F, 0x00, 0xFF, 0x80];
+
+        let sixteen_pixels = duplicated
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect();
+        let mut sixteen = gltf::image::Data {
+            pixels: sixteen_pixels,
+            format: Format::R16G16B16A16,
+            width: 2,
+            height: 1,
+        };
+        let sixteen_image = decode_image("duplicated16", &mut sixteen).expect("decode");
+        assert_eq!(sixteen_image.rgba, expected.to_vec());
+
+        // The same texels stored as eight-bit RGBA decode to the same store, so
+        // the sampler reads the same bytes for both sources.
+        let mut eight = gltf::image::Data {
+            pixels: expected.to_vec(),
+            format: Format::R8G8B8A8,
+            width: 2,
+            height: 1,
+        };
+        let eight_image = decode_image("duplicated8", &mut eight).expect("decode");
+        assert_eq!(sixteen_image.rgba, eight_image.rgba);
+
+        // A textured sample is a function of the store, so the two sources
+        // sample identically at texel centres and between them.
+        let wrap = [WrapMode::Repeat; 2];
+        let identity = TextureTransform::default();
+        for uv in [[0.25, 0.5], [0.75, 0.5], [0.5, 0.5], [0.13, 0.62]] {
+            assert_eq!(
+                sixteen_image.sample_base(uv, wrap, &identity),
+                eight_image.sample_base(uv, wrap, &identity),
+                "sample at {uv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sixteen_bit_luma_image_fills_the_missing_channels() {
+        use gltf::image::Format;
+
+        let values = [0_u16, 65_535];
+        let pixels = values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect();
+        let mut data = gltf::image::Data {
+            pixels,
+            format: Format::R16,
+            width: 2,
+            height: 1,
+        };
+        let image = decode_image("luma16", &mut data).expect("decode");
+        assert_eq!(&image.rgba[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&image.rgba[4..8], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_float_image_decodes_to_eight_bit() {
+        use gltf::image::Format;
+
+        let values = [0.0_f32, 0.5, 1.0, 1.0];
+        let pixels = values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect();
+        let mut data = gltf::image::Data {
+            pixels,
+            format: Format::R32G32B32A32FLOAT,
+            width: 1,
+            height: 1,
+        };
+        let image = decode_image("float", &mut data).expect("decode");
+        assert_eq!(image.rgba, vec![0, 128, 255, 255]);
+    }
+
+    #[test]
+    fn the_eight_bit_luma_and_packed_formats_decode_their_channels() {
+        use gltf::image::Format;
+
+        // Two texels per format, so a one-byte stride error shows on the
+        // second texel as well as the first.
+        type Case = (Format, &'static [u8], [[u8; 4]; 2]);
+        let cases: [Case; 3] = [
+            (Format::R8, &[0, 255], [[0, 0, 0, 255], [255, 0, 0, 255]]),
+            (
+                Format::R8G8,
+                &[0, 1, 2, 3],
+                [[0, 1, 0, 255], [2, 3, 0, 255]],
+            ),
+            (
+                Format::R8G8B8,
+                &[0, 1, 2, 3, 4, 5],
+                [[0, 1, 2, 255], [3, 4, 5, 255]],
+            ),
+        ];
+        for (format, pixels, expected) in cases {
+            let mut data = gltf::image::Data {
+                pixels: pixels.to_vec(),
+                format,
+                width: 2,
+                height: 1,
+            };
+            let image = decode_image("packed", &mut data).expect("decode");
+            assert_eq!(image.rgba, expected.concat(), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn the_two_and_three_channel_sixteen_bit_formats_decode_their_channels() {
+        use gltf::image::Format;
+
+        // RG16 and RGB16 have two and three components in twice as many bytes.
+        // The second texel pins the texel stride against the component count.
+        let rg = [0x0101_u16, 0x0202, 0x0303, 0x0404];
+        let pixels = rg.iter().flat_map(|value| value.to_ne_bytes()).collect();
+        let mut data = gltf::image::Data {
+            pixels,
+            format: Format::R16G16,
+            width: 2,
+            height: 1,
+        };
+        let image = decode_image("rg16", &mut data).expect("decode");
+        assert_eq!(image.rgba, vec![1, 2, 0, 255, 3, 4, 0, 255]);
+
+        let rgb = [0x0101_u16, 0x0202, 0x0303, 0x0404, 0x0505, 0x0606];
+        let pixels = rgb.iter().flat_map(|value| value.to_ne_bytes()).collect();
+        let mut data = gltf::image::Data {
+            pixels,
+            format: Format::R16G16B16,
+            width: 2,
+            height: 1,
+        };
+        let image = decode_image("rgb16", &mut data).expect("decode");
+        assert_eq!(image.rgba, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn the_three_channel_float_format_decodes_and_clamps() {
+        use gltf::image::Format;
+
+        // The first texel maps the unit interval; the second pins the
+        // twelve-byte stride and the clamp at both ends.
+        let values = [0.0_f32, 0.5, 1.0, 2.0, -1.0, 0.5];
+        let pixels = values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect();
+        let mut data = gltf::image::Data {
+            pixels,
+            format: Format::R32G32B32FLOAT,
+            width: 2,
+            height: 1,
+        };
+        let image = decode_image("rgb32f", &mut data).expect("decode");
+        assert_eq!(image.rgba, vec![0, 128, 255, 255, 255, 0, 128, 255]);
+    }
+
+    #[test]
+    fn an_image_with_the_wrong_byte_count_is_refused() {
+        use gltf::image::Format;
+
+        let mut data = gltf::image::Data {
+            pixels: vec![0; 4],
+            format: Format::R16G16B16A16,
+            width: 2,
+            height: 2,
+        };
+        let error = decode_image("short", &mut data).expect_err("too short");
+        assert!(error.to_string().contains("needs 32"), "{error}");
+    }
+
+    #[test]
     fn the_demo_materials_load_their_textures() {
         let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
         let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake.pages[0]).expect("scene");
@@ -1064,10 +1297,12 @@ mod tests {
             height: 32,
             uv_set,
             sampled_sizes: Vec::new(),
+            chart_margin_texels: Default::default(),
             targets: vec!["floor".to_owned()],
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
+            placement: None,
         };
         let result = Scene::load(dir.join("scene.gltf"), &page);
         (dir, result)
@@ -1144,6 +1379,38 @@ mod tests {
             matches!(error, SceneError::TextureUvSet { uv_set: 1, .. }),
             "{error:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn primitives_of_one_node_share_a_group_and_another_node_does_not() {
+        let (dir, result) = texture_scene(1, |value| {
+            let primitive = value["meshes"][0]["primitives"][0].clone();
+            value["meshes"][0]["primitives"] =
+                serde_json::json!([primitive.clone(), primitive.clone()]);
+            value["meshes"]
+                .as_array_mut()
+                .expect("meshes")
+                .push(serde_json::json!({ "name": "other", "primitives": [primitive] }));
+            value["nodes"]
+                .as_array_mut()
+                .expect("nodes")
+                .push(serde_json::json!({ "name": "other", "mesh": 1 }));
+            // A second node references the first mesh. Its primitives are a
+            // separate engine mesh instance, not the same group as node 0.
+            value["nodes"]
+                .as_array_mut()
+                .expect("nodes")
+                .push(serde_json::json!({ "name": "instance", "mesh": 0 }));
+            value["scenes"][0]["nodes"] = serde_json::json!([0, 1, 2]);
+        });
+        let scene = result.expect("scene");
+        assert_eq!(scene.meshes.len(), 5);
+        assert_eq!(scene.meshes[0].group, 0);
+        assert_eq!(scene.meshes[1].group, 0);
+        assert_eq!(scene.meshes[2].group, 1);
+        assert_eq!(scene.meshes[3].group, 2);
+        assert_eq!(scene.meshes[4].group, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

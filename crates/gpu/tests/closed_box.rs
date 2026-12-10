@@ -1,0 +1,281 @@
+//! The closed-box bounce series as a public analytic test.
+//!
+//! A 2 m interior cube with a Lambertian albedo of 0.5 and a 100 W point lamp
+//! at its centre, in an indirect-only group. The stored value is the **incident
+//! irradiance divided by pi** at the floor centre: the radiance a white
+//! Lambertian floor would leave. It does not include the floor's own albedo,
+//! which the engine applies, and it excludes the lamp's direct light.
+//!
+//! Derivation of the expected values:
+//!
+//! - The first term is the exact transport integral over the five hit faces:
+//!   `E1 = (rho / pi) * integral L_d(Q) * cos_probe * cos_hit / r_QP^2 dA`,
+//!   with `L_d(Q) = P cos_lamp(Q) / (4 pi^2 r_Q^2)`. A 1200 x 1200 midpoint
+//!   quadrature on each face gives 0.748024.
+//! - Later terms apply the same diffuse transport operator. The public CPU
+//!   reference `scripts/closed_box_reference.py` (cosine-weighted paths,
+//!   1,000,000 paths, seed 12345, 9 bounces) gives the cumulative means
+//!   0.747723, 1.091774, 1.259815 and 1.421037 at 1, 2, 3 and 8 bounces.
+//!   The expected constants are those values rounded to four decimals.
+//!
+//! The estimator's standard error is about 0.2 per cent at 65,536 samples
+//! (one sigma), so the tolerance is 0.5 per cent: about 2.5 sigma, which
+//! leaves room for device rounding across the two intersection paths. One
+//! extra or missing bounce changes the value by 6 per cent or more at three
+//! bounces, so the test still catches a bounce-semantics difference.
+
+use std::collections::BTreeMap;
+
+use tandoor_core::bake::{
+    BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SCHEMA_VERSION, SceneRef,
+    Settings,
+};
+use tandoor_core::raster::{Rasterised, rasterise};
+use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
+use tandoor_gpu::{
+    TraceInputs, UploadedScene, open_device, skip_without_adapter, trace_page, upload_scene,
+};
+
+/// Half the interior side, in metres: the cube spans -1 to 1 on every axis.
+const HALF: f32 = 1.0;
+/// The diffuse albedo of every face.
+const ALBEDO: f32 = 0.5;
+/// The lamp's radiant power, in watts.
+const WATTS: f32 = 100.0;
+/// The samples for each probe value.
+const SAMPLES: u32 = 65_536;
+/// About 2.5 standard errors of the 65,536-sample estimate, and far below the
+/// 6 per cent that one extra or missing bounce changes at three bounces.
+const TOLERANCE: f32 = 0.005;
+/// The diffuse bounce count and the CPU reference's value for each.
+const EXPECTED: [(u32, f32); 4] = [(1, 0.7477), (2, 1.0918), (3, 1.2598), (8, 1.4210)];
+
+/// One inward-facing quad as four positions, four normals and two triangles.
+fn quad(corners: [[f32; 3]; 4], normal: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
+    (corners.to_vec(), vec![normal; 4], vec![0, 1, 2, 0, 2, 3])
+}
+
+/// The closed box: a floor target at y = -1 and five blocker faces, all
+/// inward-facing.
+fn box_scene() -> Scene {
+    let a = HALF;
+    let (floor_positions, floor_normals, floor_indices) = quad(
+        [[-a, -a, -a], [-a, -a, a], [a, -a, a], [a, -a, -a]],
+        [0.0, 1.0, 0.0],
+    );
+    let floor_light_uvs = vec![[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
+
+    let faces = [
+        quad(
+            [[-a, a, -a], [a, a, -a], [a, a, a], [-a, a, a]],
+            [0.0, -1.0, 0.0],
+        ),
+        quad(
+            [[-a, -a, -a], [a, -a, -a], [a, a, -a], [-a, a, -a]],
+            [0.0, 0.0, 1.0],
+        ),
+        quad(
+            [[a, -a, a], [-a, -a, a], [-a, a, a], [a, a, a]],
+            [0.0, 0.0, -1.0],
+        ),
+        quad(
+            [[-a, -a, a], [-a, -a, -a], [-a, a, -a], [-a, a, a]],
+            [1.0, 0.0, 0.0],
+        ),
+        quad(
+            [[a, -a, -a], [a, -a, a], [a, a, a], [a, a, -a]],
+            [-1.0, 0.0, 0.0],
+        ),
+    ];
+    let mut box_positions = Vec::with_capacity(20);
+    let mut box_normals = Vec::with_capacity(20);
+    let mut box_indices = Vec::with_capacity(30);
+    for (positions, normals, indices) in faces {
+        let base = box_positions.len() as u32;
+        box_positions.extend(positions);
+        box_normals.extend(normals);
+        box_indices.extend(indices.iter().map(|index| base + index));
+    }
+
+    Scene {
+        meshes: vec![
+            Mesh {
+                name: "floor".to_owned(),
+                positions: floor_positions,
+                normals: floor_normals,
+                light_uvs: floor_light_uvs,
+                material_uvs: Vec::new(),
+                indices: floor_indices,
+                material: 0,
+                target: true,
+                blocker: false,
+                casts_shadow: true,
+                group: 0,
+            },
+            Mesh {
+                name: "box".to_owned(),
+                positions: box_positions,
+                normals: box_normals,
+                light_uvs: Vec::new(),
+                material_uvs: Vec::new(),
+                indices: box_indices,
+                material: 0,
+                target: false,
+                blocker: true,
+                casts_shadow: true,
+                group: 1,
+            },
+        ],
+        materials: vec![Material {
+            name: "wall".to_owned(),
+            base_color: [ALBEDO; 3],
+            base_color_alpha: 1.0,
+            metallic: 0.0,
+            roughness: 1.0,
+            emissive: [0.0; 3],
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+        }],
+        images: Vec::new(),
+        triangle_count: 12,
+    }
+}
+
+/// The box's bake description at one diffuse bounce count.
+fn box_bake(bounces: u32) -> BakeDescription {
+    BakeDescription {
+        schema_version: SCHEMA_VERSION,
+        scene: SceneRef {
+            file: "box.glb".to_owned(),
+            unit_scale: 1.0,
+        },
+        pages: vec![Page {
+            name: "box".to_owned(),
+            width: 1,
+            height: 1,
+            uv_set: 1,
+            sampled_sizes: Vec::new(),
+            chart_margin_texels: BTreeMap::new(),
+            targets: vec!["floor".to_owned()],
+            blockers: vec!["box".to_owned()],
+            no_shadow_cast: Vec::new(),
+            light_groups: Vec::new(),
+            placement: None,
+        }],
+        lights: vec![Light {
+            name: "lamp".to_owned(),
+            kind: LightKind::Point,
+            group: Some("room".to_owned()),
+            mode: Some(LightMode::Indirect),
+            position: Some([0.0, 0.0, 0.0]),
+            target: None,
+            direction: None,
+            color: [1.0; 3],
+            watts: WATTS,
+            radius: 0.0,
+            spot_size_deg: None,
+            spot_blend: None,
+            range: None,
+            cast_shadows: true,
+            area: None,
+        }],
+        groups: vec![LightGroup {
+            name: "room".to_owned(),
+            mode: LightMode::Indirect,
+        }],
+        direction: None,
+        settings: Settings {
+            samples: SAMPLES,
+            bounces,
+            diffuse_bounces: bounces,
+            indirect_clamp: 0.0,
+            seed: 0,
+            gain: 1.0,
+            denoise: false,
+            max_outside_chart_share: 0.01,
+            ..Settings::default()
+        },
+        sources: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn the_closed_box_follows_the_truncated_bounce_series() {
+    let scene = box_scene();
+    let base = box_bake(1);
+    let raster = rasterise(&scene, &base.pages[0]).expect("raster");
+    assert_eq!(
+        raster.texels.len(),
+        1,
+        "the 1x1 floor probe must be one texel"
+    );
+    assert_eq!(raster.texels[0].page, 0);
+
+    // The software hierarchy path needs no ray queries, so it runs on any
+    // adapter; only a machine with no adapter at all skips the series.
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        skip_without_adapter("no GPU adapter for the closed-box bounce series");
+        return;
+    };
+    assert_series(&device, &queue, &scene, &raster, true, None);
+
+    // The hardware path needs ray queries. A runner without them still checks
+    // the software path above.
+    match open_device(true) {
+        Ok((_adapter, device, queue)) => {
+            let uploaded = upload_scene(&device, &queue, &scene).expect("structures");
+            assert_series(&device, &queue, &scene, &raster, false, Some(&uploaded));
+        }
+        Err(error) => {
+            eprintln!("skipping the hardware ray-query half of the closed-box series: {error}");
+        }
+    }
+}
+
+/// Check the bounce series on one intersection path.
+fn assert_series(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &Scene,
+    raster: &Rasterised,
+    software: bool,
+    uploaded: Option<&UploadedScene>,
+) {
+    for (bounces, expected) in EXPECTED {
+        let bake = box_bake(bounces);
+        let lights = bake
+            .lights_for_page(&bake.pages[0])
+            .expect("the page's lights");
+        let inputs = TraceInputs {
+            uploaded,
+            scene,
+            raster,
+            bake: &bake,
+            page_name: "box",
+            lights: &lights,
+            direction: None,
+            footprint_distance: false,
+        };
+        let report =
+            trace_page(device, queue, &inputs, SAMPLES, software, |_, _| true).expect("trace");
+        assert_eq!(report.light_count, 1, "bounces {bounces}");
+        assert_eq!(
+            report.direct_count, 0,
+            "an indirect-only lamp never reaches the direct pass"
+        );
+
+        // The incident E/pi at the floor; the floor's own albedo is not part
+        // of the stored value.
+        let value = report.radiance[0][0];
+        assert!(value.is_finite(), "bounces {bounces}: {value}");
+        let relative = (value - expected).abs() / expected;
+        assert!(
+            relative <= TOLERANCE,
+            "bounces {bounces} on the {} path: {value:.6} against {expected:.4} ({:.3}%)",
+            if software { "software" } else { "hardware" },
+            100.0 * relative
+        );
+    }
+}

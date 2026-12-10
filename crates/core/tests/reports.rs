@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use tandoor_core::exr::{ExrError, write_radiance};
 use tandoor_core::raster::{
-    MarginConflict, ModelAudit, PageAudit, SizeAudit, TriangleOverlap, ZeroAreaTriangle,
+    MARGIN_TEXELS, MarginConflict, ModelAudit, PageAudit, SizeAudit, TriangleOverlap,
+    ZeroAreaTriangle,
 };
 
 fn overlap(index: u32) -> TriangleOverlap {
@@ -20,7 +21,9 @@ fn overlap(index: u32) -> TriangleOverlap {
 fn size(size: u32, charts: u64, models: Vec<ModelAudit>) -> SizeAudit {
     SizeAudit {
         size,
+        margin_texels: MARGIN_TEXELS,
         charts,
+        sub_texel_shares: None,
         overlaps: Vec::new(),
         margin_conflicts: Vec::new(),
         models,

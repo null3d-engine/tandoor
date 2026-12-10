@@ -77,7 +77,7 @@ for a figure that is harder to read. Use the line floors.
   supports ray queries. On Linux, lavapipe supplies the software path and the
   hardware path skips.
 - `#[cfg(test)]` modules live in the measured files and count as covered. The
-  figures are therefore a little above the production-only numbers.
+  figures are therefore a little above the whole-run numbers.
 
 The check script treats an empty report, a gated crate with no lines, and a
 report with no gated lines as failures. It has a self-test:

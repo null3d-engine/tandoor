@@ -196,23 +196,26 @@ pub fn ray_query_smoke() -> Result<SmokeReport> {
         ],
     });
 
-    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-        label: Some("smoke trace"),
-    });
-    {
-        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-            label: Some("smoke pass"),
-            timestamp_writes: None,
+    crate::trace::gpu_scope(&device, "the smoke dispatch", || {
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("smoke trace"),
         });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&output, 0, &staging, 0, 16);
-    queue.submit(Some(encoder.finish()));
-    device
-        .poll(PollType::wait_indefinitely())
-        .context("the trace did not finish")?;
+        {
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("smoke pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&output, 0, &staging, 0, 16);
+        queue.submit(Some(encoder.finish()));
+        device
+            .poll(PollType::wait_indefinitely())
+            .context("the trace did not finish")?;
+        Ok(())
+    })?;
 
     let slice = staging.slice(..);
     let (sender, receiver) = std::sync::mpsc::channel();

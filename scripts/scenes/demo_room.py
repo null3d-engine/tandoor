@@ -26,6 +26,7 @@ import os
 import sys
 
 import bpy
+import numpy as np
 from mathutils import Vector
 
 ROOM_CUTS = 96
@@ -33,6 +34,24 @@ FURNITURE_CUTS = 8
 PAGE_SIZE = 2048
 TEXTURE_SIZE = 256
 TEXTURE_DIR = "textures"
+
+# The light-map charts are packed for the coarsest page a consumer samples:
+# the footprint tests rasterise the page at this side. A texel is chart only
+# when its centre is inside a triangle or holds a triangle's centroid, so a
+# chart whose triangles are thin against that page's lattice leaves texels
+# that the mask does not claim. The floor and the pack gap follow the room
+# repair: a chart is widened until its thinnest triangle keeps two texels of
+# altitude, a chart no wider than the fragile limit is widened as a whole,
+# and packed charts keep a fixed gap.
+FOOTPRINT_PAGE = 256
+MIN_CHART_ALTITUDE_TEXELS = 2.0
+FRAGILE_CHART_TEXELS = 64.0
+PACK_GAP_TEXELS = 2.5
+# Distinct surfaces must not lie on one another: a ray grazing the contact
+# would meet two triangles at the same point, and the two paths can pick
+# different ones. Every object that rests on another is lifted clear by this
+# gap, which is invisible at the scene's scale.
+CONTACT_GAP = 0.001
 
 
 def parse_args():
@@ -415,10 +434,12 @@ def build_room(mats):
         plane("wall_west", (4.0, 2.8), (-3.0, 0.0, 1.4), (math.pi / 2.0, 0.0, math.pi / 2.0), ROOM_CUTS, mats["plaster"])
     )
 
-    targets.append(box("table_top", (1.4, 0.8, 0.06), (0.5, 0.0, 0.75), FURNITURE_CUTS, mats["oak"]))
+    targets.append(
+        box("table_top", (1.4, 0.8, 0.06), (0.5, 0.0, 0.75 + 2.0 * CONTACT_GAP), FURNITURE_CUTS, mats["oak"])
+    )
     for index, (x, y) in enumerate(((0.0, -0.32), (1.0, -0.32), (0.0, 0.32), (1.0, 0.32)), 1):
         targets.append(
-            box(f"table_leg_{index}", (0.06, 0.06, 0.72), (x, y, 0.36), FURNITURE_CUTS, mats["oak"])
+            box(f"table_leg_{index}", (0.06, 0.06, 0.72), (x, y, 0.36 + CONTACT_GAP), FURNITURE_CUTS, mats["oak"])
         )
 
     for index, (x, y, z) in enumerate(
@@ -432,62 +453,347 @@ def build_room(mats):
         ],
         1,
     ):
-        targets.append(box(f"crate_{index}", (0.5, 0.5, 0.5), (x, y, z), FURNITURE_CUTS, mats["oak"]))
+        lift = CONTACT_GAP if z < 0.5 else 2.0 * CONTACT_GAP
+        targets.append(box(f"crate_{index}", (0.5, 0.5, 0.5), (x, y, z + lift), FURNITURE_CUTS, mats["oak"]))
 
-    targets.append(box("shelf_board_1", (1.6, 0.3, 0.04), (-1.2, 1.82, 1.2), FURNITURE_CUTS, mats["oak"]))
-    targets.append(box("shelf_board_2", (1.6, 0.3, 0.04), (-1.2, 1.82, 1.7), FURNITURE_CUTS, mats["oak"]))
+    shelf_depth = 0.3 - 2.0 * CONTACT_GAP
+    targets.append(box("shelf_board_1", (1.6, shelf_depth, 0.04), (-1.2, 1.82, 1.2), FURNITURE_CUTS, mats["oak"]))
+    targets.append(box("shelf_board_2", (1.6, shelf_depth, 0.04), (-1.2, 1.82, 1.7), FURNITURE_CUTS, mats["oak"]))
     targets.append(box("shelf_side_1", (0.04, 0.3, 0.6), (-2.0, 1.82, 1.45), FURNITURE_CUTS, mats["oak"]))
     targets.append(box("shelf_side_2", (0.04, 0.3, 0.6), (-0.4, 1.82, 1.45), FURNITURE_CUTS, mats["oak"]))
 
-    targets.append(box("bench_seat", (1.2, 0.4, 0.06), (1.6, -1.7, 0.45), FURNITURE_CUTS, mats["oak"]))
+    targets.append(box("bench_seat", (1.2, 0.4, 0.06), (1.6, -1.7, 0.45 + 2.0 * CONTACT_GAP), FURNITURE_CUTS, mats["oak"]))
     targets.append(box("bench_back", (1.2, 0.06, 0.4), (1.6, -1.88, 0.72), FURNITURE_CUTS, mats["oak"]))
     for index, x in enumerate((1.05, 2.15), 1):
-        targets.append(box(f"bench_leg_{index}", (0.06, 0.36, 0.42), (x, -1.7, 0.21), FURNITURE_CUTS, mats["oak"]))
+        targets.append(
+            box(f"bench_leg_{index}", (0.06, 0.36, 0.42), (x, -1.7, 0.21 + CONTACT_GAP), FURNITURE_CUTS, mats["oak"])
+        )
 
     targets.append(plane("rug", (1.8, 1.1), (0.5, 0.0, 0.002), (0.0, 0.0, 0.0), 16, mats["cloth"]))
 
-    targets.append(box("plinth", (0.3, 0.3, 0.06), (0.85, 0.2, 0.81), FURNITURE_CUTS, mats["marble"]))
-    targets.append(cylinder("vase", 0.11, 0.32, (0.85, 0.2, 0.99), mats["ceramic"]))
-    targets.append(cylinder("candlestick", 0.035, 0.24, (0.15, -0.2, 0.91), mats["brass"]))
-    targets.append(box("toolbox", (0.5, 0.28, 0.24), (-1.6, -1.2, 0.12), FURNITURE_CUTS, mats["steel"]))
-    targets.append(cylinder("iron_pot", 0.18, 0.28, (2.1, 0.9, 0.14), mats["iron"]))
-    targets.append(cylinder("copper_kettle", 0.14, 0.2, (2.1, 0.9, 0.4), mats["copper"]))
+    targets.append(box("plinth", (0.3, 0.3, 0.06), (0.85, 0.2, 0.81 + 3.0 * CONTACT_GAP), FURNITURE_CUTS, mats["marble"]))
+    targets.append(cylinder("vase", 0.11, 0.32, (0.85, 0.2, 0.99 + 3.0 * CONTACT_GAP), mats["ceramic"]))
+    targets.append(cylinder("candlestick", 0.035, 0.24, (0.15, -0.2, 0.91 + 2.0 * CONTACT_GAP), mats["brass"]))
+    targets.append(box("toolbox", (0.5, 0.28, 0.24), (-1.6, -1.2, 0.12 + CONTACT_GAP), FURNITURE_CUTS, mats["steel"]))
+    targets.append(cylinder("iron_pot", 0.18, 0.28, (2.1, 0.55, 0.14 + CONTACT_GAP), mats["iron"]))
+    targets.append(cylinder("copper_kettle", 0.14, 0.2, (2.1, 0.55, 0.4 + CONTACT_GAP), mats["copper"]))
     targets.append(box("label_crate", (0.01, 0.24, 0.16), (2.33, -1.2, 0.32), 4, mats["label"]))
 
     blockers.append(box("glass_pane", (0.02, 0.6, 0.8), (-0.5, -1.6, 0.95), FURNITURE_CUTS, mats["glass"]))
     blockers.append(box("varnish_box", (0.35, 0.35, 0.35), (-0.7, 1.4, 0.18), FURNITURE_CUTS, mats["varnish"]))
     blockers.append(box("emissive_panel", (0.02, 0.5, 0.35), (2.97, 0.0, 1.9), 4, mats["emissive"]))
-    blockers.append(box("column", (0.3, 0.3, 2.8), (2.5, 1.5, 1.4), 4, mats["column"]))
+    blockers.append(
+        box("column", (0.3, 0.3, 2.8 - 2.0 * CONTACT_GAP), (2.7, 1.7, 1.4), 4, mats["column"])
+    )
 
     return targets, blockers
 
 
-def fit_to_cell(obj, index, cells, margin):
-    layer = obj.data.uv_layers.get("LightMap")
-    if layer is None:
-        return
-    us = [loop.uv[0] for loop in layer.data]
-    vs = [loop.uv[1] for loop in layer.data]
-    min_u, max_u = min(us), max(us)
-    min_v, max_v = min(vs), max(vs)
-    span_u = max(max_u - min_u, 1e-6)
-    span_v = max(max_v - min_v, 1e-6)
-    cell = 1.0 / cells
-    scale = min((cell - 2.0 * margin) / span_u, (cell - 2.0 * margin) / span_v)
-    column = index % cells
-    row = index // cells
-    for loop in layer.data:
-        loop.uv = (
-            (loop.uv[0] - min_u) * scale + column * cell + margin,
-            (loop.uv[1] - min_v) * scale + row * cell + margin,
+def light_uv_values(obj):
+    """The light-map UV corners of every loop, as a loop-by-two array."""
+    layer = obj.data.uv_layers["LightMap"]
+    values = np.empty(len(layer.data) * 2)
+    layer.data.foreach_get("uv", values)
+    return values.reshape(-1, 2)
+
+
+def set_light_uv_values(obj, values):
+    layer = obj.data.uv_layers["LightMap"]
+    layer.data.foreach_set(
+        "uv", np.ascontiguousarray(values, dtype=np.float32).reshape(-1)
+    )
+
+
+def loop_triangles(obj):
+    """The three loop indices of every triangle, and the polygon it belongs to."""
+    mesh = obj.data
+    mesh.calc_loop_triangles()
+    loops = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int64)
+    mesh.loop_triangles.foreach_get("loops", loops)
+    polygons = np.empty(len(mesh.loop_triangles), dtype=np.int64)
+    mesh.loop_triangles.foreach_get("polygon_index", polygons)
+    return loops.reshape(-1, 3), polygons
+
+
+def triangle_altitudes(triangles):
+    """The minimum altitude of each UV triangle, in the array's UV units."""
+    edges = np.stack(
+        [
+            triangles[:, 1] - triangles[:, 0],
+            triangles[:, 2] - triangles[:, 1],
+            triangles[:, 0] - triangles[:, 2],
+        ],
+        axis=1,
+    )
+    lengths = np.linalg.norm(edges, axis=2)
+    double_area = np.abs(
+        (triangles[:, 1, 0] - triangles[:, 0, 0])
+        * (triangles[:, 2, 1] - triangles[:, 0, 1])
+        - (triangles[:, 2, 0] - triangles[:, 0, 0])
+        * (triangles[:, 1, 1] - triangles[:, 0, 1])
+    )
+    safe = np.where(lengths > 0.0, lengths, 1.0)
+    return np.where(lengths > 0.0, double_area[:, None] / safe, 0.0).min(axis=1)
+
+
+def widen_uv_triangle(triangles, index, target):
+    """Raises one UV triangle's thinnest altitude about its centroid.
+
+    The two corners of the longest edge move one third of the increase and
+    the opposite corner moves two thirds, so the centroid holds while the
+    triangle reaches the target altitude.
+    """
+    points = triangles[index]
+    lengths = np.linalg.norm(
+        [points[1] - points[0], points[2] - points[1], points[0] - points[2]],
+        axis=1,
+    )
+    longest = int(np.argmax(lengths))
+    first, second, opposite = longest, (longest + 1) % 3, (longest + 2) % 3
+    edge = points[second] - points[first]
+    length = float(np.linalg.norm(edge))
+    if length == 0.0:
+        return False
+    normal = np.array([-edge[1], edge[0]]) / length
+    at_edge = float(np.dot(points[first], normal))
+    at_opposite = float(np.dot(points[opposite], normal))
+    if at_opposite < at_edge:
+        normal = -normal
+        at_edge, at_opposite = -at_edge, -at_opposite
+    increase = target - (at_opposite - at_edge)
+    if increase <= 0.0:
+        return False
+    points[first] += normal * (-increase / 3.0)
+    points[second] += normal * (-increase / 3.0)
+    points[opposite] += normal * (2.0 * increase / 3.0)
+    return True
+
+
+def light_islands(obj, values):
+    """Connected charts of the light-map UVs, as loop indices and bounds."""
+    mesh = obj.data
+    count = len(mesh.polygons)
+    loop_start = np.empty(count, dtype=np.int64)
+    mesh.polygons.foreach_get("loop_start", loop_start)
+    loop_total = np.empty(count, dtype=np.int64)
+    mesh.polygons.foreach_get("loop_total", loop_total)
+    loop_polygon = np.repeat(np.arange(count), loop_total)
+    parent = list(range(count))
+
+    def find(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    owner = {}
+    for loop in range(len(values)):
+        key = (round(float(values[loop, 0]), 6), round(float(values[loop, 1]), 6))
+        polygon = int(loop_polygon[loop])
+        first = owner.setdefault(key, polygon)
+        if first != polygon:
+            a, b = find(first), find(polygon)
+            if a != b:
+                parent[b] = a
+    groups = {}
+    for polygon in range(count):
+        groups.setdefault(find(polygon), []).append(polygon)
+    islands = []
+    for polygons in groups.values():
+        loops = np.concatenate(
+            [
+                np.arange(int(loop_start[p]), int(loop_start[p] + loop_total[p]))
+                for p in polygons
+            ]
         )
+        corners = values[loops]
+        low = corners.min(axis=0)
+        high = corners.max(axis=0)
+        islands.append(
+            {
+                "obj": obj,
+                "loops": loops,
+                "polys": np.asarray(polygons, dtype=np.int64),
+                "lo": low,
+                "w": float(high[0] - low[0]),
+                "h": float(high[1] - low[1]),
+            }
+        )
+    return islands
+
+
+def uv_figures(obj):
+    """The light-map area and the world area that one object's UVs cover."""
+    mesh = obj.data
+    loops, _ = loop_triangles(obj)
+    triangles = light_uv_values(obj)[loops]
+    uv_area = float(
+        (
+            0.5
+            * np.abs(
+                (triangles[:, 1, 0] - triangles[:, 0, 0])
+                * (triangles[:, 2, 1] - triangles[:, 0, 1])
+                - (triangles[:, 2, 0] - triangles[:, 0, 0])
+                * (triangles[:, 1, 1] - triangles[:, 0, 1])
+            )
+        ).sum()
+    )
+    loop_vertex = np.empty(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", loop_vertex)
+    vertices = np.empty(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", vertices)
+    matrix = np.array(obj.matrix_world)
+    world = (
+        vertices.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]
+    )[loop_vertex[loops]]
+    world_area = float(
+        (
+            0.5
+            * np.linalg.norm(
+                np.cross(world[:, 1] - world[:, 0], world[:, 2] - world[:, 0]),
+                axis=1,
+            )
+        ).sum()
+    )
+    return uv_area, world_area
+
+
+def equalise_density(objects):
+    """Gives every surface one light-map density before the pack.
+
+    Each projection fits its own object to a unit square, so the objects
+    arrive at different densities. The median brings every object's UV area
+    per world square metre to one value, and the pack then gives each surface
+    the same texel size.
+    """
+    measured = []
+    for obj in objects:
+        uv_area, world_area = uv_figures(obj)
+        if uv_area <= 0.0 or world_area <= 0.0:
+            raise RuntimeError(f"{obj.name} has no light-map area")
+        measured.append((obj, uv_area / world_area))
+    densities = sorted(density for _, density in measured)
+    target = densities[len(densities) // 2]
+    for obj, density in measured:
+        value = math.sqrt(target / density)
+        set_light_uv_values(obj, light_uv_values(obj) * value)
+
+
+def enforce_chart_altitude(objects):
+    """Widens every chart until its thinnest triangle keeps the floor altitude.
+
+    The page's raster claims a texel for a triangle only when the texel's
+    centre is inside it, or when the triangle's centroid falls in it. A chart
+    whose triangles are thin against the page's lattice leaves a band of
+    texels that a secondary hit can land in, so a chart that is thin, or
+    small enough to stand alone, is widened until its thinnest triangle spans
+    the floor. A chart wider than the fragile limit keeps its thin triangles,
+    which its neighbours cover, because widening every sliver would multiply
+    the packed area. The UVs are already in page space from the first pack,
+    and the pack that follows turns the floor into texels. A collapsed chart
+    has no shape to scale, so its thin triangles are widened about their own
+    centroids.
+    """
+    target = MIN_CHART_ALTITUDE_TEXELS / FOOTPRINT_PAGE
+    fragile = FRAGILE_CHART_TEXELS / FOOTPRINT_PAGE
+    for obj in objects:
+        values = light_uv_values(obj)
+        loops, polygons = loop_triangles(obj)
+        for island in light_islands(obj, values):
+            extent = np.array([island["w"], island["h"]])
+            if extent.min() >= target and extent.max() >= fragile:
+                continue
+            centre = island["lo"] + extent * 0.5
+            factors = np.ones(2)
+            for axis in range(2):
+                if extent[axis] < target * (1.0 - 1e-6):
+                    factors[axis] = target / extent[axis] if extent[axis] > 0.0 else 1.0
+            if np.any(factors != 1.0):
+                values[island["loops"]] = (
+                    values[island["loops"]] - centre
+                ) * factors + centre
+                extent *= factors
+            selected = loops[np.isin(polygons, island["polys"])]
+            if len(selected) == 0:
+                continue
+            triangles = values[selected]
+            worst = float(triangle_altitudes(triangles).min())
+            if worst >= target * (1.0 - 1e-6):
+                continue
+            if worst <= 0.0:
+                altitudes = triangle_altitudes(triangles)
+                for index in np.nonzero(altitudes < target)[0]:
+                    widen_uv_triangle(triangles, int(index), target)
+                values[selected] = triangles
+            elif extent.max() < fragile:
+                factor = target / worst
+                values[island["loops"]] = (
+                    values[island["loops"]] - centre
+                ) * factor + centre
+        set_light_uv_values(obj, values)
+
+
+def pack_charts(objects):
+    """Packs every chart into the page at one scale and returns that scale.
+
+    The shelves fill from one page corner with a fixed gap between charts, and
+    a binary search finds the largest uniform scale at which every island fits.
+    """
+    islands = []
+    for obj in sorted(objects, key=lambda value: value.name):
+        islands.extend(light_islands(obj, light_uv_values(obj)))
+    margin = PACK_GAP_TEXELS / FOOTPRINT_PAGE
+
+    def place(scale):
+        order = sorted(
+            range(len(islands)),
+            key=lambda index: (
+                -islands[index]["h"] * scale,
+                -islands[index]["w"] * scale,
+                index,
+            ),
+        )
+        places = {}
+        x, y, shelf = margin, margin, 0.0
+        for index in order:
+            width = islands[index]["w"] * scale
+            height = islands[index]["h"] * scale
+            if x + width > 1.0 - margin:
+                x, y, shelf = margin, y + shelf + margin, 0.0
+            if y + height > 1.0 - margin:
+                return None
+            places[index] = (x, y)
+            x += width + margin
+            shelf = max(shelf, height)
+        return places
+
+    low, high, best, scale = 1e-9, 1e4, None, 0.0
+    for _ in range(60):
+        middle = math.sqrt(low * high)
+        places = place(middle)
+        if places is None:
+            high = middle
+        else:
+            low = middle
+            best = places
+            scale = middle
+    if best is None:
+        raise RuntimeError("the light-map charts do not fit their page")
+    for index, island in enumerate(islands):
+        x, y = best[index]
+        values = light_uv_values(island["obj"])
+        values[island["loops"]] = (
+            values[island["loops"]] - island["lo"]
+        ) * scale + (x, y)
+        set_light_uv_values(island["obj"], values)
+    return scale
 
 
 def pack_atlas(objects):
-    cells = int(math.ceil(math.sqrt(len(objects))))
-    margin = 0.01
-    for index, obj in enumerate(sorted(objects, key=lambda value: value.name)):
-        fit_to_cell(obj, index, cells, margin)
+    equalise_density(objects)
+    pack_charts(objects)
+    enforce_chart_altitude(objects)
+    pack_charts(objects)
 
 
 def yup(point):

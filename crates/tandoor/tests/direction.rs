@@ -78,6 +78,7 @@ fn options(bake: &std::path::Path, output: &std::path::Path, software: bool) -> 
         force: true,
         max_outside_chart_share: None,
         direction: DirectionOutput::Description,
+        footprint_distance: false,
     }
 }
 
@@ -618,13 +619,23 @@ fn scene_with_barrier(
     lights: Vec<Light>,
     tag: &str,
 ) -> BlockedScene {
-    scene_with_barrier_mesh(alpha, &barrier, &[0, 1, 2], lights, tag)
+    scene_with_barrier_mesh(
+        alpha,
+        &barrier,
+        &[0, 1, 2],
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        lights,
+        tag,
+    )
 }
 
+/// The floor's light-map coordinates. The default covers the whole unit
+/// square; a tiny chart exercises sub-sample-only edge texels.
 fn scene_with_barrier_mesh(
     alpha: f32,
     barrier: &[[f32; 3]],
     barrier_indices: &[u16],
+    floor_light_uvs: [[f32; 2]; 4],
     lights: Vec<Light>,
     tag: &str,
 ) -> BlockedScene {
@@ -652,7 +663,7 @@ fn scene_with_barrier_mesh(
     let floor_position_at = push_vectors(&mut bin, &floor_positions);
     let floor_normal_at = push_vectors(&mut bin, &floor_normals);
     let floor_uv_at = push_uvs(&mut bin, &floor_uvs);
-    let floor_light_uv_at = push_uvs(&mut bin, &floor_uvs);
+    let floor_light_uv_at = push_uvs(&mut bin, &floor_light_uvs);
     let floor_index_at = push_indices(&mut bin, &floor_indices);
     let barrier_position_at = push_vectors(&mut bin, barrier);
     let barrier_normal_at = push_vectors(&mut bin, &barrier_normals);
@@ -741,6 +752,8 @@ fn scene_with_barrier_mesh(
             blockers: vec!["blocker".to_owned()],
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
+            placement: None,
+            chart_margin_texels: Default::default(),
         }],
         lights,
         groups: Vec::new(),
@@ -767,6 +780,20 @@ fn scene_with_barrier_mesh(
     }
 }
 
+/// A floor whose light-map chart is a thin diagonal sliver. Its edges cut
+/// through texel centres at 32, so the rasteriser emits sub-sample-only edge
+/// shading points that are not chart.
+fn tiny_chart_scene(lights: Vec<Light>, tag: &str) -> BlockedScene {
+    scene_with_barrier_mesh(
+        1.0,
+        &[[-0.7, 1.5, -0.7], [0.7, 1.5, -0.7], [0.0, 1.5, 10.0]],
+        &[0, 1, 2],
+        [[0.0, 0.0], [0.5, 0.02], [0.5, 0.0], [0.0, 0.02]],
+        lights,
+        tag,
+    )
+}
+
 fn bake_blocked(scene: &BlockedScene, tag: &str) -> Vec<[f32; 3]> {
     bake_blocked_with(scene, tag, true)
 }
@@ -785,6 +812,7 @@ fn bake_blocked_with(scene: &BlockedScene, tag: &str, software: bool) -> Vec<[f3
         force: true,
         max_outside_chart_share: None,
         direction: DirectionOutput::Description,
+        footprint_distance: false,
     };
     let report = run_bake(&options, &CancellationToken::new(), |_| {}).expect("the blocked bake");
     let path = report
@@ -1070,6 +1098,7 @@ fn a_shared_blocker_edge_blocks_on_both_paths() {
         1.0,
         &barrier,
         &[0, 1, 2, 0, 2, 3],
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
         vec![blocked_light("lamp", [0.0, 3.0, 0.0], true)],
         "shared-edge",
     );
@@ -1083,4 +1112,415 @@ fn a_shared_blocker_edge_blocks_on_both_paths() {
         software, hardware,
         "the two paths agree on a shared blocker edge"
     );
+}
+
+#[test]
+fn a_placement_rotates_the_direction_map_and_leaves_radiance() {
+    if skip() {
+        return;
+    }
+    let (plain_bake, _) = description(Some(16), true, None, "placement-plain");
+    let (placed_bake, mut placed) = description(Some(16), true, None, "placement-rotated");
+    // A quarter turn about z, a uniform scale of two and a translation. Only
+    // the rotation may change a unit direction.
+    placed.pages[0].placement = Some([
+        [0.0, -2.0, 0.0, 5.0],
+        [2.0, 0.0, 0.0, -3.0],
+        [0.0, 0.0, 2.0, 7.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    std::fs::write(&placed_bake, serde_json::to_string(&placed).expect("json"))
+        .expect("rewrite the placed description");
+
+    let plain_out = temp_dir("placement-plain-out");
+    let placed_out = temp_dir("placement-rotated-out");
+    let plain = run_bake(
+        &options(&plain_bake, &plain_out, true),
+        &CancellationToken::new(),
+        |_| {},
+    )
+    .expect("the plain bake");
+    let rotated = run_bake(
+        &options(&placed_bake, &placed_out, true),
+        &CancellationToken::new(),
+        |_| {},
+    )
+    .expect("the placed bake");
+
+    let plain_paths = plain.output.as_ref().expect("the plain output");
+    let rotated_paths = rotated.output.as_ref().expect("the placed output");
+    let plain_direction = read_direction(
+        &plain_paths.direction.clone().expect("a direction file"),
+        16,
+        16,
+    );
+    let rotated_direction = read_direction(
+        &rotated_paths.direction.clone().expect("a direction file"),
+        16,
+        16,
+    );
+    for (texel, (plain, rotated)) in plain_direction.iter().zip(&rotated_direction).enumerate() {
+        let expected = unit_or_zero([-plain[1], plain[0], plain[2]]);
+        for axis in 0..3 {
+            assert!(
+                (rotated[axis] - expected[axis]).abs() < 1e-5,
+                "texel {texel} axis {axis}: {rotated:?} against {expected:?} from {plain:?}"
+            );
+        }
+    }
+
+    // Radiance is UV-based and frame-independent, so the placement leaves it
+    // byte-identical.
+    assert_eq!(
+        std::fs::read(&plain_paths.radiance).expect("the plain radiance"),
+        std::fs::read(&rotated_paths.radiance).expect("the placed radiance"),
+        "the placement must not touch radiance"
+    );
+
+    let manifest = std::fs::read_to_string(&rotated_paths.manifest).expect("manifest");
+    let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
+    assert_eq!(
+        value["direction"]["placement"],
+        serde_json::json!([
+            [0.0, -2.0, 0.0, 5.0],
+            [2.0, 0.0, 0.0, -3.0],
+            [0.0, 0.0, 2.0, 7.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+    );
+
+    let _ = std::fs::remove_file(&plain_bake);
+    let _ = std::fs::remove_file(&placed_bake);
+    let _ = std::fs::remove_dir_all(&plain_out);
+    let _ = std::fs::remove_dir_all(&placed_out);
+}
+
+#[test]
+fn an_identity_placement_writes_the_current_map() {
+    if skip() {
+        return;
+    }
+    let (plain_bake, _) = description(Some(8), true, None, "identity-plain");
+    let (identity_bake, mut identity) = description(Some(8), true, None, "identity-matrix");
+    identity.pages[0].placement = Some([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    std::fs::write(
+        &identity_bake,
+        serde_json::to_string(&identity).expect("json"),
+    )
+    .expect("rewrite the identity description");
+
+    let plain_out = temp_dir("identity-plain-out");
+    let identity_out = temp_dir("identity-matrix-out");
+    let plain = run_bake(
+        &options(&plain_bake, &plain_out, true),
+        &CancellationToken::new(),
+        |_| {},
+    )
+    .expect("the plain bake");
+    let placed = run_bake(
+        &options(&identity_bake, &identity_out, true),
+        &CancellationToken::new(),
+        |_| {},
+    )
+    .expect("the identity bake");
+
+    let plain_path = plain
+        .output
+        .as_ref()
+        .expect("the plain output")
+        .direction
+        .clone()
+        .expect("a direction file");
+    let identity_path = placed
+        .output
+        .as_ref()
+        .expect("the identity output")
+        .direction
+        .clone()
+        .expect("a direction file");
+    assert_eq!(
+        std::fs::read(&plain_path).expect("the plain file"),
+        std::fs::read(&identity_path).expect("the identity file"),
+        "the identity placement must write the current map"
+    );
+
+    let _ = std::fs::remove_file(&plain_bake);
+    let _ = std::fs::remove_file(&identity_bake);
+    let _ = std::fs::remove_dir_all(&plain_out);
+    let _ = std::fs::remove_dir_all(&identity_out);
+}
+
+#[test]
+fn a_sheared_placement_is_refused_before_the_device() {
+    if skip() {
+        return;
+    }
+    let (bake, mut description) = description(Some(8), true, None, "sheared-placement");
+    description.pages[0].placement = Some([
+        [1.0, 0.1, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    std::fs::write(&bake, serde_json::to_string(&description).expect("json"))
+        .expect("rewrite the sheared description");
+    let output = temp_dir("sheared-placement-out");
+    let error = run_bake(
+        &options(&bake, &output, true),
+        &CancellationToken::new(),
+        |_| {},
+    )
+    .expect_err("a sheared placement");
+    let message = error.to_string();
+    assert!(message.contains("placement"), "{message}");
+    assert!(message.contains("shear"), "{message}");
+
+    let _ = std::fs::remove_file(&bake);
+    let _ = std::fs::remove_dir_all(&output);
+}
+
+/// The rotation matrix of a unit quaternion `(x, y, z, w)`.
+fn quaternion_matrix([x, y, z, w]: [f32; 4]) -> [[f32; 4]; 4] {
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - z * w),
+            2.0 * (x * z + y * w),
+            0.0,
+        ],
+        [
+            2.0 * (x * y + z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - x * w),
+            0.0,
+        ],
+        [
+            2.0 * (x * z - y * w),
+            2.0 * (y * z + x * w),
+            1.0 - 2.0 * (x * x + y * y),
+            0.0,
+        ],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// Hamilton product `left * right`.
+fn multiply_quaternion(left: [f32; 4], right: [f32; 4]) -> [f32; 4] {
+    let [lx, ly, lz, lw] = left;
+    let [rx, ry, rz, rw] = right;
+    [
+        lw * rx + lx * rw + ly * rz - lz * ry,
+        lw * ry - lx * rz + ly * rw + lz * rx,
+        lw * rz + lx * ry - ly * rx + lz * rw,
+        lw * rw - lx * rx - ly * ry - lz * rz,
+    ]
+}
+
+/// Turn a vector by a unit quaternion.
+fn rotate_quaternion(quaternion: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
+    let [x, y, z, w] = quaternion;
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let axis = [x, y, z];
+    let twice = cross(axis, vector).map(|value| 2.0 * value);
+    let turned = [
+        vector[0] + w * twice[0] + cross(axis, twice)[0],
+        vector[1] + w * twice[1] + cross(axis, twice)[1],
+        vector[2] + w * twice[2] + cross(axis, twice)[2],
+    ];
+    let length = (turned[0] * turned[0] + turned[1] * turned[1] + turned[2] * turned[2]).sqrt();
+    [turned[0] / length, turned[1] / length, turned[2] / length]
+}
+
+/// A copy of the analytic scene whose only node carries a rotation.
+fn rotated_analytic_scene(rotation: [f32; 4], tag: &str) -> PathBuf {
+    let dir = temp_dir(tag);
+    let text = std::fs::read_to_string(analytic_dir().join("analytic.gltf")).expect("the gltf");
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("gltf json");
+    value["nodes"][0]["rotation"] = serde_json::json!(rotation);
+    std::fs::write(
+        dir.join("analytic.gltf"),
+        serde_json::to_string(&value).expect("gltf json"),
+    )
+    .expect("write the gltf");
+    std::fs::copy(
+        analytic_dir().join("analytic.bin"),
+        dir.join("analytic.bin"),
+    )
+    .expect("copy the bin");
+    dir.join("analytic.gltf")
+}
+
+/// The analytic description with a rotated scene, a rotated lamp and an
+/// optional page placement.
+fn composed_description(
+    scene: &std::path::Path,
+    rotation: [f32; 4],
+    placement: Option<[[f32; 4]; 4]>,
+    tag: &str,
+) -> PathBuf {
+    let mut description =
+        BakeDescription::load(analytic_dir().join("analytic.bake.json")).expect("bake");
+    description.scene.file = scene.display().to_string();
+    description.settings.samples = 1;
+    description.settings.bounces = 0;
+    description.settings.diffuse_bounces = 0;
+    let position = description.lights[0].position.expect("a lamp position");
+    description.lights[0].position = Some(rotate_quaternion(rotation, position));
+    description.direction = Some(DirectionSpec {
+        lights: vec!["lamp".to_owned()],
+        weighting: "luminance".to_owned(),
+        size: Some(16),
+        range_cut: true,
+    });
+    description.pages[0].placement = placement;
+    let path = temp_json(tag);
+    std::fs::write(&path, serde_json::to_string(&description).expect("json")).expect("write");
+    path
+}
+
+#[test]
+fn a_page_placement_composes_after_a_glb_prop_transform() {
+    if skip() {
+        return;
+    }
+    let root_half = std::f32::consts::FRAC_1_SQRT_2;
+    // The GLB node and its lamp carry a quarter turn about Y.
+    let glb_rotation = [0.0, root_half, 0.0, root_half];
+    // The page placement adds a quarter turn about Z.
+    let page_rotation = [0.0, 0.0, root_half, root_half];
+    let both = multiply_quaternion(page_rotation, glb_rotation);
+
+    // A: the GLB carries only the prop turn; the page placement follows.
+    let scene_a = rotated_analytic_scene(glb_rotation, "compose-glb");
+    let bake_a = composed_description(
+        &scene_a,
+        glb_rotation,
+        Some(quaternion_matrix(page_rotation)),
+        "compose-a",
+    );
+    // B: the GLB carries the composed turn and there is no page placement, so
+    // the two bakes describe the same final world.
+    let scene_b = rotated_analytic_scene(both, "compose-both");
+    let bake_b = composed_description(&scene_b, both, None, "compose-b");
+
+    let out_a = temp_dir("compose-a-out");
+    let out_b = temp_dir("compose-b-out");
+    let mut options_a = options(&bake_a, &out_a, true);
+    options_a.scene = scene_a;
+    let mut options_b = options(&bake_b, &out_b, true);
+    options_b.scene = scene_b;
+    let report_a =
+        run_bake(&options_a, &CancellationToken::new(), |_| {}).expect("the placed bake");
+    let report_b =
+        run_bake(&options_b, &CancellationToken::new(), |_| {}).expect("the composed bake");
+
+    let direction_a = read_direction(
+        &report_a
+            .output
+            .as_ref()
+            .expect("an output")
+            .direction
+            .clone()
+            .expect("a direction file"),
+        16,
+        16,
+    );
+    let direction_b = read_direction(
+        &report_b
+            .output
+            .as_ref()
+            .expect("an output")
+            .direction
+            .clone()
+            .expect("a direction file"),
+        16,
+        16,
+    );
+    for (texel, (first, second)) in direction_a.iter().zip(&direction_b).enumerate() {
+        for axis in 0..3 {
+            assert!(
+                (first[axis] - second[axis]).abs() < 1e-4,
+                "texel {texel} axis {axis}: the page placement composed after the GLB transform \
+                 gives {first:?}, but the composed GLB gives {second:?}"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&out_a);
+    let _ = std::fs::remove_dir_all(&out_b);
+}
+
+#[test]
+fn the_zero_share_counts_chart_texels() {
+    if skip() {
+        return;
+    }
+    let scene = tiny_chart_scene(
+        vec![blocked_light("lamp", [0.0, 3.0, 0.0], true)],
+        "zero-share",
+    );
+    let page = &scene.description.pages[0];
+    let loaded =
+        tandoor_core::scene::Scene::load(std::path::Path::new(&scene.description.scene.file), page)
+            .expect("the zero-share scene");
+    let raster = tandoor_core::raster::rasterise(&loaded, page).expect("the zero-share raster");
+    assert!(
+        raster.shading_texels() > raster.valid_texels(),
+        "the case needs sub-sample-only edge texels: {} shading, {} chart",
+        raster.shading_texels(),
+        raster.valid_texels()
+    );
+
+    let output = temp_dir("zero-share-out");
+    let options = BakeOptions {
+        scene: scene.gltf.clone(),
+        bake: scene.bake.clone(),
+        page: PageSelection::Index(0),
+        shipped_size: Some(32),
+        sampled_sizes: Vec::new(),
+        samples: Some(1),
+        software: true,
+        output: Some(OutputTarget::Folder(output.clone())),
+        force: true,
+        max_outside_chart_share: None,
+        direction: DirectionOutput::Description,
+        footprint_distance: false,
+    };
+    let report =
+        run_bake(&options, &CancellationToken::new(), |_| {}).expect("the zero-share bake");
+    let direction = report.direction.as_ref().expect("a direction map");
+
+    // Every chart texel is blocked, so the zero count is the chart count. The
+    // sub-sample-only shading texels are not chart and must not join either
+    // side of the share; the old count could divide a larger numerator by this
+    // chart count and pass 1.0.
+    assert_eq!(direction.covered_texels, raster.valid_texels());
+    assert_eq!(
+        direction.zero_vectors, direction.covered_texels,
+        "every chart texel is zero"
+    );
+    assert_eq!(direction.zero_share, 1.0);
+    assert!(direction.zero_share <= 1.0);
+
+    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
+    assert_eq!(
+        value["direction"]["zeroVectors"],
+        value["direction"]["coveredTexels"]
+    );
+    let share = value["direction"]["zeroShare"].as_f64().expect("the share");
+    assert!(share <= 1.0, "the share is {share}");
+
+    let _ = std::fs::remove_dir_all(&output);
 }

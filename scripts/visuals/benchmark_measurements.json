@@ -6,30 +6,36 @@
   },
   "machine": "Apple M3 Max",
   "build": "release",
-  "commit": "357009a",
+  "traceMode": "hardware ray query",
+  "commit": "f44ee10",
   "commitNote": "plus the working tree",
+  "fixture": {
+    "file": "fixtures/demo/demo-room.glb",
+    "sha256": "4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5"
+  },
+  "machineState": "shared machine; load average about 10.6 at the first run",
   "samples": 64,
   "diffuseBounces": 1,
   "counts": {
-    "validTexels": 10645760,
-    "charts": 186,
-    "rays": 968795248
+    "validTexels": 10574050,
+    "charts": 189,
+    "rays": 982943068
   },
   "times": {
     "trace": {
       "label": "Trace time",
-      "min": 1.96,
-      "max": 2.80
+      "min": 1.76,
+      "max": 1.90
     },
     "manifest": {
       "label": "Manifest time sum",
-      "min": 2.54,
-      "max": 3.70
+      "min": 2.35,
+      "max": 2.59
     },
     "wall": {
       "label": "Wall time",
-      "min": 3.73,
-      "max": 6.62
+      "min": 3.21,
+      "max": 3.40
     }
   }
 }

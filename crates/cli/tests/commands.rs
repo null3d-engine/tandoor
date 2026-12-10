@@ -453,29 +453,72 @@ fn bake_refuses_when_both_targets_exist() {
 #[cfg(unix)]
 static SIGINT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Spawn a command with piped output and return after it prints its first
+/// line. The line proves that the child installed its Ctrl-C handler and began
+/// the bake; a fixed sleep can end before that under load, in which case the
+/// default SIGINT action kills the child instead of cancelling it. The stdout
+/// is drained on a thread so a full pipe cannot block the child.
+#[cfg(unix)]
+fn spawn_and_wait_for_first_output(
+    command: &mut Command,
+) -> (std::process::Child, std::thread::JoinHandle<Vec<u8>>) {
+    use std::io::Read;
+
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the command");
+    let mut stdout = child.stdout.take().expect("the child's stdout");
+    let (ready, waiting) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut collected = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let mut announced = false;
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => {
+                    let _ = ready.send(());
+                    break;
+                }
+                Ok(count) => {
+                    collected.extend_from_slice(&chunk[..count]);
+                    if !announced {
+                        announced = true;
+                        let _ = ready.send(());
+                    }
+                }
+            }
+        }
+        collected
+    });
+    waiting
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the command printed no output");
+    (child, reader)
+}
+
 #[cfg(unix)]
 #[test]
 fn probe_stops_on_sigint_without_output() {
     let _guard = SIGINT_TESTS.lock().expect("the SIGINT test lock");
     let folder = temp_folder("probe-sigint");
-    let child = tandoor()
+    let mut command = tandoor();
+    command
         .arg("probe")
         .arg(fixtures().join("demo/demo-room.glb"))
         .arg(fixtures().join("demo/demo-room.bake.json"))
         .args(["--samples", "1", "--software"])
         .arg("--out")
-        .arg(&folder)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the probe");
+        .arg(&folder);
+    let (child, reader) = spawn_and_wait_for_first_output(&mut command);
 
-    std::thread::sleep(Duration::from_secs(3));
     let _ = Command::new("kill")
         .arg("-INT")
         .arg(child.id().to_string())
         .status();
     let output = child.wait_with_output().expect("wait for the probe");
+    reader.join().expect("the stdout reader");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
     if no_device(&stderr) {
@@ -506,24 +549,22 @@ fn probe_stops_on_sigint_without_output() {
 fn bake_stops_on_sigint_without_output() {
     let _guard = SIGINT_TESTS.lock().expect("the SIGINT test lock");
     let folder = temp_folder("sigint");
-    let child = tandoor()
+    let mut command = tandoor();
+    command
         .arg("bake")
         .arg(fixtures().join("demo/demo-room.glb"))
         .arg(fixtures().join("demo/demo-room.bake.json"))
         .args(["--samples", "1", "--software"])
         .arg("--out")
-        .arg(&folder)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the bake");
+        .arg(&folder);
+    let (child, reader) = spawn_and_wait_for_first_output(&mut command);
 
-    std::thread::sleep(Duration::from_secs(3));
     let _ = Command::new("kill")
         .arg("-INT")
         .arg(child.id().to_string())
         .status();
     let output = child.wait_with_output().expect("wait for the bake");
+    reader.join().expect("the stdout reader");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
     if no_device(&stderr) {

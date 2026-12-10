@@ -51,6 +51,9 @@ struct Material {
     // x alpha mode (0 opaque, 1 mask, 2 blend), y mask cutoff, z base colour
     // factor alpha.
     alpha: vec4f,
+    // x base colour bucket, y metallic-roughness bucket. Each selects one of
+    // the role's per-side texture arrays.
+    buckets: vec4u,
 };
 
 struct Light {
@@ -80,10 +83,11 @@ struct Uniforms {
     cull_mask: u32,
     direct_count: u32,
     direction_count: u32,
-    reserved2: u32,
+    footprint_distance: u32,
     clamp: f32,
     direction_offset: f32,
-    pad1: f32,
+    // The squared radius of the loader's padding ring, in bake-page texels.
+    band_squared: f32,
     pad2: f32,
 };
 
@@ -136,10 +140,26 @@ struct ProbeHit {
 @group(0) @binding(13) var<storage, read> kind_info: array<u32>;
 @group(0) @binding(14) var<storage, read> kind_order: array<u32>;
 @group(0) @binding(15) var<storage, read> direct_lights: array<u32>;
-@group(0) @binding(16) var base_texture: texture_2d_array<f32>;
-@group(0) @binding(17) var material_sampler: sampler;
-@group(0) @binding(18) var metallic_texture: texture_2d_array<f32>;
-@group(0) @binding(19) var metallic_sampler: sampler;
+// One texture array for each side bucket of each colour role. A material's
+// bucket index selects the array; a slot that no bucket fills binds a white
+// one-layer stand-in.
+@group(0) @binding(26) var base_bucket_0: texture_2d_array<f32>;
+@group(0) @binding(27) var base_bucket_1: texture_2d_array<f32>;
+@group(0) @binding(28) var base_bucket_2: texture_2d_array<f32>;
+@group(0) @binding(29) var base_bucket_3: texture_2d_array<f32>;
+@group(0) @binding(30) var base_bucket_4: texture_2d_array<f32>;
+@group(0) @binding(31) var base_bucket_5: texture_2d_array<f32>;
+@group(0) @binding(32) var base_bucket_6: texture_2d_array<f32>;
+@group(0) @binding(33) var base_bucket_7: texture_2d_array<f32>;
+@group(0) @binding(34) var metallic_bucket_0: texture_2d_array<f32>;
+@group(0) @binding(35) var metallic_bucket_1: texture_2d_array<f32>;
+@group(0) @binding(36) var metallic_bucket_2: texture_2d_array<f32>;
+@group(0) @binding(37) var metallic_bucket_3: texture_2d_array<f32>;
+@group(0) @binding(38) var metallic_bucket_4: texture_2d_array<f32>;
+@group(0) @binding(39) var metallic_bucket_5: texture_2d_array<f32>;
+@group(0) @binding(40) var metallic_bucket_6: texture_2d_array<f32>;
+@group(0) @binding(41) var metallic_bucket_7: texture_2d_array<f32>;
+@group(0) @binding(42) var material_sampler: sampler;
 // One bit for each page texel, set where a packed chart covers the texel.
 @group(0) @binding(20) var<storage, read> chart_mask: array<u32>;
 // Two counters for each target, in target order: the checked secondary hits,
@@ -147,13 +167,30 @@ struct ProbeHit {
 // clears the pairs between dispatches, so a pair never holds more than one
 // dispatch's hits.
 @group(0) @binding(21) var<storage, read_write> footprint_counts: array<atomic<u32>>;
+// The squared distance from each page texel to the nearest chart texel, in
+// square texels. The diagnostic reads it when it is enabled; off, the host
+// binds one placeholder word.
+@group(0) @binding(43) var<storage, read> chart_distance: array<u32>;
+// Six buckets and one beyond-band counter for each target, in target order,
+// then the same seven for the page. Off, the host binds one placeholder word
+// and the kernel does not touch it.
+@group(0) @binding(44) var<storage, read_write> footprint_distance_buckets: array<atomic<u32>>;
+// The distance histogram's bucket count: below 1, 2, 3, 8 and 16 texels, then
+// 16 or more.
+const DISTANCE_BUCKETS: u32 = 6u;
+// The bucket words plus the beyond-band counter for one target or the page.
+const DISTANCE_WORDS: u32 = 7u;
+// The beyond-band counter sits after the six buckets.
+const BEYOND_WORD: u32 = 6u;
 // The direction page's valid texels.
 @group(0) @binding(22) var<storage, read> direction_texels: array<Texel>;
 // The direction lights, in the request's order.
 @group(0) @binding(23) var<storage, read> direction_lights: array<DirectionLight>;
 // The direction page, one vector for each texel.
 @group(0) @binding(24) var<storage, read_write> direction_out: array<vec4f>;
-
+// One for each valid texel whose invocation reached the shading code. The host
+// compares it with the dispatched count, so a dropped command is named.
+@group(0) @binding(25) var<storage, read_write> shaded_texels: atomic<u32>;
 const PI: f32 = 3.141592653589793;
 const SHADOW_CULL: u32 = 0xFEu;
 const GATHER_CULL: u32 = 0xFFu;
@@ -545,6 +582,32 @@ fn texture_coordinate(
     return rect.xy + wrapped * rect.zw;
 }
 
+/// Sample the base colour array of one side bucket.
+fn sample_base(bucket: u32, coordinate: vec2f, layer: i32) -> vec4f {
+    if bucket == 0u { return textureSampleLevel(base_bucket_0, material_sampler, coordinate, layer, 0.0); }
+    if bucket == 1u { return textureSampleLevel(base_bucket_1, material_sampler, coordinate, layer, 0.0); }
+    if bucket == 2u { return textureSampleLevel(base_bucket_2, material_sampler, coordinate, layer, 0.0); }
+    if bucket == 3u { return textureSampleLevel(base_bucket_3, material_sampler, coordinate, layer, 0.0); }
+    if bucket == 4u { return textureSampleLevel(base_bucket_4, material_sampler, coordinate, layer, 0.0); }
+    if bucket == 5u { return textureSampleLevel(base_bucket_5, material_sampler, coordinate, layer, 0.0); }
+    if bucket == 6u { return textureSampleLevel(base_bucket_6, material_sampler, coordinate, layer, 0.0); }
+    if bucket == 7u { return textureSampleLevel(base_bucket_7, material_sampler, coordinate, layer, 0.0); }
+    return vec4f(1.0);
+}
+
+/// Sample the metallic-roughness array of one side bucket.
+fn sample_metallic(bucket: u32, coordinate: vec2f, layer: i32) -> vec4f {
+    if bucket == 0u { return textureSampleLevel(metallic_bucket_0, material_sampler, coordinate, layer, 0.0); }
+    if bucket == 1u { return textureSampleLevel(metallic_bucket_1, material_sampler, coordinate, layer, 0.0); }
+    if bucket == 2u { return textureSampleLevel(metallic_bucket_2, material_sampler, coordinate, layer, 0.0); }
+    if bucket == 3u { return textureSampleLevel(metallic_bucket_3, material_sampler, coordinate, layer, 0.0); }
+    if bucket == 4u { return textureSampleLevel(metallic_bucket_4, material_sampler, coordinate, layer, 0.0); }
+    if bucket == 5u { return textureSampleLevel(metallic_bucket_5, material_sampler, coordinate, layer, 0.0); }
+    if bucket == 6u { return textureSampleLevel(metallic_bucket_6, material_sampler, coordinate, layer, 0.0); }
+    if bucket == 7u { return textureSampleLevel(metallic_bucket_7, material_sampler, coordinate, layer, 0.0); }
+    return vec4f(1.0);
+}
+
 /// A surface's diffuse albedo: its textured base colour times the diffuse share.
 ///
 /// The metallic-roughness image packs metallic in blue. Principled's diffuse
@@ -562,13 +625,8 @@ fn material_albedo(material: Material, uv: vec2f) -> vec3f {
             material.base_scale,
             material.base_rect,
         );
-        base = base * textureSampleLevel(
-            base_texture,
-            material_sampler,
-            coordinate,
-            i32(material.texture.x),
-            0.0,
-        ).rgb;
+        base = base
+            * sample_base(material.buckets.x, coordinate, i32(material.texture.x)).rgb;
     }
     if material.texture.y != NO_TEXTURE {
         let coordinate = texture_coordinate(
@@ -578,13 +636,8 @@ fn material_albedo(material: Material, uv: vec2f) -> vec3f {
             material.metallic_scale,
             material.metallic_rect,
         );
-        metallic = metallic * textureSampleLevel(
-            metallic_texture,
-            metallic_sampler,
-            coordinate,
-            i32(material.texture.y),
-            0.0,
-        ).b;
+        metallic = metallic
+            * sample_metallic(material.buckets.y, coordinate, i32(material.texture.y)).b;
     }
     return base * (1.0 - clamp(metallic, 0.0, 1.0));
 }
@@ -610,18 +663,33 @@ fn material_alpha(material: Material, uv: vec2f) -> f32 {
             material.base_scale,
             material.base_rect,
         );
-        alpha = alpha * textureSampleLevel(
-            base_texture,
-            material_sampler,
-            coordinate,
-            i32(material.texture.x),
-            0.0,
-        ).a;
+        alpha = alpha
+            * sample_base(material.buckets.x, coordinate, i32(material.texture.x)).a;
     }
     if mode == 1u {
         return select(0.0, 1.0, alpha >= material.alpha.y);
     }
     return clamp(alpha, 0.0, 1.0);
+}
+
+/// Add one outside hit to a target's distance bucket and the page's.
+///
+/// The page's seven words sit after every target's seven, so the length names
+/// the page base without a separate target count.
+fn add_distance_bucket(target_index: u32, bucket: u32) {
+    let page_base = arrayLength(&footprint_distance_buckets) - DISTANCE_WORDS;
+    atomicAdd(&footprint_distance_buckets[target_index * DISTANCE_WORDS + bucket], 1u);
+    atomicAdd(&footprint_distance_buckets[page_base + bucket], 1u);
+}
+
+/// Add one outside hit whose distance is beyond the loader's padding ring.
+fn add_beyond_band(target_index: u32) {
+    let page_base = arrayLength(&footprint_distance_buckets) - DISTANCE_WORDS;
+    atomicAdd(
+        &footprint_distance_buckets[target_index * DISTANCE_WORDS + BEYOND_WORD],
+        1u,
+    );
+    atomicAdd(&footprint_distance_buckets[page_base + BEYOND_WORD], 1u);
 }
 
 /// Count a shaded secondary hit against the page's chart mask.
@@ -639,7 +707,21 @@ fn count_footprint(triangle: Triangle, bary: vec2f) {
     atomicAdd(&footprint_counts[target_index * 2u], 1u);
     let h0 = 1.0 - bary.x - bary.y;
     let uv = triangle.uv0.xy * h0 + triangle.uv1.xy * bary.x + triangle.uv2.xy * bary.y;
-    // The negated test also sends a non-finite coordinate outside, where the
+    // A non-finite coordinate has no page texel to read. It counts outside and,
+    // when the diagnostic runs, joins the furthest bucket.
+    let finite = abs(uv.x) <= 3.4e38
+        && abs(uv.y) <= 3.4e38
+        && uv.x == uv.x
+        && uv.y == uv.y;
+    if !finite {
+        atomicAdd(&footprint_counts[target_index * 2u + 1u], 1u);
+        if uniforms.footprint_distance != 0u {
+            add_distance_bucket(target_index, DISTANCE_BUCKETS - 1u);
+            add_beyond_band(target_index);
+        }
+        return;
+    }
+    // The negated test also sends a coordinate off the page outside, where the
     // page cannot be read. A coordinate on the page's edge, within rounding,
     // reads the edge texel: the lookup below clamps into the page. Anything
     // further outside is outside.
@@ -649,6 +731,12 @@ fn count_footprint(triangle: Triangle, bary: vec2f) {
         && uv.y <= 1.0 + PAGE_EPSILON;
     if !inside {
         atomicAdd(&footprint_counts[target_index * 2u + 1u], 1u);
+        // An off-page coordinate has no chart texel to measure; it joins the
+        // furthest bucket and is beyond any ring.
+        if uniforms.footprint_distance != 0u {
+            add_distance_bucket(target_index, DISTANCE_BUCKETS - 1u);
+            add_beyond_band(target_index);
+        }
         return;
     }
     // The page texel that holds the coordinate. A coordinate on an interior
@@ -659,9 +747,32 @@ fn count_footprint(triangle: Triangle, bary: vec2f) {
     let y = min(u32(clamp(uv.y, 0.0, 1.0) * f32(uniforms.height)), uniforms.height - 1u);
     let index = y * uniforms.width + x;
     let word = chart_mask[index >> 5u];
-    if (word & (1u << (index & 31u))) == 0u {
-        atomicAdd(&footprint_counts[target_index * 2u + 1u], 1u);
+    if (word & (1u << (index & 31u))) != 0u {
+        return;
     }
+    atomicAdd(&footprint_counts[target_index * 2u + 1u], 1u);
+    if uniforms.footprint_distance == 0u {
+        return;
+    }
+    // The containing texel's squared distance in bake-page texels, bucketed
+    // at 1, 2, 3, 8 and 16. The top bucket holds 16 and above.
+    let squared = chart_distance[index];
+    var bucket = DISTANCE_BUCKETS - 1u;
+    if squared < 1u {
+        bucket = 0u;
+    } else if squared < 4u {
+        bucket = 1u;
+    } else if squared < 9u {
+        bucket = 2u;
+    } else if squared < 64u {
+        bucket = 3u;
+    } else if squared < 256u {
+        bucket = 4u;
+    }
+    if f32(squared) > uniforms.band_squared {
+        add_beyond_band(target_index);
+    }
+    add_distance_bucket(target_index, bucket);
 }
 
 /// Direct light from every light that the bake owns.
@@ -1069,6 +1180,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if index >= uniforms.page_end {
         return;
     }
+    atomicAdd(&shaded_texels, 1u);
     shade(index);
 }
 
@@ -1078,6 +1190,7 @@ fn direction_main(@builtin(global_invocation_id) id: vec3u) {
     if index >= uniforms.page_end {
         return;
     }
+    atomicAdd(&shaded_texels, 1u);
     direction_texel(index);
 }
 

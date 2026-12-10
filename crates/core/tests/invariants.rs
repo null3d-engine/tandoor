@@ -198,6 +198,7 @@ proptest! {
                 target: true,
                 blocker: false,
                 casts_shadow: true,
+                group: 0,
             }],
             materials: Vec::new(),
             images: Vec::new(),
@@ -209,10 +210,12 @@ proptest! {
             height,
             uv_set: 1,
             sampled_sizes: Vec::new(),
+            chart_margin_texels: Default::default(),
             targets: vec!["panel".to_owned()],
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
+            placement: None,
         };
         let raster = rasterise(&scene, &page).expect("raster");
         prop_assume!(!raster.texels.is_empty());
@@ -232,17 +235,28 @@ proptest! {
                 third * uv[0][0] + first * uv[1][0] + second * uv[2][0],
                 third * uv[0][1] + first * uv[1][1] + second * uv[2][1],
             ];
+            // The stored barycentrics are quantized to 16 bits. A closest
+            // point on an edge can reconstruct a few 1/65535 units outside;
+            // allow that quantization, which is far below a real miss.
+            let v0 = [uv[1][0] - uv[0][0], uv[1][1] - uv[0][1]];
+            let v1 = [uv[2][0] - uv[0][0], uv[2][1] - uv[0][1]];
+            let v2 = [point[0] - uv[0][0], point[1] - uv[0][1]];
+            let denominator = v0[0] * v1[1] - v1[0] * v0[1];
+            prop_assert!(denominator.abs() > 1e-20, "the UV triangle is degenerate");
+            let l1 = (v2[0] * v1[1] - v1[0] * v2[1]) / denominator;
+            let l2 = (v0[0] * v2[1] - v2[0] * v0[1]) / denominator;
+            let l0 = 1.0 - l1 - l2;
             prop_assert!(
-                barycentric(point, uv).is_some(),
-                "the reconstructed texel point {point:?} lies outside {uv:?}"
+                l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4,
+                "the reconstructed texel point {point:?} lies outside {uv:?} (weights {l0}, {l1}, {l2})"
             );
         }
 
         // A texel whose centre is inside the chart must be covered. A covered
-        // texel must hold the centre, or one of the four sub-samples, or (only
-        // when the chart is smaller than one texel) the texel that holds the
-        // triangle's UV centroid. The last case keeps a tiny visible surface on
-        // the map.
+        // texel must hold the centre, one of the four sub-samples, or the
+        // triangle's UV centroid. The engine's chart rule marks every
+        // triangle's centroid, so the centroid case is not limited to a
+        // sub-texel chart.
         let centroid = [
             (uv[0][0] + uv[1][0] + uv[2][0]) / 3.0,
             (uv[0][1] + uv[1][1] + uv[2][1]) / 3.0,
@@ -251,9 +265,6 @@ proptest! {
             (centroid[0] * width as f32).floor() as u32,
             (centroid[1] * height as f32).floor() as u32,
         );
-        // `area` is twice the triangle's UV area; one texel holds 1/(w * h).
-        let texel_area = 1.0 / (width as f32 * height as f32);
-        let sub_texel = area.abs() * 0.5 < texel_area;
         for y in 0..height {
             for x in 0..width {
                 let centre = [
@@ -268,7 +279,7 @@ proptest! {
                 );
 
                 if covered {
-                    let centroid_claim = sub_texel && centroid_texel == (x, y);
+                    let centroid_claim = centroid_texel == (x, y);
                     let mut sample_inside = centre_inside || centroid_claim;
                     for (sx, sy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
                         let sample = [

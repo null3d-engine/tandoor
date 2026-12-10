@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use tandoor_core::manifest::FootprintDistanceBuckets;
+
 mod bake;
 mod device;
 mod page;
@@ -23,6 +25,7 @@ pub use device::{
     DeviceInfo, DeviceLimits, SmokeReport, ValidationReport, devices, smoke, validate,
 };
 pub use page::{PageSelection, page_index};
+pub use tandoor_gpu::{FootprintDistance, TargetFootprintDistance};
 
 /// A bake that the library could not run.
 ///
@@ -118,27 +121,35 @@ pub enum BakeError {
     #[error("page {page} failed the input audit: {message}")]
     Audit { page: String, message: String },
     #[error(
-        "page {page} fails the footprint check: {outside} of {checked} secondary hit(s) ({share_percent:.3}%) landed outside a packed chart, above the {limit_percent:.3}% limit"
+        "page {page} fails the footprint ring: {beyond} of {checked} secondary hit(s) ({share_percent:.6}%) landed beyond the {band_texels:.3}-texel padding ring (ring {ring} texels at {loaded} px), above the {epsilon:.3e} share of checked hits allowed"
     )]
-    Footprint {
+    FootprintBand {
         page: String,
         checked: u64,
-        outside: u64,
+        beyond: u64,
         share_percent: f64,
-        limit_percent: f64,
+        band_texels: f64,
+        ring: u32,
+        loaded: u32,
+        epsilon: f64,
     },
     #[error(
-        "page {page} fails the footprint check: target {target} has {outside} of {checked} secondary hit(s) ({share_percent:.3}%) outside a packed chart, above the {limit_percent:.3}% per-target limit once it has {min_hits} checked hits"
+        "page {page} fails the footprint ring: target {target} has {beyond} of {checked} secondary hit(s) ({share_percent:.6}%) beyond the {band_texels:.3}-texel padding ring, above the {epsilon:.3e} share of checked hits allowed once it has {min_hits} checked hits"
     )]
-    FootprintTarget {
+    FootprintTargetBand {
         page: String,
         target: String,
         checked: u64,
-        outside: u64,
+        beyond: u64,
         share_percent: f64,
-        limit_percent: f64,
+        band_texels: f64,
+        epsilon: f64,
         min_hits: u64,
     },
+    #[error(
+        "the trace reported no footprint distance histogram; the banded footprint check cannot run"
+    )]
+    MissingFootprintDistance,
     #[error(
         "page {page} has {texels} texel(s) with a non-finite radiance; the first is texel {first_texel}"
     )]
@@ -276,11 +287,16 @@ pub struct BakeOptions {
     pub output: Option<OutputTarget>,
     /// Replace existing output files instead of refusing.
     pub force: bool,
-    /// The largest outside-chart share the footprint check tolerates, from 0 to
-    /// 1. None uses the description's value.
+    /// The largest flat outside-chart share kept as a diagnostic, from 0 to 1.
+    /// None uses the description's value. This value no longer decides a bake;
+    /// the banded footprint rule does.
     pub max_outside_chart_share: Option<f32>,
     /// Where to write the direction map, when the bake makes one.
     pub direction: DirectionOutput,
+    /// Keep the per-hit distance histogram in the report. The bake always
+    /// measures the distances for the ring check and records them in the
+    /// manifest; this only keeps the histogram for a caller that writes it.
+    pub footprint_distance: bool,
 }
 
 impl BakeOptions {
@@ -298,6 +314,7 @@ impl BakeOptions {
             force: false,
             max_outside_chart_share: None,
             direction: DirectionOutput::Description,
+            footprint_distance: false,
         }
     }
 }
@@ -433,8 +450,9 @@ pub struct DirectionSummary {
     pub lights: Vec<String>,
     /// The page texels that a packed chart covers.
     pub covered_texels: u64,
-    /// The zero vectors as a share of the covered texels.
+    /// The covered texels whose stored direction is zero.
     pub zero_vectors: u64,
+    /// The zero vectors as a share of the covered texels.
     pub zero_share: f64,
     /// The shadow rays the pass cast.
     pub rays: u64,
@@ -482,10 +500,10 @@ pub struct TraceSummary {
 pub enum FootprintStatus {
     /// No secondary hit reached a target surface, so nothing was checked.
     NotChecked,
-    /// Every checked hit kept its light-map coordinate inside a packed chart.
+    /// Every outside-chart hit lay within the loader's padding ring, or its
+    /// share stayed at or below the epsilon.
     Passed,
-    /// More hits landed outside the packed charts than the page's limit or a
-    /// target's rule allows.
+    /// A share of the checked hits above the epsilon landed beyond the ring.
     Failed,
 }
 
@@ -505,23 +523,52 @@ impl FootprintStatus {
 /// A secondary hit on a target surface is shaded through the target's light
 /// map. The check counts such hits and the ones whose light-map coordinate
 /// lands outside every packed chart, where the map cannot hold their light.
+///
+/// A bake passes when every outside-chart hit lies within the loader's padding
+/// ring, except for a share of the checked hits no larger than the epsilon. The
+/// ring is given in texels at the loaded map's resolution and converted to UV,
+/// so its width does not depend on the page side. The flat outside-chart shares
+/// and their statuses are diagnostics.
 #[derive(Debug, Clone)]
 pub struct FootprintSummary {
-    /// Whether the page's check ran and passed. A target that fails its own
-    /// rule fails the bake with a named error before a summary is returned.
+    /// Whether the page passed the banded rule. A target that fails its own
+    /// part of the rule fails the bake with a named error before a summary is
+    /// returned.
     pub status: FootprintStatus,
+    /// The pass/fail basis: the loader's padding ring.
+    pub basis: &'static str,
+    /// The loader's padding ring, in texels at the loaded map's resolution.
+    pub ring_texels: u32,
+    /// The loaded map's side, which sets the ring's UV width.
+    pub loaded_size: u32,
+    /// The share of the page's checked hits allowed beyond the ring.
+    pub epsilon: f64,
+    /// The share of one target's own checked hits allowed beyond the ring.
+    pub target_epsilon: f64,
+    /// The ring as a UV distance, `ringTexels / loadedSize`.
+    pub allowed_uv_distance: f64,
+    /// The ring in bake-page texels.
+    pub band_texels: f64,
     /// Secondary hits on target surfaces.
     pub checked_hits: u64,
     /// Checked hits whose light-map coordinate fell outside every chart.
     pub outside_chart_hits: u64,
-    /// The outside-chart hits as a share of the checked hits.
+    /// The outside-chart hits as a share of the checked hits. Diagnostic.
     pub outside_chart_share: f64,
+    /// Outside-chart hits beyond the ring.
+    pub beyond_band_hits: u64,
+    /// The beyond-ring hits as a share of the checked hits.
+    pub beyond_band_share: f64,
     /// The page texels that a packed chart covers, as a share of the page.
     pub page_covered_share: f64,
-    /// The largest outside-chart share the bake tolerates over the page.
+    /// The largest outside-chart share kept as a diagnostic.
     pub max_outside_chart_share: f32,
+    /// The page's flat-rule status. Diagnostic; the banded rule decides.
+    pub flat_status: FootprintStatus,
     /// The chart mask's bytes, one bit for each page texel.
     pub mask_bytes: u64,
+    /// The page's outside-chart hits in each distance band.
+    pub distance_buckets: FootprintDistanceBuckets,
     /// Each target's result, in mesh order. A target with no hits is present
     /// with zero counts and a not-checked status.
     pub targets: Vec<TargetFootprintSummary>,
@@ -539,10 +586,19 @@ pub struct TargetFootprintSummary {
     /// Checked hits whose light-map coordinate fell outside every chart.
     pub outside_chart_hits: u64,
     /// The outside-chart hits as a share of the target's checked hits.
+    /// Diagnostic.
     pub outside_chart_share: f64,
-    /// Whether the target passed its rule. A target with no hits is not
+    /// Outside-chart hits beyond the ring.
+    pub beyond_band_hits: u64,
+    /// The beyond-ring hits as a share of the target's checked hits.
+    pub beyond_band_share: f64,
+    /// Whether the target passed the banded rule. A target with no hits is not
     /// checked; one with fewer than the rule's least hits cannot fail.
     pub status: FootprintStatus,
+    /// The target's flat-rule status. Diagnostic; the banded rule decides.
+    pub flat_status: FootprintStatus,
+    /// The target's outside-chart hits in each distance band.
+    pub distance_buckets: FootprintDistanceBuckets,
 }
 
 /// The measured times, in seconds.
@@ -594,6 +650,8 @@ pub struct BakeReport {
     pub trace: TraceSummary,
     /// The direction map's result, when the bake made one.
     pub direction: Option<DirectionSummary>,
+    /// The outside-hit distance histogram, when the diagnostic was asked for.
+    pub footprint_distance: Option<FootprintDistance>,
     pub timings: Timings,
     pub output: Option<OutputPaths>,
 }

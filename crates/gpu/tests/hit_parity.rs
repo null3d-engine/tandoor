@@ -1,9 +1,13 @@
 //! Compare the hardware ray-query hits with the software hierarchy traversal.
 //!
 //! The test traces the same sample of rays through both paths of the production
-//! kernel and requires the same triangle and barycentrics. It skips when the
-//! machine has no adapter with ray queries, because the hardware path is one
-//! side of the comparison; the software path itself needs no ray-query feature.
+//! kernel and requires the same hit point and distance, within a tight epsilon.
+//! At coincident coplanar surfaces or a shared edge, either triangle is a
+//! valid nearest hit; a different triangle is accepted only when its hit point
+//! coincides with the other path's, and the pair is reported as a tie. It
+//! skips when the machine has no adapter with ray queries, because the
+//! hardware path is one side of the comparison; the software path itself needs
+//! no ray-query feature.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -11,7 +15,7 @@ use std::path::PathBuf;
 use tandoor_core::bake::{
     BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SceneRef, Settings,
 };
-use tandoor_core::raster::rasterise;
+use tandoor_core::raster::{Triangle, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_gpu::{ProbeHit, ProbeRay, TraceInputs, probe_ray_hits};
 
@@ -46,27 +50,101 @@ fn the_software_path_finds_the_same_hits_as_the_hardware_path() {
         scene: &scene,
         raster: &raster,
         bake: &bake,
+        page_name: page.name.as_str(),
         lights: &lights,
         direction: None,
+        footprint_distance: false,
     };
     let software_inputs = TraceInputs {
         uploaded: None,
         scene: &scene,
         raster: &raster,
         bake: &bake,
+        page_name: page.name.as_str(),
         lights: &lights,
         direction: None,
+        footprint_distance: false,
     };
 
     let rays = sample_rays(&raster);
     assert_eq!(rays.len(), RAYS);
+    let uvs = flat_uvs(&scene);
+    assert_eq!(
+        uvs.len(),
+        raster.triangles.len(),
+        "one uv set for each triangle"
+    );
 
     for cull_mask in [GATHER_CULL, SHADOW_CULL] {
         let hardware = probe_ray_hits(&device, &queue, &hardware_inputs, false, cull_mask, &rays)
             .expect("hardware hits");
         let software = probe_ray_hits(&device, &queue, &software_inputs, true, cull_mask, &rays)
             .expect("software hits");
-        assert_hits_match(cull_mask, &hardware, &software);
+        let ties = compare_hits(cull_mask, &rays, &raster.triangles, &hardware, &software)
+            .expect("the hit points agree");
+        // Any tie beyond the pinned prefix is unexpected; measure its shading
+        // so the failure names the values instead of only the count.
+        let mut unexpected = Vec::new();
+        for tie in ties.iter().skip(EXPECTED_TIES.len()) {
+            let shading = check_tie_shading(&scene, &raster, &uvs, &rays, tie);
+            unexpected.push(format!("ray {}: {shading:?}", tie.ray));
+        }
+        assert_eq!(
+            ties.len(),
+            EXPECTED_TIES.len(),
+            "the demo tie set changed: expected {:?}, got {} ties; unexpected: {unexpected:#?}",
+            EXPECTED_TIES.len(),
+            ties.len()
+        );
+        let mut failures = Vec::new();
+        for (tie, expected) in ties.iter().zip(&EXPECTED_TIES) {
+            let first = &raster.triangles[tie.first as usize];
+            let second = &raster.triangles[tie.second as usize];
+            assert_eq!(tie.ray, expected.ray, "tie ray");
+            assert_eq!(tie.first, expected.first, "tie first triangle");
+            assert_eq!(tie.second, expected.second, "tie second triangle");
+            assert_eq!(
+                scene.meshes[first.mesh as usize].name, expected.first_mesh,
+                "tie first mesh"
+            );
+            assert_eq!(
+                scene.meshes[second.mesh as usize].name, expected.second_mesh,
+                "tie second mesh"
+            );
+            assert_eq!(
+                scene.materials[first.material as usize].name, expected.first_material,
+                "tie first material"
+            );
+            assert_eq!(
+                scene.materials[second.material as usize].name, expected.second_material,
+                "tie second material"
+            );
+            assert_eq!(tie.first_front, expected.first_front, "tie first front");
+            assert_eq!(tie.second_front, expected.second_front, "tie second front");
+            for axis in 0..3 {
+                assert!(
+                    (tie.point[axis] - expected.point[axis]).abs() <= 1e-5,
+                    "tie ray {} point axis {axis}: {:?} against {:?}",
+                    tie.ray,
+                    tie.point,
+                    expected.point
+                );
+            }
+            assert!(
+                (tie.distance - expected.distance).abs() <= 1e-5,
+                "tie ray {} distance {} against {}",
+                tie.ray,
+                tie.distance,
+                expected.distance
+            );
+            if let Err(error) = check_tie_shading(&scene, &raster, &uvs, &rays, tie) {
+                failures.push(error);
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "the demo ties are not benign: {failures:#?}"
+        );
     }
 }
 
@@ -104,32 +182,349 @@ fn sample_rays(raster: &tandoor_core::raster::Rasterised) -> Vec<ProbeRay> {
     rays
 }
 
-fn assert_hits_match(cull_mask: u32, hardware: &[ProbeHit], software: &[ProbeHit]) {
-    assert_eq!(hardware.len(), RAYS, "one hit record for each ray");
-    assert_eq!(software.len(), RAYS, "one hit record for each ray");
+/// How close two hit points must be to count as the same intersection.
+const HIT_POINT_EPSILON: f32 = 1e-4;
+
+/// The demo's deterministic tie set: ray, triangles, meshes, materials,
+/// front flags, hit point and distance.
+struct ExpectedTie {
+    ray: usize,
+    first: u32,
+    second: u32,
+    first_mesh: &'static str,
+    second_mesh: &'static str,
+    first_material: &'static str,
+    second_material: &'static str,
+    first_front: u32,
+    second_front: u32,
+    point: [f32; 3],
+    distance: f32,
+}
+
+const EXPECTED_TIES: [ExpectedTie; 0] = [];
+
+/// One ray whose two paths chose different triangles at the same hit point.
+#[derive(Debug, Clone)]
+struct HitTie {
+    ray: usize,
+    first: u32,
+    second: u32,
+    point: [f32; 3],
+    distance: f32,
+    first_front: u32,
+    second_front: u32,
+    first_bary: [f32; 2],
+    second_bary: [f32; 2],
+}
+
+fn hit_point(triangle: &Triangle, bary: [f32; 2]) -> [f32; 3] {
+    let h1 = bary[0];
+    let h2 = bary[1];
+    let h0 = 1.0 - h1 - h2;
+    add(
+        add(
+            scale(triangle.positions[0], h0),
+            scale(triangle.positions[1], h1),
+        ),
+        scale(triangle.positions[2], h2),
+    )
+}
+
+fn distance_along(ray: &ProbeRay, point: [f32; 3]) -> f32 {
+    let origin = [ray.origin[0], ray.origin[1], ray.origin[2]];
+    length(sub(point, origin))
+}
+
+fn compare_hits(
+    cull_mask: u32,
+    rays: &[ProbeRay],
+    triangles: &[Triangle],
+    hardware: &[ProbeHit],
+    software: &[ProbeHit],
+) -> Result<Vec<HitTie>, String> {
+    if hardware.len() != rays.len() || software.len() != rays.len() {
+        return Err("the hit lists do not cover every ray".to_owned());
+    }
+    let mut ties = Vec::new();
     let mut hits = 0;
-    for (index, (hardware, software)) in hardware.iter().zip(software).enumerate() {
-        assert_eq!(
-            hardware.triangle, software.triangle,
-            "ray {index} with cull mask {cull_mask:#04x}: triangle"
-        );
-        assert_eq!(
-            hardware.front_face, software.front_face,
-            "ray {index} with cull mask {cull_mask:#04x}: front face"
-        );
-        if hardware.triangle == u32::MAX {
+    let bary_bound = bary_epsilon(triangles);
+    for (index, ((hardware, software), ray)) in hardware.iter().zip(software).zip(rays).enumerate()
+    {
+        if hardware.triangle == u32::MAX || software.triangle == u32::MAX {
+            if hardware.triangle != software.triangle {
+                return Err(format!(
+                    "ray {index} with cull mask {cull_mask:#04x}: one path missed and the other hit triangle {} / {}",
+                    hardware.triangle, software.triangle
+                ));
+            }
             continue;
         }
         hits += 1;
-        for axis in 0..2 {
-            let difference = (hardware.bary[axis] - software.bary[axis]).abs();
-            assert!(
-                difference <= 1e-3,
-                "ray {index} with cull mask {cull_mask:#04x}: barycentric {axis} differs by {difference}"
-            );
+        let first = &triangles[hardware.triangle as usize];
+        let second = &triangles[software.triangle as usize];
+        let first_point = hit_point(first, hardware.bary);
+        let second_point = hit_point(second, software.bary);
+        let separation = length(sub(first_point, second_point));
+        let first_distance = distance_along(ray, first_point);
+        let second_distance = distance_along(ray, second_point);
+        if separation > HIT_POINT_EPSILON
+            || (first_distance - second_distance).abs() > HIT_POINT_EPSILON
+        {
+            return Err(format!(
+                "ray {index} with cull mask {cull_mask:#04x}: hit points differ by {separation:.3e} m                  at distances {first_distance:.6} and {second_distance:.6}; triangles {} and {}",
+                hardware.triangle, software.triangle
+            ));
+        }
+        if hardware.triangle == software.triangle {
+            if hardware.front_face != software.front_face {
+                return Err(format!(
+                    "ray {index} with cull mask {cull_mask:#04x}: front face differs"
+                ));
+            }
+            for axis in 0..2 {
+                let difference = (hardware.bary[axis] - software.bary[axis]).abs();
+                if difference > bary_bound {
+                    return Err(format!(
+                        "ray {index} with cull mask {cull_mask:#04x}: barycentric {axis} differs by {difference}, above {bary_bound:.3e}"
+                    ));
+                }
+            }
+        } else {
+            // Different triangles are a tie only because the hit points agree;
+            // the two faces may face opposite ways, so their front flags differ.
+            ties.push(HitTie {
+                ray: index,
+                first: hardware.triangle,
+                second: software.triangle,
+                point: first_point,
+                distance: first_distance,
+                first_front: hardware.front_face,
+                second_front: software.front_face,
+                first_bary: hardware.bary,
+                second_bary: software.bary,
+            });
         }
     }
-    assert!(hits > 0, "no sample ray hit the scene");
+    if hits == 0 {
+        return Err("no sample ray hit the scene".to_owned());
+    }
+    Ok(ties)
+}
+
+/// The largest barycentric shift whose point displacement stays inside the hit
+/// point epsilon. A shift in two axes moves the point by at most twice the
+/// barycentric difference times the triangle's longest edge, so the bound is
+/// `epsilon / (2 * max_edge)`, capped at 1e-5 m for small triangles.
+fn bary_epsilon(triangles: &[Triangle]) -> f32 {
+    let max_edge = triangles
+        .iter()
+        .flat_map(|triangle| {
+            (0..3).map(move |index| {
+                let next = (index + 1) % 3;
+                length(sub(triangle.positions[next], triangle.positions[index]))
+            })
+        })
+        .fold(0.0_f32, f32::max);
+    if max_edge <= 0.0 {
+        return 1e-3;
+    }
+    (HIT_POINT_EPSILON / (2.0 * max_edge)).min(1e-5)
+}
+
+/// The material and light-map coordinates of each flat triangle.
+type FlatUvs = ([[f32; 2]; 3], [[f32; 2]; 3]);
+
+fn flat_uvs(scene: &Scene) -> Vec<FlatUvs> {
+    let mut out = Vec::new();
+    for mesh in &scene.meshes {
+        for triangle in mesh.indices.as_chunks::<3>().0 {
+            let corner = |index: u32, values: &[[f32; 2]]| {
+                values.get(index as usize).copied().unwrap_or([0.0, 0.0])
+            };
+            out.push((
+                [
+                    corner(triangle[0], &mesh.material_uvs),
+                    corner(triangle[1], &mesh.material_uvs),
+                    corner(triangle[2], &mesh.material_uvs),
+                ],
+                [
+                    corner(triangle[0], &mesh.light_uvs),
+                    corner(triangle[1], &mesh.light_uvs),
+                    corner(triangle[2], &mesh.light_uvs),
+                ],
+            ));
+        }
+    }
+    out
+}
+
+fn interpolate_uv(values: [[f32; 2]; 3], bary: [f32; 2]) -> [f32; 2] {
+    let h1 = bary[0];
+    let h2 = bary[1];
+    let h0 = 1.0 - h1 - h2;
+    [
+        values[0][0] * h0 + values[1][0] * h1 + values[2][0] * h2,
+        values[0][1] * h0 + values[1][1] * h1 + values[2][1] * h2,
+    ]
+}
+
+fn interpolate_normal(triangle: &Triangle, bary: [f32; 2], direction: [f32; 3]) -> [f32; 3] {
+    let h1 = bary[0];
+    let h2 = bary[1];
+    let h0 = 1.0 - h1 - h2;
+    let mut normal = normalize(add(
+        add(
+            scale(triangle.normals[0], h0),
+            scale(triangle.normals[1], h1),
+        ),
+        scale(triangle.normals[2], h2),
+    ));
+    if dot(normal, direction) > 0.0 {
+        normal = scale(normal, -1.0);
+    }
+    normal
+}
+
+fn sampled_material(scene: &Scene, material: &Material, uv: [f32; 2]) -> ([f32; 3], f32, [f32; 3]) {
+    let mut base = material.base_color;
+    let mut metallic = material.metallic;
+    let mut sample = [0.0_f32; 3];
+    if let Some(texture) = &material.base_color_texture {
+        let value =
+            scene.images[texture.image as usize].sample_base(uv, texture.wrap, &texture.transform);
+        base = [base[0] * value[0], base[1] * value[1], base[2] * value[2]];
+    }
+    if let Some(texture) = &material.metallic_roughness_texture {
+        sample =
+            scene.images[texture.image as usize].sample_base(uv, texture.wrap, &texture.transform);
+        metallic *= sample[2];
+    }
+    let diffuse = 1.0 - metallic.clamp(0.0, 1.0);
+    (
+        [base[0] * diffuse, base[1] * diffuse, base[2] * diffuse],
+        metallic,
+        sample,
+    )
+}
+
+fn chart_at(raster: &tandoor_core::raster::Rasterised, uv: [f32; 2]) -> Option<u32> {
+    let x = ((uv[0] * raster.width as f32).floor() as i64).clamp(0, raster.width as i64 - 1) as u32;
+    let y =
+        ((uv[1] * raster.height as f32).floor() as i64).clamp(0, raster.height as i64 - 1) as u32;
+    let owner = raster.owners[(y * raster.width + x) as usize];
+    if owner == u32::MAX {
+        None
+    } else {
+        raster.islands.get(owner as usize).copied()
+    }
+}
+
+const SHADING_EPSILON: f32 = 1e-4;
+
+fn max_difference(first: [f32; 3], second: [f32; 3]) -> f32 {
+    (0..3)
+        .map(|axis| (first[axis] - second[axis]).abs())
+        .fold(0.0, f32::max)
+}
+
+fn uv_difference(first: [f32; 2], second: [f32; 2]) -> f32 {
+    (first[0] - second[0])
+        .abs()
+        .max((first[1] - second[1]).abs())
+}
+
+/// Check that a tie shades the same at the hit through both triangles.
+fn check_tie_shading(
+    scene: &Scene,
+    raster: &tandoor_core::raster::Rasterised,
+    uvs: &[FlatUvs],
+    rays: &[ProbeRay],
+    tie: &HitTie,
+) -> Result<(), String> {
+    let first = &raster.triangles[tie.first as usize];
+    let second = &raster.triangles[tie.second as usize];
+    let direction = [
+        rays[tie.ray].direction[0],
+        rays[tie.ray].direction[1],
+        rays[tie.ray].direction[2],
+    ];
+    let first_uv = interpolate_uv(uvs[tie.first as usize].0, tie.first_bary);
+    let second_uv = interpolate_uv(uvs[tie.second as usize].0, tie.second_bary);
+    let first_light = interpolate_uv(uvs[tie.first as usize].1, tie.first_bary);
+    let second_light = interpolate_uv(uvs[tie.second as usize].1, tie.second_bary);
+    let first_material = &scene.materials[first.material as usize];
+    let second_material = &scene.materials[second.material as usize];
+    let (first_albedo, first_metallic, first_mr) =
+        sampled_material(scene, first_material, first_uv);
+    let (second_albedo, second_metallic, second_mr) =
+        sampled_material(scene, second_material, second_uv);
+    let first_normal = interpolate_normal(first, tie.first_bary, direction);
+    let second_normal = interpolate_normal(second, tie.second_bary, direction);
+    let first_chart = chart_at(raster, first_light);
+    let second_chart = chart_at(raster, second_light);
+    println!(
+        "tie shading ray {}: meshes {} / {}, materials {} / {}, material uv {:?} / {:?}, albedo {:?} / {:?}, metallic {:.6} / {:.6}, mr sample {:?} / {:?}, normal {:?} / {:?}, light uv {:?} / {:?}, chart {:?} / {:?}",
+        tie.ray,
+        scene.meshes[first.mesh as usize].name,
+        scene.meshes[second.mesh as usize].name,
+        first_material.name,
+        second_material.name,
+        first_uv,
+        second_uv,
+        first_albedo,
+        second_albedo,
+        first_metallic,
+        second_metallic,
+        first_mr,
+        second_mr,
+        first_normal,
+        second_normal,
+        first_light,
+        second_light,
+        first_chart,
+        second_chart
+    );
+    let mut problems = Vec::new();
+    if uv_difference(first_uv, second_uv) > SHADING_EPSILON {
+        problems.push(format!(
+            "material uv differs by {:.3e}",
+            uv_difference(first_uv, second_uv)
+        ));
+    }
+    if max_difference(first_albedo, second_albedo) > SHADING_EPSILON {
+        problems.push(format!(
+            "albedo differs by {:.3e}",
+            max_difference(first_albedo, second_albedo)
+        ));
+    }
+    if (first_metallic - second_metallic).abs() > SHADING_EPSILON {
+        problems.push(format!(
+            "metallic differs by {:.3e}",
+            (first_metallic - second_metallic).abs()
+        ));
+    }
+    if max_difference(first_normal, second_normal) > SHADING_EPSILON {
+        problems.push(format!(
+            "shading normal differs by {:.3e}",
+            max_difference(first_normal, second_normal)
+        ));
+    }
+    if uv_difference(first_light, second_light) > SHADING_EPSILON {
+        problems.push(format!(
+            "light-map uv differs by {:.3e}",
+            uv_difference(first_light, second_light)
+        ));
+    }
+    if first_chart != second_chart {
+        problems.push(format!(
+            "light-map charts differ: {first_chart:?} and {second_chart:?}"
+        ));
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("ray {}: {}", tie.ray, problems.join("; ")))
+    }
 }
 
 fn next_u32(state: &mut u32) -> u32 {
@@ -200,6 +595,7 @@ fn shared_edge_scene() -> (Scene, Page) {
         target: true,
         blocker: false,
         casts_shadow: true,
+        group: 0,
     };
     let a = [-1.0_f32, -1.0, 0.0];
     let b = [-1.75, -1.0, -1.75];
@@ -216,6 +612,7 @@ fn shared_edge_scene() -> (Scene, Page) {
         target: false,
         blocker: true,
         casts_shadow: true,
+        group: 0,
     };
     let scene = Scene {
         meshes: vec![floor, blocker],
@@ -244,6 +641,8 @@ fn shared_edge_scene() -> (Scene, Page) {
         blockers: vec!["blocker".to_owned()],
         no_shadow_cast: Vec::new(),
         light_groups: Vec::new(),
+        placement: None,
+        chart_margin_texels: Default::default(),
     };
     (scene, page)
 }
@@ -303,8 +702,10 @@ fn the_hardware_and_software_paths_agree_on_a_shared_edge() {
         scene: &scene,
         raster: &raster,
         bake: &bake,
+        page_name: page.name.as_str(),
         lights: &lights,
         direction: None,
+        footprint_distance: false,
     };
 
     // The ray from the core counterexample meets the shared edge at t = 1.
@@ -405,6 +806,128 @@ fn the_hardware_and_software_paths_agree_on_a_shared_edge() {
     assert_eq!(software[2].triangle, u32::MAX, "the software miss");
 }
 
+#[test]
+fn the_hit_comparison_enforces_its_bounds() {
+    let triangles = vec![flat_triangle(0.0, 0), flat_triangle(0.0, 1)];
+    let rays = vec![ProbeRay {
+        origin: [0.0, 0.0, 5.0, 1e30],
+        direction: [0.0, 0.0, -1.0, 0.0],
+    }];
+    let bound = bary_epsilon(&triangles);
+    assert!((bound - 1e-5).abs() < 1e-9, "unit edges give {bound}");
+
+    let base = ProbeHit {
+        triangle: 0,
+        front_face: 1,
+        bary: [0.25, 0.25],
+    };
+    // A barycentric shift inside the bound keeps the point within 1e-4 m.
+    let inside = ProbeHit {
+        triangle: 0,
+        front_face: 1,
+        bary: [0.25 + bound * 0.5, 0.25],
+    };
+    assert!(compare_hits(0xff, &rays, &triangles, &[base], &[inside]).is_ok());
+
+    // A shift outside the bound fails on the barycentric bound, even though its
+    // point is still within 1e-4 m for a unit edge.
+    let outside = ProbeHit {
+        triangle: 0,
+        front_face: 1,
+        bary: [0.25 + bound * 2.0, 0.25],
+    };
+    let error = compare_hits(0xff, &rays, &triangles, &[base], &[outside])
+        .expect_err("a barycentric shift above the bound");
+    assert!(error.contains("barycentric"), "{error}");
+
+    // A shift large enough to leave the point epsilon fails on the point.
+    let far_bary = ProbeHit {
+        triangle: 0,
+        front_face: 1,
+        bary: [0.25 + 2e-4, 0.25],
+    };
+    let error = compare_hits(0xff, &rays, &triangles, &[base], &[far_bary])
+        .expect_err("a barycentric shift that moves the point past the epsilon");
+    assert!(error.contains("hit points differ"), "{error}");
+
+    // The same point through two triangles: 0.9e-4 m passes as a tie,
+    // 1.1e-4 m fails.
+    let near = vec![flat_triangle(0.0, 0), flat_triangle(0.9e-4, 1)];
+    let other = ProbeHit {
+        triangle: 1,
+        front_face: 1,
+        bary: [0.25, 0.25],
+    };
+    let ties = compare_hits(0xff, &rays, &near, &[base], &[other]).expect("a tie at 0.9e-4 m");
+    assert_eq!(ties.len(), 1);
+    let far = vec![flat_triangle(0.0, 0), flat_triangle(1.1e-4, 1)];
+    let error = compare_hits(0xff, &rays, &far, &[base], &[other])
+        .expect_err("a point difference above the epsilon");
+    assert!(error.contains("hit points differ"), "{error}");
+}
+
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn flat_triangle(z: f32, mesh: u32) -> Triangle {
+    Triangle {
+        positions: [[0.0, 0.0, z], [1.0, 0.0, z], [0.0, 1.0, z]],
+        normals: [[0.0, 0.0, -1.0]; 3],
+        uvs: [[0.0, 0.0]; 3],
+        material: 0,
+        mesh,
+        group: 0,
+    }
+}
+
+/// A different triangle at a different hit point must fail, so the tie rule
+/// cannot hide a real traversal or intersection error.
+#[test]
+fn the_hit_comparison_refuses_a_different_point() {
+    let triangles = vec![flat_triangle(0.0, 0), flat_triangle(1.0, 1)];
+    let rays = vec![ProbeRay {
+        origin: [0.0, 0.0, 5.0, 1e30],
+        direction: [0.0, 0.0, -1.0, 0.0],
+    }];
+    let hardware = vec![ProbeHit {
+        triangle: 0,
+        front_face: 1,
+        bary: [0.25, 0.25],
+    }];
+    let other_triangle = vec![ProbeHit {
+        triangle: 1,
+        front_face: 1,
+        bary: [0.25, 0.25],
+    }];
+    let error = compare_hits(0xff, &rays, &triangles, &hardware, &other_triangle)
+        .expect_err("a hit one metre away is not a tie");
+    assert!(error.contains("hit points differ"), "{error}");
+
+    // The same triangle at a different barycentric point also fails.
+    let shifted = vec![ProbeHit {
+        triangle: 0,
+        front_face: 1,
+        bary: [0.5, 0.25],
+    }];
+    assert!(
+        compare_hits(0xff, &rays, &triangles, &hardware, &shifted).is_err(),
+        "a shifted barycentric must fail"
+    );
+
+    // A miss on one side only fails.
+    let missed = vec![ProbeHit {
+        triangle: u32::MAX,
+        front_face: 0,
+        bary: [0.0, 0.0],
+    }];
+    assert!(compare_hits(0xff, &rays, &triangles, &hardware, &missed).is_err());
+}
+
+fn length(a: [f32; 3]) -> f32 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }

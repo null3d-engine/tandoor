@@ -4,14 +4,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant;
 
-use tandoor_core::bake::{BakeDescription, BakeError as DescriptionError, Page, PageLights};
-use tandoor_core::manifest::{
-    Adapter, AuditRecord, Calibration, DirectionRecord, Footprint, FootprintStatus, LightRigGroup,
-    LightRigLight, LightRigRecord, Manifest, ModelAuditRecord, Output, PageRecord, SizeAuditRecord,
-    TARGET_MAX_OUTSIDE_CHART_SHARE, TARGET_MIN_CHECKED_HITS, TargetFootprintRecord, TraceRecord,
-    target_footprint_fails,
+use tandoor_core::bake::{
+    BakeDescription, BakeError as DescriptionError, Page, PageLights, Settings,
 };
-use tandoor_core::raster::{MARGIN_TEXELS, PageAudit, Rasterised, audit_size, rasterise};
+use tandoor_core::footprint::{
+    allowed_uv_distance, band_share_fails, band_texels, target_band_fails,
+};
+use tandoor_core::manifest::{
+    Adapter, AuditRecord, Calibration, DirectionRecord, Footprint, FootprintDistanceBuckets,
+    FootprintStatus, LightRigGroup, LightRigLight, LightRigRecord, Manifest, ModelAuditRecord,
+    Output, PageRecord, SizeAuditRecord, SubTexelSharesRecord, TARGET_MAX_OUTSIDE_CHART_SHARE,
+    TARGET_MIN_CHECKED_HITS, TargetFootprintRecord, TraceRecord, target_footprint_fails,
+};
+use tandoor_core::raster::{
+    MARGIN_TEXELS, PageAudit, Rasterised, audit_size, rasterise_with_islands, scene_islands,
+};
 use tandoor_core::scene::Scene;
 use tandoor_gpu::{TraceInputs, TraceReport};
 
@@ -92,6 +99,16 @@ pub fn bake(
             field: "the direction size",
         });
     }
+    // The page's placement rotates the direction map into the engine's world.
+    // Validation has already accepted the matrix; this keeps the contract for
+    // a page built in memory.
+    let placement = match page.placement {
+        Some(matrix) => Some(
+            tandoor_core::placement::Placement::from_matrix(matrix)
+                .map_err(BakeError::description)?,
+        ),
+        None => None,
+    };
     // Scaling moves the scene's lights into metres, so the page's selection
     // reads the scaled description that the tracer will use.
     let traced_description = scale_light_distances(&description, description.scene.unit_scale);
@@ -192,21 +209,26 @@ pub fn bake(
         return Err(BakeError::Cancelled);
     }
 
+    // Islands depend on the scene's UV and 3D topology, not on a page side.
+    // Build them once and share them with every sampled size below.
+    let islands = scene_islands(&scene).map_err(BakeError::raster)?;
     let raster_started = Instant::now();
-    let raster = rasterise(&scene, &page).map_err(BakeError::raster)?;
+    let raster = rasterise_with_islands(&scene, &page, &islands).map_err(BakeError::raster)?;
     let raster_seconds = raster_started.elapsed().as_secs_f64();
     ensure_page_has_texels(&page, &raster)?;
     let sampled_sizes = resolve_sampled_sizes(options, &page, shipped_size, direction_size);
     let mut sizes = Vec::with_capacity(sampled_sizes.len());
     for &size in &sampled_sizes {
+        let margin = page.chart_margin_at(size);
         let size_audit = if size == page.width && page.width == page.height {
-            audit_size(&scene, &raster, size)
+            audit_size(&scene, &raster, size, margin)
         } else {
             let mut sampled_page = page.clone();
             sampled_page.width = size;
             sampled_page.height = size;
-            let sampled_raster = rasterise(&scene, &sampled_page).map_err(BakeError::raster)?;
-            audit_size(&scene, &sampled_raster, size)
+            let sampled_raster = rasterise_with_islands(&scene, &sampled_page, &islands)
+                .map_err(BakeError::raster)?;
+            audit_size(&scene, &sampled_raster, size, margin)
         };
         sizes.push(size_audit);
     }
@@ -259,7 +281,10 @@ pub fn bake(
             let mut direction_page = page.clone();
             direction_page.width = size;
             direction_page.height = size;
-            Some(rasterise(&scene, &direction_page).map_err(BakeError::raster)?)
+            Some(
+                rasterise_with_islands(&scene, &direction_page, &islands)
+                    .map_err(BakeError::raster)?,
+            )
         }
         None => None,
     };
@@ -273,11 +298,15 @@ pub fn bake(
         scene: &scene,
         raster: &raster,
         bake: &traced_description,
+        page_name: page.name.as_str(),
         lights: &page_lights,
         direction,
+        // The ring check needs the distance map on every bake. The option
+        // only decides whether the histogram stays in the report.
+        footprint_distance: true,
     };
     let trace_started = Instant::now();
-    let traced = match tandoor_gpu::trace_page(
+    let mut traced = match tandoor_gpu::trace_page(
         &device,
         &queue,
         &inputs,
@@ -307,6 +336,21 @@ pub fn bake(
     };
     let setup_seconds = (trace_wall - traced.seconds - traced.bvh_seconds).max(0.0);
 
+    // Rotate the direction map into the engine's world. Radiance is UV-based
+    // and frame-independent, so it stays in the GLB frame. A translation and a
+    // uniform scale leave a unit direction unchanged; the rotation does not.
+    if let (Some(direction), Some(placement)) = (traced.direction.as_mut(), placement)
+        && !placement.is_identity()
+    {
+        for vector in &mut direction.directions {
+            let unit = placement.rotate([vector[0], vector[1], vector[2]]);
+            vector[0] = unit[0];
+            vector[1] = unit[1];
+            vector[2] = unit[2];
+            vector[3] = 0.0;
+        }
+    }
+
     let mode = if traced.software {
         TraceMode::Software
     } else {
@@ -321,7 +365,14 @@ pub fn bake(
     };
     let radiance = radiance_stats(&traced.radiance);
     ensure_finite_radiance(&page, &traced.radiance, &radiance)?;
-    let footprint = footprint_summary(&page, &scene, &raster, &traced, max_outside_chart_share)?;
+    let footprint = footprint_summary(
+        &page,
+        &scene,
+        &raster,
+        &traced,
+        &traced_description.settings,
+        max_outside_chart_share,
+    )?;
     let trace = TraceSummary {
         rays: traced.rays,
         seconds: traced.seconds,
@@ -450,6 +501,11 @@ pub fn bake(
         footprint,
         trace,
         direction: direction_summary,
+        footprint_distance: if options.footprint_distance {
+            traced.footprint_distance.clone()
+        } else {
+            None
+        },
         timings,
         output,
     })
@@ -536,85 +592,158 @@ fn ensure_finite_radiance(
     })
 }
 
-/// Refuse a page whose secondary hits land outside the packed charts more
-/// often than the description tolerates, over the page or at any target.
+/// Refuse a page whose secondary hits land outside the loader's padding ring
+/// more often than the epsilon allows, over the page or at any target.
 ///
-/// The page's share is the summary. A small surface whose chart is missing can
-/// keep the page under its limit, so each target also carries its own rule.
+/// The loader pads every packed chart by a ring of texels, given at the loaded
+/// map's resolution. A hit within that ring finds the light it samples, so the
+/// allowed distance is the ring's UV width: `ringTexels / loadedSize`. The page
+/// side converts that width to page texels, which makes the same hit pass or
+/// fail whatever the page size. The flat outside-chart shares are recorded as
+/// diagnostics and do not decide a bake.
 fn footprint_summary(
     page: &Page,
     scene: &Scene,
     raster: &Rasterised,
     traced: &TraceReport,
+    settings: &Settings,
     limit: f32,
 ) -> Result<FootprintSummary, BakeError> {
+    let distance = traced
+        .footprint_distance
+        .as_ref()
+        .ok_or(BakeError::MissingFootprintDistance)?;
     let counts = traced.footprint;
-    let share = counts.outside_share();
+    let ring_texels = settings.footprint_ring_texels;
+    let loaded_size = settings.footprint_loaded_size;
+    let epsilon = settings.footprint_epsilon;
+    let target_epsilon = settings.footprint_target_epsilon;
+    let page_side = raster.width;
+    let allowed_uv = allowed_uv_distance(ring_texels, loaded_size);
+    let band = band_texels(ring_texels, loaded_size, page_side);
+
     let targets: Vec<TargetFootprintSummary> = traced
         .targets
         .iter()
-        .map(|target| TargetFootprintSummary {
-            mesh: target.mesh,
-            name: scene.meshes[target.mesh as usize].name.clone(),
-            checked_hits: target.checked_hits,
-            outside_chart_hits: target.outside_chart_hits,
-            outside_chart_share: target.outside_share(),
-            status: target_status(target.checked_hits, target.outside_chart_hits),
+        .enumerate()
+        .map(|(index, target)| {
+            let target_distance = &distance.targets[index];
+            let beyond = target_distance.beyond_band_hits;
+            TargetFootprintSummary {
+                mesh: target.mesh,
+                name: scene.meshes[target.mesh as usize].name.clone(),
+                checked_hits: target.checked_hits,
+                outside_chart_hits: target.outside_chart_hits,
+                outside_chart_share: target.outside_share(),
+                beyond_band_hits: beyond,
+                beyond_band_share: share_of(target.checked_hits, beyond),
+                status: band_target_status(target.checked_hits, beyond, target_epsilon),
+                flat_status: target_status(target.checked_hits, target.outside_chart_hits),
+                distance_buckets: FootprintDistanceBuckets::from_counts(target_distance.buckets),
+            }
         })
         .collect();
 
-    // The limit is a decimal in the description, held in single precision. A
-    // share equal to the written limit must pass, so the comparison keeps the
-    // limit's precision rather than widening its round-off.
-    if (share as f32) > limit {
-        return Err(BakeError::Footprint {
+    let beyond = distance.beyond_band_hits;
+    if band_share_fails(counts.checked_hits, beyond, epsilon) {
+        return Err(BakeError::FootprintBand {
             page: page.name.clone(),
             checked: counts.checked_hits,
-            outside: counts.outside_chart_hits,
-            share_percent: share * 100.0,
-            limit_percent: f64::from(limit) * 100.0,
+            beyond,
+            share_percent: share_of(counts.checked_hits, beyond) * 100.0,
+            band_texels: band,
+            ring: ring_texels,
+            loaded: loaded_size,
+            epsilon,
         });
     }
-    let failed = targets
+    if let Some(worst) = targets
         .iter()
-        .any(|target| target.status == ReportFootprintStatus::Failed);
-    if failed {
-        let worst = targets
-            .iter()
-            .filter(|target| target.status == ReportFootprintStatus::Failed)
-            .max_by(|left, right| {
-                left.outside_chart_share
-                    .total_cmp(&right.outside_chart_share)
-                    .then(left.outside_chart_hits.cmp(&right.outside_chart_hits))
-                    .then(right.mesh.cmp(&left.mesh))
-            })
-            .expect("a failed target exists");
-        return Err(BakeError::FootprintTarget {
+        .filter(|target| target.status == ReportFootprintStatus::Failed)
+        .max_by(|left, right| {
+            left.beyond_band_share
+                .total_cmp(&right.beyond_band_share)
+                .then(left.beyond_band_hits.cmp(&right.beyond_band_hits))
+                .then(right.mesh.cmp(&left.mesh))
+        })
+    {
+        return Err(BakeError::FootprintTargetBand {
             page: page.name.clone(),
             target: worst.name.clone(),
             checked: worst.checked_hits,
-            outside: worst.outside_chart_hits,
-            share_percent: worst.outside_chart_share * 100.0,
-            limit_percent: TARGET_MAX_OUTSIDE_CHART_SHARE * 100.0,
+            beyond: worst.beyond_band_hits,
+            share_percent: worst.beyond_band_share * 100.0,
+            band_texels: band,
+            epsilon: target_epsilon,
             min_hits: TARGET_MIN_CHECKED_HITS,
         });
     }
 
-    let status = if counts.checked_hits == 0 {
+    let share = counts.outside_share();
+    let status = band_page_status(counts.checked_hits, beyond, epsilon);
+    let flat_failed = (share as f32) > limit
+        || targets
+            .iter()
+            .any(|target| target.flat_status == ReportFootprintStatus::Failed);
+    let flat_status = if counts.checked_hits == 0 {
         ReportFootprintStatus::NotChecked
+    } else if flat_failed {
+        ReportFootprintStatus::Failed
     } else {
         ReportFootprintStatus::Passed
     };
     Ok(FootprintSummary {
         status,
+        basis: "paddingRing",
+        ring_texels,
+        loaded_size,
+        epsilon,
+        target_epsilon,
+        allowed_uv_distance: allowed_uv,
+        band_texels: band,
         checked_hits: counts.checked_hits,
         outside_chart_hits: counts.outside_chart_hits,
         outside_chart_share: share,
+        beyond_band_hits: beyond,
+        beyond_band_share: share_of(counts.checked_hits, beyond),
         page_covered_share: raster.covered_share(),
         max_outside_chart_share: limit,
+        flat_status,
         mask_bytes: counts.mask_bytes,
+        distance_buckets: FootprintDistanceBuckets::from_counts(distance.buckets),
         targets,
     })
+}
+
+/// A count as a share of the checked hits, without dividing by zero.
+fn share_of(checked_hits: u64, hits: u64) -> f64 {
+    if checked_hits == 0 {
+        0.0
+    } else {
+        hits as f64 / checked_hits as f64
+    }
+}
+
+/// The page's status under the banded rule.
+fn band_page_status(checked_hits: u64, beyond: u64, epsilon: f64) -> ReportFootprintStatus {
+    if checked_hits == 0 {
+        ReportFootprintStatus::NotChecked
+    } else if band_share_fails(checked_hits, beyond, epsilon) {
+        ReportFootprintStatus::Failed
+    } else {
+        ReportFootprintStatus::Passed
+    }
+}
+
+/// One target's status under the banded rule.
+fn band_target_status(checked_hits: u64, beyond: u64, epsilon: f64) -> ReportFootprintStatus {
+    if checked_hits == 0 {
+        ReportFootprintStatus::NotChecked
+    } else if target_band_fails(checked_hits, beyond, epsilon) {
+        ReportFootprintStatus::Failed
+    } else {
+        ReportFootprintStatus::Passed
+    }
 }
 
 /// The same footprint status in the manifest's type.
@@ -650,8 +779,11 @@ fn ensure_target_charts_are_covered(
     raster: &Rasterised,
 ) -> Result<(), BakeError> {
     let mut covered = vec![0_u64; scene.meshes.len()];
-    for texel in &raster.texels {
-        let mesh = raster.triangles[texel.triangle as usize].mesh as usize;
+    for &owner in &raster.owners {
+        if owner == u32::MAX {
+            continue;
+        }
+        let mesh = raster.triangles[owner as usize].mesh as usize;
         if let Some(count) = covered.get_mut(mesh) {
             *count += 1;
         }
@@ -761,6 +893,10 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         "indirectClamp": inputs.description.settings.indirect_clamp,
         "gain": inputs.description.settings.gain,
         "maxOutsideChartShare": inputs.footprint.max_outside_chart_share,
+        "footprintRingTexels": inputs.description.settings.footprint_ring_texels,
+        "footprintLoadedSize": inputs.description.settings.footprint_loaded_size,
+        "footprintEpsilon": inputs.description.settings.footprint_epsilon,
+        "footprintTargetEpsilon": inputs.description.settings.footprint_target_epsilon,
         "denoise": false,
     });
     manifest.trace = Some(TraceRecord {
@@ -812,6 +948,17 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         sampled_sizes: inputs.audit.sizes.iter().map(|size| size.size).collect(),
         coarsest_size,
         chart_overlaps: inputs.audit.chart_overlaps(),
+        sub_texel_shares: inputs
+            .audit
+            .sub_texel_shares()
+            .map(|shares| SubTexelSharesRecord {
+                count: shares.count,
+                worst_uv_area: shares.worst_uv_area,
+                worst_uv_area_size: shares.worst_uv_area_size,
+                worst_larger_area: shares.worst_larger_area,
+                worst_gap: shares.worst_gap,
+                worst_gap_size: shares.worst_gap_size,
+            }),
         zero_area_triangles: inputs.audit.zero_area.len() as u64,
         texture_uv_set_conflicts: 0,
         margin_conflicts: inputs.audit.margin_conflicts(),
@@ -823,8 +970,17 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
             .iter()
             .map(|size| SizeAuditRecord {
                 size: size.size,
+                margin_texels: size.margin_texels,
                 charts: size.charts,
                 chart_overlaps: size.overlaps.len() as u64,
+                sub_texel_shares: size.sub_texel_shares.map(|shares| SubTexelSharesRecord {
+                    count: shares.count,
+                    worst_uv_area: shares.worst_uv_area,
+                    worst_uv_area_size: shares.worst_uv_area_size,
+                    worst_larger_area: shares.worst_larger_area,
+                    worst_gap: shares.worst_gap,
+                    worst_gap_size: shares.worst_gap_size,
+                }),
                 margin_conflicts: size.margin_conflicts.len() as u64,
                 worst_margin_texels: size.worst_margin_texels,
             })
@@ -867,6 +1023,7 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
             rays: direction.rays,
             seconds: direction.seconds,
             deterministic: true,
+            placement: inputs.page.placement,
         });
         manifest.outputs.push(Output {
             file: file.to_owned(),
@@ -907,12 +1064,25 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
     // still reports the comparison so a reader does not depend on that.
     manifest.footprint = Footprint {
         status: manifest_status(inputs.footprint.status),
+        basis: inputs.footprint.basis.to_owned(),
+        ring_texels: inputs.footprint.ring_texels,
+        loaded_size: inputs.footprint.loaded_size,
+        epsilon: inputs.footprint.epsilon,
+        target_epsilon: inputs.footprint.target_epsilon,
+        allowed_uv_distance: inputs.footprint.allowed_uv_distance,
+        band_texels: inputs.footprint.band_texels,
         checked_hits: inputs.footprint.checked_hits,
         outside_chart_hits: inputs.footprint.outside_chart_hits,
         outside_chart_share: inputs.footprint.outside_chart_share,
+        beyond_band_hits: inputs.footprint.beyond_band_hits,
+        beyond_band_share: inputs.footprint.beyond_band_share,
         page_covered_share: inputs.footprint.page_covered_share,
         max_outside_chart_share: inputs.footprint.max_outside_chart_share,
+        flat_status: manifest_status(inputs.footprint.flat_status),
+        target_min_checked_hits: TARGET_MIN_CHECKED_HITS,
+        target_max_outside_chart_share: TARGET_MAX_OUTSIDE_CHART_SHARE,
         chart_mask_bytes: inputs.footprint.mask_bytes,
+        distance_buckets: inputs.footprint.distance_buckets,
         targets: inputs
             .footprint
             .targets
@@ -923,7 +1093,11 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
                 checked_hits: target.checked_hits,
                 outside_chart_hits: target.outside_chart_hits,
                 outside_chart_share: target.outside_chart_share,
+                beyond_band_hits: target.beyond_band_hits,
+                beyond_band_share: target.beyond_band_share,
                 status: manifest_status(target.status),
+                flat_status: manifest_status(target.flat_status),
+                distance_buckets: target.distance_buckets,
             })
             .collect(),
     };
@@ -1289,6 +1463,7 @@ fn test_scene(names: &[&str]) -> Scene {
                 target: true,
                 blocker: false,
                 casts_shadow: true,
+                group: 0,
             })
             .collect(),
         materials: Vec::new(),
@@ -1308,6 +1483,7 @@ mod tests {
             uvs,
             material: 0,
             mesh,
+            group: mesh,
         }
     }
 
@@ -1315,6 +1491,10 @@ mod tests {
         triangles: Vec<tandoor_core::raster::Triangle>,
         texels: Vec<tandoor_core::raster::Texel>,
     ) -> Rasterised {
+        let mut owners = vec![u32::MAX; 64];
+        for texel in &texels {
+            owners[texel.page as usize] = texel.triangle;
+        }
         Rasterised {
             width: 8,
             height: 8,
@@ -1324,7 +1504,8 @@ mod tests {
             mesh_triangle_start: Vec::new(),
             mirrored_triangles: 0,
             degenerate_triangles: 0,
-            owners: vec![u32::MAX; 64],
+            owners,
+            islands: Vec::new(),
             overlaps: Vec::new(),
             zero_area: Vec::new(),
         }
@@ -1378,6 +1559,7 @@ mod tests {
             mirrored_triangles: 0,
             degenerate_triangles: 0,
             owners: vec![u32::MAX; 64],
+            islands: Vec::new(),
             overlaps: Vec::new(),
             zero_area: Vec::new(),
         };
@@ -1387,10 +1569,12 @@ mod tests {
             height: 8,
             uv_set: 1,
             sampled_sizes: Vec::new(),
+            chart_margin_texels: Default::default(),
             targets: vec!["panel".to_owned()],
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
+            placement: None,
         };
         assert!(ensure_page_has_texels(&page, &raster).is_err());
     }
@@ -1402,10 +1586,12 @@ mod tests {
             height: 1,
             uv_set: 1,
             sampled_sizes: Vec::new(),
+            chart_margin_texels: Default::default(),
             targets: vec!["panel".to_owned()],
             blockers: Vec::new(),
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
+            placement: None,
         }
     }
 
@@ -1421,21 +1607,30 @@ mod tests {
             mirrored_triangles: 0,
             degenerate_triangles: 0,
             owners: vec![u32::MAX; 64],
+            islands: Vec::new(),
             overlaps: Vec::new(),
             zero_area: Vec::new(),
         }
     }
 
+    /// A trace report for the footprint tests. The distance record matches the
+    /// page and target counts it is paired with.
     fn footprint_report(
         checked: u64,
         outside: u64,
+        beyond: u64,
         targets: Vec<tandoor_gpu::TargetFootprint>,
+        target_distances: Vec<tandoor_gpu::TargetFootprintDistance>,
+        page_buckets: [u64; 6],
     ) -> TraceReport {
+        let page_beyond = beyond;
         TraceReport {
             width: 8,
             height: 8,
             samples: 1,
             bounces: 1,
+            light_count: 0,
+            direct_count: 0,
             software: true,
             radiance: vec![[0.0; 4]; 64],
             rays: 0,
@@ -1450,87 +1645,299 @@ mod tests {
             bvh_nodes: 0,
             bvh_seconds: 0.0,
             direction: None,
+            footprint_distance: Some(tandoor_gpu::FootprintDistance {
+                targets: target_distances,
+                buckets: page_buckets,
+                beyond_band_hits: page_beyond,
+            }),
+        }
+    }
+
+    fn band_settings(ring: u32, loaded: u32, epsilon: f64, target_epsilon: f64) -> Settings {
+        Settings {
+            footprint_ring_texels: ring,
+            footprint_loaded_size: loaded,
+            footprint_epsilon: epsilon,
+            footprint_target_epsilon: target_epsilon,
+            ..Settings::default()
         }
     }
 
     #[test]
-    fn the_footprint_limit_fails_above_and_passes_below() {
+    fn the_banded_rule_passes_inside_the_ring_and_fails_beyond_it() {
         let page = test_page();
         let scene = test_scene(&[]);
         let raster = covered_raster();
-        let report = |checked, outside| footprint_report(checked, outside, Vec::new());
+        // A ring of 2 texels at an 8-texel map is a quarter of the UV square,
+        // which is 2 texels of the 8-texel page.
+        let settings = band_settings(2, 8, 0.0, 0.0);
+        let report = |checked, outside, beyond| {
+            footprint_report(
+                checked,
+                outside,
+                beyond,
+                Vec::new(),
+                Vec::new(),
+                [outside, 0, 0, 0, 0, 0],
+            )
+        };
 
-        // A share equal to the limit passes; one hit above it fails.
-        let summary = footprint_summary(&page, &scene, &raster, &report(1000, 10), 0.01)
-            .expect("at the limit");
+        let summary =
+            footprint_summary(&page, &scene, &raster, &report(1000, 10, 0), &settings, 1.0)
+                .expect("every outside hit is inside the ring");
         assert_eq!(summary.status, ReportFootprintStatus::Passed);
-        assert!((summary.outside_chart_share - 0.01).abs() < 1e-12);
-        assert!((summary.page_covered_share - 1.0).abs() < 1e-12);
-        assert_eq!(summary.checked_hits, 1000);
-        assert_eq!(summary.outside_chart_hits, 10);
-        assert_eq!(summary.mask_bytes, 8);
+        assert!((summary.allowed_uv_distance - 0.25).abs() < 1e-12);
+        assert!((summary.band_texels - 2.0).abs() < 1e-12);
+        assert_eq!(summary.epsilon, 0.0);
+        assert_eq!(summary.target_epsilon, 0.0);
+        assert_eq!(summary.beyond_band_hits, 0);
 
-        let error = footprint_summary(&page, &scene, &raster, &report(1000, 11), 0.01)
-            .expect_err("above the limit");
+        let error = footprint_summary(&page, &scene, &raster, &report(1000, 10, 1), &settings, 1.0)
+            .expect_err("one hit beyond the ring with a zero epsilon");
         assert!(matches!(
             error,
-            BakeError::Footprint {
+            BakeError::FootprintBand {
                 checked: 1000,
-                outside: 11,
+                beyond: 1,
                 ..
             }
         ));
-        assert!(error.to_string().contains("footprint"), "{error}");
+        assert!(error.to_string().contains("padding ring"), "{error}");
+    }
+
+    #[test]
+    fn a_band_share_at_the_epsilon_passes_and_one_hit_above_fails() {
+        let page = test_page();
+        let scene = test_scene(&[]);
+        let raster = covered_raster();
+        let settings = band_settings(1, 8, 0.002, 0.002);
+        let report = |beyond| {
+            footprint_report(
+                1000,
+                10,
+                beyond,
+                Vec::new(),
+                Vec::new(),
+                [10, 0, 0, 0, 0, 0],
+            )
+        };
+
+        let summary = footprint_summary(&page, &scene, &raster, &report(2), &settings, 1.0)
+            .expect("two hits are exactly the epsilon");
+        assert_eq!(summary.status, ReportFootprintStatus::Passed);
+        assert!((summary.beyond_band_share - 0.002).abs() < 1e-12);
+
+        let error = footprint_summary(&page, &scene, &raster, &report(3), &settings, 1.0)
+            .expect_err("one hit above the epsilon");
+        assert!(matches!(error, BakeError::FootprintBand { beyond: 3, .. }));
+    }
+
+    #[test]
+    fn a_target_beyond_the_ring_is_a_named_error_with_its_floor() {
+        let page = test_page();
+        let scene = test_scene(&["floor", "vase"]);
+        let raster = covered_raster();
+        let settings = band_settings(1, 8, 0.01, 0.01);
+        // The page carries far more checked hits, so its share stays under the
+        // epsilon while a small target's share can exceed it.
+        let report = |checked, beyond, buckets| {
+            footprint_report(
+                10_000,
+                0,
+                beyond,
+                vec![tandoor_gpu::TargetFootprint {
+                    mesh: 1,
+                    checked_hits: checked,
+                    outside_chart_hits: 0,
+                }],
+                vec![tandoor_gpu::TargetFootprintDistance {
+                    mesh: 1,
+                    name: "vase".to_owned(),
+                    buckets,
+                    beyond_band_hits: beyond,
+                }],
+                buckets,
+            )
+        };
+
+        let summary = footprint_summary(
+            &page,
+            &scene,
+            &raster,
+            &report(100, 0, [0; 6]),
+            &settings,
+            1.0,
+        )
+        .expect("the target is inside the ring");
+        assert_eq!(summary.targets[0].status, ReportFootprintStatus::Passed);
+
+        let error = footprint_summary(
+            &page,
+            &scene,
+            &raster,
+            &report(16, 1, [0, 0, 0, 0, 1, 0]),
+            &settings,
+            1.0,
+        )
+        .expect_err("the target is beyond the ring");
+        assert!(matches!(
+            error,
+            BakeError::FootprintTargetBand { ref target, beyond: 1, .. } if target == "vase"
+        ));
+        assert!(error.to_string().contains("padding ring"), "{error}");
+
+        // Below the hit floor a target cannot fail, however many hits lie
+        // beyond the ring.
+        let summary = footprint_summary(
+            &page,
+            &scene,
+            &raster,
+            &report(15, 15, [0, 0, 0, 0, 15, 0]),
+            &settings,
+            1.0,
+        )
+        .expect("too few hits to judge");
+        assert_eq!(summary.targets[0].status, ReportFootprintStatus::Passed);
+    }
+
+    #[test]
+    fn a_page_residual_uses_the_page_and_target_epsilons_separately() {
+        let page = test_page();
+        let scene = test_scene(&["trim_panel"]);
+        let raster = covered_raster();
+        // A page with three beyond-ring hits in two million checked hits: the
+        // page share is 1.5e-6, under the page epsilon. All three sit on one
+        // target, where its own 5,000 checked hits make the share 6e-4, above
+        // the page epsilon and under the target epsilon.
+        let report = || {
+            footprint_report(
+                2_000_000,
+                40_000,
+                3,
+                vec![tandoor_gpu::TargetFootprint {
+                    mesh: 0,
+                    checked_hits: 5_000,
+                    outside_chart_hits: 900,
+                }],
+                vec![tandoor_gpu::TargetFootprintDistance {
+                    mesh: 0,
+                    name: "trim_panel".to_owned(),
+                    buckets: [0, 700, 100, 80, 17, 3],
+                    beyond_band_hits: 3,
+                }],
+                [0, 30_000, 5_000, 3_000, 1_997, 3],
+            )
+        };
+
+        // The page epsilon accepts the residual, and the target epsilon accepts
+        // the concentration on that one target.
+        let summary = footprint_summary(
+            &page,
+            &scene,
+            &raster,
+            &report(),
+            &band_settings(8, 2048, 2e-6, 1e-3),
+            1.0,
+        )
+        .expect("the accepted residual");
+        assert_eq!(summary.status, ReportFootprintStatus::Passed);
+        assert_eq!(summary.targets[0].status, ReportFootprintStatus::Passed);
+        assert!((summary.beyond_band_share - 3.0 / 2_000_000.0).abs() < 1e-15);
+        assert!((summary.targets[0].beyond_band_share - 3.0 / 5_000.0).abs() < 1e-15);
+
+        // Reusing the page epsilon for the target would fail the residual that
+        // the page epsilon deliberately accepts.
+        let error = footprint_summary(
+            &page,
+            &scene,
+            &raster,
+            &report(),
+            &band_settings(8, 2048, 2e-6, 2e-6),
+            1.0,
+        )
+        .expect_err("the target's own share exceeds the page epsilon");
+        assert!(matches!(
+            error,
+            BakeError::FootprintTargetBand { ref target, beyond: 3, .. }
+                if target == "trim_panel"
+        ));
+    }
+
+    #[test]
+    fn a_flat_share_above_its_limit_is_recorded_but_does_not_fail_the_bake() {
+        let page = test_page();
+        let scene = test_scene(&["floor", "vase"]);
+        let raster = covered_raster();
+        let settings = band_settings(1, 8, 0.0, 0.0);
+
+        // Every hit is inside the ring, so the banded rule passes. The flat
+        // shares are far above their limits and must stay diagnostics.
+        let summary = footprint_summary(
+            &page,
+            &scene,
+            &raster,
+            &footprint_report(
+                100,
+                100,
+                0,
+                vec![tandoor_gpu::TargetFootprint {
+                    mesh: 0,
+                    checked_hits: 100,
+                    outside_chart_hits: 100,
+                }],
+                vec![tandoor_gpu::TargetFootprintDistance {
+                    mesh: 0,
+                    name: "floor".to_owned(),
+                    buckets: [100, 0, 0, 0, 0, 0],
+                    beyond_band_hits: 0,
+                }],
+                [100, 0, 0, 0, 0, 0],
+            ),
+            &settings,
+            0.01,
+        )
+        .expect("the banded rule decides");
+        assert_eq!(summary.status, ReportFootprintStatus::Passed);
+        assert_eq!(summary.flat_status, ReportFootprintStatus::Failed);
+        assert_eq!(
+            summary.targets[0].flat_status,
+            ReportFootprintStatus::Failed
+        );
+        assert!((summary.outside_chart_share - 1.0).abs() < 1e-12);
+        assert_eq!(summary.distance_buckets.under_one, 100);
+        assert_eq!(summary.mask_bytes, 8);
 
         // No secondary hits leaves the check unrun, never a divide by zero.
-        let empty = footprint_summary(&page, &scene, &raster, &report(0, 0), 0.0).expect("no hits");
+        let empty = footprint_summary(
+            &page,
+            &scene,
+            &raster,
+            &footprint_report(0, 0, 0, Vec::new(), Vec::new(), [0; 6]),
+            &settings,
+            0.0,
+        )
+        .expect("no hits");
         assert_eq!(empty.status, ReportFootprintStatus::NotChecked);
         assert_eq!(empty.outside_chart_share, 0.0);
     }
 
     #[test]
-    fn a_target_over_its_own_share_is_a_named_error() {
+    fn a_missing_distance_report_cannot_run_the_banded_rule() {
         let page = test_page();
-        let scene = test_scene(&["floor", "vase"]);
+        let scene = test_scene(&[]);
         let raster = covered_raster();
-        let report = |checked, outside| {
-            footprint_report(
-                checked,
-                outside,
-                vec![tandoor_gpu::TargetFootprint {
-                    mesh: 1,
-                    checked_hits: checked,
-                    outside_chart_hits: outside,
-                }],
-            )
-        };
-
-        // The page limit is wide, so only the target's rule can fail: 4 % of
-        // 1000 passes, 5.1 % fails, and the error names the target.
-        let summary = footprint_summary(&page, &scene, &raster, &report(1000, 40), 0.10)
-            .expect("below the target rule");
-        assert_eq!(summary.targets.len(), 1);
-        assert_eq!(summary.targets[0].name, "vase");
-        assert_eq!(summary.targets[0].status, ReportFootprintStatus::Passed);
-
-        let error = footprint_summary(&page, &scene, &raster, &report(1000, 51), 0.10)
-            .expect_err("above the target rule");
-        assert!(matches!(
-            error,
-            BakeError::FootprintTarget {
-                checked: 1000,
-                outside: 51,
-                ..
-            }
-        ));
-        assert!(error.to_string().contains("vase"), "{error}");
-        assert!(error.to_string().contains("per-target"), "{error}");
-
-        // Fewer than the rule's hits cannot fail, however large the share. The
-        // page limit is wide so its own rule cannot fire first.
-        let summary = footprint_summary(&page, &scene, &raster, &report(15, 15), 1.0)
-            .expect("too few hits to judge");
-        assert_eq!(summary.targets[0].status, ReportFootprintStatus::Passed);
+        let mut report = footprint_report(10, 0, 0, Vec::new(), Vec::new(), [0; 6]);
+        report.footprint_distance = None;
+        let error = footprint_summary(
+            &page,
+            &scene,
+            &raster,
+            &report,
+            &band_settings(1, 8, 0.0, 0.0),
+            1.0,
+        )
+        .expect_err("no distance report");
+        assert!(matches!(error, BakeError::MissingFootprintDistance));
     }
 
     #[test]
@@ -1560,7 +1967,9 @@ mod tests {
         let audit = PageAudit {
             sizes: vec![tandoor_core::raster::SizeAudit {
                 size: 8,
+                margin_texels: MARGIN_TEXELS,
                 charts: 1,
+                sub_texel_shares: None,
                 overlaps: vec![tandoor_core::raster::TriangleOverlap {
                     first: 1,
                     second: 2,
@@ -1644,7 +2053,9 @@ mod report_tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use tandoor_core::bake::LightMode;
-    use tandoor_core::raster::{MarginConflict, ModelAudit, SizeAudit, TriangleOverlap};
+    use tandoor_core::raster::{
+        MarginConflict, ModelAudit, SizeAudit, SubTexelShares, TriangleOverlap,
+    };
     use tandoor_gpu::{BandTiming, FootprintCounts};
 
     use super::*;
@@ -1660,6 +2071,7 @@ mod report_tests {
             mirrored_triangles: 2,
             degenerate_triangles: 1,
             owners: vec![u32::MAX; 16],
+            islands: Vec::new(),
             overlaps: Vec::new(),
             zero_area: Vec::new(),
         }
@@ -1669,7 +2081,16 @@ mod report_tests {
         PageAudit {
             sizes: vec![SizeAudit {
                 size: 32,
+                margin_texels: MARGIN_TEXELS,
                 charts: 2,
+                sub_texel_shares: Some(SubTexelShares {
+                    count: 5,
+                    worst_uv_area: 0.25,
+                    worst_uv_area_size: 32,
+                    worst_larger_area: 0.75,
+                    worst_gap: 0.5,
+                    worst_gap_size: 32,
+                }),
                 overlaps: vec![TriangleOverlap {
                     first: 0,
                     second: 1,
@@ -1717,6 +2138,8 @@ mod report_tests {
             height: 4,
             samples: 3,
             bounces: 2,
+            light_count: 0,
+            direct_count: 0,
             software,
             radiance: vec![[0.5, 0.25, 0.0, 1.0]; 16],
             rays: 100,
@@ -1739,6 +2162,16 @@ mod report_tests {
             bvh_nodes: if software { 7 } else { 0 },
             bvh_seconds,
             direction: None,
+            footprint_distance: Some(tandoor_gpu::FootprintDistance {
+                targets: vec![tandoor_gpu::TargetFootprintDistance {
+                    mesh: 0,
+                    name: "floor".to_owned(),
+                    buckets: [0; 6],
+                    beyond_band_hits: 0,
+                }],
+                buckets: [0; 6],
+                beyond_band_hits: 0,
+            }),
         }
     }
 
@@ -1776,7 +2209,8 @@ mod report_tests {
         let stats = radiance();
         let trace = traced(mode == TraceMode::Software, bvh_seconds);
         let footprint =
-            footprint_summary(&page, &scene, &raster, &trace, 0.01).expect("the footprint");
+            footprint_summary(&page, &scene, &raster, &trace, &description.settings, 0.01)
+                .expect("the footprint");
         build_manifest(ManifestInputs {
             adapter: &adapter(),
             description,
@@ -1875,6 +2309,22 @@ mod report_tests {
         assert_eq!(audit.sizes[0].charts, 2);
         assert_eq!(audit.sizes[0].chart_overlaps, 1);
         assert_eq!(audit.sizes[0].margin_conflicts, 1);
+        let shares = audit.sizes[0]
+            .sub_texel_shares
+            .expect("the size's sub-texel shares");
+        assert_eq!(shares.count, 5);
+        assert_eq!(shares.worst_uv_area, 0.25);
+        assert_eq!(shares.worst_uv_area_size, 32);
+        assert_eq!(shares.worst_larger_area, 0.75);
+        assert_eq!(shares.worst_gap, 0.5);
+        assert_eq!(shares.worst_gap_size, 32);
+        let total = audit.sub_texel_shares.expect("the page's sub-texel shares");
+        assert_eq!(total.count, 5);
+        assert_eq!(total.worst_uv_area, 0.25);
+        assert_eq!(total.worst_uv_area_size, 32);
+        assert_eq!(total.worst_larger_area, 0.75);
+        assert_eq!(total.worst_gap, 0.5);
+        assert_eq!(total.worst_gap_size, 32);
         assert_eq!(audit.sizes[0].worst_margin_texels, Some(12.0));
         assert_eq!(audit.models[0].name, "floor");
         assert_eq!(audit.models[0].density, 1.5);
@@ -1897,6 +2347,7 @@ mod report_tests {
             &scene,
             &raster(),
             &traced(false, 0.0),
+            &description.settings,
             0.01,
         )
         .expect("the footprint");
@@ -2034,7 +2485,8 @@ mod report_tests {
         let raster = raster();
         let trace = traced(false, 0.0);
         let footprint =
-            footprint_summary(&page, &scene, &raster, &trace, 0.01).expect("the footprint");
+            footprint_summary(&page, &scene, &raster, &trace, &description.settings, 0.01)
+                .expect("the footprint");
         let stats = radiance();
         let empty = PageAudit::default();
         let value = build_manifest(ManifestInputs {

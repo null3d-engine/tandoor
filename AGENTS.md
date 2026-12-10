@@ -18,8 +18,8 @@ dependency on it.
    read or write the `.null3d.baked-light` file. Null3D's CLI may be a pinned dev
    dependency for the encode round-trip test only.
 6. **Exactness has a definition.** Byte equality with Cycles is not the goal.
-   The gate is no systematic bias, the same encoded file through Null3D's
-   encoder, and the signed-off frames. See the parity guide in `docs/`.
+   The gate is no systematic bias, the same encoded file through the pinned
+   encoder, and the reference frames. See the parity guide in `docs/`.
 7. **Determinism.** The same inputs, seed and GPU give the same EXR. Do not split
    one texel's samples across threads.
 

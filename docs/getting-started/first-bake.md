@@ -30,14 +30,17 @@ tandoor bake fixtures/demo/demo-room.glb fixtures/demo/demo-room.bake.json -o ou
 ```
 
 `bake` lands in Phase 1. It writes one linear EXR for the page, a direction EXR
-when the page asks for one, and a manifest. Validity masks are not written.
+when the page asks for one, and a manifest. Validity masks are not written. The
+EXR and the manifest are the interface; a consumer reads them directly or
+through its encoder.
 
-Encode the result with Null3D's command:
+One consumer's encoder, Null3D's, turns them into its light-map file:
 
 ```sh
 bunx @null3d/cli assets lightmap encode out/demo.exr out/demo.json \
   --gltf fixtures/demo/demo-room.glb
 ```
 
-The encoder fills the space outside the charts with zero and normalises the
-atlas; the loader pads the chart at load.
+That encoder fills the space outside the charts with zero and normalises the
+atlas; its loader pads the chart at load. Another consumer may read the EXR and
+manifest without an encode step.

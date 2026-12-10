@@ -1,17 +1,18 @@
-# D-0008: Encoded-map tools stay in Null3D
+# D-0008: Encoded-map tools stay with the consumer
 
 - Date: 2026-12-10
 - Status: accepted
 
 ## Decision
 
-The tools that read an encoded light map as the engine reads it stay in Null3D:
-`assets lightmap-report`, `assets lightmap-diff` and the inspector. Tandoor's
-diagnostics read its own EXR and manifest.
+Tools that read an encoded light map the way a consumer reads it stay in that
+consumer's repository; one example is Null3D's `assets lightmap-report`,
+`assets lightmap-diff` and inspector. Tandoor's diagnostics read its own EXR and
+manifest.
 
 ## Reason
 
-The report and diff tools depend on the Null3D reader, its padding, its sRGB
-decode, its direction sampling and the glTF node placement. Copying them would
-duplicate the format. Tandoor's diagnostics answer why a bake is wrong, with data
-that never reaches the encoded file.
+Such a tool depends on the consumer's reader, its padding, its sRGB decode, its
+direction sampling and its glTF node placement. Copying it would duplicate the
+format. Tandoor's diagnostics answer why a bake is wrong, with data that never
+reaches the encoded file.
