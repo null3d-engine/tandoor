@@ -627,7 +627,7 @@ fn shared_edge_scene() -> (Scene, Page) {
             alpha_cutoff: 0.5,
             base_color_texture: None,
             metallic_roughness_texture: None,
-            specular_level: 0.5,
+            specular_factor: 1.0,
             ior: 1.5,
         }],
         images: Vec::new(),

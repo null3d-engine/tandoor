@@ -63,7 +63,7 @@ fn white_material() -> Material {
         alpha_cutoff: 0.5,
         base_color_texture: None,
         metallic_roughness_texture: None,
-        specular_level: 0.5,
+        specular_factor: 1.0,
         ior: 1.5,
     }
 }
@@ -162,7 +162,7 @@ fn textured_scene(
         alpha_cutoff: 0.5,
         base_color_texture: base_texture,
         metallic_roughness_texture: metallic_texture,
-        specular_level: 0.5,
+        specular_factor: 1.0,
         ior: 1.5,
     };
     Scene {
@@ -686,14 +686,15 @@ fn relative_error(actual: &[f32], expected: &[f32]) -> f32 {
 }
 
 #[test]
-fn the_specular_share_scale_follows_the_level_and_ior() {
+fn the_specular_share_scale_follows_the_factor_and_ior() {
     let mut material = white_material();
     assert!((material.specular_share_scale() - 1.0).abs() < 1e-6);
-    material.specular_level = 0.0;
+    material.specular_factor = 0.0;
     assert_eq!(material.specular_share_scale(), 0.0);
-    material.specular_level = 1.0;
-    assert!((material.specular_share_scale() - 2.0).abs() < 1e-6);
-    material.specular_level = 0.5;
+    material.specular_factor = 1.0;
+    assert!((material.specular_share_scale() - 1.0).abs() < 1e-6);
+    material.specular_factor = 0.5;
+    assert!((material.specular_share_scale() - 0.5).abs() < 1e-6);
     material.ior = 1.0;
     assert_eq!(material.specular_share_scale(), 0.0);
     material.ior = 1.8;
@@ -701,7 +702,7 @@ fn the_specular_share_scale_follows_the_level_and_ior() {
         let ratio = (ior - 1.0) / (ior + 1.0);
         ratio * ratio
     };
-    assert!((material.specular_share_scale() - f0(1.8) / f0(1.5)).abs() < 1e-6);
+    assert!((material.specular_share_scale() - 0.5 * f0(1.8) / f0(1.5)).abs() < 1e-6);
 }
 
 #[test]
@@ -780,14 +781,14 @@ fn a_metal_keeps_its_coloured_reflection() {
     }
 }
 
-/// A ceiling at one base colour, roughness, metallic factor and specular
-/// level over the white floor.
-fn roughness_furnace(roughness: f32, metallic: f32, base: f32, specular_level: f32) -> Scene {
+/// A ceiling at one base colour, roughness, metallic factor and glTF specular
+/// factor over the white floor.
+fn roughness_furnace(roughness: f32, metallic: f32, base: f32, specular_factor: f32) -> Scene {
     let mut ceiling = white_material();
     ceiling.base_color = [base; 3];
     ceiling.roughness = roughness;
     ceiling.metallic = metallic;
-    ceiling.specular_level = specular_level;
+    ceiling.specular_factor = specular_factor;
     Scene {
         meshes: vec![floor_mesh(), ceiling_mesh(1)],
         materials: vec![white_material(), ceiling],
@@ -804,7 +805,7 @@ fn the_bounce_albedo_keeps_the_specular_share() {
     let bake = furnace_bake(384, 1);
     let mut reports = Vec::new();
     for roughness in [0.0_f32, 0.5, 1.0] {
-        let scene = roughness_furnace(roughness, 0.0, 0.5, 0.5);
+        let scene = roughness_furnace(roughness, 0.0, 0.5, 1.0);
         let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
         let mirror = Mirror::new(&scene, &raster, &bake);
         let software = trace(&device, &queue, &bake, &scene, &raster, 384, true, None);
@@ -840,7 +841,7 @@ fn the_bounce_albedo_keeps_the_specular_share() {
     let total = |weight: f32| 0.5 * weight + (1.0 - weight);
     let expected =
         f64::from(total(specular_energy_weight(1.0)) / total(specular_energy_weight(0.0)));
-    let raster = rasterise(&roughness_furnace(0.0, 0.0, 0.5, 0.5), &bake.pages[0]).expect("raster");
+    let raster = rasterise(&roughness_furnace(0.0, 0.0, 0.5, 1.0), &bake.pages[0]).expect("raster");
     for texel in &raster.texels {
         let page = texel.page as usize;
         let smooth = f64::from(reports[0].radiance[page][0]);
@@ -857,8 +858,8 @@ fn the_bounce_albedo_keeps_the_specular_share() {
 
     // A white dielectric keeps the whole reflectance at every roughness: the
     // retained share restores what the diffuse weight removes.
-    let white_smooth = roughness_furnace(0.0, 0.0, 1.0, 0.5);
-    let white_rough = roughness_furnace(1.0, 0.0, 1.0, 0.5);
+    let white_smooth = roughness_furnace(0.0, 0.0, 1.0, 1.0);
+    let white_rough = roughness_furnace(1.0, 0.0, 1.0, 1.0);
     let smooth_raster = rasterise(&white_smooth, &bake.pages[0]).expect("raster");
     let rough_raster = rasterise(&white_rough, &bake.pages[0]).expect("raster");
     let smooth_report = trace(
@@ -914,7 +915,7 @@ fn the_metal_mix_scales_the_retained_share() {
         (0.5, half_total),
         (1.0, metal_total),
     ] {
-        let scene = roughness_furnace(1.0, metallic, grey, 0.5);
+        let scene = roughness_furnace(1.0, metallic, grey, 1.0);
         let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
         let report = trace(&device, &queue, &bake, &scene, &raster, 384, true, None);
         let expected = mul(contribution, total);
@@ -1288,7 +1289,7 @@ fn alpha_material(
             transform: TextureTransform::default(),
         }),
         metallic_roughness_texture: None,
-        specular_level: 0.5,
+        specular_factor: 1.0,
         ior: 1.5,
     }
 }

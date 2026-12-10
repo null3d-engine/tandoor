@@ -101,10 +101,11 @@ pub struct Material {
     pub base_color_alpha: f32,
     pub metallic: f32,
     pub roughness: f32,
-    /// The Blender Specular IOR Level, which scales the dielectric specular
-    /// share. The measured table is the level-0.5 curve; a level of zero keeps
-    /// the whole diffuse lobe.
-    pub specular_level: f32,
+    /// The glTF KHR_materials_specular factor. The measured neutral is 1.0,
+    /// which is Blender's Specular IOR Level 0.5; zero keeps the whole diffuse
+    /// lobe. `specularColorFactor` and the specular texture are not read, so
+    /// the model's specular share is achromatic.
+    pub specular_factor: f32,
     /// The dielectric index of refraction, which sets the Fresnel F0.
     pub ior: f32,
     pub emissive: [f32; 3],
@@ -156,18 +157,17 @@ pub fn specular_energy_weight(roughness: f32) -> f32 {
 }
 
 impl Material {
-    /// The scale of the measured level-0.5 specular share.
+    /// The scale of the measured neutral specular share.
     ///
-    /// The share is proportional to the Fresnel F0, which the specular level
-    /// scales and the IOR sets. A level of zero leaves no share; the measured
-    /// table is the level-0.5, IOR-1.5 curve.
+    /// The glTF factor is 1.0 at the measured neutral, which is Blender's
+    /// Specular IOR Level 0.5; the share is proportional to that factor and to
+    /// the Fresnel F0 that the IOR sets. A factor of zero leaves no share.
     pub fn specular_share_scale(&self) -> f32 {
         let f0 = |ior: f32| {
             let ratio = (ior - 1.0) / (ior + 1.0);
             ratio * ratio
         };
-        let level = self.specular_level.max(0.0);
-        (level / 0.5) * (f0(self.ior) / f0(1.5))
+        self.specular_factor.max(0.0) * (f0(self.ior) / f0(1.5))
     }
 
     /// True when the bake samples an image for this material.
@@ -305,11 +305,11 @@ impl Scene {
         for material in document.materials() {
             let pbr = material.pbr_metallic_roughness();
             let extensions = material.extensions();
-            let specular_level = extensions
+            let specular_factor = extensions
                 .and_then(|extensions| extensions.get("KHR_materials_specular"))
                 .and_then(|extension| extension.get("specularFactor"))
                 .and_then(serde_json::Value::as_f64)
-                .map_or(0.5, |level| level as f32);
+                .map_or(1.0, |factor| factor as f32);
             let ior = extensions
                 .and_then(|extensions| extensions.get("KHR_materials_ior"))
                 .and_then(|extension| extension.get("ior"))
@@ -323,7 +323,7 @@ impl Scene {
                 base_color_alpha: pbr.base_color_factor()[3],
                 metallic: pbr.metallic_factor(),
                 roughness: pbr.roughness_factor(),
-                specular_level,
+                specular_factor,
                 ior,
                 emissive: material.emissive_factor(),
                 alpha_mode: AlphaMode::from_gltf(material.alpha_mode()),
@@ -1499,7 +1499,7 @@ mod tests {
         });
         let scene = result.expect("scene");
         let material = &scene.materials[0];
-        assert_eq!(material.specular_level, 0.0);
+        assert_eq!(material.specular_factor, 0.0);
         assert!((material.ior - 1.33).abs() < 1e-6);
         assert_eq!(material.specular_share_scale(), 0.0);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1507,9 +1507,20 @@ mod tests {
         let (dir, result) = texture_scene(1, |_| {});
         let scene = result.expect("scene");
         let material = &scene.materials[0];
-        assert_eq!(material.specular_level, 0.5);
+        assert_eq!(material.specular_factor, 1.0);
         assert_eq!(material.ior, 1.5);
         assert!((material.specular_share_scale() - 1.0).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (dir, result) = texture_scene(1, |value| {
+            value["extensionsUsed"] = serde_json::json!(["KHR_materials_specular"]);
+            value["materials"][0]["extensions"] = serde_json::json!({
+                "KHR_materials_specular": { "specularFactor": 0.5 }
+            });
+        });
+        let scene = result.expect("scene");
+        assert_eq!(scene.materials[0].specular_factor, 0.5);
+        assert!((scene.materials[0].specular_share_scale() - 0.5).abs() < 1e-6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

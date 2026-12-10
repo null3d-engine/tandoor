@@ -51,7 +51,7 @@ fn white_material() -> Material {
         alpha_cutoff: 0.5,
         base_color_texture: None,
         metallic_roughness_texture: None,
-        specular_level: 0.5,
+        specular_factor: 1.0,
         ior: 1.5,
     }
 }
@@ -1081,7 +1081,7 @@ fn sub_sample_fixture(samples: u32, bounces: u32) -> (BakeDescription, Scene) {
     black.base_color = [0.0; 3];
     // A black dielectric would still retain the specular share; this fixture
     // needs a surface that reflects nothing so the map holds the direct term.
-    black.specular_level = 0.0;
+    black.specular_factor = 0.0;
     let scene = Scene {
         meshes: vec![
             floor_with_chart(0.585, 0.585),

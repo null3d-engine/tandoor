@@ -1,7 +1,8 @@
 """The closed-box reference values that the GPU analytic test compares against.
 
 A 2 m interior cube (x, y, z from -1 to 1 m), Principled base colour 0.5 on
-every face at Specular IOR Level 0.5 and roughness one, and a 100 W point lamp
+every face at the neutral glTF specular factor 1.0 (Blender Specular IOR Level
+0.5) and roughness one, and a 100 W point lamp
 at the centre. The floor centre is the probe. Each hit reflects the diffuse
 share 0.5 * 0.9862112 plus the retained achromatic specular share 0.0137888,
 so the effective per-bounce reflectance is 0.5068944.

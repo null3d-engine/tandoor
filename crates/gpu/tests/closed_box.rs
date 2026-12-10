@@ -1,7 +1,8 @@
 //! The closed-box bounce series as a public analytic test.
 //!
-//! A 2 m interior cube with a Principled base colour of 0.5 at Specular IOR
-//! Level 0.5 and roughness one, and a 100 W point lamp at its centre, in an
+//! A 2 m interior cube with a Principled base colour of 0.5 at the neutral
+//! glTF specular factor 1.0 (Blender Specular IOR Level 0.5) and roughness
+//! one, and a 100 W point lamp at its centre, in an
 //! indirect-only group. Each hit reflects the diffuse share 0.5 * 0.9862112
 //! plus the retained achromatic specular share 0.0137888, an effective
 //! per-bounce reflectance of 0.5068944. The stored value is the **incident
@@ -140,7 +141,7 @@ fn box_scene() -> Scene {
             alpha_cutoff: 0.5,
             base_color_texture: None,
             metallic_roughness_texture: None,
-            specular_level: 0.5,
+            specular_factor: 1.0,
             ior: 1.5,
         }],
         images: Vec::new(),
