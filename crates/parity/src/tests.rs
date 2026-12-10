@@ -1522,3 +1522,52 @@ fn the_floor_skips_excluded_texels() {
     assert_eq!(report.below_floor.either, 0);
     assert_eq!(report.channel_mean_ratio[0], Some(1.0));
 }
+
+#[test]
+fn a_candidate_chart_file_reads_in_row_order() {
+    let file = TempPath::new("bin");
+    std::fs::write(&file.path, [0_u8, 1, 1, 0]).expect("write the chart");
+    let mask = Mask::read_chart_file(&file.path, 2, 2).expect("read the chart");
+    assert_eq!(mask.chart, vec![false, true, true, false]);
+    assert_eq!(mask.chart_texels(), 2);
+    assert!(
+        mask.describe().contains("row 0 is v = 0"),
+        "{}",
+        mask.describe()
+    );
+}
+
+#[test]
+fn a_candidate_chart_file_rejects_a_wrong_size_and_a_second_value() {
+    let file = TempPath::new("bin");
+    std::fs::write(&file.path, [1_u8, 0, 1]).expect("write the chart");
+    let error = Mask::read_chart_file(&file.path, 2, 2).expect_err("three bytes for four texels");
+    assert!(
+        matches!(error, ParityError::ChartFileBytes { .. }),
+        "{error}"
+    );
+
+    std::fs::write(&file.path, [1_u8, 2, 0, 0]).expect("write the chart");
+    let error = Mask::read_chart_file(&file.path, 2, 2).expect_err("two is not a chart bit");
+    assert!(
+        matches!(error, ParityError::ChartFileValue { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_intersection_keeps_only_the_shared_texels() {
+    let reference = Mask::from_chart(2, 2, vec![true, true, false, false]);
+    let candidate = Mask::from_chart(2, 2, vec![true, false, true, false]);
+    let mask = reference
+        .intersect(&candidate, "restricted to the candidate chart mask")
+        .expect("intersect the masks");
+    assert_eq!(mask.chart, vec![true, false, false, false]);
+    assert_eq!(mask.chart_texels(), 1);
+    assert!(
+        mask.describe()
+            .contains("restricted to the candidate chart mask"),
+        "{}",
+        mask.describe()
+    );
+}

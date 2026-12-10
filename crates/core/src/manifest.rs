@@ -53,6 +53,9 @@ pub struct Manifest {
     /// The files the bake wrote.
     #[serde(default)]
     pub outputs: Vec<Output>,
+    /// The chart mask and raster record, when the bake wrote them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<DiagnosticsRecord>,
     /// The measured times, in seconds.
     #[serde(default)]
     pub timings: BTreeMap<String, f64>,
@@ -108,6 +111,39 @@ pub struct Output {
     pub kind: String,
     #[serde(default)]
     pub light_group: Option<String>,
+}
+
+/// A diagnostic file that a bake wrote on request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticFileRecord {
+    /// The file's name, as the bake wrote it.
+    pub file: String,
+    /// The file's length in bytes.
+    pub bytes: u64,
+    /// The file's SHA-256, as lowercase hexadecimal.
+    pub sha256: String,
+}
+
+/// The chart mask and the per-texel raster record.
+///
+/// Both are opt-in diagnostics. The mask is one byte for each page texel, row 0
+/// at v = 0. The raster record has one 12-byte entry for each shading texel, in
+/// page order: the page texel, its owner triangle and its stored barycentrics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsRecord {
+    /// The chart-mask file, when the bake wrote one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<DiagnosticFileRecord>,
+    /// The raster-record file, when the bake wrote one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raster_record: Option<DiagnosticFileRecord>,
+    /// The raster record's SHA-256. It is present whenever the mask or the
+    /// record was asked for, so a reader can compare the chart ownership
+    /// without the record file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raster_record_digest: Option<String>,
 }
 
 /// The page that a manifest describes.
@@ -534,6 +570,7 @@ impl Manifest {
             calibration: None,
             direction: None,
             outputs: Vec::new(),
+            diagnostics: None,
             timings: BTreeMap::new(),
             texels: TexelCounts::default(),
             footprint: Footprint::default(),

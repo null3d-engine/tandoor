@@ -26,6 +26,7 @@ Schema version 0 is a draft.
 | `calibration` | The radiance convention and intensity convention, below. |
 | `direction` | The direction map's record, when one was written, below. |
 | `outputs` | The files written, with each output's kind (`radiance` or `direction`). |
+| `diagnostics` | Present when `--mask` or `--raster-record` wrote a chart mask or raster record, below. |
 | `timings` | `load`, `setup`, `structures` (hardware only), `bvh` (software only), `raster` and `trace`, in seconds. |
 | `texels` | `pageTexels`, `validTexels`, `mirroredTriangles` and `degenerateTriangles`. `backFacing` is 0 until that measurement lands. |
 | `footprint` | The secondary-hit test: the padding ring, the page and target epsilons, the checked, outside-chart and beyond-band counts and shares, the six distance bands, the chart-mask bytes and one record per target, below. |
@@ -62,6 +63,21 @@ A page that fails any audit stops the bake with an error that names the triangle
 material indices and sampled size. A chart pair disjoint at a large sampled page
 can share a texel at a coarser one, so the overlap and margin checks run at every
 sampled size; the per-model density uses the density-report size.
+
+## The diagnostics
+
+`diagnostics` is absent unless the run asked for a chart mask or a raster
+record. `mask` and `rasterRecord` each hold the file's `file` name, its `bytes`
+and its `sha256`. `rasterRecordDigest` is the SHA-256 of the raster record's
+bytes; it is present whenever either diagnostic was asked for, even when the
+record file itself was not written, so a reader can compare chart ownership
+without the file.
+
+The mask holds one byte for each page texel, 0 or 1, with row 0 at v = 0 and
+the texels in row order. The raster record holds one 12-byte entry for each
+shading texel, in page order: the page texel, its owner triangle and its stored
+barycentrics, each a little-endian `u32`. Both are diagnostics for parity; they
+are not part of the consumer's light-map file.
 
 ## The footprint
 

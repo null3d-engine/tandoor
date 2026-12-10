@@ -31,6 +31,7 @@ fn options() -> BakeOptions {
         max_outside_chart_share: None,
         direction: tandoor::DirectionOutput::Description,
         footprint_distance: false,
+        diagnostics: None,
     }
 }
 
@@ -137,6 +138,7 @@ fn scale_options(
         max_outside_chart_share: None,
         direction: tandoor::DirectionOutput::Description,
         footprint_distance: false,
+        diagnostics: None,
     }
 }
 
@@ -1083,6 +1085,7 @@ fn a_page_sampled_size_reaches_the_manifest() {
         max_outside_chart_share: None,
         direction: tandoor::DirectionOutput::Description,
         footprint_distance: false,
+        diagnostics: None,
     };
     let report = bake(&options, &CancellationToken::new(), |_| {}).expect("page sampled sizes");
     let manifest =

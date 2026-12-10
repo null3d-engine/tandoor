@@ -63,6 +63,11 @@ pub struct CompareArgs {
     /// not a gate result.
     #[arg(long, conflicts_with_all = ["mask", "gltf", "bake", "page"])]
     pub whole_page: bool,
+    /// The candidate's own chart mask, as `tandoor mask --out` writes it: one
+    /// byte for each texel, 0 or 1, row 0 at v = 0. The comparison reads the
+    /// reference mask restricted to the texels this mask marks.
+    #[arg(long, conflicts_with = "whole_page")]
+    pub candidate_mask: Option<PathBuf>,
     /// A mask EXR whose non-zero samples leave every statistic. Use it for the
     /// consumer's zero-filled or post-process texels.
     #[arg(long)]
@@ -106,6 +111,16 @@ fn compare_command(args: CompareArgs) -> Result<()> {
         .with_context(|| format!("could not compare {}", args.reference.display()))?;
     let candidate = Image::read(&args.candidate, "the candidate")?;
     let mask = resolve_mask(&args, &reference)?;
+    let mask = match &args.candidate_mask {
+        Some(path) => {
+            let candidate_mask = Mask::read_chart_file(path, candidate.width, candidate.height)?;
+            mask.intersect(
+                &candidate_mask,
+                format!("restricted to the candidate chart mask {}", path.display()),
+            )?
+        }
+        None => mask,
+    };
     let exclude = args
         .exclude
         .as_deref()

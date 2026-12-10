@@ -1,7 +1,7 @@
 ---
 id: cli
 title: Command line
-summary: "The tandoor commands: devices, smoke, validate, probe and bake."
+summary: "The tandoor commands: devices, smoke, validate, probe, mask and bake, plus the parity comparison."
 ---
 
 # Command line
@@ -48,6 +48,14 @@ existing page-named EXR or `manifest.json` in that folder.
 `--direction [PATH]` also writes the direction EXR when the description has a
 direction block. With no value the file is `<stem>-direction.exr`; a value names
 the exact file.
+`--mask <file>` writes the page's chart mask: one byte for each page texel, 0 or
+1, with row 0 at v = 0 and the texels in row order. `--raster-record <file>`
+writes one 12-byte entry for each shading texel, in page order: the page texel,
+its owner triangle and its stored barycentrics, each a little-endian `u32`.
+Both are opt-in; without the flags no file is written. When the run also writes
+a manifest, it records each file's name, byte count and SHA-256, plus the raster
+record's digest, so a parity run can compare the chart ownership without the
+record file. Without `--force`, an existing mask or record file is refused.
 `--footprint-distance <file>` runs the footprint distance diagnostic and writes
 a text histogram to the file. For every secondary hit that lands outside a
 chart, it records how far the containing texel's centre is from the nearest
@@ -128,6 +136,9 @@ probe's tracing options. It adds a page name and a file target:
 - `--direction [PATH]` also writes the direction EXR when the description has a
   direction block. With no value the file is `<stem>-direction.exr`; a value
   names the exact file.
+- `--mask <file>` writes the page's chart mask, and `--raster-record <file>`
+  writes the per-texel raster record, as `probe` does. The manifest records their
+  names, byte counts, SHA-256 values and the record digest.
 - `--out <path>` writes the files. A folder receives the radiance EXR and
   `manifest.json`; the EXR is named after the sanitised page name. A page name
   keeps its ASCII letters, digits, `-` and `_`; each other character becomes
@@ -159,6 +170,35 @@ message names any file that survived. On a platform whose rename cannot replace
 an existing file, the rename fails and the old file stays; the command reports
 it, so a partial pair is never reported as success. With `--force`, a completed
 bake replaces both the radiance file and the manifest.
+
+## `mask <scene> <bake>`
+
+Rasterises one page and writes its chart mask without tracing, so a diagnostic
+can obtain the candidate's own chart set without a bake. It takes `--page`,
+`--shipped-size` and `--sampled-size` as `probe` does, plus:
+
+- `--out <file>` writes the chart mask: one byte for each page texel, 0 or 1,
+  row 0 at v = 0, in row order.
+- `--raster-record <file>` also writes the per-texel raster record.
+- `--force` replaces existing files.
+
+It runs the same input audit as the bake and fails on the same faults. It
+prints the page's texel count, valid (chart) texels, charts, mirrored triangles
+and degenerate triangles, which are the counts the bake reports for the same
+page. It does not trace, so it needs no GPU.
+
+## `tandoor-parity compare`
+
+Compares two linear radiance EXRs over chart texels. The chart set comes from
+`--mask` (an EXR mask), `--gltf` with `--bake` (rasterise the page), or
+`--whole-page`.
+
+`--candidate-mask <file>` reads the candidate's own chart mask, as
+`tandoor mask --out` writes it: one byte for each texel, 0 or 1, row 0 at
+v = 0. The comparison reads the reference's chart mask restricted to the texels
+that the candidate marks, so a texel the candidate does not own cannot decide
+the gate. Without the flag the behaviour is unchanged, and the report's mask
+line names the restriction when one applies.
 
 ## Exit codes
 

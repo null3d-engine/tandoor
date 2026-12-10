@@ -378,3 +378,55 @@ fn a_floor_hides_a_sub_floor_difference() {
     assert!((ratio - 1.0).abs() < 1e-9, "ratio {ratio}");
     assert_eq!(value["worst_texel"]["relative_error"], 0.0);
 }
+
+#[test]
+fn the_candidate_mask_restricts_the_chart_set() {
+    let dir = TempDir::new();
+    let reference = dir.join("reference.exr");
+    let candidate = dir.join("candidate.exr");
+    let reference_mask = dir.join("reference-mask.exr");
+    let candidate_mask = dir.join("candidate-mask.bin");
+    let report = dir.join("report.json");
+    write_scaled(&reference, 4, 4, 1.0);
+    write_scaled(&candidate, 4, 4, 1.01);
+    // The reference holds columns 0 and 1 of the top two rows.
+    write_exclusion(&reference_mask, 4, 4, |x, y| x < 2 && y < 2);
+    // The candidate holds columns 1 and 2 of the same rows, so two texels are
+    // in both sets.
+    let mut chart = vec![0_u8; 16];
+    for y in 0..2 {
+        for x in 1..3 {
+            chart[y * 4 + x] = 1;
+        }
+    }
+    std::fs::write(&candidate_mask, chart).expect("write the candidate mask");
+
+    let output = run(&[
+        "compare",
+        "--reference",
+        reference.to_str().expect("a path"),
+        "--candidate",
+        candidate.to_str().expect("a path"),
+        "--mask",
+        reference_mask.to_str().expect("a path"),
+        "--candidate-mask",
+        candidate_mask.to_str().expect("a path"),
+        "--json",
+        report.to_str().expect("a path"),
+    ]);
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("chart mask: 2 texels"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("restricted to the candidate chart mask"),
+        "stdout: {stdout}"
+    );
+    let text = std::fs::read_to_string(&report).expect("read the report");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("parse the report");
+    assert_eq!(value["chart_texels_before_exclusion"], 2);
+}

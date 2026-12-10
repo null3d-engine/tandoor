@@ -9,7 +9,7 @@ fn help_lists_the_commands() {
     assert!(output.status.success(), "tandoor --help failed");
 
     let text = String::from_utf8_lossy(&output.stdout);
-    for command in ["devices", "smoke", "validate", "probe", "bake"] {
+    for command in ["devices", "smoke", "validate", "probe", "mask", "bake"] {
         assert!(
             text.contains(command),
             "the help does not name {command}:\n{text}"
@@ -36,6 +36,8 @@ fn probe_help_names_every_option() {
         "--force",
         "--max-outside-chart-share",
         "--direction",
+        "--mask",
+        "--raster-record",
     ] {
         assert!(
             text.contains(option),
@@ -63,6 +65,8 @@ fn bake_help_names_every_option() {
         "--force",
         "--max-outside-chart-share",
         "--direction",
+        "--mask",
+        "--raster-record",
     ] {
         assert!(
             text.contains(option),
@@ -70,4 +74,29 @@ fn bake_help_names_every_option() {
         );
     }
     assert!(text.contains("name, or its zero-based index"), "{text}");
+}
+
+#[test]
+fn mask_help_names_every_option() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_tandoor"))
+        .args(["mask", "--help"])
+        .output()
+        .expect("run tandoor mask --help");
+    assert!(output.status.success(), "tandoor mask --help failed");
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    for option in [
+        "--page",
+        "--shipped-size",
+        "--sampled-size",
+        "--out",
+        "--raster-record",
+        "--force",
+    ] {
+        assert!(
+            text.contains(option),
+            "the mask help does not name {option}:\n{text}"
+        );
+    }
+    assert!(text.contains("row 0 at v = 0"), "{text}");
 }

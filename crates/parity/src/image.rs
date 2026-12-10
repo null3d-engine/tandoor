@@ -168,6 +168,8 @@ pub enum MaskSource {
     WholePage,
     /// A chart supplied directly by a caller.
     Chart,
+    /// The candidate's chart mask: one byte for each texel, row 0 at v = 0.
+    ChartFile,
 }
 
 /// The rectangle that holds every marked texel.
@@ -200,6 +202,9 @@ pub struct Mask {
     pub lit: u64,
     /// The rectangle around the marked texels, or None for an empty mask.
     pub bounds: Option<MaskBounds>,
+    /// A note when the mask was intersected with another chart set, such as
+    /// the candidate's own chart mask.
+    pub restriction: Option<String>,
 }
 
 impl Mask {
@@ -305,6 +310,65 @@ impl Mask {
         ))
     }
 
+    /// Read a candidate chart mask: one byte for each texel, row 0 at v = 0.
+    ///
+    /// The file carries no size, so the caller passes the candidate image's
+    /// width and height and every byte must be 0 or 1.
+    pub fn read_chart_file(path: &Path, width: usize, height: usize) -> Result<Self, ParityError> {
+        let bytes = std::fs::read(path).map_err(|source| ParityError::ReadFile {
+            image: "the candidate chart mask",
+            path: path.display().to_string(),
+            source,
+        })?;
+        let expected = width * height;
+        if bytes.len() != expected {
+            return Err(ParityError::ChartFileBytes {
+                path: path.display().to_string(),
+                bytes: bytes.len() as u64,
+                width,
+                height,
+                expected,
+            });
+        }
+        for (index, &value) in bytes.iter().enumerate() {
+            if value > 1 {
+                return Err(ParityError::ChartFileValue {
+                    path: path.display().to_string(),
+                    index,
+                    value,
+                });
+            }
+        }
+        let chart = bytes.into_iter().map(|value| value != 0).collect();
+        Ok(assemble(width, height, chart, MaskSource::ChartFile))
+    }
+
+    /// Keep only the texels that both this mask and the other mark.
+    ///
+    /// The comparison reads the reference's chart set restricted to the
+    /// candidate's own charts, so a texel the candidate does not own cannot
+    /// decide the gate.
+    pub fn intersect(&self, other: &Mask, note: impl Into<String>) -> Result<Self, ParityError> {
+        if self.width != other.width || self.height != other.height {
+            return Err(ParityError::SizeMismatch {
+                image: "the candidate chart mask",
+                width: other.width,
+                height: other.height,
+                reference_width: self.width,
+                reference_height: self.height,
+            });
+        }
+        let chart = self
+            .chart
+            .iter()
+            .zip(&other.chart)
+            .map(|(first, second)| *first && *second)
+            .collect();
+        let mut mask = assemble(self.width, self.height, chart, self.source.clone());
+        mask.restriction = Some(note.into());
+        Ok(mask)
+    }
+
     /// The number of chart texels.
     pub fn chart_texels(&self) -> u64 {
         self.lit
@@ -327,12 +391,9 @@ impl Mask {
             .zip(&exclude.chart)
             .map(|(chart, excluded)| *chart && !*excluded)
             .collect();
-        Ok(assemble(
-            self.width,
-            self.height,
-            chart,
-            self.source.clone(),
-        ))
+        let mut mask = assemble(self.width, self.height, chart, self.source.clone());
+        mask.restriction = self.restriction.clone();
+        Ok(mask)
     }
 
     /// A one-line description of the mask, its count and its bounds.
@@ -340,7 +401,7 @@ impl Mask {
         let bounds = self
             .bounds
             .map_or_else(|| "none".to_owned(), MaskBounds::label);
-        match self.source {
+        let mut text = match self.source {
             MaskSource::Exr { .. } => format!(
                 "EXR mask, {}, lit texels {}, bounds {}; an EXR mask cannot prove its orientation, so the glTF mask (--gltf/--bake) is the aligned path to prefer",
                 self.layout(),
@@ -363,7 +424,17 @@ impl Mask {
                 self.lit,
                 bounds
             ),
+            MaskSource::ChartFile => format!(
+                "candidate chart mask, {}, lit texels {}, bounds {}; row 0 is v = 0",
+                self.layout(),
+                self.lit,
+                bounds
+            ),
+        };
+        if let Some(restriction) = &self.restriction {
+            text.push_str(&format!("; {restriction}"));
         }
+        text
     }
 
     /// A one-line description of an exclusion input, with the same layout and
@@ -404,6 +475,7 @@ impl Mask {
                     line_order.label()
                 )
             }
+            MaskSource::ChartFile => format!("{} x {}, row 0 at v = 0", self.width, self.height),
             _ => format!("{} x {}", self.width, self.height),
         }
     }
@@ -445,6 +517,7 @@ fn assemble(width: usize, height: usize, chart: Vec<bool>, source: MaskSource) -
         source,
         lit,
         bounds,
+        restriction: None,
     }
 }
 

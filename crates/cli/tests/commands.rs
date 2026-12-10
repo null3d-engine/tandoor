@@ -1020,3 +1020,41 @@ fn bake_refuses_an_audit_fault() {
 
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+#[test]
+fn mask_writes_the_chart_mask_without_a_device() {
+    let analytic = analytic();
+    let folder = temp_folder("mask");
+    std::fs::create_dir_all(&folder).expect("create the temporary folder");
+    let mask = folder.join("analytic-mask.bin");
+    let record = folder.join("analytic-record.bin");
+
+    let (status, stdout, stderr) = output(
+        tandoor()
+            .arg("mask")
+            .arg(analytic.join("analytic.gltf"))
+            .arg(analytic.join("analytic.bake.json"))
+            .arg("--page")
+            .arg("0")
+            .arg("--out")
+            .arg(&mask)
+            .arg("--raster-record")
+            .arg(&record),
+    );
+    assert_eq!(status.code(), Some(0), "the mask failed: {stderr}");
+    assert!(stdout.contains("page analytic: 32x32"), "{stdout}");
+    assert!(stdout.contains("valid texels"), "{stdout}");
+    assert!(stdout.contains("charts"), "{stdout}");
+    assert!(stdout.contains("mask: "), "{stdout}");
+    assert!(stdout.contains("raster record: "), "{stdout}");
+
+    let bytes = std::fs::read(&mask).expect("read the mask");
+    assert_eq!(bytes.len(), 32 * 32);
+    assert!(bytes.iter().all(|value| *value <= 1), "only 0 or 1");
+    assert!(bytes.contains(&1), "the analytic floor is chart");
+    let record_bytes = std::fs::read(&record).expect("read the record");
+    assert_eq!(record_bytes.len() % 12, 0);
+    assert!(!record_bytes.is_empty());
+
+    let _ = std::fs::remove_dir_all(&folder);
+}

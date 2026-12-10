@@ -17,17 +17,19 @@ use tandoor_core::manifest::{
     TARGET_MIN_CHECKED_HITS, TargetFootprintRecord, TraceRecord, target_footprint_fails,
 };
 use tandoor_core::raster::{
-    MARGIN_TEXELS, PageAudit, Rasterised, audit_size, rasterise_with_islands, scene_islands,
+    MARGIN_TEXELS, PageAudit, Rasterised, SceneIslands, audit_size, rasterise_with_islands,
+    scene_islands,
 };
 use tandoor_core::scene::Scene;
 use tandoor_gpu::{TraceInputs, TraceReport};
 
 use crate::{
     AdapterInfo, BakeError, BakeOptions, BakeReport, BandProgress, CancellationToken,
-    DirectionOutput, DirectionSummary, FootprintStatus as ReportFootprintStatus, FootprintSummary,
-    NEAR_BLACK_RADIANCE, OutputPaths, OutputTarget, PageCheck, PageSelection, PageSummary,
-    Progress, RadianceStats, RasterProgress, SceneSummary, StructureSummary,
-    TargetFootprintSummary, TexelCounts, Timings, TraceMode, TraceSummary, write_file,
+    DiagnosticsSummary, DirectionOutput, DirectionSummary,
+    FootprintStatus as ReportFootprintStatus, FootprintSummary, NEAR_BLACK_RADIANCE, OutputPaths,
+    OutputTarget, PageCheck, PageSelection, PageSummary, Progress, RadianceStats, RasterProgress,
+    SceneSummary, StructureSummary, TargetFootprintSummary, TexelCounts, Timings, TraceMode,
+    TraceSummary, write_file,
 };
 
 /// Bake one page and return what it measured.
@@ -43,35 +45,8 @@ pub fn bake(
     let started = Instant::now();
     let load_started = Instant::now();
     let description = BakeDescription::load(&options.bake).map_err(BakeError::description)?;
-    let page_index = match &options.page {
-        PageSelection::Index(index) => crate::page::check_index(&description, *index)?,
-        PageSelection::Name(name) => crate::page::resolve_name(&description, name)?,
-    };
-    let page = description
-        .pages
-        .get(page_index)
-        .cloned()
-        .ok_or(BakeError::PageOutOfRange {
-            index: page_index,
-            count: description.pages.len(),
-        })?;
-    if options
-        .shipped_size
-        .is_some_and(|size| size == 0 || size > 4096)
-    {
-        return Err(BakeError::InvalidSize {
-            field: "the shipped size",
-        });
-    }
-    if options
-        .sampled_sizes
-        .iter()
-        .any(|&size| size == 0 || size > 4096)
-    {
-        return Err(BakeError::InvalidSize {
-            field: "a sampled size",
-        });
-    }
+    let page = select_page(&description, &options.page)?;
+    check_sizes(options.shipped_size, &options.sampled_sizes)?;
     if description.lights.is_empty() {
         return Err(BakeError::NoLights);
     }
@@ -135,6 +110,15 @@ pub fn bake(
         .transpose()?;
     if let Some(planned) = &planned {
         ensure_outputs_free(planned, options.force)?;
+    }
+    if let Some(diagnostics) = &options.diagnostics {
+        crate::diagnostics::ensure_diagnostics_free(
+            [
+                diagnostics.mask.as_deref(),
+                diagnostics.raster_record.as_deref(),
+            ],
+            options.force,
+        )?;
     }
 
     let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
@@ -209,38 +193,17 @@ pub fn bake(
         return Err(BakeError::Cancelled);
     }
 
-    // Islands depend on the scene's UV and 3D topology, not on a page side.
-    // Build them once and share them with every sampled size below.
-    let islands = scene_islands(&scene).map_err(BakeError::raster)?;
-    let raster_started = Instant::now();
-    let raster = rasterise_with_islands(&scene, &page, &islands).map_err(BakeError::raster)?;
-    let raster_seconds = raster_started.elapsed().as_secs_f64();
-    ensure_page_has_texels(&page, &raster)?;
-    let sampled_sizes = resolve_sampled_sizes(options, &page, shipped_size, direction_size);
-    let mut sizes = Vec::with_capacity(sampled_sizes.len());
-    for &size in &sampled_sizes {
-        let margin = page.chart_margin_at(size);
-        let size_audit = if size == page.width && page.width == page.height {
-            audit_size(&scene, &raster, size, margin)
-        } else {
-            let mut sampled_page = page.clone();
-            sampled_page.width = size;
-            sampled_page.height = size;
-            let sampled_raster = rasterise_with_islands(&scene, &sampled_page, &islands)
-                .map_err(BakeError::raster)?;
-            audit_size(&scene, &sampled_raster, size, margin)
-        };
-        sizes.push(size_audit);
-    }
-    let audit = PageAudit {
-        sizes,
-        zero_area: raster.zero_area.clone(),
-    };
-    ensure_audit_clean(&page, &audit)?;
-    // A chart that overlaps another is an audit fault and is reported as one.
-    // Once the atlas is clean, a target with area but no covered texel is a
-    // chart missing from the page, whatever its hit count.
-    ensure_target_charts_are_covered(&page, &scene, &raster)?;
+    let prepared = rasterise_page(
+        &scene,
+        &page,
+        &options.sampled_sizes,
+        shipped_size,
+        direction_size,
+    )?;
+    let islands = prepared.islands;
+    let raster = prepared.raster;
+    let raster_seconds = prepared.seconds;
+    let audit = prepared.audit;
     let page_texels = u64::from(page.width) * u64::from(page.height);
     progress(Progress::Rasterised(RasterProgress {
         page: page.name.clone(),
@@ -257,6 +220,8 @@ pub fn bake(
     if cancel.is_cancelled() {
         return Err(BakeError::Cancelled);
     }
+    let diagnostics =
+        crate::diagnostics::write_page_diagnostics(&raster, options.diagnostics.as_ref())?;
     if !options.software && uploaded.is_none() {
         return Err(BakeError::NoStructures {
             detail: "the scene has no acceleration structures".to_owned(),
@@ -442,6 +407,7 @@ pub fn bake(
                 radiance: &radiance,
                 radiance_file: &planned.radiance_name,
                 direction: direction_record,
+                diagnostics: diagnostics.as_ref(),
             })?;
             let direction_data = match (&traced.direction, &planned.direction) {
                 (Some(pass), Some(_)) => Some((
@@ -506,8 +472,105 @@ pub fn bake(
         } else {
             None
         },
+        diagnostics,
         timings,
         output,
+    })
+}
+
+/// Resolve the requested page and return its copy.
+pub(crate) fn select_page(
+    description: &BakeDescription,
+    selection: &PageSelection,
+) -> Result<Page, BakeError> {
+    let index = match selection {
+        PageSelection::Index(index) => crate::page::check_index(description, *index)?,
+        PageSelection::Name(name) => crate::page::resolve_name(description, name)?,
+    };
+    description
+        .pages
+        .get(index)
+        .cloned()
+        .ok_or(BakeError::PageOutOfRange {
+            index,
+            count: description.pages.len(),
+        })
+}
+
+/// Refuse a page side outside the rasteriser's range.
+pub(crate) fn check_sizes(
+    shipped_size: Option<u32>,
+    sampled_sizes: &[u32],
+) -> Result<(), BakeError> {
+    if shipped_size.is_some_and(|size| size == 0 || size > 4096) {
+        return Err(BakeError::InvalidSize {
+            field: "the shipped size",
+        });
+    }
+    if sampled_sizes.iter().any(|&size| size == 0 || size > 4096) {
+        return Err(BakeError::InvalidSize {
+            field: "a sampled size",
+        });
+    }
+    Ok(())
+}
+
+/// One page's rasterised charts and the input audit that needs no device.
+pub(crate) struct PageRaster {
+    pub(crate) raster: Rasterised,
+    /// The light-map island of each triangle, for a direction page at another
+    /// side.
+    pub(crate) islands: SceneIslands,
+    pub(crate) audit: PageAudit,
+    pub(crate) seconds: f64,
+}
+
+/// Rasterise a page and run the audits that do not need a device.
+///
+/// The islands depend on the scene's UV and 3D topology, not on a page side, so
+/// they are built once and shared with every sampled size.
+pub(crate) fn rasterise_page(
+    scene: &Scene,
+    page: &Page,
+    sampled_sizes: &[u32],
+    shipped_size: u32,
+    direction_size: Option<u32>,
+) -> Result<PageRaster, BakeError> {
+    let islands = scene_islands(scene).map_err(BakeError::raster)?;
+    let raster_started = Instant::now();
+    let raster = rasterise_with_islands(scene, page, &islands).map_err(BakeError::raster)?;
+    let seconds = raster_started.elapsed().as_secs_f64();
+    ensure_page_has_texels(page, &raster)?;
+    let sizes_to_audit = resolve_sampled_sizes(sampled_sizes, page, shipped_size, direction_size);
+    let mut sizes = Vec::with_capacity(sizes_to_audit.len());
+    for &size in &sizes_to_audit {
+        let margin = page.chart_margin_at(size);
+        let size_audit = if size == page.width && page.width == page.height {
+            audit_size(scene, &raster, size, margin)
+        } else {
+            let mut sampled_page = page.clone();
+            sampled_page.width = size;
+            sampled_page.height = size;
+            let sampled_raster = rasterise_with_islands(scene, &sampled_page, &islands)
+                .map_err(BakeError::raster)?;
+            audit_size(scene, &sampled_raster, size, margin)
+        };
+        sizes.push(size_audit);
+    }
+    let audit = PageAudit {
+        sizes,
+        zero_area: raster.zero_area.clone(),
+    };
+    ensure_audit_clean(page, &audit)?;
+    // A chart that overlaps another is an audit fault and is reported as one.
+    // Once the atlas is clean, a target with area but no covered texel is a
+    // chart missing from the page, whatever its hit count.
+    ensure_target_charts_are_covered(page, scene, &raster)?;
+    Ok(PageRaster {
+        raster,
+        islands,
+        audit,
+        seconds,
     })
 }
 
@@ -517,12 +580,12 @@ pub fn bake(
 /// side is added when the bake makes a direction map: charts that are disjoint
 /// at the radiance size can share a texel at the coarser direction size.
 fn resolve_sampled_sizes(
-    options: &BakeOptions,
+    caller_sizes: &[u32],
     page: &Page,
     shipped_size: u32,
     direction_size: Option<u32>,
 ) -> Vec<u32> {
-    let mut sizes = options.sampled_sizes.clone();
+    let mut sizes = caller_sizes.to_vec();
     sizes.extend(page.sampled_sizes.iter().copied());
     sizes.push(shipped_size);
     if let Some(size) = direction_size {
@@ -829,7 +892,7 @@ fn ensure_page_has_texels(page: &Page, raster: &Rasterised) -> Result<(), BakeEr
 
 /// Resolve the description's scene file beside the description and require the
 /// caller's scene to be the same file.
-fn resolve_scene(
+pub(crate) fn resolve_scene(
     description_path: &Path,
     named: &str,
     provided: &Path,
@@ -874,6 +937,7 @@ struct ManifestInputs<'a> {
     radiance: &'a RadianceStats,
     radiance_file: &'a str,
     direction: Option<(&'a str, &'a DirectionSummary)>,
+    diagnostics: Option<&'a DiagnosticsSummary>,
 }
 
 fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
@@ -1024,6 +1088,9 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         kind: "radiance".to_owned(),
         light_group: None,
     });
+    manifest.diagnostics = inputs
+        .diagnostics
+        .map(crate::diagnostics::manifest_diagnostics);
     if let Some((file, direction)) = inputs.direction {
         manifest.direction = Some(DirectionRecord {
             file: file.to_owned(),
@@ -2185,7 +2252,7 @@ mod tests {
     fn the_sampled_sizes_default_to_the_shipped_size() {
         let options = BakeOptions::new("scene.gltf", "bake.json");
         assert_eq!(
-            resolve_sampled_sizes(&options, &test_page(), 4096, None),
+            resolve_sampled_sizes(&options.sampled_sizes, &test_page(), 4096, None),
             vec![4096]
         );
     }
@@ -2197,7 +2264,7 @@ mod tests {
         let mut options = BakeOptions::new("scene.gltf", "bake.json");
         options.sampled_sizes = vec![1024];
         assert_eq!(
-            resolve_sampled_sizes(&options, &page, 4096, None),
+            resolve_sampled_sizes(&options.sampled_sizes, &page, 4096, None),
             vec![1024, 2048, 4096]
         );
     }
@@ -2421,6 +2488,7 @@ mod report_tests {
             radiance: &stats,
             radiance_file: "demo.exr",
             direction: None,
+            diagnostics: None,
         })
         .expect("the manifest is built")
     }
@@ -2704,6 +2772,7 @@ mod report_tests {
             radiance: &stats,
             radiance_file: "demo.exr",
             direction: None,
+            diagnostics: None,
         })
         .expect("the manifest is built");
 

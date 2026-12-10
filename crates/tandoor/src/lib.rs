@@ -20,12 +20,14 @@ pub use tandoor_core::manifest::FootprintPageCheck as PageCheck;
 
 mod bake;
 mod device;
+mod diagnostics;
 mod page;
 
 pub use bake::bake;
 pub use device::{
     DeviceInfo, DeviceLimits, SmokeReport, ValidationReport, devices, smoke, validate,
 };
+pub use diagnostics::{DiagnosticSummary, DiagnosticsSummary, MaskOptions, MaskReport, mask};
 pub use page::{PageSelection, page_index};
 pub use tandoor_gpu::{FootprintDistance, TargetFootprintDistance};
 
@@ -299,6 +301,28 @@ pub struct BakeOptions {
     /// measures the distances for the ring check and records them in the
     /// manifest; this only keeps the histogram for a caller that writes it.
     pub footprint_distance: bool,
+    /// Write the chart mask and the per-texel raster record. None writes
+    /// neither, so a default bake is unchanged.
+    pub diagnostics: Option<DiagnosticOptions>,
+}
+
+/// The opt-in diagnostic files a bake writes beside its radiance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiagnosticOptions {
+    /// The chart-mask file: one byte for each page texel, 0 or 1, row 0 at
+    /// v = 0.
+    pub mask: Option<PathBuf>,
+    /// The raster-record file: one 12-byte entry for each shading texel, in
+    /// page order, holding the page texel, its owner triangle and its stored
+    /// barycentrics, each as a little-endian `u32`.
+    pub raster_record: Option<PathBuf>,
+}
+
+impl DiagnosticOptions {
+    /// True when neither diagnostic file was asked for.
+    pub fn is_empty(&self) -> bool {
+        self.mask.is_none() && self.raster_record.is_none()
+    }
 }
 
 impl BakeOptions {
@@ -317,6 +341,7 @@ impl BakeOptions {
             max_outside_chart_share: None,
             direction: DirectionOutput::Description,
             footprint_distance: false,
+            diagnostics: None,
         }
     }
 }
@@ -657,6 +682,8 @@ pub struct BakeReport {
     pub direction: Option<DirectionSummary>,
     /// The outside-hit distance histogram, when the diagnostic was asked for.
     pub footprint_distance: Option<FootprintDistance>,
+    /// The chart mask and raster record, when the bake wrote them.
+    pub diagnostics: Option<DiagnosticsSummary>,
     pub timings: Timings,
     pub output: Option<OutputPaths>,
 }

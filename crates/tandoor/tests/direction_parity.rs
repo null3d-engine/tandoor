@@ -325,6 +325,7 @@ fn run_configuration(
         max_outside_chart_share: None,
         direction: DirectionOutput::Description,
         footprint_distance: false,
+        diagnostics: None,
     };
     let report =
         bake(&options, &CancellationToken::new(), |_| {}).expect("the demo direction bake");

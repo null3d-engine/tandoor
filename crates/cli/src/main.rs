@@ -5,9 +5,9 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tandoor::{
-    BakeOptions, BakeReport, CancellationToken, DirectionOutput, FootprintStatus, OutputTarget,
-    PageSelection, Progress, SmokeReport, TraceMode, ValidationReport, bake, devices, smoke,
-    validate,
+    BakeOptions, BakeReport, CancellationToken, DiagnosticOptions, DirectionOutput,
+    FootprintStatus, MaskOptions, MaskReport, OutputTarget, PageSelection, Progress, SmokeReport,
+    TraceMode, ValidationReport, bake, devices, mask, smoke, validate,
 };
 
 #[derive(Debug, Parser)]
@@ -78,6 +78,41 @@ enum Command {
         /// unchanged.
         #[arg(long)]
         footprint_distance: Option<PathBuf>,
+        /// Write the page's chart mask: one byte for each page texel, 0 or 1,
+        /// row 0 at v = 0.
+        #[arg(long)]
+        mask: Option<PathBuf>,
+        /// Write the per-texel raster record: one 12-byte entry for each
+        /// shading texel, in page order, holding the page texel, its owner
+        /// triangle and its stored barycentrics as little-endian u32 values.
+        #[arg(long)]
+        raster_record: Option<PathBuf>,
+    },
+    /// Rasterise one page and write its chart mask without tracing.
+    Mask {
+        /// The glTF scene.
+        scene: PathBuf,
+        /// The bake description.
+        bake: PathBuf,
+        /// The page name, or its zero-based index.
+        #[arg(long, default_value = "0", allow_negative_numbers = true)]
+        page: String,
+        /// The shipped page side in texels. Defaults to the bake page's side.
+        #[arg(long)]
+        shipped_size: Option<u32>,
+        /// A page side the material samples; repeat for each.
+        #[arg(long = "sampled-size")]
+        sampled_sizes: Vec<u32>,
+        /// Write the chart mask here: one byte for each page texel, 0 or 1,
+        /// row 0 at v = 0.
+        #[arg(long)]
+        out: PathBuf,
+        /// Write the per-texel raster record here.
+        #[arg(long)]
+        raster_record: Option<PathBuf>,
+        /// Replace an existing file instead of refusing.
+        #[arg(long)]
+        force: bool,
     },
     /// Bake a page and write its radiance EXR and manifest.
     Bake {
@@ -120,6 +155,15 @@ enum Command {
         /// file.
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         direction: Option<String>,
+        /// Write the page's chart mask: one byte for each page texel, 0 or 1,
+        /// row 0 at v = 0.
+        #[arg(long)]
+        mask: Option<PathBuf>,
+        /// Write the per-texel raster record: one 12-byte entry for each
+        /// shading texel, in page order, holding the page texel, its owner
+        /// triangle and its stored barycentrics as little-endian u32 values.
+        #[arg(long)]
+        raster_record: Option<PathBuf>,
     },
 }
 
@@ -146,6 +190,8 @@ fn main() -> Result<()> {
             max_outside_chart_share,
             direction,
             footprint_distance,
+            mask,
+            raster_record,
         } => {
             if footprint_distance.is_some() && out.is_some() {
                 anyhow::bail!("--footprint-distance writes its own file; omit --out");
@@ -163,6 +209,7 @@ fn main() -> Result<()> {
                 max_outside_chart_share,
                 direction: direction_option(&direction),
                 footprint_distance: footprint_distance.is_some(),
+                diagnostics: diagnostic_options(&mask, &raster_record),
             };
             let cancel = install_cancellation()?;
             let mut presenter = ProgressPrinter::new();
@@ -192,6 +239,8 @@ fn main() -> Result<()> {
             samples,
             max_outside_chart_share,
             direction,
+            mask,
+            raster_record,
         } => {
             let page = PageSelection::from_selector(&page)?;
             let options = BakeOptions {
@@ -207,6 +256,7 @@ fn main() -> Result<()> {
                 max_outside_chart_share,
                 direction: direction_option(&direction),
                 footprint_distance: false,
+                diagnostics: diagnostic_options(&mask, &raster_record),
             };
             let cancel = install_cancellation()?;
             let mut presenter = ProgressPrinter::new();
@@ -214,8 +264,46 @@ fn main() -> Result<()> {
             ensure_not_cancelled_late(&cancel)?;
             print_bake_report(&report);
         }
+        Command::Mask {
+            scene,
+            bake: description,
+            page,
+            shipped_size,
+            sampled_sizes,
+            out,
+            raster_record,
+            force,
+        } => {
+            let page = PageSelection::from_selector(&page)?;
+            let options = MaskOptions {
+                scene,
+                bake: description,
+                page,
+                shipped_size,
+                sampled_sizes,
+                mask: out,
+                raster_record,
+                force,
+            };
+            let report = mask(&options).map_err(anyhow::Error::from)?;
+            print_mask_report(&report);
+        }
     }
     Ok(())
+}
+
+/// Group the two diagnostic paths, or none when neither was asked for.
+fn diagnostic_options(
+    mask: &Option<PathBuf>,
+    raster_record: &Option<PathBuf>,
+) -> Option<DiagnosticOptions> {
+    if mask.is_none() && raster_record.is_none() {
+        return None;
+    }
+    Some(DiagnosticOptions {
+        mask: mask.clone(),
+        raster_record: raster_record.clone(),
+    })
 }
 
 /// A cancellation token that Ctrl-C sets.
@@ -547,6 +635,9 @@ fn print_report(report: &BakeReport) {
             println!("wrote {}", direction.display());
         }
     }
+    if let Some(diagnostics) = &report.diagnostics {
+        print_diagnostics(diagnostics);
+    }
 }
 
 /// The summary of a finished bake.
@@ -593,6 +684,48 @@ fn print_bake_report(report: &BakeReport) {
     } else {
         println!("output: none; pass --out to write the radiance and the manifest");
     }
+    if let Some(diagnostics) = &report.diagnostics {
+        print_diagnostics(diagnostics);
+    }
+}
+
+/// Print the diagnostic files a run wrote, or the record's digest.
+fn print_diagnostics(diagnostics: &tandoor::DiagnosticsSummary) {
+    if let Some(mask) = &diagnostics.mask {
+        println!(
+            "mask: {} ({} bytes, sha256 {})",
+            mask.path.display(),
+            mask.bytes,
+            mask.sha256
+        );
+    }
+    if let Some(record) = &diagnostics.raster_record {
+        println!(
+            "raster record: {} ({} bytes, sha256 {})",
+            record.path.display(),
+            record.bytes,
+            record.sha256
+        );
+    } else {
+        println!("raster record digest: {}", diagnostics.raster_record_digest);
+    }
+}
+
+/// The summary of a raster-only chart mask run.
+fn print_mask_report(report: &MaskReport) {
+    println!(
+        "page {}: {}x{}, {} page texels, {} valid texels ({:.2}%), {} charts, {} mirrored, {} degenerate",
+        report.page.name,
+        report.page.width,
+        report.page.height,
+        report.texels.page_texels,
+        report.texels.valid_texels,
+        100.0 * report.texels.valid_texels as f64 / report.texels.page_texels.max(1) as f64,
+        report.texels.charts,
+        report.texels.mirrored_triangles,
+        report.texels.degenerate_triangles
+    );
+    print_diagnostics(&report.diagnostics);
 }
 
 #[cfg(test)]

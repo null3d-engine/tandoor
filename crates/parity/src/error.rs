@@ -27,6 +27,30 @@ pub enum ParityError {
         height: usize,
         expected: usize,
     },
+    #[error("could not read {image} from {path}: {source}")]
+    ReadFile {
+        image: &'static str,
+        path: String,
+        source: std::io::Error,
+    },
+    #[error(
+        "the candidate chart mask {path} holds {bytes} bytes, but its {width} x {height} page needs {expected}"
+    )]
+    ChartFileBytes {
+        path: String,
+        bytes: u64,
+        width: usize,
+        height: usize,
+        expected: usize,
+    },
+    #[error(
+        "the candidate chart mask {path} holds {value} at byte {index}; only 0 or 1 is accepted"
+    )]
+    ChartFileValue {
+        path: String,
+        index: usize,
+        value: u8,
+    },
     #[error("could not write {path}: {source}")]
     Write {
         path: String,

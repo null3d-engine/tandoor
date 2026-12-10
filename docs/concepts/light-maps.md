@@ -16,9 +16,12 @@ material's diffuse term.
 - One 32-bit float linear OpenEXR of radiance per page.
 - A direction EXR when the page asks for one; see [direction maps](direction-maps.md).
 - A JSON manifest with the inputs, the settings, the timings and the counts.
+- An opt-in chart mask and raster record when `--mask` or `--raster-record` is
+  given, for parity and diagnostics; see the [command line](../cli.md).
 
-The baker does not write a per-light-group EXR or a validity mask. An absent or
-empty direction set writes no direction map.
+The baker does not write a per-light-group EXR. The chart mask is a diagnostic,
+not part of the consumer's light-map file. An absent or empty direction set
+writes no direction map.
 
 tandoor does not write a consumer's encoded light-map file. A consumer's encoder
 builds that file from the EXR and the glTF.
