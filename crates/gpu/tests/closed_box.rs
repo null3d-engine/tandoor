@@ -497,11 +497,11 @@ fn a_full_metal_box_at_eight_glossy_bounces_stays_finite() {
     );
 }
 
-/// A missing finalize pass names every texel it left unwritten.
+/// A missing final write names every texel it left unwritten.
 ///
-/// The pass stores its coverage as an alpha of one with the radiance. Leaving
-/// the pass out must fail the trace and name the texel, so the check proves the
-/// pass ran rather than trusting a counter.
+/// The last batch stores its coverage as an alpha of one with the radiance.
+/// Leaving the write out must fail the trace and name the texel, so the check
+/// proves the write ran rather than trusting a counter.
 #[test]
 fn a_missing_finalize_pass_is_a_named_error() {
     let scene = box_scene();
@@ -528,10 +528,12 @@ fn a_missing_finalize_pass_is_a_named_error() {
         trace_page_with_batch_unfinalized(&device, &queue, &inputs, 64, true, 16, true, |_, _| {
             true
         })
-        .expect_err("a missing finalize pass must fail");
+        .expect_err("a missing final write must fail");
     let message = error.to_string();
     assert!(
-        message.contains("the finalize pass did not write 1 of 1 shaded texel(s) on page box"),
+        message.contains(
+            "the last batch's final write did not reach 1 of 1 shaded texel(s) on page box"
+        ),
         "{message}"
     );
     assert!(message.contains("texel 0 (row 0, column 0)"), "{message}");

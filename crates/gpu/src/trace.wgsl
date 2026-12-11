@@ -96,13 +96,14 @@ struct Uniforms {
     total_samples: u32,
     // One when the page accumulates its sample batches in the batch buffers.
     batched: u32,
-    pad3: f32,
+    // One when the last batch writes the page's final radiance.
+    finalize: f32,
 };
 
 /// The per-texel sample-batch accumulators, one set for each of four kinds.
 ///
 /// A batched page adds every path's contribution here in global sample order,
-/// then the finalize pass divides once and writes the radiance. The addition
+/// then the last batch divides once and writes the radiance. The addition
 /// order is the same as a single dispatch, so the two agree bit for bit.
 @group(0) @binding(45) var<storage, read_write> batch_sums: array<vec4f>;
 @group(0) @binding(46) var<storage, read_write> batch_counts: array<u32>;
@@ -1717,22 +1718,19 @@ fn shade(index: u32) {
         out[texel.page] = vec4f((direct + indirect) * (alpha * presence), 1.0);
     } else if uniforms.sample_start == 0u {
         // The single dispatch writes the radiance once. A batched page adds
-        // every path to the batch buffers in global sample order; the finalize
-        // pass then divides once and writes the same expression.
+        // every path to the batch buffers in global sample order; the last
+        // batch then divides once and writes the same expression.
         batch_head[index] = vec4f(direct, alpha * presence);
     }
 }
 
-/// Write the radiance of one batched texel from its accumulated paths.
+/// Write one batched texel's radiance from its accumulated paths.
 ///
-/// The stored alpha of one is also the pass's coverage mark: the host reads the
-/// page after the pass and requires it on every shaded texel.
-@compute @workgroup_size(64)
-fn finalize(@builtin(global_invocation_id) id: vec3u) {
-    let index = uniforms.page_start + id.x;
-    if index >= uniforms.page_end {
-        return;
-    }
+/// The last batch calls this for each texel after adding its own paths, so the
+/// page needs no separate finalize dispatch. The stored alpha of one is the
+/// coverage mark: the host reads the page and requires it on every shaded
+/// texel.
+fn finalize_texel(index: u32) {
     let texel = texels[index];
     var total = vec3f(0.0);
     for (var kind = 0u; kind < 4u; kind = kind + 1u) {
@@ -1918,6 +1916,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     atomicAdd(&shaded_texels, 1u);
     shade(index);
+    if uniforms.batched != 0u
+        && uniforms.finalize != 0.0
+        && uniforms.sample_start + uniforms.samples >= uniforms.total_samples
+    {
+        // This invocation added its own paths above and owns its texel's
+        // accumulators, so the final divide and store are safe here.
+        finalize_texel(index);
+    }
 }
 
 @compute @workgroup_size(64)

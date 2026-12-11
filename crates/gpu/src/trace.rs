@@ -326,7 +326,8 @@ struct Uniforms {
     total_samples: u32,
     /// One when the page accumulates its sample batches in the batch buffers.
     batched: u32,
-    pad3: f32,
+    /// One when the last batch writes the page's final radiance.
+    finalize: f32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -625,10 +626,10 @@ pub fn trace_page_with_batch(
     )
 }
 
-/// Trace a batched page with the finalize pass left out.
+/// Trace a batched page with the last batch's final write left out.
 ///
 /// The uncovered texels must fail the trace, so a test can prove the coverage
-/// check sees a pass that did not run.
+/// check sees a write that did not run.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub fn trace_page_with_batch_unfinalized(
@@ -882,7 +883,7 @@ fn trace_page_batched(
                     sample_start: batch_start,
                     total_samples: samples,
                     batched: u32::from(batched),
-                    pad3: 0.0,
+                    finalize: if skip_finalize { 0.0 } else { 1.0 },
                 };
 
                 gpu_scope(device, "a trace dispatch", || {
@@ -937,31 +938,6 @@ fn trace_page_batched(
                     first_batch = false;
                 }
                 batch_start += batch_count;
-            }
-
-            if batched && !skip_finalize {
-                // The pass writes every shaded texel's radiance and its alpha
-                // of one. The page readback afterwards proves the coverage, so
-                // no counter or extra readback is involved.
-                gpu_scope(device, "the finalize dispatch", || {
-                    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-                        label: Some("trace finalize"),
-                    });
-                    {
-                        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                            label: Some("trace finalize pass"),
-                            timestamp_writes: None,
-                        });
-                        pass.set_pipeline(&trace.finalize_pipeline);
-                        pass.set_bind_group(0, &bind_group, &[]);
-                        pass.dispatch_workgroups(chunk_texels.div_ceil(WORKGROUP), 1, 1);
-                    }
-                    queue.submit(Some(encoder.finish()));
-                    device
-                        .poll(PollType::wait_indefinitely())
-                        .context("a trace finalize did not finish")?;
-                    Ok(())
-                })?;
             }
 
             let footprint_counters = gpu_scope(device, "the dispatch counters readback", || {
@@ -1258,7 +1234,7 @@ fn trace_direction(
                 sample_start: 0,
                 total_samples: 0,
                 batched: 0,
-                pad3: 0.0,
+                finalize: 0.0,
             };
             expected += (chunk_end - chunk_start) as u64;
 
@@ -1521,7 +1497,6 @@ struct GpuTrace {
     main_pipeline: wgpu::ComputePipeline,
     probe_pipeline: wgpu::ComputePipeline,
     direction_pipeline: wgpu::ComputePipeline,
-    finalize_pipeline: wgpu::ComputePipeline,
     uniform: Buffer,
     ray_counter: Buffer,
     /// One for each valid texel whose invocation reached the shading code.
@@ -1780,14 +1755,12 @@ impl GpuTrace {
         let probe_pipeline = create_pipeline(device, &pipeline_layout, &shader, "probe");
         let direction_pipeline =
             create_pipeline(device, &pipeline_layout, &shader, "direction_main");
-        let finalize_pipeline = create_pipeline(device, &pipeline_layout, &shader, "finalize");
 
         Ok(Self {
             bind_group_layout,
             main_pipeline,
             probe_pipeline,
             direction_pipeline,
-            finalize_pipeline,
             uniform,
             ray_counter,
             progress,
@@ -2229,11 +2202,12 @@ fn check_shaded(label: &str, shaded: u64, expected: u64, textures: &TextureMemor
 /// The number of unfinalized texels one error names.
 const FINALIZE_LIST_LIMIT: usize = 16;
 
-/// Prove the finalize pass wrote every shaded texel.
+/// Prove the last batch's final write reached every shaded texel.
 ///
-/// The pass stores an alpha of one with each radiance. A texel it skipped keeps
-/// the buffer's zero-initialized alpha, so the page readback the report already
-/// carries decides coverage without a counter, a clear, or an extra readback.
+/// The write stores an alpha of one with each radiance. A texel it skipped
+/// keeps the buffer's zero-initialized alpha, so the page readback the report
+/// already carries decides coverage without a counter, a clear, or an extra
+/// readback.
 fn ensure_finalized(
     page: &str,
     width: u32,
@@ -2265,7 +2239,7 @@ fn ensure_finalized(
     )
 }
 
-/// The named error for a finalize pass that left shaded texels unwritten.
+/// The named error for a final write that left shaded texels unwritten.
 fn finalize_error(page: &str, width: u32, listed: &[u32], missing: u64, total: usize) -> String {
     let mut details: Vec<String> = listed
         .iter()
@@ -2281,7 +2255,7 @@ fn finalize_error(page: &str, width: u32, listed: &[u32], missing: u64, total: u
         details.push(format!("... and {} more", missing as usize - listed.len()));
     }
     format!(
-        "the finalize pass did not write {missing} of {total} shaded texel(s) on page {page}:\n{}",
+        "the last batch's final write did not reach {missing} of {total} shaded texel(s) on page {page}:\n{}",
         details.join("\n")
     )
 }
@@ -3312,7 +3286,7 @@ mod tests {
     fn an_unwritten_texel_is_named_by_its_row_and_column() {
         let message = finalize_error("box", 4, &[9, 14], 18, 32);
         assert!(
-            message.contains("did not write 18 of 32 shaded texel(s) on page box"),
+            message.contains("did not reach 18 of 32 shaded texel(s) on page box"),
             "{message}"
         );
         assert!(message.contains("texel 9 (row 2, column 1)"), "{message}");
