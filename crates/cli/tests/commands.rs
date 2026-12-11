@@ -154,6 +154,41 @@ fn probe_writes_the_radiance_and_the_manifest() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// The distance histogram takes its own file and leaves the bake unchanged.
+#[test]
+fn probe_writes_the_footprint_distance_table() {
+    let distance = temp_folder("probe-footprint").with_extension("txt");
+    let (status, _stdout, stderr) =
+        output(probe_command().arg("--footprint-distance").arg(&distance));
+    if !status.success() {
+        assert!(
+            no_device(&stderr),
+            "the probe failed for another reason: {stderr}"
+        );
+        assert!(
+            !gpu_required(),
+            "TANDOOR_GPU_REQUIRED=1 but the probe has no adapter: {stderr}"
+        );
+        eprintln!("skipping the footprint distance: no usable GPU adapter is available");
+        return;
+    }
+
+    assert_eq!(status.code(), Some(0));
+    let table = std::fs::read_to_string(&distance).expect("the distance table");
+    assert!(table.contains("distance metric:"), "{table}");
+    assert!(
+        table.contains("page\tcount\tshare of outside\tshare of checked"),
+        "{table}"
+    );
+    assert!(
+        table.contains("target\tchecked\toutside\toutside share"),
+        "{table}"
+    );
+    assert!(table.contains("total\t"), "{table}");
+
+    let _ = std::fs::remove_file(&distance);
+}
+
 #[test]
 fn smoke_reports_a_hit_or_skips_without_ray_queries() {
     let (status, stdout, stderr) = output(tandoor().arg("smoke"));
