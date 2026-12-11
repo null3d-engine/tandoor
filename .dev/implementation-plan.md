@@ -40,10 +40,12 @@ the target; no systematic bias is. The acceptance bars are below.
 - Materials are metallic-roughness with the physical dielectric lobe: single
   scatter plus a Kulla-Conty multiple-scattering term; metal F0 is the base
   colour; the specular factor and IOR come from `KHR_materials_specular` and
-  `KHR_materials_ior`.
+  `KHR_materials_ior`. The exact multiple-scattering integral and its box bound
+  are pending verification (item 2).
 - The map stores `E / pi`. The engine applies the base colour, the metalness
-  presence and the per-view specular complement live. Fully metal texels store
-  zero for byte parity; partial metals store `E / pi`.
+  presence and the per-view specular complement live. A fully metal surface's
+  diffuse-indirect is physically zero; the map stores zero there and `E / pi`
+  at a partial metal. The public GPU metal test is pending (item 10).
 - Texture sampling wraps each filter tap. The GGX half-vector draw is clamped and
   the direction pdf is floored. The light selection is weighted by the diffuse
   plus GGX-D expectancy and divided by its own density.
@@ -52,14 +54,14 @@ the target; no systematic bias is. The acceptance bars are below.
 
 | Piece | Evidence |
 | --- | --- |
-| Texture seam | The reference samples roughness 0.193 where the old sampler folded to 0. The per-tap wrap matches; the texture suite passes. |
-| Metal texels | The full-metal box is exactly zero on both sides; the half-metal reference stores `E / pi`, not `(1 - metallic) E / pi`. |
-| Pass content | The reference's diffuse-indirect pass contains the one-glossy incident specular: the dielectric probe's share is identical at one and eight glossy bounces, and the metal mirror pair shows it. |
-| Depth profile | Our continuation and the reference both saturate by glossy depth 2; the growth from depth 1 to 8 matches. |
-| One-glossy level | Our same-renderer value is within 1.2 per cent of the analytic single scatter; the grazing BRDF matches Cycles within about 6 per cent. |
+| Texture seam | With the per-tap wrap, a UV seam reads the correct roughness where the old sampler folded to zero; the texture suite passes. |
+| Metal texels | A fully metal surface's diffuse-indirect is zero in the reference; the map stores zero there and `E / pi` at a partial metal. The public GPU metal test is pending (item 10). |
+| Pass content | A synthetic dielectric probe's diffuse-indirect share is identical at one and eight glossy bounces, and a synthetic metal mirror pair shows the same: the pass contains the one-glossy incident specular. |
+| Depth profile | Our continuation and the reference both saturate by glossy depth 2; their growth from depth 1 to 8 is consistent, within the measurement spread. |
+| One-glossy level | On a synthetic probe, our same-renderer value is within 1.2 per cent of the analytic single scatter; a synthetic grazing probe matches Cycles within about 6 per cent. |
 | Partition | The old split's box match was a diffuse inflation, not a physical weight; retired. |
-| Glossy filter | `blur_glossy` at its default 1.0 was on every reference and shipped bake. The unfiltered references change the result and are now the domain. |
-| Reference deficit | The reference's diffuse-indirect pass under-reports the specular-origin path. Measured on the synthetic dielectric probe; recorded as a diagnostic, with its scope still to measure per scene. |
+| Glossy filter | The glossy filter was on in the references used earlier this cycle; the unfiltered references change the result and are now the domain. The source values are in `local/`. |
+| Reference deficit | The reference's diffuse-indirect pass under-reports the specular-origin path, measured on a synthetic dielectric probe and recorded as a diagnostic. Its scope per scene is still to measure; the numbers are in `local/`. |
 
 ## Remaining work, in order
 
@@ -75,11 +77,13 @@ the target; no systematic bias is. The acceptance bars are below.
    most one per cent of its value (0.000038 on the current value) with the
    31-million-sample uniform run or a receiver-stratified sampler, and with an
    independent cross-check agreeing within the error.
-4. **Pass-factor table.** Measure the reference's diffuse-pass factor per test
+4. **Beauty proof.** Reconcile the four render passes against the beauty image
+   with a camera render, since the combined bake pass is unavailable. This
+   classifies the reference deficit before any factor is recorded.
+5. **Pass-factor table.** Measure the reference's diffuse-pass factor per test
    scene — probe, box, and later the game room and props — with the reference's
-   own error. Record the factors as diagnostics; do not apply them to our model.
-5. **Beauty proof.** Reconcile the four render passes against the beauty image
-   with a camera render, since the combined bake pass is unavailable.
+   own error. The measurement is independent of the beauty proof. Record the
+   factors as diagnostics; do not apply them to our model.
 6. **Errors.** Report independent-seed errors for the references and our bake's
    own standard error.
 7. **Acceptance run.** The box at the full physical depth and at the production
@@ -133,9 +137,14 @@ the target; no systematic bias is. The acceptance bars are below.
 
 - The box's physical specular level is not yet computed independently; the
   implied pass factor is inferred, not measured.
+- The exact Kulla-Conty integral and the box bound are pending; the model
+  includes the term but its numerical verification is open.
+- The camera-render beauty proof is pending; the combined bake pass is
+  unavailable.
 - The pass factor's scope for the game's room and props is unmeasured.
 - The production glossy depth for the room and props waits on the depth check.
-- The one-glossy standard error has not yet reached the one per cent bar.
+- The one-glossy standard error has not yet reached the one per cent bar; the
+  receiver-stratified sampler is required.
 - The physical maps change the shipped look at reflections; the judged-frame
   review is the acceptance gate, and the old maps remain for rollback.
 
