@@ -45,16 +45,19 @@ const HALF: f32 = 1.0;
 const ALBEDO: f32 = 0.5;
 /// The lamp's radiant power, in watts.
 const WATTS: f32 = 100.0;
-/// The samples for each probe value.
-/// The samples the box checks trace.
+/// The samples for each box probe.
 ///
-/// A hosted macOS runner's paravirtual GPU drops the second full-size batch of
-/// a long trace; the cumulative batch check names the lost batch. The
-/// high-sample box checks therefore use one dispatch at the batch size that
-/// runner completes. The 0.005 bounce-series tolerance is about 2.5 standard
-/// errors at this total, against about 5 at four times as many. Production
-/// pages stay single-dispatch at their own sample counts, and the tiny-batch
-/// tests keep the batching mechanics covered.
+/// GitHub's hosted macOS runner exposes an Apple Paravirtual device whose long
+/// Metal command buffers are unreliable: the second full-size batch of a long
+/// trace is dropped, and the cumulative batch check names the lost batch
+/// (https://github.com/actions/runner-images/issues/14836). The high-sample box
+/// checks therefore use one dispatch at the batch size that runner completes.
+/// The 0.005 bounce-series tolerance is about 2.5 standard errors at this
+/// total, against about 5 at four times as many. Production pages stay
+/// single-dispatch at their own sample counts, and the tiny-batch tests keep
+/// the batching mechanics covered. The high-sample batched path is validated
+/// on a real Apple GPU by the full-metal box at 262,144 samples, the batch
+/// boundary identity and the two-light-kind estimator test.
 const SAMPLES: u32 = 65_536;
 /// About 2.5 standard errors of the 65,536-sample estimate, and far below the
 /// 6 per cent that one extra or missing bounce changes at three bounces.
