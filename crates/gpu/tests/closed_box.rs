@@ -46,7 +46,16 @@ const ALBEDO: f32 = 0.5;
 /// The lamp's radiant power, in watts.
 const WATTS: f32 = 100.0;
 /// The samples for each probe value.
-const SAMPLES: u32 = 262_144;
+/// The samples the box checks trace.
+///
+/// A hosted macOS runner's paravirtual GPU drops the second full-size batch of
+/// a long trace; the cumulative batch check names the lost batch. The
+/// high-sample box checks therefore use one dispatch at the batch size that
+/// runner completes. The 0.005 bounce-series tolerance is about 2.5 standard
+/// errors at this total, against about 5 at four times as many. Production
+/// pages stay single-dispatch at their own sample counts, and the tiny-batch
+/// tests keep the batching mechanics covered.
+const SAMPLES: u32 = 65_536;
 /// About 2.5 standard errors of the 65,536-sample estimate, and far below the
 /// 6 per cent that one extra or missing bounce changes at three bounces.
 const TOLERANCE: f32 = 0.005;

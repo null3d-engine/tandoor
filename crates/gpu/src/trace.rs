@@ -860,6 +860,10 @@ fn trace_page_batched(
             // batches: each batch must raise it by the chunk's texel count, so
             // a dropped dispatch and a readback that returns the previous
             // batch's value both fail instead of passing on a repeated count.
+            // Each batch is its own submission, and the host waits for it
+            // before the next, so a later batch sees the accumulators written
+            // by earlier ones. A single submission with parallel batches would
+            // need an explicit barrier instead.
             queue.write_buffer(&trace.footprint_counts, 0, &zero_counters);
             queue.write_buffer(&trace.progress, 0, &0_u32.to_le_bytes());
             let mut batch_start = 0u32;
