@@ -6,9 +6,10 @@ the rules and links here.
 
 ## What belongs where
 
-- `AGENTS.md`: the hard rules and one link per guide. Nothing else.
-- `.dev/`: maintainer detail in git — how to build and test, conventions, the
-  process for reviews, reference notes that serve the work rather than a user.
+- `AGENTS.md`: the repository's purpose, the hard rules and the guide links.
+  The review and deferral rules live there; `.dev/` does not repeat them.
+- `.dev/`: maintainer detail in git — how to build and test, conventions and
+  reference notes that serve the work rather than a user.
 - `docs/`: the published user documentation and the decision records, which the
   docs site builds and links.
 - `local/`: private work that git ignores, including game data and gate
