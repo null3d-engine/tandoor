@@ -872,10 +872,23 @@ fn white_multiple(
         return 0.0;
     }
     let limited = clamp(roughness, 1e-3, 1.0);
-    let inside = white_albedo(clamp(n_dot_i, 0.0, 1.0), limited);
-    let outside = white_albedo(clamp(n_dot_o, 0.0, 1.0), limited);
-    let average = white_albedo_average(limited);
+    // A reflectance cannot exceed one. The table's interpolation can round a
+    // value just above it, and the resulting factor (1 - E) would make the
+    // multiple-scatter term slightly negative; the physical range keeps the
+    // estimator non-negative by construction.
+    let inside = clamp(white_albedo(clamp(n_dot_i, 0.0, 1.0), limited), 0.0, 1.0);
+    let outside = clamp(white_albedo(clamp(n_dot_o, 0.0, 1.0), limited), 0.0, 1.0);
+    let average = clamp(white_albedo_average(limited), 0.0, 1.0);
     return (1.0 - inside) * (1.0 - outside) / (PI * max(1.0 - average, 1e-4));
+}
+
+/// The mirror half vector of two directions, or zero when they cancel.
+fn half_vector(incoming: vec3f, outgoing: vec3f) -> vec3f {
+    let sum = incoming + outgoing;
+    if dot(sum, sum) < 1e-12 {
+        return vec3f(0.0);
+    }
+    return normalize(sum);
 }
 
 /// The dielectric specular lobe at one pair of directions.
@@ -884,23 +897,25 @@ fn white_multiple(
 /// the specular factor alone. The single scatter keeps its angular Fresnel
 /// profile; the Kulla-Conty multiple-scatter term restores the energy it
 /// loses, weighted by the average Fresnel squared.
+///
+/// The half vector is passed in rather than rebuilt from the directions: at a
+/// very fine roughness the distribution is so narrow that a rounding-level
+/// difference between the sampling density's half vector and a rebuilt one
+/// changes the lobe by many orders of magnitude, and the estimator's weight no
+/// longer cancels it.
 fn dielectric_specular(
     material: Material,
     surface: MaterialSample,
     normal: vec3f,
     incoming: vec3f,
     outgoing: vec3f,
+    half: vec3f,
 ) -> vec3f {
     let n_dot_i = dot(normal, incoming);
     let n_dot_o = dot(normal, outgoing);
     if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
         return vec3f(0.0);
     }
-    let half_sum = incoming + outgoing;
-    if dot(half_sum, half_sum) < 1e-12 {
-        return vec3f(0.0);
-    }
-    let half = normalize(half_sum);
     let n_dot_h = max(dot(normal, half), 0.0);
     if n_dot_h <= 0.0 {
         return vec3f(0.0);
@@ -947,17 +962,13 @@ fn white_single(
     incoming: vec3f,
     outgoing: vec3f,
     roughness: f32,
+    half: vec3f,
 ) -> f32 {
     let n_dot_i = dot(normal, incoming);
     let n_dot_o = dot(normal, outgoing);
     if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
         return 0.0;
     }
-    let half_sum = incoming + outgoing;
-    if dot(half_sum, half_sum) < 1e-12 {
-        return 0.0;
-    }
-    let half = normalize(half_sum);
     let n_dot_h = max(dot(normal, half), 0.0);
     if n_dot_h <= 0.0 {
         return 0.0;
@@ -988,15 +999,16 @@ fn specular_lobe(
     normal: vec3f,
     incoming: vec3f,
     outgoing: vec3f,
+    half: vec3f,
 ) -> vec3f {
-    let dielectric = dielectric_specular(material, surface, normal, incoming, outgoing);
+    let dielectric = dielectric_specular(material, surface, normal, incoming, outgoing, half);
     // A sample with no metalness has no metal arm at all. Computing it anyway
     // lets a zero base colour multiply any stray non-finite single value into
     // a NaN, and the mix keeps that NaN even at metalness zero.
     if surface.metallic <= 0.0 {
         return dielectric;
     }
-    let single = white_single(normal, incoming, outgoing, surface.roughness);
+    let single = white_single(normal, incoming, outgoing, surface.roughness, half);
     let multiple = white_multiple(normal, incoming, outgoing, surface.roughness);
     let metal = surface.base * single + surface.base * surface.base * multiple;
     return mix(dielectric, metal, surface.metallic);
@@ -1500,6 +1512,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32) -> vec3
                             hit_normal,
                             incoming,
                             view,
+                            half_vector(incoming, view),
                         );
                         // `contribution` is the incident E/pi, so the lobe's
                         // radiance term is pi times it.
@@ -1595,6 +1608,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32) -> vec3
                                     hit_normal,
                                     normalize(next_direction),
                                     view,
+                                    half,
                                 );
                                 throughput = path_throughput
                                     * specular

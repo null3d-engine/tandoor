@@ -644,8 +644,14 @@ impl<'a> Mirror<'a> {
                         } else {
                             normalize(sub(emitter, hit_point))
                         };
-                        let specular =
-                            specular_lobe(material, &hit_surface, hit_normal, incoming, view);
+                        let specular = specular_lobe(
+                            material,
+                            &hit_surface,
+                            hit_normal,
+                            incoming,
+                            view,
+                            half_vector(incoming, view),
+                        );
                         value = add(
                             value,
                             mul(
@@ -720,6 +726,7 @@ impl<'a> Mirror<'a> {
                                     hit_normal,
                                     normalize(next_direction),
                                     view,
+                                    half,
                                 );
                                 throughput = mul(
                                     cmul(path_throughput, specular),
@@ -922,10 +929,18 @@ fn white_multiple(normal: [f32; 3], incoming: [f32; 3], outgoing: [f32; 3], roug
         return 0.0;
     }
     let limited = roughness.clamp(1e-3, 1.0);
-    let inside = white_albedo(n_dot_i.clamp(0.0, 1.0), limited);
-    let outside = white_albedo(n_dot_o.clamp(0.0, 1.0), limited);
-    let average = white_albedo_average(limited);
+    let inside = white_albedo(n_dot_i.clamp(0.0, 1.0), limited).clamp(0.0, 1.0);
+    let outside = white_albedo(n_dot_o.clamp(0.0, 1.0), limited).clamp(0.0, 1.0);
+    let average = white_albedo_average(limited).clamp(0.0, 1.0);
     (1.0 - inside) * (1.0 - outside) / (std::f32::consts::PI * (1.0 - average).max(1e-4))
+}
+
+fn half_vector(incoming: [f32; 3], outgoing: [f32; 3]) -> [f32; 3] {
+    let sum = add(incoming, outgoing);
+    if dot(sum, sum) < 1e-12 {
+        return [0.0; 3];
+    }
+    normalize(sum)
 }
 
 fn dielectric_specular(
@@ -934,17 +949,13 @@ fn dielectric_specular(
     normal: [f32; 3],
     incoming: [f32; 3],
     outgoing: [f32; 3],
+    half: [f32; 3],
 ) -> f32 {
     let n_dot_i = dot(normal, incoming);
     let n_dot_o = dot(normal, outgoing);
     if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
         return 0.0;
     }
-    let half_sum = add(incoming, outgoing);
-    if dot(half_sum, half_sum) < 1e-12 {
-        return 0.0;
-    }
-    let half = normalize(half_sum);
     let n_dot_h = dot(normal, half).max(0.0);
     if n_dot_h <= 0.0 {
         return 0.0;
@@ -967,17 +978,18 @@ fn dielectric_specular(
     single + multiple
 }
 
-fn white_single(normal: [f32; 3], incoming: [f32; 3], outgoing: [f32; 3], roughness: f32) -> f32 {
+fn white_single(
+    normal: [f32; 3],
+    incoming: [f32; 3],
+    outgoing: [f32; 3],
+    roughness: f32,
+    half: [f32; 3],
+) -> f32 {
     let n_dot_i = dot(normal, incoming);
     let n_dot_o = dot(normal, outgoing);
     if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
         return 0.0;
     }
-    let half_sum = add(incoming, outgoing);
-    if dot(half_sum, half_sum) < 1e-12 {
-        return 0.0;
-    }
-    let half = normalize(half_sum);
     let n_dot_h = dot(normal, half).max(0.0);
     if n_dot_h <= 0.0 {
         return 0.0;
@@ -996,12 +1008,13 @@ fn specular_lobe(
     normal: [f32; 3],
     incoming: [f32; 3],
     outgoing: [f32; 3],
+    half: [f32; 3],
 ) -> [f32; 3] {
-    let dielectric = dielectric_specular(material, sample, normal, incoming, outgoing);
+    let dielectric = dielectric_specular(material, sample, normal, incoming, outgoing, half);
     if sample.metallic <= 0.0 {
         return [dielectric; 3];
     }
-    let single = white_single(normal, incoming, outgoing, sample.roughness);
+    let single = white_single(normal, incoming, outgoing, sample.roughness, half);
     let multiple = white_multiple(normal, incoming, outgoing, sample.roughness);
     std::array::from_fn(|channel| {
         let metal =
