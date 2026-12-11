@@ -74,9 +74,9 @@ the target; no systematic bias is. The acceptance bars are below.
    at the box angles and keep the single and multiple-scatter components
    consistent.
 3. **One-glossy target.** Converge the physical value to a standard error of at
-   most one per cent of its value (0.000038 on the current value) with the
-   31-million-sample uniform run or a receiver-stratified sampler, and with an
-   independent cross-check agreeing within the error.
+   most one per cent of its converged value, using the uniform or a
+   receiver-stratified sampler, with an independent cross-check agreeing within
+   the error. The current numbers are in `local/`.
 4. **Beauty proof.** Reconcile the four render passes against the beauty image
    with a camera render, since the combined bake pass is unavailable. This
    classifies the reference deficit before any factor is recorded.
