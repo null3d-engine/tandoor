@@ -632,17 +632,15 @@ fn specular_energy_weight(roughness: f32) -> f32 {
     return points[index] + (points[index + 1u] - points[index]) * fraction;
 }
 
-/// The radiance a surface reflects at an indirect hit.
-///
-/// The metallic-roughness image packs metallic in blue and roughness in green.
-/// The dielectric part of the surface diffuses its base colour times the
-/// measured diffuse share and retains the complementary specular share
-/// achromatically; the game's DIFFUSE/INDIRECT pass carries that reflection of
-/// the light at the hit. The metallic part reflects its coloured base colour.
-/// Only energy is modelled: the metal lobe's direction and roughness are not
-/// traced separately, and `specularColorFactor` and the specular texture are
-/// not read, so a coloured or textured specular reflection is not captured.
-fn material_albedo(material: Material, uv: vec2f) -> vec3f {
+/// A surface's sampled material inputs at a point.
+struct MaterialSample {
+    base: vec3f,
+    metallic: f32,
+    roughness: f32,
+}
+
+/// The material's sampled base colour, metalness and roughness.
+fn material_surface(material: Material, uv: vec2f) -> MaterialSample {
     // The base colour image's alpha is read by `material_alpha`, not here.
     var base = material.base.rgb;
     var metallic = material.base.a;
@@ -670,15 +668,91 @@ fn material_albedo(material: Material, uv: vec2f) -> vec3f {
         metallic = metallic * sample.b;
         roughness = roughness * sample.g;
     }
+    return MaterialSample(base, clamp(metallic, 0.0, 1.0), roughness);
+}
+
+/// The diffuse share of the dielectric lobe at one roughness.
+///
+/// The measured table is the neutral specular factor; the material's factor
+/// scales the complement, so the diffuse keeps the remainder.
+fn diffuse_weight(material: Material, roughness: f32) -> f32 {
     let share = clamp(
         (1.0 - specular_energy_weight(roughness)) * material.alpha.w,
         0.0,
         1.0,
     );
-    let dielectric = 1.0 - clamp(metallic, 0.0, 1.0);
-    let diffuse = base * (dielectric * (1.0 - share));
-    let specular = vec3f(dielectric * share) + base * clamp(metallic, 0.0, 1.0);
-    return diffuse + specular;
+    return 1.0 - share;
+}
+
+/// The Smith masking term for one direction.
+fn smith_g1(cosine: f32, alpha_sq: f32) -> f32 {
+    return 2.0 * cosine
+        / (cosine + sqrt(alpha_sq + (1.0 - alpha_sq) * cosine * cosine));
+}
+
+/// A GGX microfacet specular BRDF for light toward `incoming` and view toward
+/// `outgoing`, both pointing away from the surface.
+///
+/// The dielectric F0 comes from the specular factor and the IOR; a metal uses
+/// its base colour as F0. This is the directional reflection of the light at an
+/// indirect hit; it replaces the earlier isotropic energy share, which could
+/// not tell where the specular energy went.
+fn specular_brdf(
+    material: Material,
+    surface: MaterialSample,
+    normal: vec3f,
+    incoming: vec3f,
+    outgoing: vec3f,
+) -> vec3f {
+    let n_dot_i = dot(normal, incoming);
+    let n_dot_o = dot(normal, outgoing);
+    if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
+        return vec3f(0.0);
+    }
+    let half_sum = incoming + outgoing;
+    if dot(half_sum, half_sum) < 1e-12 {
+        return vec3f(0.0);
+    }
+    let half = normalize(half_sum);
+    let n_dot_h = max(dot(normal, half), 0.0);
+    if n_dot_h <= 0.0 {
+        return vec3f(0.0);
+    }
+
+    let roughness = clamp(surface.roughness, 1e-3, 1.0);
+    let alpha = roughness * roughness;
+    let alpha_sq = alpha * alpha;
+    // Algebraically equal to n_h^2 (alpha^2 - 1) + 1, but that form subtracts
+    // one from a tiny alpha^2 and rounds it away at the half-vector peak,
+    // leaving zero and dividing by zero. This form keeps the alpha^2 term.
+    let n_dot_h_sq = n_dot_h * n_dot_h;
+    let denominator = n_dot_h_sq * alpha_sq + (1.0 - n_dot_h_sq);
+    let distribution = alpha_sq / (PI * denominator * denominator);
+    let geometry = smith_g1(n_dot_i, alpha_sq) * smith_g1(n_dot_o, alpha_sq);
+
+    // The spare alpha word is the specular factor times the IOR F0 ratio to
+    // IOR 1.5, so 0.04 times it is the dielectric F0.
+    let dielectric_f0 = vec3f(clamp(0.04 * material.alpha.w, 0.0, 1.0));
+    let f0 = mix(dielectric_f0, surface.base, surface.metallic);
+    // The half-vector and view dot can round just above one when the light
+    // sits on the mirror direction; the Schlick polynomial then takes a
+    // negative base and pow returns NaN. Clamp the cosine to its interval.
+    let fresnel_cosine = clamp(dot(half, outgoing), 0.0, 1.0);
+    let fresnel = f0 + (vec3f(1.0) - f0) * pow(1.0 - fresnel_cosine, 5.0);
+    // A pair of nearly perpendicular directions can underflow the cosine
+    // product to zero. The floor bounds the division; the geometry term
+    // already carries the same cosines, so the grazing ratio stays finite.
+    let cosines = 4.0 * max(n_dot_i, 1e-4) * max(n_dot_o, 1e-4);
+    return distribution * geometry * fresnel / cosines;
+}
+
+/// The unit direction from a surface point toward a light or its sample.
+fn light_toward(index: u32, point: vec3f, emitter: vec3f) -> vec3f {
+    let light = lights[index];
+    if u32(light.params.x) == 2u {
+        return light.direction.xyz;
+    }
+    return normalize(emitter - point);
 }
 
 /// A surface's alpha at a point.
@@ -937,14 +1011,34 @@ fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> 
                     continue;
                 }
 
-                throughput = throughput * material_albedo(material, material_uv);
+                let hit_surface = material_surface(material, material_uv);
+                let dielectric = 1.0 - hit_surface.metallic;
+                let weight = diffuse_weight(material, hit_surface.roughness);
+                let path_throughput = throughput;
+                throughput = throughput * hit_surface.base * (dielectric * weight);
+
                 let choice = choose_light_at_hit(kind, hit_point, random(state));
                 if choice.index != NO_LIGHT {
                     let emitter = sample_emitter(choice.index, random(state), random(state));
-                    var value =
-                        throughput
-                        * light_contribution(hit_point, hit_normal, choice.index, emitter)
+                    let contribution =
+                        light_contribution(hit_point, hit_normal, choice.index, emitter)
                         * choice.inverse;
+                    var value = throughput * contribution;
+                    if any(contribution > vec3f(0.0)) {
+                        // The specular reflection of this light travels back
+                        // toward the previous vertex, opposite the traced ray.
+                        let incoming = light_toward(choice.index, hit_point, emitter);
+                        let specular = specular_brdf(
+                            material,
+                            hit_surface,
+                            hit_normal,
+                            incoming,
+                            -direction,
+                        );
+                        // `contribution` is the incident E/pi, so the BRDF's
+                        // radiance term is pi times it.
+                        value = value + path_throughput * (contribution * specular) * PI;
+                    }
                     if lights[choice.index].params2.x > 0.5 && any(value > vec3f(0.0)) {
                         value = value * shadow_transmission(
                             hit_point,

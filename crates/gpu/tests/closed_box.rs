@@ -1,13 +1,11 @@
 //! The closed-box bounce series as a public analytic test.
 //!
-//! A 2 m interior cube with a Principled base colour of 0.5 at the neutral
-//! glTF specular factor 1.0 (Blender Specular IOR Level 0.5) and roughness
-//! one, and a 100 W point lamp at its centre, in an
-//! indirect-only group. Each hit reflects the diffuse share 0.5 * 0.9862112
-//! plus the retained achromatic specular share 0.0137888, an effective
-//! per-bounce reflectance of 0.5068944. The stored value is the **incident
-//! irradiance divided by pi** at the floor centre: the radiance a white
-//! Lambertian floor would leave. It does not include the floor's own albedo,
+//! A 2 m interior cube with a Principled base colour of 0.5 and specular
+//! factor zero, so every bounce is purely diffuse, and a 100 W point lamp at
+//! its centre, in an
+//! indirect-only group. The stored value is the **incident irradiance divided
+//! by pi** at the floor centre: the radiance a white Lambertian floor would
+//! leave. It does not include the floor's own albedo,
 //! which the engine applies, and it excludes the lamp's direct light.
 //!
 //! Derivation of the expected values:
@@ -15,11 +13,11 @@
 //! - The first term is the exact transport integral over the five hit faces:
 //!   `E1 = (rho / pi) * integral L_d(Q) * cos_probe * cos_hit / r_QP^2 dA`,
 //!   with `L_d(Q) = P cos_lamp(Q) / (4 pi^2 r_Q^2)`. A 1200 x 1200 midpoint
-//!   quadrature on each face gives 0.758339.
+//!   quadrature on each face gives 0.748024.
 //! - Later terms apply the same diffuse transport operator. The public CPU
 //!   reference `scripts/closed_box_reference.py` (cosine-weighted paths,
 //!   1,000,000 paths, seed 12345, 9 bounces) gives the cumulative means
-//!   0.758033, 1.111638, 1.286726 and 1.459008 at 1, 2, 3 and 8 bounces.
+//!   0.747723, 1.091774, 1.259815 and 1.421037 at 1, 2, 3 and 8 bounces.
 //!   The expected constants are those values rounded to four decimals.
 //!
 //! The estimator's standard error is about 0.2 per cent at 65,536 samples
@@ -52,7 +50,7 @@ const SAMPLES: u32 = 65_536;
 /// 6 per cent that one extra or missing bounce changes at three bounces.
 const TOLERANCE: f32 = 0.005;
 /// The diffuse bounce count and the CPU reference's value for each.
-const EXPECTED: [(u32, f32); 4] = [(1, 0.7580), (2, 1.1116), (3, 1.2867), (8, 1.4590)];
+const EXPECTED: [(u32, f32); 4] = [(1, 0.7477), (2, 1.0918), (3, 1.2598), (8, 1.4210)];
 
 /// One inward-facing quad as four positions, four normals and two triangles.
 fn quad(corners: [[f32; 3]; 4], normal: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
@@ -141,7 +139,7 @@ fn box_scene() -> Scene {
             alpha_cutoff: 0.5,
             base_color_texture: None,
             metallic_roughness_texture: None,
-            specular_factor: 1.0,
+            specular_factor: 0.0,
             ior: 1.5,
         }],
         images: Vec::new(),

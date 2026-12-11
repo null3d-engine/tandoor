@@ -162,7 +162,7 @@ fn textured_scene(
         alpha_cutoff: 0.5,
         base_color_texture: base_texture,
         metallic_roughness_texture: metallic_texture,
-        specular_factor: 1.0,
+        specular_factor: 0.0,
         ior: 1.5,
     };
     Scene {
@@ -490,9 +490,12 @@ impl<'a> Mirror<'a> {
                         ray_origin = add(hit_point, mul(direction, 1e-4));
                         continue;
                     }
+                    let hit_surface =
+                        material_sample(material, material_uv, &self.scene.images);
+                    let path_throughput = throughput;
                     throughput = cmul(
                         throughput,
-                        albedo(material, material_uv, &self.scene.images),
+                        diffuse_albedo(material, &hit_surface),
                     );
 
                     let choice = self
@@ -501,11 +504,30 @@ impl<'a> Mirror<'a> {
                         .expect("a light that reaches the hit");
                     let light = &self.set.lights[choice.0];
                     let emitter = light.sample_emitter(rng.uniform(), rng.uniform());
-                    let mut value = mul(
+                    let contribution = mul(
                         light.contribution_over_pi(hit_point, hit_normal, emitter),
                         choice.1,
                     );
-                    value = cmul(throughput, value);
+                    let mut value = cmul(throughput, contribution);
+                    let incoming = if light.kind == LightKind::Sun {
+                        light.direction
+                    } else {
+                        normalize(sub(emitter, hit_point))
+                    };
+                    let specular = specular_brdf(
+                        material,
+                        &hit_surface,
+                        hit_normal,
+                        incoming,
+                        mul(direction, -1.0),
+                    );
+                    value = add(
+                        value,
+                        cmul(
+                            cmul(path_throughput, contribution),
+                            mul(specular, std::f32::consts::PI),
+                        ),
+                    );
                     if light.cast_shadows && value.iter().any(|channel| *channel > 0.0) {
                         value = mul(
                             value,
@@ -627,7 +649,17 @@ fn corner_uvs(scene: &Scene) -> Vec<[[f32; 2]; 3]> {
 }
 
 /// The material's diffuse albedo, mirroring `material_albedo` in the kernel.
-fn albedo(material: &Material, uv: [f32; 2], images: &[TextureImage]) -> [f32; 3] {
+struct MaterialSample {
+    base: [f32; 3],
+    metallic: f32,
+    roughness: f32,
+}
+
+fn material_sample(
+    material: &Material,
+    uv: [f32; 2],
+    images: &[TextureImage],
+) -> MaterialSample {
     let mut base = material.base_color;
     let mut metallic = material.metallic;
     let mut roughness = material.roughness;
@@ -642,16 +674,68 @@ fn albedo(material: &Material, uv: [f32; 2], images: &[TextureImage]) -> [f32; 3
         metallic *= sample[1];
         roughness *= sample[0];
     }
-    let share = ((1.0 - specular_energy_weight(roughness)) * material.specular_share_scale())
-        .clamp(0.0, 1.0);
-    let dielectric = 1.0 - metallic.clamp(0.0, 1.0);
-    let metal = metallic.clamp(0.0, 1.0);
-    let mut result = [0.0_f32; 3];
-    for (channel, value) in result.iter_mut().enumerate() {
-        *value =
-            base[channel] * dielectric * (1.0 - share) + dielectric * share + base[channel] * metal;
+    MaterialSample {
+        base,
+        metallic: metallic.clamp(0.0, 1.0),
+        roughness,
     }
-    result
+}
+
+fn diffuse_weight(material: &Material, roughness: f32) -> f32 {
+    let share = ((1.0 - specular_energy_weight(roughness))
+        * material.specular_share_scale())
+    .clamp(0.0, 1.0);
+    1.0 - share
+}
+
+fn diffuse_albedo(material: &Material, sample: &MaterialSample) -> [f32; 3] {
+    mul(
+        sample.base,
+        (1.0 - sample.metallic) * diffuse_weight(material, sample.roughness),
+    )
+}
+
+fn smith_g1(cosine: f32, alpha_sq: f32) -> f32 {
+    2.0 * cosine / (cosine + (alpha_sq + (1.0 - alpha_sq) * cosine * cosine).sqrt())
+}
+
+fn specular_brdf(
+    material: &Material,
+    sample: &MaterialSample,
+    normal: [f32; 3],
+    incoming: [f32; 3],
+    outgoing: [f32; 3],
+) -> [f32; 3] {
+    let n_dot_i = dot(normal, incoming);
+    let n_dot_o = dot(normal, outgoing);
+    if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
+        return [0.0; 3];
+    }
+    let half_sum = add(incoming, outgoing);
+    if dot(half_sum, half_sum) < 1e-12 {
+        return [0.0; 3];
+    }
+    let half = normalize(half_sum);
+    let n_dot_h = dot(normal, half).max(0.0);
+    if n_dot_h <= 0.0 {
+        return [0.0; 3];
+    }
+    let roughness = sample.roughness.clamp(1e-3, 1.0);
+    let alpha = roughness * roughness;
+    let alpha_sq = alpha * alpha;
+    let n_dot_h_sq = n_dot_h * n_dot_h;
+    let denominator = n_dot_h_sq * alpha_sq + (1.0 - n_dot_h_sq);
+    let distribution = alpha_sq / (std::f32::consts::PI * denominator * denominator);
+    let geometry = smith_g1(n_dot_i, alpha_sq) * smith_g1(n_dot_o, alpha_sq);
+    let dielectric_f0 = (0.04 * material.specular_share_scale()).clamp(0.0, 1.0);
+    let cosine = (1.0 - dot(half, outgoing).clamp(0.0, 1.0)).powf(5.0);
+    let cosines = 4.0 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4);
+    std::array::from_fn(|channel| {
+        let f0 = dielectric_f0 * (1.0 - sample.metallic)
+            + sample.base[channel] * sample.metallic;
+        let fresnel = f0 + (1.0 - f0) * cosine;
+        distribution * geometry * fresnel / cosines
+    })
 }
 
 fn open() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
@@ -727,10 +811,7 @@ fn a_constant_srgb_texture_decodes_to_linear_light() {
     let contribution =
         set.lights[0].contribution_over_pi([0.0, 2.0, 0.0], [0.0, -1.0, 0.0], [0.0, 2.0, 0.0]);
     let linear = tandoor_core::texture::srgb_to_linear(128.0 / 255.0);
-    // The ceiling is dielectric and retains its specular share, so the
-    // reflected energy is the diffuse part plus the achromatic complement.
-    let diffuse = linear * specular_energy_weight(1.0);
-    let expected = mul(contribution, diffuse + 1.0 - specular_energy_weight(1.0));
+    let expected = mul(contribution, linear);
     assert!(
         linear < 0.25,
         "sRGB byte 128 is {linear}, well below its linear byte value"
@@ -746,44 +827,14 @@ fn a_constant_srgb_texture_decodes_to_linear_light() {
     }
 }
 
-#[test]
-fn a_metal_keeps_its_coloured_reflection() {
-    let Some((_adapter, device, queue)) = open() else {
-        return;
-    };
-    let bake = furnace_bake(512, 1);
-    let set = LightSet::build(&bake, [0.0; 3]);
-    let contribution =
-        set.lights[0].contribution_over_pi([0.0, 2.0, 0.0], [0.0, -1.0, 0.0], [0.0, 2.0, 0.0]);
-    let base = tandoor_core::texture::srgb_to_linear(128.0 / 255.0);
-    let weight = specular_energy_weight(1.0);
-    let share = 1.0 - weight;
-    for (texture, metallic) in [(0_u8, 0.0_f32), (128, 128.0 / 255.0), (255, 1.0)] {
-        let scene = textured_scene(
-            Some(constant_image(128)),
-            Some(constant_metallic(texture)),
-            1.0,
-            TextureTransform::default(),
-            [WrapMode::Repeat; 2],
-        );
-        let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
-        let report = trace(&device, &queue, &bake, &scene, &raster, 512, true, None);
-        let total = (1.0 - metallic) * (base * weight + share) + metallic * base;
-        let expected = mul(contribution, total);
-        for index in [0_usize, 511, raster.texels.len() - 1] {
-            let actual = report.radiance[raster.texels[index].page as usize];
-            let error = relative_error(&actual[..3], &expected[..3]);
-            assert!(
-                error < 5e-3,
-                "metalness {metallic} texel {index}: {actual:?} against {expected:?} ({error})"
-            );
-        }
-    }
-}
-
-/// A ceiling at one base colour, roughness, metallic factor and glTF specular
-/// factor over the white floor.
-fn roughness_furnace(roughness: f32, metallic: f32, base: f32, specular_factor: f32) -> Scene {
+/// A grey ceiling at one roughness, metallic factor and specular factor over
+/// the white floor.
+fn roughness_furnace(
+    roughness: f32,
+    metallic: f32,
+    base: f32,
+    specular_factor: f32,
+) -> Scene {
     let mut ceiling = white_material();
     ceiling.base_color = [base; 3];
     ceiling.roughness = roughness;
@@ -798,134 +849,46 @@ fn roughness_furnace(roughness: f32, metallic: f32, base: f32, specular_factor: 
 }
 
 #[test]
-fn the_bounce_albedo_keeps_the_specular_share() {
+fn the_directional_specular_matches_the_mirror() {
     let Some((_adapter, device, queue)) = open() else {
         return;
     };
-    let bake = furnace_bake(384, 1);
-    let mut reports = Vec::new();
-    for roughness in [0.0_f32, 0.5, 1.0] {
-        let scene = roughness_furnace(roughness, 0.0, 0.5, 1.0);
+    let bake = furnace_bake(512, 1);
+    for (roughness, metallic, specular) in [
+        (1.0_f32, 0.0_f32, 1.0_f32),
+        (1.0, 0.5, 1.0),
+        (1.0, 1.0, 1.0),
+        (0.35, 0.0, 1.0),
+        (0.35, 1.0, 1.0),
+        (1.0, 0.0, 0.0),
+    ] {
+        let scene = roughness_furnace(roughness, metallic, 0.5, specular);
         let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
         let mirror = Mirror::new(&scene, &raster, &bake);
-        let software = trace(&device, &queue, &bake, &scene, &raster, 384, true, None);
+        let software = trace(&device, &queue, &bake, &scene, &raster, 512, true, None);
         let stride = (raster.texels.len() / 12).max(1);
         for index in (0..raster.texels.len()).step_by(stride).take(12) {
-            let expected = mirror.radiance(&raster, index, 384, 1);
+            let expected = mirror.radiance(&raster, index, 512, 1);
             let actual = software.radiance[raster.texels[index].page as usize];
             let error = relative_error(&actual[..3], &expected[..3]);
             assert!(
                 error < 2e-2,
-                "roughness {roughness} texel {index}: software {actual:?} against \
-                 the mirror {expected:?} ({error})"
+                "roughness {roughness} metallic {metallic} specular {specular} \
+                 texel {index}: software {actual:?} against the mirror {expected:?} ({error})"
             );
         }
-        if let Some(hardware) = hardware_report(&scene, &bake, 384, &raster) {
+        if let Some(hardware) = hardware_report(&scene, &bake, 512, &raster) {
             for index in (0..raster.texels.len()).step_by(stride).take(12) {
                 let software_value = software.radiance[raster.texels[index].page as usize];
                 let hardware_value = hardware.radiance[raster.texels[index].page as usize];
                 let error = relative_error(&hardware_value[..3], &software_value[..3]);
                 assert!(
                     error < 2e-2,
-                    "roughness {roughness} texel {index}: hardware {hardware_value:?} \
-                     against software {software_value:?} ({error})"
+                    "roughness {roughness} metallic {metallic} specular {specular} \
+                     texel {index}: hardware {hardware_value:?} against software \
+                     {software_value:?} ({error})"
                 );
             }
-        }
-        reports.push(software);
-    }
-
-    // A grey dielectric reflects its diffuse share of the albedo plus the
-    // achromatic specular complement. The same geometry and seed make the
-    // rough-over-smooth ratio exactly the total-reflectance ratio.
-    let total = |weight: f32| 0.5 * weight + (1.0 - weight);
-    let expected =
-        f64::from(total(specular_energy_weight(1.0)) / total(specular_energy_weight(0.0)));
-    let raster = rasterise(&roughness_furnace(0.0, 0.0, 0.5, 1.0), &bake.pages[0]).expect("raster");
-    for texel in &raster.texels {
-        let page = texel.page as usize;
-        let smooth = f64::from(reports[0].radiance[page][0]);
-        let rough = f64::from(reports[2].radiance[page][0]);
-        if smooth <= 0.0 {
-            continue;
-        }
-        let actual = rough / smooth;
-        assert!(
-            (actual - expected).abs() <= 1e-4 * expected,
-            "texel {page}: roughness 1 against 0 stores {actual}, expected {expected}"
-        );
-    }
-
-    // A white dielectric keeps the whole reflectance at every roughness: the
-    // retained share restores what the diffuse weight removes.
-    let white_smooth = roughness_furnace(0.0, 0.0, 1.0, 1.0);
-    let white_rough = roughness_furnace(1.0, 0.0, 1.0, 1.0);
-    let smooth_raster = rasterise(&white_smooth, &bake.pages[0]).expect("raster");
-    let rough_raster = rasterise(&white_rough, &bake.pages[0]).expect("raster");
-    let smooth_report = trace(
-        &device,
-        &queue,
-        &bake,
-        &white_smooth,
-        &smooth_raster,
-        384,
-        true,
-        None,
-    );
-    let rough_report = trace(
-        &device,
-        &queue,
-        &bake,
-        &white_rough,
-        &rough_raster,
-        384,
-        true,
-        None,
-    );
-    for texel in &smooth_raster.texels {
-        let page = texel.page as usize;
-        let smooth = smooth_report.radiance[page][0];
-        let rough = rough_report.radiance[page][0];
-        let error = (rough - smooth).abs() / smooth.abs().max(1e-4);
-        assert!(
-            error < 1e-3,
-            "texel {page}: a white dielectric keeps {smooth} at roughness 0 and \
-             {rough} at roughness 1"
-        );
-    }
-}
-
-#[test]
-fn the_metal_mix_scales_the_retained_share() {
-    let Some((_adapter, device, queue)) = open() else {
-        return;
-    };
-    let bake = furnace_bake(384, 1);
-    let set = LightSet::build(&bake, [0.0; 3]);
-    let contribution =
-        set.lights[0].contribution_over_pi([0.0, 2.0, 0.0], [0.0, -1.0, 0.0], [0.0, 2.0, 0.0]);
-    let weight = specular_energy_weight(1.0);
-    let share = 1.0 - weight;
-    let grey = 0.5;
-    let dielectric_total = grey * weight + share;
-    let half_total = 0.5 * dielectric_total + 0.5 * grey;
-    let metal_total = grey;
-    for (metallic, total) in [
-        (0.0_f32, dielectric_total),
-        (0.5, half_total),
-        (1.0, metal_total),
-    ] {
-        let scene = roughness_furnace(1.0, metallic, grey, 1.0);
-        let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
-        let report = trace(&device, &queue, &bake, &scene, &raster, 384, true, None);
-        let expected = mul(contribution, total);
-        for index in [0_usize, 511, raster.texels.len() - 1] {
-            let actual = report.radiance[raster.texels[index].page as usize];
-            let error = relative_error(&actual[..3], &expected[..3]);
-            assert!(
-                error < 5e-3,
-                "metallic {metallic} texel {index}: {actual:?} against {expected:?} ({error})"
-            );
         }
     }
 }
@@ -1289,7 +1252,7 @@ fn alpha_material(
             transform: TextureTransform::default(),
         }),
         metallic_roughness_texture: None,
-        specular_factor: 1.0,
+        specular_factor: 0.0,
         ior: 1.5,
     }
 }
@@ -2270,12 +2233,7 @@ fn closed_form_share(alpha: f32, planes: usize, ceiling_albedo: f32) -> f32 {
     } else {
         q.powi(planes as i32)
     };
-    // The ceiling is a grey dielectric, so its reflected share is the diffuse
-    // part plus the achromatic specular complement. The planes are white and
-    // keep the whole reflectance.
-    let weight = specular_energy_weight(1.0);
-    let effective_ceiling = ceiling_albedo * weight + (1.0 - weight);
-    surface + ceiling * effective_ceiling
+    surface + ceiling * ceiling_albedo
 }
 
 fn sun_contribution(bake: &BakeDescription) -> [f32; 3] {
