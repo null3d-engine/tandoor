@@ -21,6 +21,15 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: Re-run the closed-box tests one at a time (macOS)
+        # A diagnostic while the finalize coverage check is under repair: the
+        # check reads a different word when the closed-box tests run together.
+        # Running them one at a time tells a cross-test interaction from a fault
+        # inside a single trace. Remove this step once the check is green.
+        if: always() && matrix.os == 'macos-latest'
+        env:
+          TANDOOR_GPU_REQUIRED: "1"
+        run: cargo test -p tandoor-gpu --test closed_box -- --test-threads=1
 
   gpu:
     name: GPU tests (macOS, software path required)

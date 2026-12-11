@@ -499,9 +499,9 @@ fn a_full_metal_box_at_eight_glossy_bounces_stays_finite() {
 
 /// The finalize counter is cleared before its dispatch.
 ///
-/// The test pre-dirties the counter after the batches and before the clear. If
-/// the clear did not run, the finalize would wrap the dirty value and its
-/// coverage check would fail; the trace must succeed.
+/// The test pre-dirties the counter after the batches and before the clear.
+/// The counter is read between the clear and the dispatch, so a clear that did
+/// not run fails the trace before the dispatch; the trace must succeed.
 #[test]
 fn the_finalize_counter_is_cleared_before_its_dispatch() {
     let scene = box_scene();
