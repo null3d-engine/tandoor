@@ -11,9 +11,9 @@ pub use scene::{UploadedScene, upload_scene};
 pub use smoke::{SmokeReport, ray_query_smoke};
 pub use trace::{
     BandTiming, Cancelled, DirectionInputs, DirectionTrace, FootprintCounts, FootprintDistance,
-    ProbeHit, ProbeRay, TargetFootprint, TargetFootprintDistance, TextureBucketMemory,
-    TextureMemory, TextureRoleMemory, TraceInputs, TraceReport, probe_ray_hits, shader_source,
-    texture_memory, trace_page,
+    ProbeHit, ProbeRay, SAMPLE_BATCH, TargetFootprint, TargetFootprintDistance,
+    TextureBucketMemory, TextureMemory, TextureRoleMemory, TraceInputs, TraceReport,
+    probe_ray_hits, shader_source, texture_memory, trace_page, trace_page_with_batch,
 };
 pub use wgpu::Features;
 

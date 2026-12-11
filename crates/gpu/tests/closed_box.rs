@@ -35,7 +35,8 @@ use tandoor_core::bake::{
 use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_gpu::{
-    TraceInputs, UploadedScene, open_device, skip_without_adapter, trace_page, upload_scene,
+    TraceInputs, UploadedScene, open_device, skip_without_adapter, trace_page,
+    trace_page_with_batch, upload_scene,
 };
 
 /// Half the interior side, in metres: the cube spans -1 to 1 on every axis.
@@ -395,6 +396,61 @@ fn the_primary_presence_zeroes_a_full_metal_and_keeps_a_partial_metal() {
     let partial = trace_box_value(&device, &queue, &half_metal, &raster, &bake, samples);
     assert!(field[0] > 0.0, "the dielectric field is lit: {field:?}");
     assert_eq!(partial, field, "a partial metal stores E/pi");
+}
+
+/// A sample batch boundary leaves the estimate unchanged.
+///
+/// The per-path stream is a function of the global sample index, so a page
+/// traced in batches covers the same paths as one dispatch. Only the
+/// floating-point grouping of the batch sums differs. The stored weights sum
+/// to one, which is how the batches rebuild the single-dispatch estimate.
+#[test]
+fn a_sample_batch_boundary_leaves_the_estimate_unchanged() {
+    let scene = box_scene();
+    let bake = box_bake(2);
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        skip_without_adapter("no GPU adapter for the sample batch boundary");
+        return;
+    };
+    let lights = bake
+        .lights_for_page(&bake.pages[0])
+        .expect("the page's lights");
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        page_name: "box",
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+    };
+    let trace = |samples: u32, batch: u32| {
+        trace_page_with_batch(&device, &queue, &inputs, samples, true, batch, |_, _| true)
+            .expect("trace")
+            .radiance[0]
+    };
+    // A total equal to one batch, a zero remainder, a one-sample remainder,
+    // many batches and a one-sample batch all reproduce the single dispatch
+    // bit for bit.
+    for (samples, batch) in [
+        (16, 16),
+        (16, 8),
+        (64, 16),
+        (65, 16),
+        (100, 7),
+        (8, 1),
+        (64, 64),
+    ] {
+        let single = trace(samples, samples);
+        let batched = trace(samples, batch);
+        assert_eq!(
+            single, batched,
+            "samples {samples} in batches of {batch} changed the estimate"
+        );
+        assert_eq!(batched[3], 1.0, "the stored weight must be one");
+    }
 }
 
 /// The continuation depth changes the result and then saturates.

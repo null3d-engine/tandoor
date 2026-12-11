@@ -320,6 +320,13 @@ struct Uniforms {
     direction_offset: f32,
     /// The squared radius of the loader's padding ring, in bake-page texels.
     band_squared: f32,
+    /// The first sample index of this batch and the page's total sample count.
+    /// A batch covers `samples` paths starting at `sample_start`.
+    sample_start: u32,
+    total_samples: u32,
+    /// One when the page accumulates its sample batches in the batch buffers.
+    batched: u32,
+    pad3: f32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -565,17 +572,54 @@ fn chunk_texels(samples: u32, bounces: u32) -> Result<usize> {
 /// `on_band` runs after each band with its timing and the fraction of the page
 /// the band completes. It returns true to continue. False stops the trace
 /// between bands and returns a [`Cancelled`] error.
+/// The most sample paths one dispatch may trace.
+///
+/// A long-running command can exceed a slow adapter's execution limit and be
+/// dropped with no error. Each dispatch traces at most this many samples, so
+/// the command finishes well inside the limit; the batches accumulate the
+/// weighted estimate of one page.
+pub const SAMPLE_BATCH: u32 = 65_536;
+
 pub fn trace_page(
     device: &Device,
     queue: &Queue,
     inputs: &TraceInputs<'_>,
     samples: u32,
     software: bool,
+    on_band: impl FnMut(&BandTiming, f32) -> bool,
+) -> Result<TraceReport> {
+    trace_page_with_batch(
+        device,
+        queue,
+        inputs,
+        samples,
+        software,
+        SAMPLE_BATCH,
+        on_band,
+    )
+}
+
+/// Trace a page with a chosen sample batch size.
+///
+/// [`trace_page`] uses [`SAMPLE_BATCH`]. A smaller batch runs the batching path
+/// on a fast adapter, which the regression tests use.
+#[doc(hidden)]
+pub fn trace_page_with_batch(
+    device: &Device,
+    queue: &Queue,
+    inputs: &TraceInputs<'_>,
+    samples: u32,
+    software: bool,
+    sample_batch: u32,
     mut on_band: impl FnMut(&BandTiming, f32) -> bool,
 ) -> Result<TraceReport> {
     if samples == 0 {
         anyhow::bail!("the sample count must be above 0");
     }
+    if sample_batch == 0 {
+        anyhow::bail!("the sample batch must be above 0");
+    }
+    let batched = samples > sample_batch;
     if inputs.bake.lights.is_empty() {
         anyhow::bail!("the bake description has no lights");
     }
@@ -626,6 +670,9 @@ pub fn trace_page(
         probe_hits,
         direction_page_bytes,
         direction_output,
+        batch_sums,
+        batch_counts,
+        batch_head,
     ) = gpu_scope(device, "the page buffers", || {
         let output = device.create_buffer(&BufferDescriptor {
             label: Some("page radiance"),
@@ -662,6 +709,20 @@ pub fn trace_page(
             }),
             None => empty_storage(device, "page direction"),
         };
+        let texels = inputs.raster.texels.len().max(1) as u64;
+        let (batch_sums, batch_counts, batch_head) = if batched {
+            (
+                create_storage(device, "batch sums", &vec![0_u8; (texels * 64) as usize]),
+                create_storage(device, "batch counts", &vec![0_u8; (texels * 16) as usize]),
+                create_storage(device, "batch head", &vec![0_u8; (texels * 16) as usize]),
+            )
+        } else {
+            (
+                empty_storage(device, "batch sums"),
+                empty_storage(device, "batch counts"),
+                empty_storage(device, "batch head"),
+            )
+        };
         Ok((
             output,
             readback,
@@ -670,6 +731,9 @@ pub fn trace_page(
             probe_hits,
             direction_page_bytes,
             direction_output,
+            batch_sums,
+            batch_counts,
+            batch_head,
         ))
     })?;
     let zero_counters = vec![0_u8; trace.counter_bytes as usize];
@@ -684,6 +748,11 @@ pub fn trace_page(
         &probe_rays,
         &probe_hits,
         &direction_output,
+        BatchBuffers {
+            sums: &batch_sums,
+            counts: &batch_counts,
+            head: &batch_head,
+        },
     )?;
 
     let started = Instant::now();
@@ -691,7 +760,6 @@ pub fn trace_page(
     let mut ray_total = 0_u64;
     let mut shaded_total = 0_u64;
     let mut expected_texels = 0_u64;
-    let progress_index = 1 + (trace.counter_bytes / 4) as usize;
     if trace.footprint_distance {
         queue.write_buffer(
             &trace.footprint_distance_buckets,
@@ -729,94 +797,157 @@ pub fn trace_page(
         let mut chunk_start = start;
         while chunk_start < end {
             let chunk_end = (chunk_start + chunk).min(end);
-            let uniform = Uniforms {
-                width,
-                height,
-                samples,
-                seed: inputs.bake.settings.seed,
-                page_start: chunk_start as u32,
-                page_end: chunk_end as u32,
-                light_count: trace.light_count,
-                bounces,
-                glossy_bounces,
-                cull_mask: 0,
-                direct_count: trace.direct_count,
-                direction_count: trace.direction_count,
-                footprint_distance: u32::from(inputs.footprint_distance),
-                clamp: inputs.bake.settings.indirect_clamp,
-                direction_offset: trace.direction_offset,
-                band_squared,
-            };
-            expected_texels += (chunk_end - chunk_start) as u64;
+            let chunk_texels = (chunk_end - chunk_start) as u32;
+            expected_texels += u64::from(chunk_texels);
+            // The secondary-hit counters accumulate over the sample batches,
+            // so they are cleared once for the chunk and read after the last
+            // batch. Each batch's progress counter is checked on its own, so a
+            // dropped command is still named.
+            queue.write_buffer(&trace.footprint_counts, 0, &zero_counters);
+            let mut batch_start = 0u32;
+            let mut first_batch = true;
+            while batch_start < samples {
+                let batch_count = sample_batch.min(samples - batch_start);
+                let uniform = Uniforms {
+                    width,
+                    height,
+                    samples: batch_count,
+                    seed: inputs.bake.settings.seed,
+                    page_start: chunk_start as u32,
+                    page_end: chunk_end as u32,
+                    light_count: trace.light_count,
+                    bounces,
+                    glossy_bounces,
+                    cull_mask: 0,
+                    direct_count: trace.direct_count,
+                    direction_count: trace.direction_count,
+                    footprint_distance: u32::from(inputs.footprint_distance),
+                    clamp: inputs.bake.settings.indirect_clamp,
+                    direction_offset: trace.direction_offset,
+                    band_squared,
+                    sample_start: batch_start,
+                    total_samples: samples,
+                    batched: u32::from(batched),
+                    pad3: 0.0,
+                };
 
-            gpu_scope(device, "a trace dispatch", || {
-                queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
-                queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
-                queue.write_buffer(&trace.progress, 0, &0_u32.to_le_bytes());
-                queue.write_buffer(&trace.footprint_counts, 0, &zero_counters);
-                let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-                    label: Some("trace chunk"),
-                });
-                {
-                    let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                        label: Some("trace chunk pass"),
-                        timestamp_writes: None,
+                gpu_scope(device, "a trace dispatch", || {
+                    queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
+                    queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
+                    queue.write_buffer(&trace.progress, 0, &0_u32.to_le_bytes());
+                    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+                        label: Some("trace chunk"),
                     });
-                    pass.set_pipeline(&trace.main_pipeline);
-                    pass.set_bind_group(0, &bind_group, &[]);
-                    pass.dispatch_workgroups(
-                        ((chunk_end - chunk_start) as u32).div_ceil(WORKGROUP),
-                        1,
-                        1,
-                    );
-                }
-                queue.submit(Some(encoder.finish()));
-                device
-                    .poll(PollType::wait_indefinitely())
-                    .context("a trace chunk did not finish")?;
-                Ok(())
-            })?;
+                    {
+                        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                            label: Some("trace chunk pass"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&trace.main_pipeline);
+                        pass.set_bind_group(0, &bind_group, &[]);
+                        pass.dispatch_workgroups(chunk_texels.div_ceil(WORKGROUP), 1, 1);
+                    }
+                    queue.submit(Some(encoder.finish()));
+                    device
+                        .poll(PollType::wait_indefinitely())
+                        .context("a trace chunk did not finish")?;
+                    Ok(())
+                })?;
 
-            let counters = gpu_scope(device, "the dispatch counters readback", || {
+                let counters = gpu_scope(device, "the dispatch counters readback", || {
+                    let mut readback = device.create_command_encoder(&CommandEncoderDescriptor {
+                        label: Some("dispatch counters readback"),
+                    });
+                    readback.copy_buffer_to_buffer(&trace.ray_counter, 0, &counters_readback, 0, 4);
+                    readback.copy_buffer_to_buffer(&trace.progress, 0, &counters_readback, 4, 4);
+                    queue.submit(Some(readback.finish()));
+                    device
+                        .poll(PollType::wait_indefinitely())
+                        .context("a dispatch counters readback did not finish")?;
+                    read_values::<u32>(device, &counters_readback, 8)
+                })?;
+                let batch_shaded = u64::from(counters[1]);
+                let label = format!(
+                    "the radiance pass, page {page_name} ({width}x{height}), rows {row_start}..{row_end}, chunk {chunk_start}..{chunk_end}, samples {batch_start}..{}",
+                    batch_start + batch_count
+                );
+                check_shaded(
+                    &label,
+                    batch_shaded,
+                    u64::from(chunk_texels),
+                    &trace.textures_memory,
+                )?;
+                ray_total += u64::from(counters[0]);
+                if first_batch {
+                    shaded_total += batch_shaded;
+                    first_batch = false;
+                }
+                batch_start += batch_count;
+            }
+
+            if batched {
+                let label = format!(
+                    "the finalize pass, page {page_name} ({width}x{height}), rows {row_start}..{row_end}, chunk {chunk_start}..{chunk_end}"
+                );
+                gpu_scope(device, "the finalize dispatch", || {
+                    queue.write_buffer(&trace.progress, 0, &0_u32.to_le_bytes());
+                    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+                        label: Some("trace finalize"),
+                    });
+                    {
+                        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                            label: Some("trace finalize pass"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&trace.finalize_pipeline);
+                        pass.set_bind_group(0, &bind_group, &[]);
+                        pass.dispatch_workgroups(chunk_texels.div_ceil(WORKGROUP), 1, 1);
+                    }
+                    queue.submit(Some(encoder.finish()));
+                    device
+                        .poll(PollType::wait_indefinitely())
+                        .context("a trace finalize did not finish")?;
+                    Ok(())
+                })?;
+                let counters = gpu_scope(device, "the finalize counters readback", || {
+                    let mut readback = device.create_command_encoder(&CommandEncoderDescriptor {
+                        label: Some("finalize counters readback"),
+                    });
+                    readback.copy_buffer_to_buffer(&trace.progress, 0, &counters_readback, 0, 4);
+                    queue.submit(Some(readback.finish()));
+                    device
+                        .poll(PollType::wait_indefinitely())
+                        .context("a finalize counters readback did not finish")?;
+                    read_values::<u32>(device, &counters_readback, 4)
+                })?;
+                check_shaded(
+                    &label,
+                    u64::from(counters[0]),
+                    u64::from(chunk_texels),
+                    &trace.textures_memory,
+                )?;
+            }
+
+            let footprint_counters = gpu_scope(device, "the dispatch counters readback", || {
                 let mut readback = device.create_command_encoder(&CommandEncoderDescriptor {
                     label: Some("dispatch counters readback"),
                 });
-                readback.copy_buffer_to_buffer(&trace.ray_counter, 0, &counters_readback, 0, 4);
                 readback.copy_buffer_to_buffer(
                     &trace.footprint_counts,
                     0,
                     &counters_readback,
-                    4,
-                    trace.counter_bytes,
-                );
-                readback.copy_buffer_to_buffer(
-                    &trace.progress,
                     0,
-                    &counters_readback,
-                    4 + trace.counter_bytes,
-                    4,
+                    trace.counter_bytes,
                 );
                 queue.submit(Some(readback.finish()));
                 device
                     .poll(PollType::wait_indefinitely())
                     .context("a dispatch counters readback did not finish")?;
-                read_values::<u32>(device, &counters_readback, 4 + trace.counter_bytes + 4)
+                read_values::<u32>(device, &counters_readback, trace.counter_bytes)
             })?;
-            let chunk_shaded = u64::from(counters[progress_index]);
-            let label = format!(
-                "the radiance pass, page {page_name} ({width}x{height}), rows {row_start}..{row_end}, chunk {chunk_start}..{chunk_end}"
-            );
-            check_shaded(
-                &label,
-                chunk_shaded,
-                (chunk_end - chunk_start) as u64,
-                &trace.textures_memory,
-            )?;
-            ray_total += u64::from(counters[0]);
-            shaded_total += chunk_shaded;
             for (target, checked) in target_checked.iter_mut().enumerate() {
-                *checked += u64::from(counters[1 + target * 2]);
-                target_outside[target] += u64::from(counters[2 + target * 2]);
+                *checked += u64::from(footprint_counters[target * 2]);
+                target_outside[target] += u64::from(footprint_counters[1 + target * 2]);
             }
             chunk_start = chunk_end;
         }
@@ -1085,6 +1216,10 @@ fn trace_direction(
                 clamp: 0.0,
                 direction_offset: trace.direction_offset,
                 band_squared: 0.0,
+                sample_start: 0,
+                total_samples: 0,
+                batched: 0,
+                pad3: 0.0,
             };
             expected += (chunk_end - chunk_start) as u64;
 
@@ -1287,6 +1422,7 @@ pub fn probe_ray_hits(
             let direction_output = empty_storage(device, "probe direction");
             Ok((output, ray_buffer, hit_buffer, readback, direction_output))
         })?;
+    let empty_batch = empty_storage(device, "probe batch");
     let bind_group = trace.bind_group(
         device,
         inputs.uploaded,
@@ -1294,6 +1430,11 @@ pub fn probe_ray_hits(
         &ray_buffer,
         &hit_buffer,
         &direction_output,
+        BatchBuffers {
+            sums: &empty_batch,
+            counts: &empty_batch,
+            head: &empty_batch,
+        },
     )?;
 
     let uniform = Uniforms {
@@ -1328,12 +1469,20 @@ pub fn probe_ray_hits(
     })
 }
 
+/// The sample-batch accumulators a bind group carries.
+struct BatchBuffers<'a> {
+    sums: &'a Buffer,
+    counts: &'a Buffer,
+    head: &'a Buffer,
+}
+
 /// The GPU resources that both entry points share.
 struct GpuTrace {
     bind_group_layout: wgpu::BindGroupLayout,
     main_pipeline: wgpu::ComputePipeline,
     probe_pipeline: wgpu::ComputePipeline,
     direction_pipeline: wgpu::ComputePipeline,
+    finalize_pipeline: wgpu::ComputePipeline,
     uniform: Buffer,
     ray_counter: Buffer,
     /// One for each valid texel whose invocation reached the shading code.
@@ -1592,12 +1741,14 @@ impl GpuTrace {
         let probe_pipeline = create_pipeline(device, &pipeline_layout, &shader, "probe");
         let direction_pipeline =
             create_pipeline(device, &pipeline_layout, &shader, "direction_main");
+        let finalize_pipeline = create_pipeline(device, &pipeline_layout, &shader, "finalize");
 
         Ok(Self {
             bind_group_layout,
             main_pipeline,
             probe_pipeline,
             direction_pipeline,
+            finalize_pipeline,
             uniform,
             ray_counter,
             progress,
@@ -1634,6 +1785,7 @@ impl GpuTrace {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bind_group(
         &self,
         device: &Device,
@@ -1642,6 +1794,7 @@ impl GpuTrace {
         probe_rays: &Buffer,
         probe_hits: &Buffer,
         direction_output: &Buffer,
+        batch: BatchBuffers<'_>,
     ) -> Result<wgpu::BindGroup> {
         gpu_scope(device, "the trace bind group", || {
             let mut entries = vec![
@@ -1774,6 +1927,18 @@ impl GpuTrace {
             entries.push(BindGroupEntry {
                 binding: 44,
                 resource: self.footprint_distance_buckets.as_entire_binding(),
+            });
+            entries.push(BindGroupEntry {
+                binding: 45,
+                resource: batch.sums.as_entire_binding(),
+            });
+            entries.push(BindGroupEntry {
+                binding: 46,
+                resource: batch.counts.as_entire_binding(),
+            });
+            entries.push(BindGroupEntry {
+                binding: 47,
+                resource: batch.head.as_entire_binding(),
             });
             if !self.software {
                 let uploaded = uploaded.expect("the hardware bind group needs structures");
@@ -2019,14 +2184,20 @@ fn check_shaded(label: &str, shaded: u64, expected: u64, textures: &TextureMemor
         return Ok(());
     }
     let detail = texture_fault_detail(textures);
+    anyhow::bail!("{}", shaded_error(label, shaded, expected, &detail))
+}
+
+/// The named error for a dispatch that shaded the wrong texel count.
+fn shaded_error(label: &str, shaded: u64, expected: u64, detail: &str) -> String {
     if shaded < expected {
-        anyhow::bail!(
+        format!(
             "{label}: the trace shaded {shaded} of {expected} valid texels, so a GPU command did not complete. {detail}"
         )
+    } else {
+        format!(
+            "{label}: the trace shaded {shaded} valid texels but dispatched only {expected}, so a GPU command ran outside its range. {detail}"
+        )
     }
-    anyhow::bail!(
-        "{label}: the trace shaded {shaded} valid texels but dispatched only {expected}, so a GPU command ran outside its range. {detail}"
-    )
 }
 
 fn texture_fault_detail(textures: &TextureMemory) -> String {
@@ -2792,6 +2963,9 @@ fn bind_group_entries(software: bool) -> Vec<BindGroupLayoutEntry> {
     entries.push(sampler_entry(42));
     entries.push(storage_entry(43, true));
     entries.push(storage_entry(44, false));
+    entries.push(storage_entry(45, false));
+    entries.push(storage_entry(46, false));
+    entries.push(storage_entry(47, false));
     entries
 }
 
@@ -3015,6 +3189,23 @@ mod tests {
             .split(',')
             .filter_map(|value| value.trim().parse::<f32>().ok())
             .collect()
+    }
+
+    /// A dropped command names the batch that dropped it.
+    #[test]
+    fn a_dropped_command_names_the_batch() {
+        let message = shaded_error(
+            "the radiance pass, page box (1x1), rows 0..1, chunk 0..1, samples 65536..131072",
+            0,
+            1,
+            "detail",
+        );
+        assert!(message.contains("samples 65536..131072"), "{message}");
+        assert!(message.contains("shaded 0 of 1"), "{message}");
+        assert!(
+            message.contains("a GPU command did not complete"),
+            "{message}"
+        );
     }
 
     #[test]

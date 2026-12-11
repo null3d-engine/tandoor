@@ -13,7 +13,7 @@ use tandoor_core::bvh::{Bvh, Ray};
 use tandoor_core::light::{LightRecord, LightSet, Random, clamp_indirect};
 use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
-use tandoor_gpu::{TraceInputs, open_device, trace_page};
+use tandoor_gpu::{TraceInputs, open_device, trace_page, trace_page_with_batch};
 
 const SHADOW_MASK: u32 = 0xFF;
 const NO_SHADOW_MASK: u32 = 0x01;
@@ -2185,4 +2185,48 @@ fn an_area_light_converges_to_its_flat_limit_as_it_shrinks() {
         errors[1].1 < errors[0].1,
         "the smaller light is not closer to the flat limit: {errors:?}"
     );
+}
+
+/// A batch boundary keeps the light-kind turns and the estimator identical.
+///
+/// The scene holds a point light and an area light, so each sample's kind
+/// alternates; a batch of seven leaves a kind turn split across the boundary.
+#[test]
+fn sample_batches_keep_the_light_kind_turns() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the multi-kind batch run: no GPU adapter");
+        return;
+    };
+    let scene = penumbra_scene();
+    let mut bake = fixture_bake(0.0, 64, 1, false);
+    bake.lights = vec![sized_point_light(0.1), area_light([0.8, 0.4], 200.0, true)];
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["plate".to_owned()];
+    let raster = raster(&bake, &scene);
+    let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        page_name: "penumbra",
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+    };
+    let run = |samples: u32, batch: u32| {
+        trace_page_with_batch(&device, &queue, &inputs, samples, true, batch, |_, _| true)
+            .expect("trace")
+    };
+    let single = run(64, 64);
+    let batched = run(64, 7);
+    assert_eq!(single.radiance.len(), batched.radiance.len());
+    for (index, (one, many)) in single
+        .radiance
+        .iter()
+        .zip(batched.radiance.iter())
+        .enumerate()
+    {
+        assert_eq!(one, many, "texel {index} changed across the batch boundary");
+    }
 }

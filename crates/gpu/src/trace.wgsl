@@ -90,7 +90,25 @@ struct Uniforms {
     direction_offset: f32,
     // The squared radius of the loader's padding ring, in bake-page texels.
     band_squared: f32,
+    // The first sample index of this batch and the page's total sample count.
+    // A batch covers `samples` paths starting at `sample_start`.
+    sample_start: u32,
+    total_samples: u32,
+    // One when the page accumulates its sample batches in the batch buffers.
+    batched: u32,
+    pad3: f32,
 };
+
+/// The per-texel sample-batch accumulators, one set for each of four kinds.
+///
+/// A batched page adds every path's contribution here in global sample order,
+/// then the finalize pass divides once and writes the radiance. The addition
+/// order is the same as a single dispatch, so the two agree bit for bit.
+@group(0) @binding(45) var<storage, read_write> batch_sums: array<vec4f>;
+@group(0) @binding(46) var<storage, read_write> batch_counts: array<u32>;
+/// xyz is the primary direct light, w the primary alpha times the metal
+/// presence.
+@group(0) @binding(47) var<storage, read_write> batch_head: array<vec4f>;
 
 /// One light of the direction map.
 ///
@@ -229,6 +247,17 @@ fn next_u32(state: ptr<function, u32>) -> u32 {
 
 fn random(state: ptr<function, u32>) -> f32 {
     return f32(next_u32(state)) / 4294967295.0;
+}
+
+/// The state of one sample path, from the texel seed and its global index.
+///
+/// The index is the page's sample number, so a batch boundary does not change
+/// a path's draws: sample `i` uses the same stream whoever dispatches it.
+fn sample_state(seed: u32, index: u32) -> u32 {
+    var h = seed ^ (index * 747796405u);
+    h = (h ^ (h >> 16u)) * 2246822519u;
+    h = (h ^ (h >> 13u)) * 3266489917u;
+    return (h ^ (h >> 16u)) | 1u;
 }
 
 fn cosine_hemisphere(normal: vec3f, u1: f32, u2: f32) -> vec3f {
@@ -1237,7 +1266,7 @@ fn direct_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> ve
     if direct_count == 0u {
         return vec3f(0.0);
     }
-    let per_light = max(1u, uniforms.samples / direct_count);
+    let per_light = max(1u, uniforms.total_samples / direct_count);
 
     var total = vec3f(0.0);
     for (var slot = 0u; slot < direct_count; slot = slot + 1u) {
@@ -1264,7 +1293,7 @@ fn direct_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> ve
 /// contribution there and weighted by the reciprocal of that density, which
 /// keeps the mean exact before the clamp. Each hit adds one light sample and
 /// clamps it as Cycles clamps indirect light.
-fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> vec3f {
+fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32) -> vec3f {
     // The kinds that hold any light that can emit. The per-hit choice reads the
     // weights again at the hit; this list only decides which kinds take turns.
     var kind_present = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
@@ -1288,15 +1317,19 @@ fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> 
     var sums = array<vec3f, 4>(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
     var counts = array<u32, 4>(0u, 0u, 0u, 0u);
 
-    for (var path = 0u; path < uniforms.samples; path = path + 1u) {
+    for (var offset = 0u; offset < uniforms.samples; offset = offset + 1u) {
+        // The global sample index keeps the light-kind turns and the random
+        // stream continuous across a batch boundary.
+        let path = uniforms.sample_start + offset;
         let kind = used[path % used_count];
+        var path_state = sample_state(seed, path);
 
         var origin = point;
         var shading_normal = normal;
         var throughput = vec3f(1.0);
         // The primary surface's own BSDF is excluded: the stored value is the
         // incident light, so the first direction is cosine-weighted.
-        var direction = cosine_hemisphere(shading_normal, random(state), random(state));
+        var direction = cosine_hemisphere(shading_normal, random(&path_state), random(&path_state));
         var ended = false;
         var specular_depth = 0u;
         for (var bounce = 0u; bounce < uniforms.bounces; bounce = bounce + 1u) {
@@ -1339,7 +1372,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> 
                 }
                 var surface = alpha >= 1.0;
                 if alpha > 0.0 && alpha < 1.0 {
-                    surface = random(state) < alpha;
+                    surface = random(&path_state) < alpha;
                 }
                 if !surface {
                     // The cap bounds pass-through crossings, not surfaces: this
@@ -1386,10 +1419,10 @@ fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> 
                     diffuse_albedo,
                     specular_energy,
                     hit_surface.roughness,
-                    random(state),
+                    random(&path_state),
                 );
                 if choice.index != NO_LIGHT {
-                    let emitter = sample_emitter(choice.index, random(state), random(state));
+                    let emitter = sample_emitter(choice.index, random(&path_state), random(&path_state));
                     let contribution =
                         light_contribution(hit_point, hit_normal, choice.index, emitter)
                         * choice.inverse;
@@ -1417,13 +1450,19 @@ fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> 
                             emitter,
                         );
                     }
-                    sums[kind] = sums[kind] + clamp_contribution(value);
+                    let sampled = clamp_contribution(value);
+                    if uniforms.batched != 0u {
+                        let slot = texel * 4u + kind;
+                        batch_sums[slot] = batch_sums[slot] + vec4f(sampled, 0.0);
+                    } else {
+                        sums[kind] = sums[kind] + sampled;
+                    }
                 }
 
                 // The continuation samples one lobe with its own probability
                 // and its matching direction density. The light NEE above reads
                 // the pre-hit throughput, so it does not depend on this split.
-                let lobe_pick = random(state);
+                let lobe_pick = random(&path_state);
                 if specular_pick > 0.0 && lobe_pick < specular_pick {
                     if specular_depth >= uniforms.glossy_bounces {
                         ended = true;
@@ -1432,8 +1471,8 @@ fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> 
                     let half = sample_ggx_half(
                         hit_normal,
                         hit_surface.roughness,
-                        random(state),
-                        random(state),
+                        random(&path_state),
+                        random(&path_state),
                     );
                     let view_dot_half = dot(view, half);
                     let next_direction = 2.0 * view_dot_half * half - view;
@@ -1471,8 +1510,8 @@ fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> 
                         throughput = path_throughput * diffuse_albedo / diffuse_pick;
                         direction = cosine_hemisphere(
                             hit_normal,
-                            random(state),
-                            random(state),
+                            random(&path_state),
+                            random(&path_state),
                         );
                     } else {
                         ended = true;
@@ -1487,9 +1526,17 @@ fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> 
                 break;
             }
         }
-        counts[kind] = counts[kind] + 1u;
+        if uniforms.batched != 0u {
+            let slot = texel * 4u + kind;
+            batch_counts[slot] = batch_counts[slot] + 1u;
+        } else {
+            counts[kind] = counts[kind] + 1u;
+        }
     }
 
+    if uniforms.batched != 0u {
+        return vec3f(0.0);
+    }
     var total = vec3f(0.0);
     for (var slot = 0u; slot < used_count; slot = slot + 1u) {
         let kind = used[slot];
@@ -1561,11 +1608,17 @@ fn shade(index: u32) {
     let primary = material_surface(material, material_uv);
     let presence = select(1.0, 0.0, primary.metallic >= 1.0);
 
-    var state = uniforms.seed ^ (texel.page * 747796405u) + 1u;
-    let direct = direct_lighting(surface.point, surface.normal, &state);
+    let seed = uniforms.seed ^ (texel.page * 747796405u) + 1u;
+    // The direct light is the page's, not the batch's: it is computed once,
+    // with the total sample count, and only the first batch stores it.
+    var direct = vec3f(0.0);
+    if uniforms.batched == 0u || uniforms.sample_start == 0u {
+        var state = seed;
+        direct = direct_lighting(surface.point, surface.normal, &state);
+    }
     var indirect = vec3f(0.0);
     if uniforms.bounces > 0u {
-        indirect = indirect_lighting(surface.point, surface.normal, &state);
+        indirect = indirect_lighting(surface.point, surface.normal, seed, index);
     }
 
     // Principled's alpha mixes the surface with a transparent BSDF, so the
@@ -1575,7 +1628,35 @@ fn shade(index: u32) {
     // applies that post-process first. A zero alpha stores zero but still
     // traces the light; an early return there is a possible later optimisation,
     // not a correctness change.
-    out[texel.page] = vec4f((direct + indirect) * (alpha * presence), 1.0);
+    if uniforms.batched == 0u {
+        out[texel.page] = vec4f((direct + indirect) * (alpha * presence), 1.0);
+    } else if uniforms.sample_start == 0u {
+        // The single dispatch writes the radiance once. A batched page adds
+        // every path to the batch buffers in global sample order; the finalize
+        // pass then divides once and writes the same expression.
+        batch_head[index] = vec4f(direct, alpha * presence);
+    }
+}
+
+/// Write the radiance of one batched texel from its accumulated paths.
+@compute @workgroup_size(64)
+fn finalize(@builtin(global_invocation_id) id: vec3u) {
+    let index = uniforms.page_start + id.x;
+    if index >= uniforms.page_end {
+        return;
+    }
+    atomicAdd(&shaded_texels, 1u);
+    let texel = texels[index];
+    var total = vec3f(0.0);
+    for (var kind = 0u; kind < 4u; kind = kind + 1u) {
+        let slot = index * 4u + kind;
+        let count = batch_counts[slot];
+        if count > 0u {
+            total = total + batch_sums[slot].xyz / f32(count);
+        }
+    }
+    let head = batch_head[index];
+    out[texel.page] = vec4f((head.xyz + total) * head.w, 1.0);
 }
 
 /// A vector at unit length, or the fallback below the reference's floor.

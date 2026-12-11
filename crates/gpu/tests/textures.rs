@@ -536,10 +536,14 @@ impl<'a> Mirror<'a> {
         let used = &self.set.used_kinds;
         assert_eq!(used.len(), 1, "the mirror handles one light kind");
 
-        let mut rng = Random::new(self.seed ^ texel.page.wrapping_mul(747_796_405).wrapping_add(1));
+        let seed = self.seed ^ texel.page.wrapping_mul(747_796_405).wrapping_add(1);
         let mut sums = [[0.0_f32; 3]; 4];
         let mut counts = [0_u32; 4];
         for path in 0..samples {
+            // Each path's stream is a function of its global index, as the
+            // kernel's sample batches are, so a batch boundary leaves the
+            // estimate unchanged.
+            let mut rng = Random::new(sample_state(seed, path));
             let kind = used[path as usize % used.len()];
             let mut origin = point;
             let mut shading_normal = normal;
@@ -1023,6 +1027,15 @@ fn open_hardware() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
             None
         }
     }
+}
+
+/// The kernel's per-path state, from the texel seed and the global sample
+/// index.
+fn sample_state(seed: u32, index: u32) -> u32 {
+    let mut h = seed ^ index.wrapping_mul(747_796_405);
+    h = (h ^ (h >> 16)).wrapping_mul(2_246_822_519);
+    h = (h ^ (h >> 13)).wrapping_mul(3_266_489_917);
+    (h ^ (h >> 16)) | 1
 }
 
 fn relative_error(actual: &[f32], expected: &[f32]) -> f32 {
