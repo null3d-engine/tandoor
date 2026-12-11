@@ -326,7 +326,7 @@ struct Uniforms {
     total_samples: u32,
     /// One when the page accumulates its sample batches in the batch buffers.
     batched: u32,
-    /// One when the last batch writes the page's final radiance.
+    /// One when a batch writes the page's accumulated radiance.
     finalize: f32,
 }
 
@@ -626,7 +626,7 @@ pub fn trace_page_with_batch(
     )
 }
 
-/// Trace a batched page with the last batch's final write left out.
+/// Trace a batched page with the batches' final write left out.
 ///
 /// The uncovered texels must fail the trace, so a test can prove the coverage
 /// check sees a write that did not run.
@@ -856,10 +856,14 @@ fn trace_page_batched(
             expected_texels += u64::from(chunk_texels);
             // The secondary-hit counters accumulate over the sample batches,
             // so they are cleared once for the chunk and read after the last
-            // batch. Each batch's progress counter is checked on its own, so a
-            // dropped command is still named.
+            // batch. The progress counter also accumulates over the chunk's
+            // batches: each batch must raise it by the chunk's texel count, so
+            // a dropped dispatch and a readback that returns the previous
+            // batch's value both fail instead of passing on a repeated count.
             queue.write_buffer(&trace.footprint_counts, 0, &zero_counters);
+            queue.write_buffer(&trace.progress, 0, &0_u32.to_le_bytes());
             let mut batch_start = 0u32;
+            let mut batch_index = 0u64;
             let mut first_batch = true;
             while batch_start < samples {
                 let batch_count = sample_batch.min(samples - batch_start);
@@ -889,7 +893,6 @@ fn trace_page_batched(
                 gpu_scope(device, "a trace dispatch", || {
                     queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
                     queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
-                    queue.write_buffer(&trace.progress, 0, &0_u32.to_le_bytes());
                     let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
                         label: Some("trace chunk"),
                     });
@@ -926,15 +929,16 @@ fn trace_page_batched(
                     "the radiance pass, page {page_name} ({width}x{height}), rows {row_start}..{row_end}, chunk {chunk_start}..{chunk_end}, samples {batch_start}..{}",
                     batch_start + batch_count
                 );
+                batch_index += 1;
                 check_shaded(
                     &label,
                     batch_shaded,
-                    u64::from(chunk_texels),
+                    batch_index * u64::from(chunk_texels),
                     &trace.textures_memory,
                 )?;
                 ray_total += u64::from(counters[0]);
                 if first_batch {
-                    shaded_total += batch_shaded;
+                    shaded_total += u64::from(chunk_texels);
                     first_batch = false;
                 }
                 batch_start += batch_count;
@@ -2202,7 +2206,7 @@ fn check_shaded(label: &str, shaded: u64, expected: u64, textures: &TextureMemor
 /// The number of unfinalized texels one error names.
 const FINALIZE_LIST_LIMIT: usize = 16;
 
-/// Prove the last batch's final write reached every shaded texel.
+/// Prove the batched final write reached every shaded texel.
 ///
 /// The write stores an alpha of one with each radiance. A texel it skipped
 /// keeps the buffer's zero-initialized alpha, so the page readback the report
@@ -2233,14 +2237,27 @@ fn ensure_finalized(
     if missing == 0 {
         return Ok(());
     }
+    // The first missing texel's stored value tells an empty readback (all
+    // zeroes) from a write that landed without its coverage mark.
+    let first = listed
+        .first()
+        .and_then(|index| radiance.get(*index as usize))
+        .copied();
     anyhow::bail!(
         "{}",
-        finalize_error(page, width, &listed, missing, raster.texels.len())
+        finalize_error(page, width, &listed, missing, raster.texels.len(), first)
     )
 }
 
 /// The named error for a final write that left shaded texels unwritten.
-fn finalize_error(page: &str, width: u32, listed: &[u32], missing: u64, total: usize) -> String {
+fn finalize_error(
+    page: &str,
+    width: u32,
+    listed: &[u32],
+    missing: u64,
+    total: usize,
+    first: Option<[f32; 4]>,
+) -> String {
     let mut details: Vec<String> = listed
         .iter()
         .map(|index| {
@@ -2254,8 +2271,11 @@ fn finalize_error(page: &str, width: u32, listed: &[u32], missing: u64, total: u
     if missing as usize > listed.len() {
         details.push(format!("... and {} more", missing as usize - listed.len()));
     }
+    if let Some(value) = first {
+        details.push(format!("the first holds {value:?}"));
+    }
     format!(
-        "the last batch's final write did not reach {missing} of {total} shaded texel(s) on page {page}:\n{}",
+        "the final write did not reach {missing} of {total} shaded texel(s) on page {page}:\n{}",
         details.join("\n")
     )
 }
@@ -3284,7 +3304,7 @@ mod tests {
     /// A finalize failure names the texels it did not write.
     #[test]
     fn an_unwritten_texel_is_named_by_its_row_and_column() {
-        let message = finalize_error("box", 4, &[9, 14], 18, 32);
+        let message = finalize_error("box", 4, &[9, 14], 18, 32, Some([1.0, 2.0, 3.0, 0.0]));
         assert!(
             message.contains("did not reach 18 of 32 shaded texel(s) on page box"),
             "{message}"
@@ -3292,6 +3312,10 @@ mod tests {
         assert!(message.contains("texel 9 (row 2, column 1)"), "{message}");
         assert!(message.contains("texel 14 (row 3, column 2)"), "{message}");
         assert!(message.contains("... and 16 more"), "{message}");
+        assert!(
+            message.contains("the first holds [1.0, 2.0, 3.0, 0.0]"),
+            "{message}"
+        );
     }
 
     #[test]

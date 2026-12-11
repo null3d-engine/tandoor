@@ -499,11 +499,11 @@ fn a_full_metal_box_at_eight_glossy_bounces_stays_finite() {
 
 /// A missing final write names every texel it left unwritten.
 ///
-/// The last batch stores its coverage as an alpha of one with the radiance.
+/// The batched write stores its coverage as an alpha of one with the radiance.
 /// Leaving the write out must fail the trace and name the texel, so the check
 /// proves the write ran rather than trusting a counter.
 #[test]
-fn a_missing_finalize_pass_is_a_named_error() {
+fn a_missing_final_write_is_a_named_error() {
     let scene = box_scene();
     let bake = box_bake(2);
     let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
@@ -531,12 +531,14 @@ fn a_missing_finalize_pass_is_a_named_error() {
         .expect_err("a missing final write must fail");
     let message = error.to_string();
     assert!(
-        message.contains(
-            "the last batch's final write did not reach 1 of 1 shaded texel(s) on page box"
-        ),
+        message.contains("the final write did not reach 1 of 1 shaded texel(s) on page box"),
         "{message}"
     );
     assert!(message.contains("texel 0 (row 0, column 0)"), "{message}");
+    assert!(
+        message.contains("the first holds [0.0, 0.0, 0.0, 0.0]"),
+        "{message}"
+    );
 }
 
 /// The continuation depth changes the result and then saturates.

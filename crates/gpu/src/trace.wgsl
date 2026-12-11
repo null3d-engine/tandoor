@@ -96,15 +96,16 @@ struct Uniforms {
     total_samples: u32,
     // One when the page accumulates its sample batches in the batch buffers.
     batched: u32,
-    // One when the last batch writes the page's final radiance.
+    // One when a batch writes the page's accumulated radiance.
     finalize: f32,
 };
 
 /// The per-texel sample-batch accumulators, one set for each of four kinds.
 ///
 /// A batched page adds every path's contribution here in global sample order,
-/// then the last batch divides once and writes the radiance. The addition
-/// order is the same as a single dispatch, so the two agree bit for bit.
+/// then each batch divides once and writes the radiance; the last batch's
+/// write is the page's result. The addition order is the same as a single
+/// dispatch, so the two agree bit for bit.
 @group(0) @binding(45) var<storage, read_write> batch_sums: array<vec4f>;
 @group(0) @binding(46) var<storage, read_write> batch_counts: array<u32>;
 /// xyz is the primary direct light, w the primary alpha times the metal
@@ -1726,7 +1727,7 @@ fn shade(index: u32) {
 
 /// Write one batched texel's radiance from its accumulated paths.
 ///
-/// The last batch calls this for each texel after adding its own paths, so the
+/// Each batch calls this for every texel after adding its own paths, so the
 /// page needs no separate finalize dispatch. The stored alpha of one is the
 /// coverage mark: the host reads the page and requires it on every shaded
 /// texel.
@@ -1916,12 +1917,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     atomicAdd(&shaded_texels, 1u);
     shade(index);
-    if uniforms.batched != 0u
-        && uniforms.finalize != 0.0
-        && uniforms.sample_start + uniforms.samples >= uniforms.total_samples
-    {
-        // This invocation added its own paths above and owns its texel's
-        // accumulators, so the final divide and store are safe here.
+    if uniforms.batched != 0u && uniforms.finalize != 0.0 {
+        // This invocation has just added its own paths to its texel's
+        // accumulators and owns them, so the divide and store are safe here.
+        // Every batch writes, and the last batch's write is the page's result;
+        // the write does not depend on which batch the uniform names as last.
         finalize_texel(index);
     }
 }
