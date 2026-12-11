@@ -17,6 +17,7 @@ the rules and links here.
 
 ## Guides
 
+- [Implementation plan](implementation-plan.md)
 - [Code conventions](code.md)
 - [Commands](commands.md)
 - [Documentation conventions](documentation.md)
