@@ -31,9 +31,14 @@ maintainer guides under [`.dev/`](.dev/README.md).
 7. **Keep the GPU boundary.** The workspace pins wgpu exactly (`=30.0.2`); the
    GPU crate inherits it. The core crate stays free of wgpu; the GPU crate owns
    the device and the tracers. A pin change records why in `docs/decisions/`.
-8. **No Null3D format code.** The baker writes EXRs and a manifest only; it never
-   reads or writes the `.null3d.baked-light` file. The Null3D CLI may be a pinned
-   dev dependency for the encode round-trip test only.
+8. **Stay engine- and game-agnostic.** The published output is the radiance EXRs,
+   the direction map where requested, and the manifest, with the units and
+   conventions stated there. No engine- or game-specific shader, encoder or
+   behaviour belongs in the baker's code, tests or defaults: consumer contracts
+   are verified in the consumer's project, and the baker pins no engine or game
+   version. The Cycles reference in the tests is physics validation, not an
+   engine contract. The baker never reads or writes the Null3D file; the Null3D
+   CLI may be a pinned dev dependency for the encode round-trip test only.
 9. **Exactness has a definition.** Not byte equality with Cycles: no systematic
    bias, the same encoded file through the pinned encoder, and the reference
    frames. See the parity guide in `docs/`.
