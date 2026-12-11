@@ -958,8 +958,9 @@ fn dielectric_specular(
     let f90 = material.specular_factor.clamp(0.0, 1.0);
     let fresnel_cosine = dot(half, outgoing).clamp(0.0, 1.0);
     let fresnel = f0 + (f90 - f0) * (1.0 - fresnel_cosine).powi(5);
-    let cosines = 4.0 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4);
-    let single = distribution * geometry * fresnel / cosines;
+    // The scaled denominator mirrors the shader's flush-safe form.
+    let single =
+        distribution * geometry * fresnel / (4.0e8 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4)) * 1.0e8;
     let average_fresnel = f0 + (f90 - f0) / 21.0;
     let multiple =
         average_fresnel * average_fresnel * white_multiple(normal, incoming, outgoing, roughness);
@@ -986,7 +987,7 @@ fn white_single(normal: [f32; 3], incoming: [f32; 3], outgoing: [f32; 3], roughn
     let alpha_sq = alpha * alpha;
     let distribution = ggx_distribution(n_dot_h, alpha_sq);
     let geometry = smith_g1(n_dot_i, alpha_sq) * smith_g1(n_dot_o, alpha_sq);
-    distribution * geometry / (4.0 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4))
+    distribution * geometry / (4.0e8 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4)) * 1.0e8
 }
 
 fn specular_lobe(
@@ -997,6 +998,9 @@ fn specular_lobe(
     outgoing: [f32; 3],
 ) -> [f32; 3] {
     let dielectric = dielectric_specular(material, sample, normal, incoming, outgoing);
+    if sample.metallic <= 0.0 {
+        return [dielectric; 3];
+    }
     let single = white_single(normal, incoming, outgoing, sample.roughness);
     let multiple = white_multiple(normal, incoming, outgoing, sample.roughness);
     std::array::from_fn(|channel| {

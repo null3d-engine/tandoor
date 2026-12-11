@@ -920,11 +920,15 @@ fn dielectric_specular(
     // negative base and pow returns NaN. Clamp the cosine to its interval.
     let fresnel_cosine = clamp(dot(half, outgoing), 0.0, 1.0);
     let fresnel = f0 + (f90 - f0) * pow(1.0 - fresnel_cosine, 5.0);
-    // A pair of nearly perpendicular directions can underflow the cosine
-    // product to zero. The floor bounds the division; the geometry term
-    // already carries the same cosines, so the grazing ratio stays finite.
-    let cosines = 4.0 * max(n_dot_i, 1e-4) * max(n_dot_o, 1e-4);
-    let single = distribution * geometry * fresnel / cosines;
+    // Two grazing cosines multiply to a value below the smallest subnormal, and
+    // a GPU that flushes that intermediate to zero turns the quotient into an
+    // infinity. Scaling the denominator by 1e8 keeps it near four instead of
+    // 4e-8, and the matching 1e8 on the result leaves the expression's value
+    // unchanged. The floors bound the division, and the geometry term already
+    // carries the same cosines, so the grazing ratio stays finite.
+    let single = distribution * geometry * fresnel
+        / (4.0e8 * max(n_dot_i, 1e-4) * max(n_dot_o, 1e-4))
+        * 1.0e8;
     // Kulla-Conty restores the energy single scattering loses; the average
     // Fresnel squared is the share that a second bounce adds back.
     let average_fresnel = f0 + (f90 - f0) / 21.0;
@@ -963,7 +967,13 @@ fn white_single(
     let alpha_sq = alpha * alpha;
     let distribution = ggx_distribution(n_dot_h, alpha_sq);
     let geometry = smith_g1(n_dot_i, alpha_sq) * smith_g1(n_dot_o, alpha_sq);
-    return distribution * geometry / (4.0 * max(n_dot_i, 1e-4) * max(n_dot_o, 1e-4));
+    // The two grazing cosines' product is below the smallest subnormal, and a
+    // GPU that flushes that intermediate to zero makes the quotient infinite.
+    // Scaling the denominator by 1e8 keeps it near four instead of 4e-8, and
+    // the matching 1e8 on the result leaves the value unchanged.
+    return distribution * geometry
+        / (4.0e8 * max(n_dot_i, 1e-4) * max(n_dot_o, 1e-4))
+        * 1.0e8;
 }
 
 /// The specular reflection of a light toward `incoming` seen from `outgoing`.
@@ -980,6 +990,12 @@ fn specular_lobe(
     outgoing: vec3f,
 ) -> vec3f {
     let dielectric = dielectric_specular(material, surface, normal, incoming, outgoing);
+    // A sample with no metalness has no metal arm at all. Computing it anyway
+    // lets a zero base colour multiply any stray non-finite single value into
+    // a NaN, and the mix keeps that NaN even at metalness zero.
+    if surface.metallic <= 0.0 {
+        return dielectric;
+    }
     let single = white_single(normal, incoming, outgoing, surface.roughness);
     let multiple = white_multiple(normal, incoming, outgoing, surface.roughness);
     let metal = surface.base * single + surface.base * surface.base * multiple;
