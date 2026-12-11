@@ -928,7 +928,7 @@ fn dielectric_specular(
     single + multiple
 }
 
-fn white_specular(normal: [f32; 3], incoming: [f32; 3], outgoing: [f32; 3], roughness: f32) -> f32 {
+fn white_single(normal: [f32; 3], incoming: [f32; 3], outgoing: [f32; 3], roughness: f32) -> f32 {
     let n_dot_i = dot(normal, incoming);
     let n_dot_o = dot(normal, outgoing);
     if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
@@ -948,8 +948,7 @@ fn white_specular(normal: [f32; 3], incoming: [f32; 3], outgoing: [f32; 3], roug
     let alpha_sq = alpha * alpha;
     let distribution = ggx_distribution(n_dot_h, alpha_sq);
     let geometry = smith_g1(n_dot_i, alpha_sq) * smith_g1(n_dot_o, alpha_sq);
-    let single = distribution * geometry / (4.0 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4));
-    single + white_multiple(normal, incoming, outgoing, limited)
+    distribution * geometry / (4.0 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4))
 }
 
 fn specular_lobe(
@@ -960,9 +959,12 @@ fn specular_lobe(
     outgoing: [f32; 3],
 ) -> [f32; 3] {
     let dielectric = dielectric_specular(material, sample, normal, incoming, outgoing);
-    let white = white_specular(normal, incoming, outgoing, sample.roughness);
+    let single = white_single(normal, incoming, outgoing, sample.roughness);
+    let multiple = white_multiple(normal, incoming, outgoing, sample.roughness);
     std::array::from_fn(|channel| {
-        dielectric * (1.0 - sample.metallic) + sample.base[channel] * white * sample.metallic
+        let metal =
+            sample.base[channel] * single + sample.base[channel] * sample.base[channel] * multiple;
+        dielectric * (1.0 - sample.metallic) + metal * sample.metallic
     })
 }
 

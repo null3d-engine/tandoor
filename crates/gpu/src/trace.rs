@@ -2984,6 +2984,39 @@ mod tests {
         );
     }
 
+    /// The shader's white-albedo tables and the CPU copy carry the same
+    /// numbers. The two halves build the metal and dielectric multiple
+    /// scattering, so a value added to one side alone would move the lobe.
+    #[test]
+    fn the_white_tables_match_the_core_copy() {
+        let shader = shader_source(false);
+        for (name, core) in [
+            ("WHITE_ALBEDO", &tandoor_core::scene::WHITE_ALBEDO[..]),
+            (
+                "WHITE_ALBEDO_AVERAGE",
+                &tandoor_core::scene::WHITE_ALBEDO_AVERAGE[..],
+            ),
+        ] {
+            let parsed = wgsl_float_array(&shader, name);
+            assert_eq!(parsed.len(), core.len(), "{name}: length");
+            for (index, (shader_value, core_value)) in parsed.iter().zip(core).enumerate() {
+                assert_eq!(shader_value, core_value, "{name}[{index}]");
+            }
+        }
+    }
+
+    /// The numbers of one shader array of floats.
+    fn wgsl_float_array(source: &str, name: &str) -> Vec<f32> {
+        let header = format!("const {name}: array<f32");
+        let start = source.find(&header).expect("the shader declares the table");
+        let start = source[start..].find('(').expect("the array opens") + start + 1;
+        let end = source[start..].find(");").expect("the array closes") + start;
+        source[start..end]
+            .split(',')
+            .filter_map(|value| value.trim().parse::<f32>().ok())
+            .collect()
+    }
+
     #[test]
     fn the_colour_roles_use_their_encode_formats() {
         assert_eq!(

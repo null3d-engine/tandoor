@@ -116,6 +116,16 @@ pub struct Material {
     pub metallic_roughness_texture: Option<MaterialTextureRef>,
 }
 
+/// The Schlick Fresnel between the two ends of the curve at one cosine.
+///
+/// The glTF specular factor scales both ends: F0 is the factor times the
+/// IOR's reflectance, and F90 is the factor itself. A factor of zero therefore
+/// removes the reflection at every angle.
+pub fn dielectric_fresnel(cosine: f32, f0: f32, specular_factor: f32) -> f32 {
+    let f90 = specular_factor.clamp(0.0, 1.0);
+    f0 + (f90 - f0) * (1.0 - cosine.clamp(0.0, 1.0)).powi(5)
+}
+
 /// The Principled diffuse energy share at one roughness.
 ///
 /// The game measured the values on uniform CPU panels: base colour one,
@@ -1743,45 +1753,114 @@ mod tests {
         }
     }
 
-    /// The white-metal lobe returns the base reflectance.
+    /// The white lobe's single and multiple DHR integrals at one roughness.
     ///
-    /// The single-scatter part is integrated with GGX sampling; the
-    /// multiple-scatter part is integrated with cosine sampling against the
-    /// table. A full metal therefore reflects its base colour at every
-    /// roughness.
+    /// The single scatter is integrated with GGX sampling; the multiple term
+    /// with cosine sampling against the table.
+    fn white_lobe_parts(roughness: f32, state: &mut u32) -> (f32, f32) {
+        let alpha = roughness * roughness;
+        let alpha_sq = alpha * alpha;
+        let samples = 100_000;
+        let mut single = 0.0_f64;
+        let mut multiple = 0.0_f64;
+        for _ in 0..samples {
+            let u1 = test_uniform(state);
+            let _ = test_uniform(state);
+            let cos_h = ((1.0 - u1) / (1.0 + (alpha_sq - 1.0) * u1)).max(0.0).sqrt();
+            let incident_cosine = 2.0 * cos_h * cos_h - 1.0;
+            if incident_cosine > 0.0 {
+                single += f64::from(test_smith_g1(incident_cosine, alpha_sq));
+            }
+            // A cosine-weighted incident direction for the multiple term.
+            let incident = (1.0 - u1).max(0.0).sqrt();
+            multiple += f64::from(
+                (1.0 - white_albedo(incident, roughness))
+                    / (1.0 - white_albedo_average(roughness)).max(1e-4),
+            );
+        }
+        (
+            (single / samples as f64) as f32,
+            (multiple / samples as f64) as f32,
+        )
+    }
+
+    /// The specular factor scales both Fresnel ends.
+    ///
+    /// `KHR_materials_specular` sets the grazing end to the factor itself, so
+    /// F90 is 1, 0.5 and 0 at those factors; F0 is the factor times the IOR's
+    /// normal-incidence reflectance. The Kulla-Conty average Fresnel follows,
+    /// and a zero factor has no reflection at any angle.
+    #[test]
+    fn the_specular_factor_scales_both_fresnel_ends() {
+        for (factor, f0, expected_average) in [
+            (1.0_f32, 0.04_f32, 0.085714_f32),
+            (0.5, 0.02, 0.042857),
+            (0.25, 0.01, 0.021429),
+            (0.0, 0.0, 0.0),
+        ] {
+            assert_eq!(dielectric_fresnel(0.0, f0, factor), factor);
+            assert_eq!(dielectric_fresnel(1.0, f0, factor), f0);
+            let average = f0 + (factor - f0) / 21.0;
+            assert!(
+                (average - expected_average).abs() <= 1e-5,
+                "factor {factor}: the Kulla-Conty average is {average}"
+            );
+        }
+        assert_eq!(dielectric_fresnel(0.0, 0.0, 0.0), 0.0);
+        assert_eq!(dielectric_fresnel(0.5, 0.0, 0.0), 0.0);
+        assert_eq!(dielectric_fresnel(1.0, 0.0, 0.0), 0.0);
+    }
+
+    /// The white-metal lobe returns the unit reflectance.
     #[test]
     fn the_white_metal_lobe_returns_the_base_reflectance() {
         let mut state = 0x1234_5678u32;
         for index in 0..21 {
             let roughness = index as f32 / 20.0;
-            let alpha = roughness * roughness;
-            let alpha_sq = alpha * alpha;
-            let samples = 100_000;
-            let mut single = 0.0_f64;
-            let mut multiple = 0.0_f64;
-            for _ in 0..samples {
-                let u1 = test_uniform(&mut state);
-                let _ = test_uniform(&mut state);
-                let cos_h = ((1.0 - u1) / (1.0 + (alpha_sq - 1.0) * u1)).max(0.0).sqrt();
-                let incident_cosine = 2.0 * cos_h * cos_h - 1.0;
-                if incident_cosine > 0.0 {
-                    single += f64::from(test_smith_g1(incident_cosine, alpha_sq));
-                }
-                // A cosine-weighted incident direction for the multiple term.
-                let incident = (1.0 - u1).max(0.0).sqrt();
-                multiple += f64::from(
-                    (1.0 - white_albedo(incident, roughness))
-                        / (1.0 - white_albedo_average(roughness)).max(1e-4),
-                );
-            }
-            let single = (single / samples as f64) as f32;
-            let multiple = (multiple / samples as f64) as f32;
+            let (single, multiple) = white_lobe_parts(roughness, &mut state);
             let outside = white_albedo(1.0, roughness);
             let dhr = single + multiple * (1.0 - outside);
             assert!(
                 (dhr - 1.0).abs() <= 0.02,
                 "roughness {roughness}: the white metal DHR is {dhr}"
             );
+        }
+    }
+
+    /// The coloured metal carries the base once on the single scatter and
+    /// twice on the multiple scatter.
+    ///
+    /// The Kulla-Conty multiple lobe reflects at least twice, so its
+    /// reflectance is the base squared. The total therefore lies between the
+    /// base and its square and is darker than the base at a rough surface.
+    #[test]
+    fn the_coloured_metal_lobe_carries_the_base_twice_in_the_multiple_scatter() {
+        let mut state = 0x8765_4321u32;
+        for base in [0.8_f32, 0.5, 0.3] {
+            for index in [2_usize, 6, 12, 20] {
+                let roughness = index as f32 / 20.0;
+                let (single, multiple) = white_lobe_parts(roughness, &mut state);
+                let outside = white_albedo(1.0, roughness);
+                let metal = base * single + base * base * multiple * (1.0 - outside);
+                assert!(
+                    metal <= base + 0.02 && metal >= base * base - 0.02,
+                    "base {base} roughness {roughness}: the metal DHR is {metal}"
+                );
+                assert!(
+                    metal < base,
+                    "base {base} roughness {roughness}: a coloured rough metal \
+                     must be darker than its base, got {metal}"
+                );
+                // One Cycles Principled point: a full metal of base 0.5 at
+                // roughness 0.5 under a uniform world reflects 0.47882 at
+                // normal incidence. The Kulla-Conty integral gives 0.47885.
+                if (base - 0.5).abs() < 1e-6 && (roughness - 0.5).abs() < 1e-6 {
+                    assert!(
+                        (metal - 0.47882).abs() / 0.47882 <= 0.01,
+                        "the Cycles Principled point: {metal} against 0.47882"
+                    );
+                }
+            }
         }
     }
 }

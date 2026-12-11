@@ -903,9 +903,11 @@ fn dielectric_specular(
     return vec3f(single + multiple);
 }
 
-/// The white-metal GGX lobe: one Fresnel, single-scatter plus the
-/// multiple-scatter term that returns its energy at every view.
-fn white_specular(
+/// The white GGX single-scatter lobe.
+///
+/// The unit white reflectance lets the caller apply the metal's base colour
+/// once to the single scatter and twice to the multiple scatter.
+fn white_single(
     normal: vec3f,
     incoming: vec3f,
     outgoing: vec3f,
@@ -930,16 +932,15 @@ fn white_specular(
     let alpha_sq = alpha * alpha;
     let distribution = ggx_distribution(n_dot_h, alpha_sq);
     let geometry = smith_g1(n_dot_i, alpha_sq) * smith_g1(n_dot_o, alpha_sq);
-    let single = distribution * geometry / (4.0 * max(n_dot_i, 1e-4) * max(n_dot_o, 1e-4));
-    let multiple = white_multiple(normal, incoming, outgoing, limited);
-    return single + multiple;
+    return distribution * geometry / (4.0 * max(n_dot_i, 1e-4) * max(n_dot_o, 1e-4));
 }
 
 /// The specular reflection of a light toward `incoming` seen from `outgoing`.
 ///
-/// A dielectric part carries the physical Fresnel-weighted lobe and its
-/// multiple scattering; a metal part carries its base colour and the white
-/// lobe's multiple scattering. The two mix by the sampled metalness.
+/// A dielectric part carries the Fresnel-weighted lobe and its multiple
+/// scattering. A metal part carries its base colour once on the single
+/// scatter and twice on the multiple scatter, because the multiple lobe
+/// reflects at least twice. The two mix by the sampled metalness.
 fn specular_lobe(
     material: Material,
     surface: MaterialSample,
@@ -948,8 +949,10 @@ fn specular_lobe(
     outgoing: vec3f,
 ) -> vec3f {
     let dielectric = dielectric_specular(material, surface, normal, incoming, outgoing);
-    let white = white_specular(normal, incoming, outgoing, surface.roughness);
-    return mix(dielectric, surface.base * white, surface.metallic);
+    let single = white_single(normal, incoming, outgoing, surface.roughness);
+    let multiple = white_multiple(normal, incoming, outgoing, surface.roughness);
+    let metal = surface.base * single + surface.base * surface.base * multiple;
+    return mix(dielectric, metal, surface.metallic);
 }
 
 /// Sample a GGX half-vector around a normal.

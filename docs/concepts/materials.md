@@ -49,20 +49,25 @@ the sphere: the uniform panels measured the normal-direction value.
 
 The specular factor scales the share: 1.0 keeps the measured share, 0 leaves
 the whole diffuse lobe, and a factor above the neutral enlarges the share. The
-diffuse weight takes the remainder. At an indirect hit, a dielectric reflects
+factor scales both ends of the Fresnel curve, so a factor of zero reflects
+nothing at any angle. The diffuse weight takes the remainder. At an indirect hit, a dielectric reflects
 its diffuse colour times that remaining weight and a directional GGX specular
 lobe. The lobe keeps its Fresnel rise toward grazing; it is sampled into the
 path and its reflection continues to the next surface, so specular
 interreflection is traced. The continuation depth is `glossyBounces` in the bake
 description; the map's specular content saturates by depth two, and the
-production depth has headroom. A metal reflects its coloured base colour through
-a white lobe with the multiple-scatter energy that restores a rough metal's
-reflectance toward its base colour.
+production depth has headroom. A metal reflects its base colour on the single
+scatter and its base colour squared on the multiple scatter, because the
+multiple lobe reflects at least twice. A rough coloured metal is therefore
+darker than its base, and the two terms restore the white lobe's unit energy.
 
 The stored map carries the incident light divided by pi. A texel whose primary
 surface is a full metal stores zero, because the diffuse closure does not
 exist there; a partial metal stores the same incident light as a dielectric,
-and the consumer applies its diffuse colour and metalness at run time.
+and the consumer applies its diffuse colour and metalness at run time. glTF's
+`metallicFactor` defaults to one, so a material that omits it is a full metal.
+A bake warns for each target whose material is a full metal with no
+metallic-roughness image, so an empty map has a stated cause.
 
 The bake does not read `specularColorFactor` or the specular texture. A coloured
 or textured specular reflection is a known limitation of the model.

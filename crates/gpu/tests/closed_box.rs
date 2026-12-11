@@ -61,6 +61,11 @@ const EXPECTED: [(u32, f32); 4] = [(1, 0.7477), (2, 1.0918), (3, 1.2598), (8, 1.
 /// total per-bounce reflectance is 0.5146596, and
 /// `scripts/closed_box_reference.py` at that reflectance gives these
 /// cumulative means.
+///
+/// This is a transport and parity check of the bounce series at the model's
+/// own per-bounce reflectance. It is not an independent lobe-energy oracle;
+/// the lobe's energy is tested by the core white-metal and coloured-metal
+/// directional-reflectance integrals and their Cycles points.
 const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7696), (2, 1.1342), (3, 1.3174), (8, 1.5029)];
 
 /// One inward-facing quad as four positions, four normals and two triangles.

@@ -116,6 +116,7 @@ pub fn bake(
         targets: scene.targets().count(),
         triangles: scene.triangle_count,
     };
+    let target_warnings = target_material_warnings(&scene);
     progress(Progress::Scene(scene_summary.clone()));
 
     if cancel.is_cancelled() {
@@ -391,6 +392,7 @@ pub fn bake(
                 radiance_file: &planned.radiance_name,
                 direction: direction_record,
                 diagnostics: diagnostics.as_ref(),
+                target_warnings: &target_warnings,
             })?;
             let direction_data = match (&traced.direction, &planned.direction) {
                 (Some(pass), Some(_)) => Some((
@@ -947,6 +949,30 @@ pub(crate) fn resolve_scene(
     Ok(provided)
 }
 
+/// The targets whose material is a full metal with no metallic-roughness
+/// image.
+///
+/// glTF's `metallicFactor` defaults to one, so a material that omits it is a
+/// full metal. Such a target's texels store zero by the map's convention, and
+/// the engine supplies the metal response live. The warning names each target
+/// so an unexpected empty map has a stated cause.
+fn target_material_warnings(scene: &Scene) -> Vec<String> {
+    scene
+        .meshes
+        .iter()
+        .filter(|mesh| mesh.target)
+        .filter_map(|mesh| {
+            let material = &scene.materials[mesh.material];
+            (material.metallic >= 1.0 && material.metallic_roughness_texture.is_none()).then(|| {
+                format!(
+                    "target {} is a full metal with no metallic-roughness image; its texels store zero and the engine supplies the metal response live",
+                    mesh.name
+                )
+            })
+        })
+        .collect()
+}
+
 struct ManifestInputs<'a> {
     adapter: &'a AdapterInfo,
     description: &'a BakeDescription,
@@ -969,6 +995,7 @@ struct ManifestInputs<'a> {
     radiance_file: &'a str,
     direction: Option<(&'a str, &'a DirectionSummary)>,
     diagnostics: Option<&'a DiagnosticsSummary>,
+    target_warnings: &'a [String],
 }
 
 fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
@@ -1217,6 +1244,9 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
     manifest
         .warnings
         .push("Phase 0: no denoiser; the back-facing count is not measured".to_owned());
+    manifest
+        .warnings
+        .extend(inputs.target_warnings.iter().cloned());
     if !inputs.lights.excluded_ungrouped.is_empty() {
         manifest.warnings.push(format!(
             "page {} names groups and leaves {} ungrouped light(s) out: {}",
@@ -1588,6 +1618,46 @@ fn test_scene(names: &[&str]) -> Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fully metal target names its zero map; a partial or textured metal
+    /// does not.
+    #[test]
+    fn a_full_metal_target_names_the_zero_map() {
+        use tandoor_core::scene::{AlphaMode, Material};
+        use tandoor_core::texture::{MaterialTextureRef, TextureTransform, WrapMode};
+
+        let mut scene = test_scene(&["floor", "wall"]);
+        let texture = MaterialTextureRef {
+            image: 0,
+            uv_set: 0,
+            wrap: [WrapMode::Repeat; 2],
+            transform: TextureTransform::default(),
+        };
+        scene.materials.push(Material {
+            name: "metal".to_owned(),
+            base_color: [0.5; 3],
+            base_color_alpha: 1.0,
+            metallic: 1.0,
+            roughness: 0.5,
+            emissive: [0.0; 3],
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            specular_factor: 1.0,
+            ior: 1.5,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+        });
+        let warnings = target_material_warnings(&scene);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("floor"), "{warnings:?}");
+
+        scene.materials[0].metallic = 0.5;
+        assert!(target_material_warnings(&scene).is_empty());
+
+        scene.materials[0].metallic = 1.0;
+        scene.materials[0].metallic_roughness_texture = Some(texture);
+        assert!(target_material_warnings(&scene).is_empty());
+    }
 
     fn flat_triangle(mesh: u32, uvs: [[f32; 2]; 3]) -> tandoor_core::raster::Triangle {
         tandoor_core::raster::Triangle {
@@ -2531,6 +2601,7 @@ mod report_tests {
             radiance_file: "demo.exr",
             direction: None,
             diagnostics,
+            target_warnings: &[],
         })
         .expect("the manifest is built")
     }
@@ -2941,6 +3012,7 @@ mod report_tests {
             radiance_file: "demo.exr",
             direction: None,
             diagnostics: None,
+            target_warnings: &[],
         })
         .expect("the manifest is built");
 
