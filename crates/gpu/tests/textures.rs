@@ -667,19 +667,53 @@ impl<'a> Mirror<'a> {
 
                     let lobe_pick = rng.uniform();
                     if specular_pick > 0.0 && lobe_pick < specular_pick {
-                        let half = sample_ggx_half(
-                            hit_normal,
-                            hit_surface.roughness,
-                            rng.uniform(),
-                            rng.uniform(),
-                        );
-                        let view_dot_half = dot(view, half);
-                        let next_direction = sub(mul(half, 2.0 * view_dot_half), view);
+                        // The specular lobe is the GGX single scatter sampled
+                        // by its half-vector and the multiple scatter sampled
+                        // by a cosine, mixed half and half.
+                        let use_cosine = rng.uniform() < MULTIPLE_SAMPLE_MIX;
+                        let mut half = [0.0_f32; 3];
+                        let next_direction = if use_cosine {
+                            cosine_hemisphere(hit_normal, rng.uniform(), rng.uniform())
+                        } else {
+                            half = sample_ggx_visible(
+                                hit_normal,
+                                view,
+                                hit_surface.roughness,
+                                rng.uniform(),
+                                rng.uniform(),
+                            );
+                            sub(mul(half, 2.0 * dot(view, half)), view)
+                        };
                         let next_cosine = dot(hit_normal, next_direction);
+                        let mut pdf_ggx = 0.0;
+                        let mut pdf_cos = 0.0;
+                        let mut valid = false;
+                        if next_cosine > 0.0 {
+                            if use_cosine {
+                                let half_sum = add(next_direction, view);
+                                if dot(half_sum, half_sum) > 1e-12 {
+                                    half = normalize(half_sum);
+                                    pdf_ggx = ggx_visible_pdf(
+                                        hit_normal,
+                                        view,
+                                        half,
+                                        hit_surface.roughness,
+                                    );
+                                    pdf_cos = next_cosine / std::f32::consts::PI;
+                                    valid = true;
+                                }
+                            } else if dot(view, half) > 0.0 {
+                                pdf_ggx =
+                                    ggx_visible_pdf(hit_normal, view, half, hit_surface.roughness);
+                                pdf_cos = next_cosine / std::f32::consts::PI;
+                                valid = true;
+                            }
+                        }
                         let mut carried = false;
-                        if view_dot_half > 0.0 && next_cosine > 0.0 {
-                            let pdf = ggx_pdf(hit_normal, view, half, hit_surface.roughness);
-                            if pdf > 1e-12 {
+                        if valid {
+                            let pdf = MULTIPLE_SAMPLE_MIX * pdf_cos
+                                + (1.0 - MULTIPLE_SAMPLE_MIX) * pdf_ggx;
+                            if pdf > 0.0 {
                                 let specular = specular_lobe(
                                     material,
                                     &hit_surface,
@@ -972,14 +1006,20 @@ fn specular_lobe(
     })
 }
 
-fn sample_ggx_half(normal: [f32; 3], roughness: f32, u1: f32, u2: f32) -> [f32; 3] {
+const MULTIPLE_SAMPLE_MIX: f32 = 0.5;
+const GGX_DRAW_FLOOR: f32 = 1.0e-6;
+const GGX_TRUNCATION: f32 = 1.0 - 2.0 * GGX_DRAW_FLOOR;
+
+fn sample_ggx_visible(
+    normal: [f32; 3],
+    view: [f32; 3],
+    roughness: f32,
+    u1_in: f32,
+    u2: f32,
+) -> [f32; 3] {
     let limited = roughness.clamp(1e-3, 1.0);
     let alpha = limited * limited;
-    let alpha_sq = alpha * alpha;
-    let u1 = u1.clamp(1e-6, 1.0 - 1e-6);
-    let cos_h = ((1.0 - u1) / (1.0 + (alpha_sq - 1.0) * u1)).max(0.0).sqrt();
-    let sin_h = (1.0 - cos_h * cos_h).max(0.0).sqrt();
-    let phi = 2.0 * std::f32::consts::PI * u2;
+    let u1 = GGX_DRAW_FLOOR + GGX_TRUNCATION * u1_in.clamp(0.0, 1.0);
     let helper = if normal[0].abs() > 0.9 {
         [0.0, 1.0, 0.0]
     } else {
@@ -987,24 +1027,41 @@ fn sample_ggx_half(normal: [f32; 3], roughness: f32, u1: f32, u2: f32) -> [f32; 
     };
     let tangent = normalize(cross(helper, normal));
     let bitangent = cross(normal, tangent);
+    let view_x = dot(view, tangent);
+    let view_y = dot(view, bitangent);
+    let view_z = dot(view, normal).max(0.0);
+    let stretched = normalize([alpha * view_x, alpha * view_y, view_z.max(1e-8)]);
+    let lensq = stretched[0] * stretched[0] + stretched[1] * stretched[1];
+    let t1 = if lensq > 0.0 {
+        normalize([-stretched[1], stretched[0], 0.0])
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let t2 = cross(stretched, t1);
+    let radius = u1.sqrt();
+    let phi = 2.0 * std::f32::consts::PI * u2;
+    let t = add(
+        add(mul(t1, radius * phi.cos()), mul(t2, radius * phi.sin())),
+        mul(stretched, (1.0 - u1).max(0.0).sqrt()),
+    );
+    let local = [alpha * t[0], alpha * t[1], t[2].max(1e-8)];
     normalize(add(
-        add(
-            mul(tangent, sin_h * phi.cos()),
-            mul(bitangent, sin_h * phi.sin()),
-        ),
-        mul(normal, cos_h),
+        add(mul(tangent, local[0]), mul(bitangent, local[1])),
+        mul(normal, local[2]),
     ))
 }
 
-fn ggx_pdf(normal: [f32; 3], view: [f32; 3], half: [f32; 3], roughness: f32) -> f32 {
+fn ggx_visible_pdf(normal: [f32; 3], view: [f32; 3], half: [f32; 3], roughness: f32) -> f32 {
     let n_dot_h = dot(normal, half).max(0.0);
-    let v_dot_h = dot(view, half).max(0.0);
-    if n_dot_h <= 0.0 || v_dot_h <= 0.0 {
+    let n_dot_v = dot(normal, view).max(0.0);
+    if n_dot_h <= 0.0 || n_dot_v <= 0.0 {
         return 0.0;
     }
     let limited = roughness.clamp(1e-3, 1.0);
     let alpha = limited * limited;
-    ggx_distribution(n_dot_h, alpha * alpha) * n_dot_h / (4.0 * v_dot_h)
+    let alpha_sq = alpha * alpha;
+    ggx_distribution(n_dot_h, alpha_sq) * smith_g1(n_dot_v, alpha_sq)
+        / (4.0 * n_dot_v * GGX_TRUNCATION)
 }
 
 fn open() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {

@@ -109,6 +109,8 @@ struct Uniforms {
 /// xyz is the primary direct light, w the primary alpha times the metal
 /// presence.
 @group(0) @binding(47) var<storage, read_write> batch_head: array<vec4f>;
+/// The finalize pass's own coverage counter, separate from the batch counter.
+@group(0) @binding(48) var<storage, read_write> finalize_texels: atomic<u32>;
 
 /// One light of the direction map.
 ///
@@ -984,34 +986,79 @@ fn specular_lobe(
     return mix(dielectric, metal, surface.metallic);
 }
 
-/// Sample a GGX half-vector around a normal.
-fn sample_ggx_half(normal: vec3f, roughness: f32, u1_in: f32, u2: f32) -> vec3f {
+/// The share of specular-continuation draws that sample the multiple-scatter
+/// lobe by a cosine density; the rest sample the single scatter's GGX.
+///
+/// The multiple lobe is a smooth term whose density is not the GGX's. A
+/// cosine component covers it with a density proportional to the outgoing
+/// cosine, so the weight of the multiple term is bounded by pi times its value
+/// over the mix share; the single scatter's weight is bounded by its GGX
+/// density.
+const MULTIPLE_SAMPLE_MIX: f32 = 0.5;
+
+/// The GGX draw keeps its parameter inside this closed interval and the density
+/// is renormalised over it, so the sampled half-vector and the pdf describe the
+/// same distribution.
+const GGX_DRAW_FLOOR: f32 = 1.0e-6;
+const GGX_TRUNCATION: f32 = 1.0 - 2.0 * GGX_DRAW_FLOOR;
+
+/// Sample the visible GGX half-vector for one view direction.
+///
+/// Sampling the distribution of visible normals, rather than the normal
+/// distribution, cancels the view's masking term in the weight: the single
+/// scatter's weight is the outgoing masking times the Fresnel, at most one.
+/// The draw keeps its parameter inside the truncated interval and the pdf
+/// divides by that interval's width, so the two describe one distribution.
+fn sample_ggx_visible(
+    normal: vec3f,
+    view: vec3f,
+    roughness: f32,
+    u1_in: f32,
+    u2: f32,
+) -> vec3f {
     let limited = clamp(roughness, 1e-3, 1.0);
     let alpha = limited * limited;
-    let alpha_sq = alpha * alpha;
-    // The half-vector distribution divides by one minus the draw. A draw of
-    // exactly one would make the ratio zero over zero for a smooth surface;
-    // keep it inside the open interval.
-    let u1 = clamp(u1_in, 1e-6, 1.0 - 1e-6);
-    let cos_h = sqrt(max((1.0 - u1) / (1.0 + (alpha_sq - 1.0) * u1), 0.0));
-    let sin_h = sqrt(max(1.0 - cos_h * cos_h, 0.0));
-    let phi = 2.0 * PI * u2;
+    let u1 = GGX_DRAW_FLOOR + GGX_TRUNCATION * clamp(u1_in, 0.0, 1.0);
     let helper = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(normal.x) > 0.9);
     let tangent = normalize(cross(helper, normal));
     let bitangent = cross(normal, tangent);
-    return normalize(tangent * (sin_h * cos(phi)) + bitangent * (sin_h * sin(phi)) + normal * cos_h);
+    let view_x = dot(view, tangent);
+    let view_y = dot(view, bitangent);
+    let view_z = max(dot(view, normal), 0.0);
+    let stretched = normalize(vec3f(alpha * view_x, alpha * view_y, max(view_z, 1e-8)));
+    let lensq = stretched.x * stretched.x + stretched.y * stretched.y;
+    let t1 = select(
+        vec3f(1.0, 0.0, 0.0),
+        vec3f(-stretched.y, stretched.x, 0.0) * inverseSqrt(max(lensq, 1e-20)),
+        lensq > 0.0,
+    );
+    let t2 = cross(stretched, t1);
+    let radius = sqrt(u1);
+    let phi = 2.0 * PI * u2;
+    let t = radius * cos(phi) * t1 + radius * sin(phi) * t2
+        + sqrt(max(1.0 - u1, 0.0)) * stretched;
+    let local = vec3f(alpha * t.x, alpha * t.y, max(t.z, 1e-8));
+    let half = normalize(local.x * tangent + local.y * bitangent + local.z * normal);
+    return half;
 }
 
-/// The solid-angle density of one GGX half-vector sample.
-fn ggx_pdf(normal: vec3f, view: vec3f, half: vec3f, roughness: f32) -> f32 {
+/// The solid-angle density of one visible-normal GGX sample.
+fn ggx_visible_pdf(
+    normal: vec3f,
+    view: vec3f,
+    half: vec3f,
+    roughness: f32,
+) -> f32 {
     let n_dot_h = max(dot(normal, half), 0.0);
-    let v_dot_h = max(dot(view, half), 0.0);
-    if n_dot_h <= 0.0 || v_dot_h <= 0.0 {
+    let n_dot_v = max(dot(normal, view), 0.0);
+    if n_dot_h <= 0.0 || n_dot_v <= 0.0 {
         return 0.0;
     }
     let limited = clamp(roughness, 1e-3, 1.0);
     let alpha = limited * limited;
-    return ggx_distribution(n_dot_h, alpha * alpha) * n_dot_h / (4.0 * v_dot_h);
+    let alpha_sq = alpha * alpha;
+    return ggx_distribution(n_dot_h, alpha_sq) * smith_g1(n_dot_v, alpha_sq)
+        / (4.0 * n_dot_v * GGX_TRUNCATION);
 }
 
 /// The unit direction from a surface point toward a light or its sample.
@@ -1467,42 +1514,82 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32) -> vec3
                     if specular_depth >= uniforms.glossy_bounces {
                         ended = true;
                     } else {
-                    specular_depth = specular_depth + 1u;
-                    let half = sample_ggx_half(
-                        hit_normal,
-                        hit_surface.roughness,
-                        random(&path_state),
-                        random(&path_state),
-                    );
-                    let view_dot_half = dot(view, half);
-                    let next_direction = 2.0 * view_dot_half * half - view;
-                    let next_cosine = dot(hit_normal, next_direction);
-                    var carried = false;
-                    if view_dot_half > 0.0 && next_cosine > 0.0 {
-                        let pdf = ggx_pdf(
-                            hit_normal,
-                            view,
-                            half,
-                            hit_surface.roughness,
-                        );
-                        if pdf > 1e-12 {
-                            let specular = specular_lobe(
-                                material,
-                                hit_surface,
+                        specular_depth = specular_depth + 1u;
+                        // The lobe is sampled as a mixture: the single scatter
+                        // by the GGX half-vector, the multiple scatter by a
+                        // cosine. The mixture density covers both lobes and
+                        // bounds the per-bounce weight.
+                        let use_cosine = random(&path_state) < MULTIPLE_SAMPLE_MIX;
+                        var half = vec3f(0.0);
+                        var next_direction = vec3f(0.0);
+                        if use_cosine {
+                            next_direction = cosine_hemisphere(
                                 hit_normal,
-                                normalize(next_direction),
-                                view,
+                                random(&path_state),
+                                random(&path_state),
                             );
-                            throughput = path_throughput
-                                * specular
-                                * (next_cosine / (specular_pick * pdf));
-                            direction = normalize(next_direction);
-                            carried = true;
+                        } else {
+                            half = sample_ggx_visible(
+                                hit_normal,
+                                view,
+                                hit_surface.roughness,
+                                random(&path_state),
+                                random(&path_state),
+                            );
+                            let view_dot_half = dot(view, half);
+                            next_direction = 2.0 * view_dot_half * half - view;
                         }
-                    }
-                    if !carried {
-                        ended = true;
-                    }
+                        let next_cosine = dot(hit_normal, next_direction);
+                        var pdf_ggx = 0.0;
+                        var pdf_cos = 0.0;
+                        var valid = false;
+                        if next_cosine > 0.0 {
+                            if use_cosine {
+                                let half_sum = next_direction + view;
+                                if dot(half_sum, half_sum) > 1e-12 {
+                                    half = normalize(half_sum);
+                                    pdf_ggx = ggx_visible_pdf(
+                                        hit_normal,
+                                        view,
+                                        half,
+                                        hit_surface.roughness,
+                                    );
+                                    pdf_cos = next_cosine / PI;
+                                    valid = true;
+                                }
+                            } else if dot(view, half) > 0.0 {
+                                pdf_ggx = ggx_visible_pdf(
+                                    hit_normal,
+                                    view,
+                                    half,
+                                    hit_surface.roughness,
+                                );
+                                pdf_cos = next_cosine / PI;
+                                valid = true;
+                            }
+                        }
+                        var carried = false;
+                        if valid {
+                            let pdf = MULTIPLE_SAMPLE_MIX * pdf_cos
+                                + (1.0 - MULTIPLE_SAMPLE_MIX) * pdf_ggx;
+                            if pdf > 0.0 {
+                                let specular = specular_lobe(
+                                    material,
+                                    hit_surface,
+                                    hit_normal,
+                                    normalize(next_direction),
+                                    view,
+                                );
+                                throughput = path_throughput
+                                    * specular
+                                    * (next_cosine / (specular_pick * pdf));
+                                direction = normalize(next_direction);
+                                carried = true;
+                            }
+                        }
+                        if !carried {
+                            ended = true;
+                        }
                     }
                 } else {
                     let diffuse_pick = 1.0 - specular_pick;
@@ -1645,7 +1732,7 @@ fn finalize(@builtin(global_invocation_id) id: vec3u) {
     if index >= uniforms.page_end {
         return;
     }
-    atomicAdd(&shaded_texels, 1u);
+    atomicAdd(&finalize_texels, 1u);
     let texel = texels[index];
     var total = vec3f(0.0);
     for (var kind = 0u; kind < 4u; kind = kind + 1u) {

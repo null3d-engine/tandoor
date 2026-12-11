@@ -36,7 +36,7 @@ use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_gpu::{
     TraceInputs, UploadedScene, open_device, skip_without_adapter, trace_page,
-    trace_page_with_batch, upload_scene,
+    trace_page_with_batch, trace_page_with_batch_dirty, upload_scene,
 };
 
 /// Half the interior side, in metres: the cube spans -1 to 1 on every axis.
@@ -401,9 +401,9 @@ fn the_primary_presence_zeroes_a_full_metal_and_keeps_a_partial_metal() {
 /// A sample batch boundary leaves the estimate unchanged.
 ///
 /// The per-path stream is a function of the global sample index, so a page
-/// traced in batches covers the same paths as one dispatch. Only the
-/// floating-point grouping of the batch sums differs. The stored weights sum
-/// to one, which is how the batches rebuild the single-dispatch estimate.
+/// traced in batches covers the same paths as one dispatch, and the per-kind
+/// sums accumulate in global path order, so the additions and their grouping
+/// are identical. The result is bit for bit the single dispatch's.
 #[test]
 fn a_sample_batch_boundary_leaves_the_estimate_unchanged() {
     let scene = box_scene();
@@ -451,6 +451,87 @@ fn a_sample_batch_boundary_leaves_the_estimate_unchanged() {
         );
         assert_eq!(batched[3], 1.0, "the stored weight must be one");
     }
+}
+
+/// A full-metal target at eight glossy bounces stays finite and stores zero.
+///
+/// A non-finite indirect estimate at a full-metal primary is multiplied by the
+/// zero presence and becomes NaN. The visible-normal sampling and the
+/// multiple-scatter mixture bound each bounce's weight, so the estimate stays
+/// inside the f32 range.
+#[test]
+fn a_full_metal_box_at_eight_glossy_bounces_stays_finite() {
+    let mut scene = box_scene_full([1.0; 3], 1.0, 1.0);
+    for material in &mut scene.materials {
+        material.roughness = 0.3;
+    }
+    let bake = box_bake(8);
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        skip_without_adapter("no GPU adapter for the metal finite run");
+        return;
+    };
+    let lights = bake
+        .lights_for_page(&bake.pages[0])
+        .expect("the page's lights");
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        page_name: "box",
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+    };
+    let report = trace_page(&device, &queue, &inputs, SAMPLES, true, |_, _| true).expect("trace");
+    let value = report.radiance[0];
+    assert!(
+        value[..3].iter().all(|channel| channel.is_finite()),
+        "the metal estimate is not finite: {value:?}"
+    );
+    assert_eq!(
+        value[..3],
+        [0.0, 0.0, 0.0],
+        "a full metal primary stores zero"
+    );
+}
+
+/// The finalize counter is cleared before its dispatch.
+///
+/// The test pre-dirties the counter after the batches and before the clear. If
+/// the clear did not run, the finalize would wrap the dirty value and its
+/// coverage check would fail; the trace must succeed.
+#[test]
+fn the_finalize_counter_is_cleared_before_its_dispatch() {
+    let scene = box_scene();
+    let bake = box_bake(2);
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        skip_without_adapter("no GPU adapter for the finalize counter test");
+        return;
+    };
+    let lights = bake
+        .lights_for_page(&bake.pages[0])
+        .expect("the page's lights");
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        page_name: "box",
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+    };
+    let report =
+        trace_page_with_batch_dirty(&device, &queue, &inputs, 64, true, 16, true, |_, _| true)
+            .expect("a dirty finalize counter must be cleared");
+    assert!(
+        report.radiance[0][..3]
+            .iter()
+            .all(|channel| channel.is_finite())
+    );
 }
 
 /// The continuation depth changes the result and then saturates.

@@ -1811,6 +1811,36 @@ mod tests {
         assert_eq!(dielectric_fresnel(1.0, 0.0, 0.0), 0.0);
     }
 
+    /// The multiple-scatter mixture bounds one bounce's weight.
+    ///
+    /// The continuation samples the multiple lobe by a cosine with half the
+    /// draws, so its weight over that mixture is at most pi times the lobe
+    /// value over the mix share. The lobe value is at most one over pi times
+    /// the energy the single scatter retains, which bounds a bounce and the
+    /// eight-bounce product inside the f32 range.
+    #[test]
+    fn the_multiple_scatter_mixture_weight_is_bounded() {
+        const MIX: f32 = 0.5;
+        for index in 0..21 {
+            let roughness = index as f32 / 20.0;
+            let retained = 1.0 - white_albedo_average(roughness);
+            let bound = 1.0 / (retained * MIX);
+            for cosine in [1.0_f32, 0.5, 0.1, 0.01] {
+                let outside = 1.0 - white_albedo(cosine, roughness);
+                let multiple = outside * outside / (std::f32::consts::PI * retained);
+                let weight = std::f32::consts::PI * multiple / MIX;
+                assert!(
+                    weight <= bound + 1e-3,
+                    "roughness {roughness} cosine {cosine}: weight {weight} above {bound}"
+                );
+            }
+            assert!(
+                bound.powi(8) < f32::MAX,
+                "roughness {roughness}: eight bounces of {bound} leave the f32 range"
+            );
+        }
+    }
+
     /// The white-metal lobe returns the unit reflectance.
     #[test]
     fn the_white_metal_lobe_returns_the_base_reflectance() {

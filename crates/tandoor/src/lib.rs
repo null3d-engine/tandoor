@@ -161,12 +161,13 @@ pub enum BakeError {
     )]
     MissingFootprintDistance,
     #[error(
-        "page {page} has {texels} texel(s) with a non-finite radiance; the first is texel {first_texel}"
+        "page {page} has {texels} texel(s) with a non-finite radiance:
+{details}"
     )]
     NonFiniteRadiance {
         page: String,
         texels: u64,
-        first_texel: u32,
+        details: String,
     },
     #[error("no GPU adapter is available")]
     NoAdapter,

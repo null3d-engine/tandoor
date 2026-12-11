@@ -611,6 +611,58 @@ pub fn trace_page_with_batch(
     samples: u32,
     software: bool,
     sample_batch: u32,
+    on_band: impl FnMut(&BandTiming, f32) -> bool,
+) -> Result<TraceReport> {
+    trace_page_batched(
+        device,
+        queue,
+        inputs,
+        samples,
+        software,
+        sample_batch,
+        false,
+        on_band,
+    )
+}
+
+/// Trace a page with a chosen sample batch size and an optional dirty finalize
+/// counter.
+///
+/// A dirty write lands before the finalize's clear, so a test can prove the
+/// clear runs: the trace must still report the exact texel count.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn trace_page_with_batch_dirty(
+    device: &Device,
+    queue: &Queue,
+    inputs: &TraceInputs<'_>,
+    samples: u32,
+    software: bool,
+    sample_batch: u32,
+    dirty_finalize: bool,
+    on_band: impl FnMut(&BandTiming, f32) -> bool,
+) -> Result<TraceReport> {
+    trace_page_batched(
+        device,
+        queue,
+        inputs,
+        samples,
+        software,
+        sample_batch,
+        dirty_finalize,
+        on_band,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_page_batched(
+    device: &Device,
+    queue: &Queue,
+    inputs: &TraceInputs<'_>,
+    samples: u32,
+    software: bool,
+    sample_batch: u32,
+    dirty_finalize: bool,
     mut on_band: impl FnMut(&BandTiming, f32) -> bool,
 ) -> Result<TraceReport> {
     if samples == 0 {
@@ -673,6 +725,7 @@ pub fn trace_page_with_batch(
         batch_sums,
         batch_counts,
         batch_head,
+        finalize_progress,
     ) = gpu_scope(device, "the page buffers", || {
         let output = device.create_buffer(&BufferDescriptor {
             label: Some("page radiance"),
@@ -709,6 +762,9 @@ pub fn trace_page_with_batch(
             }),
             None => empty_storage(device, "page direction"),
         };
+        // The accumulators are 96 bytes per valid texel and are allocated only
+        // for a page above the sample batch. A 4096-square page above the
+        // batch would need about 1.6 GiB; production samples stay below it.
         let texels = inputs.raster.texels.len().max(1) as u64;
         let (batch_sums, batch_counts, batch_head) = if batched {
             (
@@ -723,6 +779,12 @@ pub fn trace_page_with_batch(
                 empty_storage(device, "batch head"),
             )
         };
+        let finalize_progress = device.create_buffer(&BufferDescriptor {
+            label: Some("finalize texel count"),
+            size: 4,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Ok((
             output,
             readback,
@@ -734,6 +796,7 @@ pub fn trace_page_with_batch(
             batch_sums,
             batch_counts,
             batch_head,
+            finalize_progress,
         ))
     })?;
     let zero_counters = vec![0_u8; trace.counter_bytes as usize];
@@ -752,6 +815,7 @@ pub fn trace_page_with_batch(
             sums: &batch_sums,
             counts: &batch_counts,
             head: &batch_head,
+            finalize: &finalize_progress,
         },
     )?;
 
@@ -890,7 +954,11 @@ pub fn trace_page_with_batch(
                     "the finalize pass, page {page_name} ({width}x{height}), rows {row_start}..{row_end}, chunk {chunk_start}..{chunk_end}"
                 );
                 gpu_scope(device, "the finalize dispatch", || {
-                    queue.write_buffer(&trace.progress, 0, &0_u32.to_le_bytes());
+                    if dirty_finalize {
+                        // The clear below must erase this value.
+                        queue.write_buffer(&finalize_progress, 0, &u32::MAX.to_le_bytes());
+                    }
+                    queue.write_buffer(&finalize_progress, 0, &0_u32.to_le_bytes());
                     let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
                         label: Some("trace finalize"),
                     });
@@ -913,7 +981,7 @@ pub fn trace_page_with_batch(
                     let mut readback = device.create_command_encoder(&CommandEncoderDescriptor {
                         label: Some("finalize counters readback"),
                     });
-                    readback.copy_buffer_to_buffer(&trace.progress, 0, &counters_readback, 0, 4);
+                    readback.copy_buffer_to_buffer(&finalize_progress, 0, &counters_readback, 0, 4);
                     queue.submit(Some(readback.finish()));
                     device
                         .poll(PollType::wait_indefinitely())
@@ -1434,6 +1502,7 @@ pub fn probe_ray_hits(
             sums: &empty_batch,
             counts: &empty_batch,
             head: &empty_batch,
+            finalize: &empty_batch,
         },
     )?;
 
@@ -1474,6 +1543,7 @@ struct BatchBuffers<'a> {
     sums: &'a Buffer,
     counts: &'a Buffer,
     head: &'a Buffer,
+    finalize: &'a Buffer,
 }
 
 /// The GPU resources that both entry points share.
@@ -1939,6 +2009,10 @@ impl GpuTrace {
             entries.push(BindGroupEntry {
                 binding: 47,
                 resource: batch.head.as_entire_binding(),
+            });
+            entries.push(BindGroupEntry {
+                binding: 48,
+                resource: batch.finalize.as_entire_binding(),
             });
             if !self.software {
                 let uploaded = uploaded.expect("the hardware bind group needs structures");
@@ -2966,6 +3040,7 @@ fn bind_group_entries(software: bool) -> Vec<BindGroupLayoutEntry> {
     entries.push(storage_entry(45, false));
     entries.push(storage_entry(46, false));
     entries.push(storage_entry(47, false));
+    entries.push(storage_entry(48, false));
     entries
 }
 
@@ -3204,6 +3279,21 @@ mod tests {
         assert!(message.contains("shaded 0 of 1"), "{message}");
         assert!(
             message.contains("a GPU command did not complete"),
+            "{message}"
+        );
+    }
+
+    /// A dirty finalize counter cannot pass the coverage check.
+    #[test]
+    fn a_dirty_finalize_counter_cannot_pass() {
+        let message = shaded_error(
+            "the finalize pass, page box (1x1), rows 0..1, chunk 0..1",
+            1_048_510,
+            1,
+            "detail",
+        );
+        assert!(
+            message.contains("shaded 1048510 valid texels but dispatched only 1"),
             "{message}"
         );
     }

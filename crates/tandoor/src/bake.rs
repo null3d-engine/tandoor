@@ -669,6 +669,12 @@ fn ensure_audit_clean(page: &Page, audit: &PageAudit) -> Result<(), BakeError> {
     })
 }
 
+/// The number of failing texels one non-finite error names.
+///
+/// A page can fail on thousands of texels; the count above the list carries
+/// the rest, so the message stays readable and the first sites are exact.
+const NON_FINITE_LIST_LIMIT: usize = 16;
+
 fn ensure_finite_radiance(
     page: &Page,
     radiance: &[[f32; 4]],
@@ -677,14 +683,34 @@ fn ensure_finite_radiance(
     if stats.non_finite_texels == 0 {
         return Ok(());
     }
-    let first_texel = radiance
-        .iter()
-        .position(|pixel| !pixel[..3].iter().all(|channel| channel.is_finite()))
-        .unwrap_or(0) as u32;
+    let width = page.width.max(1);
+    let mut lines = Vec::new();
+    for (index, pixel) in radiance.iter().enumerate() {
+        if pixel[..3].iter().all(|channel| channel.is_finite()) {
+            continue;
+        }
+        let texel = index as u32;
+        lines.push(format!(
+            "texel {texel} (row {}, column {})",
+            texel / width,
+            texel % width
+        ));
+        if lines.len() == NON_FINITE_LIST_LIMIT {
+            break;
+        }
+    }
+    let listed = lines.len();
+    let mut details = lines.join("\n");
+    if stats.non_finite_texels as usize > listed {
+        details.push_str(&format!(
+            "\n... and {} more",
+            stats.non_finite_texels as usize - listed
+        ));
+    }
     Err(BakeError::NonFiniteRadiance {
         page: page.name.clone(),
         texels: stats.non_finite_texels,
-        first_texel,
+        details,
     })
 }
 
@@ -2310,14 +2336,10 @@ mod tests {
 
         let error = ensure_finite_radiance(&test_page(), &radiance, &stats)
             .expect_err("a non-finite texel");
-        assert!(matches!(
-            error,
-            BakeError::NonFiniteRadiance {
-                texels: 2,
-                first_texel: 1,
-                ..
-            }
-        ));
+        let message = error.to_string();
+        assert!(message.contains("has 2 texel(s)"), "{message}");
+        assert!(message.contains("texel 1 (row 1, column 0)"), "{message}");
+        assert!(message.contains("texel 2 (row 2, column 0)"), "{message}");
     }
 
     #[test]
