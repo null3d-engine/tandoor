@@ -91,7 +91,8 @@ def build(folder, name, with_metallic):
         material = {
             "name": f"layer-{layer}",
             "pbrMetallicRoughness": {
-                "baseColorTexture": {"index": layer, "texCoord": 0}
+                "baseColorTexture": {"index": layer, "texCoord": 0},
+                "metallicFactor": 0.0,
             },
         }
         if with_metallic:
@@ -189,7 +190,7 @@ def build(folder, name, with_metallic):
                 "mode": "direct-indirect",
             }
         ],
-        "settings": {"samples": 1, "bounces": 0, "diffuseBounces": 0},
+        "settings": {"samples": 1, "bounces": 0, "diffuseBounces": 0, "glossyBounces": 0},
     }
     with open(os.path.join(folder, f"{name}.bake.json"), "w") as handle:
         json.dump(bake, handle, indent=1)

@@ -668,12 +668,13 @@ pub struct OutputPaths {
 
 /// What a bake measured and produced.
 ///
-/// The mode, diffuse bounce count and sample count are the values the kernel
-/// ran, not the description's requested settings.
+/// The mode, bounce counts and sample count are the values the kernel ran, not
+/// the description's requested settings.
 #[derive(Debug, Clone)]
 pub struct BakeReport {
     pub mode: TraceMode,
     pub diffuse_bounces: u32,
+    pub glossy_bounces: u32,
     pub samples: u32,
     pub adapter: AdapterInfo,
     pub scene: SceneSummary,

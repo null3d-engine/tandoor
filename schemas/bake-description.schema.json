@@ -193,6 +193,12 @@
 				"samples": { "type": "integer", "minimum": 1, "default": 1024 },
 				"bounces": { "type": "integer", "minimum": 0, "default": 10 },
 				"diffuseBounces": { "type": "integer", "minimum": 0, "default": 8 },
+				"glossyBounces": {
+					"type": "integer",
+					"minimum": 0,
+					"default": 8,
+					"description": "The depth a path may follow the specular lobe. The map's specular content saturates by depth two; the production depth is eight."
+				},
 				"indirectClamp": { "type": "number", "minimum": 0, "default": 1 },
 				"seed": { "type": "integer", "minimum": 0, "default": 0 },
 				"gain": { "type": "number", "minimum": 0, "default": 1 },

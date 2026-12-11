@@ -53,6 +53,7 @@ fn description(
     description.settings.samples = 1;
     description.settings.bounces = 0;
     description.settings.diffuse_bounces = 0;
+    description.settings.glossy_bounces = 0;
     description.lights[0].range = lamp_range;
     description.direction = Some(DirectionSpec {
         lights: vec!["lamp".to_owned()],
@@ -770,6 +771,7 @@ fn scene_with_barrier_mesh(
     description.settings.samples = 1;
     description.settings.bounces = 0;
     description.settings.diffuse_bounces = 0;
+    description.settings.glossy_bounces = 0;
     description.settings.indirect_clamp = 0.0;
     let bake = dir.join("bake.json");
     std::fs::write(&bake, serde_json::to_string(&description).expect("json")).expect("write");
@@ -1053,6 +1055,7 @@ fn an_empty_direction_set_uses_the_pages_rig() {
     description.settings.samples = 1;
     description.settings.bounces = 0;
     description.settings.diffuse_bounces = 0;
+    description.settings.glossy_bounces = 0;
     let bake_path = dir.join("bake.json");
     std::fs::write(
         &bake_path,
@@ -1377,6 +1380,7 @@ fn composed_description(
     description.settings.samples = 1;
     description.settings.bounces = 0;
     description.settings.diffuse_bounces = 0;
+    description.settings.glossy_bounces = 0;
     let position = description.lights[0].position.expect("a lamp position");
     description.lights[0].position = Some(rotate_quaternion(rotation, position));
     description.direction = Some(DirectionSpec {

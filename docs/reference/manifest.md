@@ -19,7 +19,7 @@ Schema version 0 is a draft.
 | `baker` | The baker's name and version. |
 | `adapter` | The GPU's name, backend, driver, driver info and device type. |
 | `inputs` | The scene and bake-description SHA-256 hashes, plus the description's `sources` entries. |
-| `settings` | The settings the tracer ran with: `mode`, `samples`, `diffuseBounces`, `seed`, `indirectClamp`, `gain`, `denoise`, `footprintRingTexels`, `footprintLoadedSize`, `footprintEpsilon`, `footprintTargetEpsilon` and `maxOutsideChartShare` (a diagnostic). |
+| `settings` | The settings the tracer ran with: `mode`, `samples`, `diffuseBounces`, `glossyBounces`, `seed`, `indirectClamp`, `gain`, `denoise`, `footprintRingTexels`, `footprintLoadedSize`, `footprintEpsilon`, `footprintTargetEpsilon` and `maxOutsideChartShare` (a diagnostic). |
 | `trace` | The actual path and counts: `mode` (`hardware` or `software`), `diffuseBounces`, `samples` and `bvhNodes` (0 on the hardware path). |
 | `page` | The page's `name`, `width`, `height`, `uvSet` and the light rig it traced, below. |
 | `audit` | The input audit's counts, density-report size and per-model densities, below. |

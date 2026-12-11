@@ -40,6 +40,31 @@ fn the_shared_source_has_one_variant_marker() {
 }
 
 #[test]
+fn the_kernel_reads_its_continuation_depth_from_the_uniforms() {
+    for forbidden in [
+        "SPECULAR_DEPTH",
+        "LOBE_PICK_OVERRIDE",
+        "DIELECTRIC_MS_MODE",
+        "LIGHT_SELECTION_MODE",
+        "ENABLE_SPECULAR",
+        "DIELECTRIC_MS_SCALE",
+    ] {
+        assert!(
+            !SHARED.contains(forbidden),
+            "the production source still holds the diagnostic {forbidden}"
+        );
+    }
+    assert!(
+        SHARED.contains("glossy_bounces: u32"),
+        "the uniforms carry the continuation depth"
+    );
+    assert!(
+        SHARED.contains("uniforms.glossy_bounces"),
+        "the continuation reads the uniform"
+    );
+}
+
+#[test]
 fn the_software_variant_needs_no_ray_query() {
     let source = tandoor_gpu::shader_source(true);
     for forbidden in [

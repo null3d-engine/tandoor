@@ -436,6 +436,7 @@ pub fn bake(
     Ok(BakeReport {
         mode,
         diffuse_bounces: traced.bounces,
+        glossy_bounces: traced_description.settings.glossy_bounces,
         samples: traced.samples,
         adapter: adapter_info,
         scene: scene_summary,
@@ -996,6 +997,7 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         "mode": mode,
         "samples": inputs.samples,
         "diffuseBounces": inputs.traced.bounces,
+        "glossyBounces": inputs.description.settings.glossy_bounces,
         "seed": inputs.description.settings.seed,
         "indirectClamp": inputs.description.settings.indirect_clamp,
         "gain": inputs.description.settings.gain,
@@ -2673,6 +2675,7 @@ mod report_tests {
         assert_eq!(value.settings["mode"], "software");
         assert_eq!(value.settings["samples"], 3);
         assert_eq!(value.settings["diffuseBounces"], 2);
+        assert_eq!(value.settings["glossyBounces"], 8);
         assert_eq!(value.settings["denoise"], false);
 
         let rig = value

@@ -45,12 +45,23 @@ const ALBEDO: f32 = 0.5;
 /// The lamp's radiant power, in watts.
 const WATTS: f32 = 100.0;
 /// The samples for each probe value.
-const SAMPLES: u32 = 65_536;
+const SAMPLES: u32 = 262_144;
 /// About 2.5 standard errors of the 65,536-sample estimate, and far below the
 /// 6 per cent that one extra or missing bounce changes at three bounces.
 const TOLERANCE: f32 = 0.005;
 /// The diffuse bounce count and the CPU reference's value for each.
 const EXPECTED: [(u32, f32); 4] = [(1, 0.7477), (2, 1.0918), (3, 1.2598), (8, 1.4210)];
+
+/// The same series at the neutral specular factor, where each bounce carries
+/// the physical diffuse and specular sphere albedos.
+///
+/// The diffuse share is the measured diffuse retention at normal incidence
+/// times the base colour. The specular share is the physical lobe's sphere
+/// albedo, integrated over both directions: 0.021554 at roughness one. The
+/// total per-bounce reflectance is 0.5146596, and
+/// `scripts/closed_box_reference.py` at that reflectance gives these
+/// cumulative means.
+const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7696), (2, 1.1342), (3, 1.3174), (8, 1.5029)];
 
 /// One inward-facing quad as four positions, four normals and two triangles.
 fn quad(corners: [[f32; 3]; 4], normal: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
@@ -60,6 +71,40 @@ fn quad(corners: [[f32; 3]; 4], normal: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[f32; 3
 /// The closed box: a floor target at y = -1 and five blocker faces, all
 /// inward-facing.
 fn box_scene() -> Scene {
+    box_scene_with(0.0)
+}
+
+/// The closed box at one specular factor.
+fn box_scene_with(specular_factor: f32) -> Scene {
+    box_scene_full([ALBEDO; 3], 0.0, specular_factor)
+}
+
+/// A box surface material at one base colour, metalness and specular factor.
+fn box_material(name: &str, base_color: [f32; 3], metallic: f32, specular_factor: f32) -> Material {
+    Material {
+        name: name.to_owned(),
+        base_color,
+        base_color_alpha: 1.0,
+        metallic,
+        roughness: 1.0,
+        emissive: [0.0; 3],
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        base_color_texture: None,
+        metallic_roughness_texture: None,
+        specular_factor,
+        ior: 1.5,
+    }
+}
+
+/// The closed box at one base colour, metalness and specular factor.
+fn box_scene_full(base_color: [f32; 3], metallic: f32, specular_factor: f32) -> Scene {
+    let material = box_material("wall", base_color, metallic, specular_factor);
+    box_scene_materials(material.clone(), material)
+}
+
+/// The closed box with a separate material on the target floor.
+fn box_scene_materials(floor: Material, wall: Material) -> Scene {
     let a = HALF;
     let (floor_positions, floor_normals, floor_indices) = quad(
         [[-a, -a, -a], [-a, -a, a], [a, -a, a], [a, -a, -a]],
@@ -121,27 +166,14 @@ fn box_scene() -> Scene {
                 light_uvs: Vec::new(),
                 material_uvs: Vec::new(),
                 indices: box_indices,
-                material: 0,
+                material: 1,
                 target: false,
                 blocker: true,
                 casts_shadow: true,
                 group: 1,
             },
         ],
-        materials: vec![Material {
-            name: "wall".to_owned(),
-            base_color: [ALBEDO; 3],
-            base_color_alpha: 1.0,
-            metallic: 0.0,
-            roughness: 1.0,
-            emissive: [0.0; 3],
-            alpha_mode: AlphaMode::Opaque,
-            alpha_cutoff: 0.5,
-            base_color_texture: None,
-            metallic_roughness_texture: None,
-            specular_factor: 0.0,
-            ior: 1.5,
-        }],
+        materials: vec![floor, wall],
         images: Vec::new(),
         triangle_count: 12,
     }
@@ -194,6 +226,7 @@ fn box_bake(bounces: u32) -> BakeDescription {
             samples: SAMPLES,
             bounces,
             diffuse_bounces: bounces,
+            glossy_bounces: bounces,
             indirect_clamp: 0.0,
             seed: 0,
             gain: 1.0,
@@ -223,14 +256,25 @@ fn the_closed_box_follows_the_truncated_bounce_series() {
         skip_without_adapter("no GPU adapter for the closed-box bounce series");
         return;
     };
-    assert_series(&device, &queue, &scene, &raster, true, None);
+    assert_series(
+        &device, &queue, &scene, &raster, true, None, &EXPECTED, TOLERANCE,
+    );
 
     // The hardware path needs ray queries. A runner without them still checks
     // the software path above.
     match open_device(true) {
         Ok((_adapter, device, queue)) => {
             let uploaded = upload_scene(&device, &queue, &scene).expect("structures");
-            assert_series(&device, &queue, &scene, &raster, false, Some(&uploaded));
+            assert_series(
+                &device,
+                &queue,
+                &scene,
+                &raster,
+                false,
+                Some(&uploaded),
+                &EXPECTED,
+                TOLERANCE,
+            );
         }
         Err(error) => {
             eprintln!("skipping the hardware ray-query half of the closed-box series: {error}");
@@ -238,7 +282,153 @@ fn the_closed_box_follows_the_truncated_bounce_series() {
     }
 }
 
+#[test]
+fn the_specular_closed_box_follows_the_total_reflectance_series() {
+    // The scalar reference carries the lobe's sphere albedo as a Lambertian
+    // reflectance. The directional lobe spreads the reflected light a little,
+    // so the deep terms sit about one per cent below the scalar series. The
+    // acceptance bar for the box level is 1.5 per cent.
+    const TOLERANCE: f32 = 0.015;
+    let scene = box_scene_with(1.0);
+    let base = box_bake(1);
+    let raster = rasterise(&scene, &base.pages[0]).expect("raster");
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        skip_without_adapter("no GPU adapter for the specular closed-box series");
+        return;
+    };
+    assert_series(
+        &device,
+        &queue,
+        &scene,
+        &raster,
+        true,
+        None,
+        &SPECULAR_EXPECTED,
+        TOLERANCE,
+    );
+    match open_device(true) {
+        Ok((_adapter, device, queue)) => {
+            let uploaded = upload_scene(&device, &queue, &scene).expect("structures");
+            assert_series(
+                &device,
+                &queue,
+                &scene,
+                &raster,
+                false,
+                Some(&uploaded),
+                &SPECULAR_EXPECTED,
+                TOLERANCE,
+            );
+        }
+        Err(error) => {
+            eprintln!("skipping the hardware half of the specular closed-box series: {error}");
+        }
+    }
+}
+
+/// Trace the box's floor probe on the software path.
+fn trace_box_value(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &Scene,
+    raster: &Rasterised,
+    bake: &BakeDescription,
+    samples: u32,
+) -> [f32; 4] {
+    let lights = bake
+        .lights_for_page(&bake.pages[0])
+        .expect("the page's lights");
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene,
+        raster,
+        bake,
+        page_name: "box",
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+    };
+    trace_page(device, queue, &inputs, samples, true, |_, _| true)
+        .expect("trace")
+        .radiance[0]
+}
+
+/// The primary presence: a full metal stores zero, a partial metal stores E/pi.
+#[test]
+fn the_primary_presence_zeroes_a_full_metal_and_keeps_a_partial_metal() {
+    let bake = box_bake(1);
+    let raster = rasterise(&box_scene_full([ALBEDO; 3], 0.0, 1.0), &bake.pages[0]).expect("raster");
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        skip_without_adapter("no GPU adapter for the metal primary presence");
+        return;
+    };
+    let samples = 65_536;
+
+    // A full metal has no diffuse closure, so its texel stores zero.
+    for base in [[ALBEDO; 3], [0.8, 0.5, 0.3]] {
+        let scene = box_scene_full(base, 1.0, 1.0);
+        let value = trace_box_value(&device, &queue, &scene, &raster, &bake, samples);
+        assert_eq!(
+            value,
+            [0.0, 0.0, 0.0, 1.0],
+            "a full metal stores zero: {value:?}"
+        );
+    }
+
+    // A partial metal stores the incident field: the primary's own closure
+    // does not enter the stored value, so a half-metal floor reads the same as
+    // a dielectric one.
+    let dielectric = box_scene_materials(
+        box_material("floor", [ALBEDO; 3], 0.0, 1.0),
+        box_material("wall", [ALBEDO; 3], 0.0, 1.0),
+    );
+    let half_metal = box_scene_materials(
+        box_material("floor", [ALBEDO; 3], 0.5, 1.0),
+        box_material("wall", [ALBEDO; 3], 0.0, 1.0),
+    );
+    let field = trace_box_value(&device, &queue, &dielectric, &raster, &bake, samples);
+    let partial = trace_box_value(&device, &queue, &half_metal, &raster, &bake, samples);
+    assert!(field[0] > 0.0, "the dielectric field is lit: {field:?}");
+    assert_eq!(partial, field, "a partial metal stores E/pi");
+}
+
+/// The continuation depth changes the result and then saturates.
+///
+/// A black dielectric keeps only the specular lobe, so every path continuation
+/// is a specular reflection. One continuation adds the specular light that the
+/// first hit reflects toward another surface; the energy past that depth is
+/// below the estimate's noise, as the lobe's reflectance is small.
+#[test]
+fn the_glossy_continuation_stops_at_its_depth() {
+    let scene = box_scene_full([0.0; 3], 0.0, 1.0);
+    let base = box_bake(8);
+    let raster = rasterise(&scene, &base.pages[0]).expect("raster");
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        skip_without_adapter("no GPU adapter for the glossy continuation depth");
+        return;
+    };
+
+    let value = |glossy: u32| {
+        let mut bake = box_bake(8);
+        bake.settings.glossy_bounces = glossy;
+        trace_box_value(&device, &queue, &scene, &raster, &bake, SAMPLES)[0]
+    };
+
+    let none = value(0);
+    let one = value(1);
+    let many = value(8);
+    assert!(
+        one > none * 1.005,
+        "one continuation must add energy: {one:.6} against {none:.6}"
+    );
+    assert!(
+        (many - one).abs() <= 0.01 * one,
+        "the continuation must saturate by depth two: {many:.6} against {one:.6}"
+    );
+}
+
 /// Check the bounce series on one intersection path.
+#[allow(clippy::too_many_arguments)]
 fn assert_series(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -246,8 +436,10 @@ fn assert_series(
     raster: &Rasterised,
     software: bool,
     uploaded: Option<&UploadedScene>,
+    expected_values: &[(u32, f32)],
+    tolerance: f32,
 ) {
-    for (bounces, expected) in EXPECTED {
+    for &(bounces, expected) in expected_values {
         let bake = box_bake(bounces);
         let lights = bake
             .lights_for_page(&bake.pages[0])
@@ -276,7 +468,7 @@ fn assert_series(
         assert!(value.is_finite(), "bounces {bounces}: {value}");
         let relative = (value - expected).abs() / expected;
         assert!(
-            relative <= TOLERANCE,
+            relative <= tolerance,
             "bounces {bounces} on the {} path: {value:.6} against {expected:.4} ({:.3}%)",
             if software { "software" } else { "hardware" },
             100.0 * relative

@@ -36,8 +36,7 @@ impl TextureImage {
         wrap: [WrapMode; 2],
         transform: &TextureTransform,
     ) -> [f32; 3] {
-        let (x0, x1, y0, y1, fx, fy) =
-            taps(self.width, self.height, transform.apply_wrapped(uv, wrap));
+        let (x0, x1, y0, y1, fx, fy) = taps(self.width, self.height, transform.apply(uv), wrap);
         let mut total = [0.0_f32; 3];
         for (x, y, weight) in [
             (x0, y0, (1.0 - fx) * (1.0 - fy)),
@@ -63,8 +62,7 @@ impl TextureImage {
         wrap: [WrapMode; 2],
         transform: &TextureTransform,
     ) -> [f32; 2] {
-        let (x0, x1, y0, y1, fx, fy) =
-            taps(self.width, self.height, transform.apply_wrapped(uv, wrap));
+        let (x0, x1, y0, y1, fx, fy) = taps(self.width, self.height, transform.apply(uv), wrap);
         let mut total = [0.0_f32; 2];
         for (x, y, weight) in [
             (x0, y0, (1.0 - fx) * (1.0 - fy)),
@@ -90,8 +88,7 @@ impl TextureImage {
         wrap: [WrapMode; 2],
         transform: &TextureTransform,
     ) -> f32 {
-        let (x0, x1, y0, y1, fx, fy) =
-            taps(self.width, self.height, transform.apply_wrapped(uv, wrap));
+        let (x0, x1, y0, y1, fx, fy) = taps(self.width, self.height, transform.apply(uv), wrap);
         let mut total = 0.0_f32;
         for (x, y, weight) in [
             (x0, y0, (1.0 - fx) * (1.0 - fy)),
@@ -223,22 +220,31 @@ pub fn linear_to_srgb(value: f32) -> f32 {
 ///
 /// The mapping puts the first texel's centre at half a texel and holds the edge
 /// texels outside the image, which is the sampler's clamp-to-edge behaviour.
-fn taps(width: u32, height: u32, uv: [f32; 2]) -> (u32, u32, u32, u32, f32, f32) {
-    let last_x = width.saturating_sub(1) as i32;
-    let last_y = height.saturating_sub(1) as i32;
+fn taps(
+    width: u32,
+    height: u32,
+    uv: [f32; 2],
+    wrap: [WrapMode; 2],
+) -> (u32, u32, u32, u32, f32, f32) {
     let x = uv[0] * width as f32 - 0.5;
     let y = uv[1] * height as f32 - 0.5;
     let base_x = x.floor();
     let base_y = y.floor();
     let fx = x - base_x;
     let fy = y - base_y;
-    let clamp_x = |value: i32| value.clamp(0, last_x) as u32;
-    let clamp_y = |value: i32| value.clamp(0, last_y) as u32;
+    // Wrap each tap separately. A sampler wraps the filter footprint, not the
+    // coordinate, so the taps that cross the repeat or mirror seam read the
+    // texels on the other side instead of clamping to the edge.
+    let tap = |index: f32, side: u32, mode: WrapMode| -> u32 {
+        let coordinate = (index + 0.5) / side as f32;
+        let wrapped = mode.apply(coordinate);
+        ((wrapped * side as f32).floor() as i64).clamp(0, side as i64 - 1) as u32
+    };
     (
-        clamp_x(base_x as i32),
-        clamp_x(base_x as i32 + 1),
-        clamp_y(base_y as i32),
-        clamp_y(base_y as i32 + 1),
+        tap(base_x, width, wrap[0]),
+        tap(base_x + 1.0, width, wrap[0]),
+        tap(base_y, height, wrap[1]),
+        tap(base_y + 1.0, height, wrap[1]),
         fx,
         fy,
     )
@@ -352,8 +358,14 @@ mod tests {
         let identity = TextureTransform::default();
         let at_one = image.sample_base([1.0, 0.5], [WrapMode::Repeat; 2], &identity);
         let at_zero = image.sample_base([0.0, 0.5], [WrapMode::Repeat; 2], &identity);
-        assert!((at_one[0] - at_zero[0]).abs() < 1e-6, "1.0 wraps to 0.0");
-        assert!(at_zero[0] < 1e-6, "the left edge is black");
+        assert!((at_one[0] - at_zero[0]).abs() < 1e-6, "1.0 and 0.0 agree");
+        // The filter footprint crosses the seam, so both coordinates blend the
+        // white right edge and the black left edge. Wrapping the coordinate
+        // before filtering would read only the left edge.
+        assert!(
+            (at_zero[0] - 0.5).abs() < 1e-6,
+            "the seam blends the edge texels: {at_zero:?}"
+        );
         let middling = image.sample_base([0.25, 0.5], [WrapMode::ClampToEdge; 2], &identity);
         assert!(middling[0] < 1e-6, "the first texel centre is black");
     }

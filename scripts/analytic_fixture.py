@@ -198,6 +198,7 @@ def main():
             "samples": 4096,
             "bounces": 0,
             "diffuseBounces": 0,
+            "glossyBounces": 0,
             "indirectClamp": 0.0,
             "seed": 1,
             "gain": 1.0,

@@ -32,6 +32,7 @@
  "settings": {
   "samples": 1,
   "bounces": 0,
-  "diffuseBounces": 0
+  "diffuseBounces": 0,
+  "glossyBounces": 0
  }
 }

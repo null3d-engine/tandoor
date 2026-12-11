@@ -52,7 +52,7 @@ struct Material {
     // factor alpha, w the glTF specular factor times the IOR F0 scale.
     alpha: vec4f,
     // x base colour bucket, y metallic-roughness bucket. Each selects one of
-    // the role's per-side texture arrays.
+    // the role's per-side texture arrays. z is the glTF specular factor's bits.
     buckets: vec4u,
 };
 
@@ -80,6 +80,8 @@ struct Uniforms {
     page_end: u32,
     light_count: u32,
     bounces: u32,
+    // The depth a path may follow the specular lobe.
+    glossy_bounces: u32,
     cull_mask: u32,
     direct_count: u32,
     direction_count: u32,
@@ -88,7 +90,6 @@ struct Uniforms {
     direction_offset: f32,
     // The squared radius of the loader's padding ring, in bake-page texels.
     band_squared: f32,
-    pad2: f32,
 };
 
 /// One light of the direction map.
@@ -510,45 +511,6 @@ struct Choice {
     inverse: f32,
 };
 
-/// Choose a light of a kind where the light is evaluated.
-///
-/// The choice and the reciprocal density are read at the hit point, so a light
-/// that reaches the hit is sampled in proportion to what it gives there. An
-/// inflated inverse from a distant reference point would let the clamp remove
-/// a light that the scene does see.
-fn choose_light_at_hit(kind: u32, point: vec3f, u: f32) -> Choice {
-    let start = kind_info[2u * kind];
-    let count = kind_info[2u * kind + 1u];
-    var total = 0.0;
-    for (var slot = 0u; slot < count; slot = slot + 1u) {
-        total = total + selection_weight_at(point, kind_order[start + slot]);
-    }
-    if total <= 0.0 {
-        return Choice(NO_LIGHT, 0.0);
-    }
-    let threshold = clamp(u, 0.0, 0.999999) * total;
-    var accumulated = 0.0;
-    var chosen = NO_LIGHT;
-    var chosen_weight = 0.0;
-    for (var slot = 0u; slot < count; slot = slot + 1u) {
-        let index = kind_order[start + slot];
-        let weight = selection_weight_at(point, index);
-        if weight <= 0.0 {
-            continue;
-        }
-        accumulated = accumulated + weight;
-        chosen = index;
-        chosen_weight = weight;
-        if accumulated >= threshold {
-            return Choice(index, total / weight);
-        }
-    }
-    if chosen == NO_LIGHT {
-        return Choice(NO_LIGHT, 0.0);
-    }
-    return Choice(chosen, total / chosen_weight);
-}
-
 /// Fold one texture coordinate into the unit interval by its wrap mode.
 fn wrap_coordinate(value: f32, mode: u32) -> f32 {
     if mode == WRAP_REPEAT {
@@ -561,59 +523,175 @@ fn wrap_coordinate(value: f32, mode: u32) -> f32 {
     return clamp(value, 0.0, 1.0);
 }
 
-/// Apply a texture transform and its wrap modes, then map the image's unit
-/// square into its rectangle in the layer.
-fn texture_coordinate(
-    uv: vec2f,
-    packed_wrap: u32,
-    transform: vec4f,
-    scale: vec4f,
-    rect: vec4f,
-) -> vec2f {
+/// Apply a texture transform to a material coordinate.
+fn texture_uv(uv: vec2f, transform: vec4f, scale: vec4f) -> vec2f {
     let scaled = vec2f(uv.x * scale.x, uv.y * scale.y);
-    let shifted = vec2f(
+    return vec2f(
         transform.z * scaled.x - transform.w * scaled.y + transform.x,
         transform.w * scaled.x + transform.z * scaled.y + transform.y,
     );
-    let wrapped = vec2f(
-        wrap_coordinate(shifted.x, packed_wrap & 0xFFu),
-        wrap_coordinate(shifted.y, (packed_wrap >> 8u) & 0xFFu),
+}
+
+/// The texel a filter tap reads after the wrap mode acts on it.
+fn wrap_tap(index: f32, side: i32, mode: u32) -> i32 {
+    if side <= 1 {
+        return 0;
+    }
+    let coordinate = (index + 0.5) / f32(side);
+    let wrapped = wrap_coordinate(coordinate, mode);
+    return clamp(i32(floor(wrapped * f32(side))), 0, side - 1);
+}
+
+/// One bilinear sample of an image inside a bucket layer.
+///
+/// The wrap acts on each tap, as a sampler's filter footprint does, so a tap
+/// that crosses the repeat or mirror seam reads the texel on the other side.
+fn sample_layer(
+    layer_texture: texture_2d_array<f32>,
+    uv: vec2f,
+    packed_wrap: u32,
+    rect: vec4f,
+    layer: i32,
+) -> vec4f {
+    let dimensions = textureDimensions(layer_texture);
+    let width = max(i32(round(rect.z * f32(dimensions.x))), 1);
+    let height = max(i32(round(rect.w * f32(dimensions.y))), 1);
+    let origin = vec2<i32>(
+        i32(round(rect.x * f32(dimensions.x))),
+        i32(round(rect.y * f32(dimensions.y))),
     );
-    return rect.xy + wrapped * rect.zw;
+    let x = uv.x * f32(width) - 0.5;
+    let y = uv.y * f32(height) - 0.5;
+    let base_x = floor(x);
+    let base_y = floor(y);
+    let fraction_x = x - base_x;
+    let fraction_y = y - base_y;
+    let x0 = wrap_tap(base_x, width, packed_wrap & 0xFFu);
+    let x1 = wrap_tap(base_x + 1.0, width, packed_wrap & 0xFFu);
+    let y0 = wrap_tap(base_y, height, (packed_wrap >> 8u) & 0xFFu);
+    let y1 = wrap_tap(base_y + 1.0, height, (packed_wrap >> 8u) & 0xFFu);
+    let low = mix(
+        textureLoad(layer_texture, origin + vec2<i32>(x0, y0), layer, 0),
+        textureLoad(layer_texture, origin + vec2<i32>(x1, y0), layer, 0),
+        fraction_x,
+    );
+    let high = mix(
+        textureLoad(layer_texture, origin + vec2<i32>(x0, y1), layer, 0),
+        textureLoad(layer_texture, origin + vec2<i32>(x1, y1), layer, 0),
+        fraction_x,
+    );
+    return mix(low, high, fraction_y);
 }
 
 /// Sample the base colour array of one side bucket.
-fn sample_base(bucket: u32, coordinate: vec2f, layer: i32) -> vec4f {
-    if bucket == 0u { return textureSampleLevel(base_bucket_0, material_sampler, coordinate, layer, 0.0); }
-    if bucket == 1u { return textureSampleLevel(base_bucket_1, material_sampler, coordinate, layer, 0.0); }
-    if bucket == 2u { return textureSampleLevel(base_bucket_2, material_sampler, coordinate, layer, 0.0); }
-    if bucket == 3u { return textureSampleLevel(base_bucket_3, material_sampler, coordinate, layer, 0.0); }
-    if bucket == 4u { return textureSampleLevel(base_bucket_4, material_sampler, coordinate, layer, 0.0); }
-    if bucket == 5u { return textureSampleLevel(base_bucket_5, material_sampler, coordinate, layer, 0.0); }
-    if bucket == 6u { return textureSampleLevel(base_bucket_6, material_sampler, coordinate, layer, 0.0); }
-    if bucket == 7u { return textureSampleLevel(base_bucket_7, material_sampler, coordinate, layer, 0.0); }
+fn sample_base(bucket: u32, uv: vec2f, packed_wrap: u32, rect: vec4f, layer: i32) -> vec4f {
+    if bucket == 0u { return sample_layer(base_bucket_0, uv, packed_wrap, rect, layer); }
+    if bucket == 1u { return sample_layer(base_bucket_1, uv, packed_wrap, rect, layer); }
+    if bucket == 2u { return sample_layer(base_bucket_2, uv, packed_wrap, rect, layer); }
+    if bucket == 3u { return sample_layer(base_bucket_3, uv, packed_wrap, rect, layer); }
+    if bucket == 4u { return sample_layer(base_bucket_4, uv, packed_wrap, rect, layer); }
+    if bucket == 5u { return sample_layer(base_bucket_5, uv, packed_wrap, rect, layer); }
+    if bucket == 6u { return sample_layer(base_bucket_6, uv, packed_wrap, rect, layer); }
+    if bucket == 7u { return sample_layer(base_bucket_7, uv, packed_wrap, rect, layer); }
     return vec4f(1.0);
 }
 
 /// Sample the metallic-roughness array of one side bucket.
-fn sample_metallic(bucket: u32, coordinate: vec2f, layer: i32) -> vec4f {
-    if bucket == 0u { return textureSampleLevel(metallic_bucket_0, material_sampler, coordinate, layer, 0.0); }
-    if bucket == 1u { return textureSampleLevel(metallic_bucket_1, material_sampler, coordinate, layer, 0.0); }
-    if bucket == 2u { return textureSampleLevel(metallic_bucket_2, material_sampler, coordinate, layer, 0.0); }
-    if bucket == 3u { return textureSampleLevel(metallic_bucket_3, material_sampler, coordinate, layer, 0.0); }
-    if bucket == 4u { return textureSampleLevel(metallic_bucket_4, material_sampler, coordinate, layer, 0.0); }
-    if bucket == 5u { return textureSampleLevel(metallic_bucket_5, material_sampler, coordinate, layer, 0.0); }
-    if bucket == 6u { return textureSampleLevel(metallic_bucket_6, material_sampler, coordinate, layer, 0.0); }
-    if bucket == 7u { return textureSampleLevel(metallic_bucket_7, material_sampler, coordinate, layer, 0.0); }
+fn sample_metallic(bucket: u32, uv: vec2f, packed_wrap: u32, rect: vec4f, layer: i32) -> vec4f {
+    if bucket == 0u { return sample_layer(metallic_bucket_0, uv, packed_wrap, rect, layer); }
+    if bucket == 1u { return sample_layer(metallic_bucket_1, uv, packed_wrap, rect, layer); }
+    if bucket == 2u { return sample_layer(metallic_bucket_2, uv, packed_wrap, rect, layer); }
+    if bucket == 3u { return sample_layer(metallic_bucket_3, uv, packed_wrap, rect, layer); }
+    if bucket == 4u { return sample_layer(metallic_bucket_4, uv, packed_wrap, rect, layer); }
+    if bucket == 5u { return sample_layer(metallic_bucket_5, uv, packed_wrap, rect, layer); }
+    if bucket == 6u { return sample_layer(metallic_bucket_6, uv, packed_wrap, rect, layer); }
+    if bucket == 7u { return sample_layer(metallic_bucket_7, uv, packed_wrap, rect, layer); }
     return vec4f(1.0);
 }
 
-/// The Principled diffuse energy share at one roughness, at the neutral glTF
-/// specular factor 1.0 (Blender Specular IOR Level 0.5) and IOR 1.5.
+/// The cosine-weighted average of WHITE_ALBEDO over the view hemisphere.
+const WHITE_ALBEDO_AVERAGE: array<f32, 21> = array<f32, 21>(
+    0.998698, 0.998668, 0.9982678, 0.9965675, 0.9927811, 0.9857764,
+    0.974667, 0.9589047, 0.9381856, 0.9107817, 0.8788066, 0.839847,
+    0.7958991, 0.7484389, 0.6961488, 0.6419913, 0.5856305, 0.5316395,
+    0.4772483, 0.4252207, 0.376062,
+);
+
+/// The directional-hemispherical reflectance of a white single-scatter GGX at
+/// 17 view cosines between zero and one, for each roughness step. Row-major:
+/// roughness index times 17 plus the cosine index.
+const WHITE_ALBEDO: array<f32, 357> = array<f32, 357>(
+    0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+    1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+    1.0, 1.0, 1.0, 1.0, 1.0, 0.0,
+    0.9991142, 0.9997728, 0.9999463, 0.9998869, 1.000012, 0.9999479,
+    1.00002, 0.9999602, 0.9999602, 0.9999776, 0.9999695, 0.9999812,
+    0.9999982, 0.9999954, 0.9999885, 0.9999933, 0.0, 0.9842422,
+    0.9963156, 0.9982913, 0.9991565, 0.9993911, 0.9993976, 0.9996993,
+    0.9997712, 0.9997852, 0.9998035, 0.9998512, 0.9998868, 0.9998129,
+    0.9998977, 0.999913, 0.9999005, 0.0, 0.9358637, 0.9800568,
+    0.9908906, 0.9946366, 0.9967557, 0.9977306, 0.9983218, 0.9988467,
+    0.9988882, 0.9989232, 0.9991694, 0.9991723, 0.999321, 0.9993829,
+    0.999489, 0.9994752, 0.0, 0.8930191, 0.9460527, 0.9720168,
+    0.9831482, 0.9892094, 0.9923237, 0.994291, 0.9953058, 0.9965398,
+    0.9968069, 0.9973455, 0.9975925, 0.9981555, 0.9979086, 0.9982185,
+    0.9984094, 0.0, 0.8761524, 0.907651, 0.9398851, 0.9606886,
+    0.9730329, 0.9807009, 0.9845718, 0.9886992, 0.9910055, 0.991437,
+    0.9933689, 0.9937919, 0.9945401, 0.9949268, 0.9954423, 0.9956073,
+    0.0, 0.8803935, 0.8798743, 0.9048196, 0.9299508, 0.9476318,
+    0.9601908, 0.9690952, 0.9740073, 0.9787116, 0.9821991, 0.9846554,
+    0.9864454, 0.988125, 0.9893842, 0.9900501, 0.9907944, 0.0,
+    0.882209, 0.8684862, 0.8788419, 0.8975182, 0.9181052, 0.9315902,
+    0.9439651, 0.9541223, 0.9608733, 0.9662165, 0.9709791, 0.9738023,
+    0.9764428, 0.9784105, 0.980817, 0.9820883, 0.0, 0.8777533,
+    0.8573632, 0.8634495, 0.8734371, 0.885512, 0.9017167, 0.9144534,
+    0.9266864, 0.9356026, 0.9442589, 0.9507158, 0.9548388, 0.9592476,
+    0.9610735, 0.965127, 0.9673454, 0.0, 0.8818208, 0.8552154,
+    0.8429261, 0.8480615, 0.8561133, 0.8688005, 0.8796022, 0.8901528,
+    0.9013935, 0.9120509, 0.919822, 0.9277529, 0.9325659, 0.9386448,
+    0.9420917, 0.9466061, 0.0, 0.8697822, 0.8464532, 0.8339041,
+    0.8293565, 0.8300629, 0.8340713, 0.8469253, 0.8574452, 0.8653375,
+    0.8747941, 0.8830026, 0.8912684, 0.8994328, 0.9060452, 0.910834,
+    0.9164211, 0.0, 0.8605306, 0.8334071, 0.8167223, 0.8085217,
+    0.8018643, 0.8049117, 0.8092104, 0.8160291, 0.8243757, 0.8331535,
+    0.8407326, 0.8485361, 0.8539804, 0.862648, 0.869305, 0.8754265,
+    0.0, 0.8340334, 0.818789, 0.7952237, 0.7830184, 0.778146,
+    0.7729236, 0.7755771, 0.7761513, 0.780968, 0.7846189, 0.79117,
+    0.7981929, 0.8045339, 0.8112546, 0.818724, 0.8254138, 0.0,
+    0.8178115, 0.7927916, 0.7778843, 0.7610895, 0.7496246, 0.7430306,
+    0.737697, 0.7370461, 0.7346454, 0.7366962, 0.7401394, 0.7450901,
+    0.7486668, 0.7547176, 0.7602245, 0.7645203, 0.0, 0.7932086,
+    0.7680288, 0.7459656, 0.7295206, 0.7153153, 0.7071927, 0.6995559,
+    0.6929786, 0.6881856, 0.685616, 0.6864035, 0.6872587, 0.6882595,
+    0.6902179, 0.6955817, 0.6982751, 0.0, 0.7631929, 0.7363774,
+    0.7155155, 0.697876, 0.6787761, 0.6676289, 0.656004, 0.6468157,
+    0.6408713, 0.6336998, 0.6306537, 0.6292188, 0.6274271, 0.6263931,
+    0.6266455, 0.6276105, 0.0, 0.7266523, 0.7012973, 0.6814053,
+    0.6583202, 0.6403583, 0.6251782, 0.6123233, 0.6006482, 0.5899855,
+    0.5788494, 0.5748822, 0.5694229, 0.5628766, 0.5606055, 0.5563611,
+    0.5544527, 0.0, 0.6930145, 0.668275, 0.6427459, 0.6191991,
+    0.6001776, 0.5833005, 0.5672695, 0.5539186, 0.540444, 0.5306367,
+    0.5213666, 0.5109298, 0.5044402, 0.497443, 0.4905544, 0.4845365,
+    0.0, 0.6576055, 0.6290328, 0.6034156, 0.5809747, 0.5568617,
+    0.5368784, 0.5209719, 0.5039784, 0.491076, 0.4789994, 0.4663091,
+    0.455633, 0.4434003, 0.4342096, 0.4269445, 0.4212469, 0.0,
+    0.6183801, 0.5877496, 0.5578598, 0.5352152, 0.5137922, 0.4904091,
+    0.4733977, 0.4573303, 0.4416077, 0.4268088, 0.4140588, 0.401169,
+    0.389487, 0.3792852, 0.3690446, 0.3594719, 0.0, 0.5780674,
+    0.5449239, 0.5164681, 0.4887484, 0.465856, 0.4471432, 0.4270735,
+    0.4094348, 0.394222, 0.3776711, 0.3632561, 0.3511361, 0.3374298,
+    0.3277, 0.3183912, 0.3066471,
+);
+
+/// The Principled diffuse retention at normal incidence and one roughness, at
+/// the neutral glTF specular factor (Blender Specular IOR Level 0.5) and the
+/// neutral IOR.
 ///
 /// The game measured the values on uniform CPU panels: base colour one,
 /// metallic zero, those specular settings, no coat, sheen or transmission, at
-/// 0.05 roughness steps. The share is linear between the measured points; the
+/// 0.05 roughness steps. The measurement is the normal-incidence retention;
+/// its complement is the normal-incidence specular share, not the lobe's
+/// sphere average. The share is linear between the measured points; the
 /// material's specular factor scales the complement of this curve.
 fn specular_energy_weight(roughness: f32) -> f32 {
     let points = array<f32, 21>(
@@ -646,25 +724,25 @@ fn material_surface(material: Material, uv: vec2f) -> MaterialSample {
     var metallic = material.base.a;
     var roughness = material.params.x;
     if material.texture.x != NO_TEXTURE {
-        let coordinate = texture_coordinate(
-            uv,
-            material.texture.z,
-            material.base_transform,
-            material.base_scale,
-            material.base_rect,
-        );
+        let coordinate = texture_uv(uv, material.base_transform, material.base_scale);
         base = base
-            * sample_base(material.buckets.x, coordinate, i32(material.texture.x)).rgb;
+            * sample_base(
+                material.buckets.x,
+                coordinate,
+                material.texture.z,
+                material.base_rect,
+                i32(material.texture.x),
+            ).rgb;
     }
     if material.texture.y != NO_TEXTURE {
-        let coordinate = texture_coordinate(
-            uv,
+        let coordinate = texture_uv(uv, material.metallic_transform, material.metallic_scale);
+        let sample = sample_metallic(
+            material.buckets.y,
+            coordinate,
             material.texture.w,
-            material.metallic_transform,
-            material.metallic_scale,
             material.metallic_rect,
+            i32(material.texture.y),
         );
-        let sample = sample_metallic(material.buckets.y, coordinate, i32(material.texture.y));
         metallic = metallic * sample.b;
         roughness = roughness * sample.g;
     }
@@ -673,8 +751,10 @@ fn material_surface(material: Material, uv: vec2f) -> MaterialSample {
 
 /// The diffuse share of the dielectric lobe at one roughness.
 ///
-/// The measured table is the neutral specular factor; the material's factor
-/// scales the complement, so the diffuse keeps the remainder.
+/// The table holds the measured normal-incidence diffuse retention at the
+/// neutral glTF specular factor. The material's factor and IOR scale the
+/// normal-incidence specular complement; the diffuse keeps the remainder, so
+/// the two shares add to one at that direction.
 fn diffuse_weight(material: Material, roughness: f32) -> f32 {
     let share = clamp(
         (1.0 - specular_energy_weight(roughness)) * material.alpha.w,
@@ -690,14 +770,90 @@ fn smith_g1(cosine: f32, alpha_sq: f32) -> f32 {
         / (cosine + sqrt(alpha_sq + (1.0 - alpha_sq) * cosine * cosine));
 }
 
-/// A GGX microfacet specular BRDF for light toward `incoming` and view toward
-/// `outgoing`, both pointing away from the surface.
+/// The dielectric F0 at the neutral glTF specular factor and IOR.
+const NEUTRAL_DIELECTRIC_F0: f32 = 0.04;
+
+/// The luminance weights the light choice and lobe split read.
+const LIGHT_LUMA: vec3f = vec3f(0.2126, 0.7152, 0.0722);
+
+/// The GGX normal distribution at one half-vector cosine.
 ///
-/// The dielectric F0 comes from the specular factor and the IOR; a metal uses
-/// its base colour as F0. This is the directional reflection of the light at an
-/// indirect hit; it replaces the earlier isotropic energy share, which could
-/// not tell where the specular energy went.
-fn specular_brdf(
+/// The stable form keeps the alpha squared term; the algebraically equal
+/// `n_h^2 (alpha^2 - 1) + 1` subtracts one from a tiny alpha squared and
+/// rounds to zero at the peak.
+fn ggx_distribution(n_dot_h: f32, alpha_sq: f32) -> f32 {
+    let n_dot_h_sq = n_dot_h * n_dot_h;
+    let denominator = n_dot_h_sq * alpha_sq + (1.0 - n_dot_h_sq);
+    return alpha_sq / (PI * denominator * denominator);
+}
+
+/// The interval index and fraction for the roughness tables.
+fn roughness_step(roughness: f32) -> vec2f {
+    let scaled = clamp(roughness, 0.0, 1.0) * 20.0;
+    let index = min(u32(scaled), 20u);
+    return vec2f(f32(index), scaled - f32(index));
+}
+
+/// The white lobe's hemisphere-average reflectance at one roughness.
+fn white_albedo_average(roughness: f32) -> f32 {
+    let step = roughness_step(roughness);
+    let index = u32(step.x);
+    if index >= 20u {
+        return WHITE_ALBEDO_AVERAGE[20];
+    }
+    return WHITE_ALBEDO_AVERAGE[index]
+        + (WHITE_ALBEDO_AVERAGE[index + 1u] - WHITE_ALBEDO_AVERAGE[index]) * step.y;
+}
+
+/// The white lobe's directional reflectance at one view cosine and roughness.
+fn white_albedo(cosine: f32, roughness: f32) -> f32 {
+    let step = roughness_step(roughness);
+    let row = u32(step.x);
+    let next_row = min(row + 1u, 20u);
+    let scaled = clamp(cosine, 0.0, 1.0) * 16.0;
+    let column = min(u32(scaled), 16u);
+    let next_column = min(column + 1u, 16u);
+    let fraction = scaled - f32(column);
+    let low = mix(
+        WHITE_ALBEDO[row * 17u + column],
+        WHITE_ALBEDO[row * 17u + next_column],
+        fraction,
+    );
+    let high = mix(
+        WHITE_ALBEDO[next_row * 17u + column],
+        WHITE_ALBEDO[next_row * 17u + next_column],
+        fraction,
+    );
+    return mix(low, high, step.y);
+}
+
+/// The white multiple-scatter lobe's value, shared by the dielectric and the
+/// metal energy terms.
+fn white_multiple(
+    normal: vec3f,
+    incoming: vec3f,
+    outgoing: vec3f,
+    roughness: f32,
+) -> f32 {
+    let n_dot_i = dot(normal, incoming);
+    let n_dot_o = dot(normal, outgoing);
+    if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
+        return 0.0;
+    }
+    let limited = clamp(roughness, 1e-3, 1.0);
+    let inside = white_albedo(clamp(n_dot_i, 0.0, 1.0), limited);
+    let outside = white_albedo(clamp(n_dot_o, 0.0, 1.0), limited);
+    let average = white_albedo_average(limited);
+    return (1.0 - inside) * (1.0 - outside) / (PI * max(1.0 - average, 1e-4));
+}
+
+/// The dielectric specular lobe at one pair of directions.
+///
+/// F0 comes from the material's specular factor and IOR ratio, and F90 from
+/// the specular factor alone. The single scatter keeps its angular Fresnel
+/// profile; the Kulla-Conty multiple-scatter term restores the energy it
+/// loses, weighted by the average Fresnel squared.
+fn dielectric_specular(
     material: Material,
     surface: MaterialSample,
     normal: vec3f,
@@ -722,28 +878,108 @@ fn specular_brdf(
     let roughness = clamp(surface.roughness, 1e-3, 1.0);
     let alpha = roughness * roughness;
     let alpha_sq = alpha * alpha;
-    // Algebraically equal to n_h^2 (alpha^2 - 1) + 1, but that form subtracts
-    // one from a tiny alpha^2 and rounds it away at the half-vector peak,
-    // leaving zero and dividing by zero. This form keeps the alpha^2 term.
-    let n_dot_h_sq = n_dot_h * n_dot_h;
-    let denominator = n_dot_h_sq * alpha_sq + (1.0 - n_dot_h_sq);
-    let distribution = alpha_sq / (PI * denominator * denominator);
+    let distribution = ggx_distribution(n_dot_h, alpha_sq);
     let geometry = smith_g1(n_dot_i, alpha_sq) * smith_g1(n_dot_o, alpha_sq);
-
-    // The spare alpha word is the specular factor times the IOR F0 ratio to
-    // IOR 1.5, so 0.04 times it is the dielectric F0.
-    let dielectric_f0 = vec3f(clamp(0.04 * material.alpha.w, 0.0, 1.0));
-    let f0 = mix(dielectric_f0, surface.base, surface.metallic);
+    let f0 = clamp(NEUTRAL_DIELECTRIC_F0 * material.alpha.w, 0.0, 1.0);
+    // The glTF specular factor scales both ends of the Fresnel curve, so a
+    // factor of zero removes the reflection at every angle.
+    let f90 = clamp(bitcast<f32>(material.buckets.z), 0.0, 1.0);
     // The half-vector and view dot can round just above one when the light
     // sits on the mirror direction; the Schlick polynomial then takes a
     // negative base and pow returns NaN. Clamp the cosine to its interval.
     let fresnel_cosine = clamp(dot(half, outgoing), 0.0, 1.0);
-    let fresnel = f0 + (vec3f(1.0) - f0) * pow(1.0 - fresnel_cosine, 5.0);
+    let fresnel = f0 + (f90 - f0) * pow(1.0 - fresnel_cosine, 5.0);
     // A pair of nearly perpendicular directions can underflow the cosine
     // product to zero. The floor bounds the division; the geometry term
     // already carries the same cosines, so the grazing ratio stays finite.
     let cosines = 4.0 * max(n_dot_i, 1e-4) * max(n_dot_o, 1e-4);
-    return distribution * geometry * fresnel / cosines;
+    let single = distribution * geometry * fresnel / cosines;
+    // Kulla-Conty restores the energy single scattering loses; the average
+    // Fresnel squared is the share that a second bounce adds back.
+    let average_fresnel = f0 + (f90 - f0) / 21.0;
+    let multiple = average_fresnel
+        * average_fresnel
+        * white_multiple(normal, incoming, outgoing, roughness);
+    return vec3f(single + multiple);
+}
+
+/// The white-metal GGX lobe: one Fresnel, single-scatter plus the
+/// multiple-scatter term that returns its energy at every view.
+fn white_specular(
+    normal: vec3f,
+    incoming: vec3f,
+    outgoing: vec3f,
+    roughness: f32,
+) -> f32 {
+    let n_dot_i = dot(normal, incoming);
+    let n_dot_o = dot(normal, outgoing);
+    if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
+        return 0.0;
+    }
+    let half_sum = incoming + outgoing;
+    if dot(half_sum, half_sum) < 1e-12 {
+        return 0.0;
+    }
+    let half = normalize(half_sum);
+    let n_dot_h = max(dot(normal, half), 0.0);
+    if n_dot_h <= 0.0 {
+        return 0.0;
+    }
+    let limited = clamp(roughness, 1e-3, 1.0);
+    let alpha = limited * limited;
+    let alpha_sq = alpha * alpha;
+    let distribution = ggx_distribution(n_dot_h, alpha_sq);
+    let geometry = smith_g1(n_dot_i, alpha_sq) * smith_g1(n_dot_o, alpha_sq);
+    let single = distribution * geometry / (4.0 * max(n_dot_i, 1e-4) * max(n_dot_o, 1e-4));
+    let multiple = white_multiple(normal, incoming, outgoing, limited);
+    return single + multiple;
+}
+
+/// The specular reflection of a light toward `incoming` seen from `outgoing`.
+///
+/// A dielectric part carries the physical Fresnel-weighted lobe and its
+/// multiple scattering; a metal part carries its base colour and the white
+/// lobe's multiple scattering. The two mix by the sampled metalness.
+fn specular_lobe(
+    material: Material,
+    surface: MaterialSample,
+    normal: vec3f,
+    incoming: vec3f,
+    outgoing: vec3f,
+) -> vec3f {
+    let dielectric = dielectric_specular(material, surface, normal, incoming, outgoing);
+    let white = white_specular(normal, incoming, outgoing, surface.roughness);
+    return mix(dielectric, surface.base * white, surface.metallic);
+}
+
+/// Sample a GGX half-vector around a normal.
+fn sample_ggx_half(normal: vec3f, roughness: f32, u1_in: f32, u2: f32) -> vec3f {
+    let limited = clamp(roughness, 1e-3, 1.0);
+    let alpha = limited * limited;
+    let alpha_sq = alpha * alpha;
+    // The half-vector distribution divides by one minus the draw. A draw of
+    // exactly one would make the ratio zero over zero for a smooth surface;
+    // keep it inside the open interval.
+    let u1 = clamp(u1_in, 1e-6, 1.0 - 1e-6);
+    let cos_h = sqrt(max((1.0 - u1) / (1.0 + (alpha_sq - 1.0) * u1), 0.0));
+    let sin_h = sqrt(max(1.0 - cos_h * cos_h, 0.0));
+    let phi = 2.0 * PI * u2;
+    let helper = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(normal.x) > 0.9);
+    let tangent = normalize(cross(helper, normal));
+    let bitangent = cross(normal, tangent);
+    return normalize(tangent * (sin_h * cos(phi)) + bitangent * (sin_h * sin(phi)) + normal * cos_h);
+}
+
+/// The solid-angle density of one GGX half-vector sample.
+fn ggx_pdf(normal: vec3f, view: vec3f, half: vec3f, roughness: f32) -> f32 {
+    let n_dot_h = max(dot(normal, half), 0.0);
+    let v_dot_h = max(dot(view, half), 0.0);
+    if n_dot_h <= 0.0 || v_dot_h <= 0.0 {
+        return 0.0;
+    }
+    let limited = clamp(roughness, 1e-3, 1.0);
+    let alpha = limited * limited;
+    return ggx_distribution(n_dot_h, alpha * alpha) * n_dot_h / (4.0 * v_dot_h);
 }
 
 /// The unit direction from a surface point toward a light or its sample.
@@ -753,6 +989,107 @@ fn light_toward(index: u32, point: vec3f, emitter: vec3f) -> vec3f {
         return light.direction.xyz;
     }
     return normalize(emitter - point);
+}
+
+/// The expected value of one light at the hit, used to select it.
+///
+/// The diffuse part is the light's irradiance weight. The specular part is
+/// the GGX distribution toward the light times the lobe's energy. The
+/// distribution is a cheap proxy for the full lobe value, so a light near the
+/// mirror direction is chosen often and one sample no longer dominates a
+/// glint.
+fn light_choice_weight(
+    index: u32,
+    point: vec3f,
+    normal: vec3f,
+    view: vec3f,
+    diffuse_albedo: vec3f,
+    specular_energy: vec3f,
+    roughness: f32,
+) -> f32 {
+    let base = selection_weight_at(point, index);
+    if base <= 0.0 {
+        return 0.0;
+    }
+    let light = lights[index];
+    let incoming = light_toward(index, point, light.position.xyz);
+    let half_sum = incoming + view;
+    var distribution = 0.0;
+    if dot(half_sum, half_sum) > 1e-12 {
+        let half = normalize(half_sum);
+        let n_dot_h = max(dot(normal, half), 0.0);
+        let limited = clamp(roughness, 1e-3, 1.0);
+        let alpha = limited * limited;
+        distribution = ggx_distribution(n_dot_h, alpha * alpha);
+    }
+    let diffuse = dot(diffuse_albedo, LIGHT_LUMA);
+    let specular = PI * distribution * dot(specular_energy, LIGHT_LUMA);
+    return base * max(diffuse + specular, 1e-6);
+}
+
+/// Choose a light of a kind where the light is evaluated.
+///
+/// The choice and the reciprocal density are read at the hit point, so a light
+/// that reaches the hit is sampled in proportion to what it gives there. An
+/// inflated inverse from a distant reference point would let the clamp remove
+/// a light that the scene does see.
+fn choose_light_at_hit(
+    kind: u32,
+    point: vec3f,
+    normal: vec3f,
+    view: vec3f,
+    diffuse_albedo: vec3f,
+    specular_energy: vec3f,
+    roughness: f32,
+    u: f32,
+) -> Choice {
+    let start = kind_info[2u * kind];
+    let count = kind_info[2u * kind + 1u];
+    var total = 0.0;
+    for (var slot = 0u; slot < count; slot = slot + 1u) {
+        total = total
+            + light_choice_weight(
+                kind_order[start + slot],
+                point,
+                normal,
+                view,
+                diffuse_albedo,
+                specular_energy,
+                roughness,
+            );
+    }
+    if total <= 0.0 {
+        return Choice(NO_LIGHT, 0.0);
+    }
+    let threshold = clamp(u, 0.0, 0.999999) * total;
+    var accumulated = 0.0;
+    var chosen = NO_LIGHT;
+    var chosen_weight = 0.0;
+    for (var slot = 0u; slot < count; slot = slot + 1u) {
+        let index = kind_order[start + slot];
+        let weight = light_choice_weight(
+            index,
+            point,
+            normal,
+            view,
+            diffuse_albedo,
+            specular_energy,
+            roughness,
+        );
+        if weight <= 0.0 {
+            continue;
+        }
+        accumulated = accumulated + weight;
+        chosen = index;
+        chosen_weight = weight;
+        if accumulated >= threshold {
+            return Choice(index, total / weight);
+        }
+    }
+    if chosen == NO_LIGHT {
+        return Choice(NO_LIGHT, 0.0);
+    }
+    return Choice(chosen, total / chosen_weight);
 }
 
 /// A surface's alpha at a point.
@@ -769,15 +1106,15 @@ fn material_alpha(material: Material, uv: vec2f) -> f32 {
     }
     var alpha = material.alpha.z;
     if material.texture.x != NO_TEXTURE {
-        let coordinate = texture_coordinate(
-            uv,
-            material.texture.z,
-            material.base_transform,
-            material.base_scale,
-            material.base_rect,
-        );
+        let coordinate = texture_uv(uv, material.base_transform, material.base_scale);
         alpha = alpha
-            * sample_base(material.buckets.x, coordinate, i32(material.texture.x)).a;
+            * sample_base(
+                material.buckets.x,
+                coordinate,
+                material.texture.z,
+                material.base_rect,
+                i32(material.texture.x),
+            ).a;
     }
     if mode == 1u {
         return select(0.0, 1.0, alpha >= material.alpha.y);
@@ -954,9 +1291,12 @@ fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> 
         var origin = point;
         var shading_normal = normal;
         var throughput = vec3f(1.0);
+        // The primary surface's own BSDF is excluded: the stored value is the
+        // incident light, so the first direction is cosine-weighted.
+        var direction = cosine_hemisphere(shading_normal, random(state), random(state));
         var ended = false;
+        var specular_depth = 0u;
         for (var bounce = 0u; bounce < uniforms.bounces; bounce = bounce + 1u) {
-            let direction = cosine_hemisphere(shading_normal, random(state), random(state));
             var ray_origin = origin + shading_normal * 1e-4;
             var transparent_hits = 0u;
             loop {
@@ -1014,28 +1354,55 @@ fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> 
                 let hit_surface = material_surface(material, material_uv);
                 let dielectric = 1.0 - hit_surface.metallic;
                 let weight = diffuse_weight(material, hit_surface.roughness);
+                let diffuse_albedo = hit_surface.base * (dielectric * weight);
+                // The specular energy a full dielectric or metal part carries:
+                // the measured complement for the dielectric, the base colour
+                // for the metal. It splits the continuation between the lobes.
+                let specular_energy = mix(
+                    vec3f(
+                        (1.0 - specular_energy_weight(hit_surface.roughness))
+                            * material.alpha.w,
+                    ),
+                    hit_surface.base,
+                    hit_surface.metallic,
+                );
+                let view = -direction;
                 let path_throughput = throughput;
-                throughput = throughput * hit_surface.base * (dielectric * weight);
-
-                let choice = choose_light_at_hit(kind, hit_point, random(state));
+                let diffuse_luma = dot(diffuse_albedo, LIGHT_LUMA);
+                let specular_luma = dot(specular_energy, LIGHT_LUMA);
+                let energy = diffuse_luma + specular_luma;
+                var specular_pick = 0.0;
+                if energy > 0.0 {
+                    specular_pick = clamp(specular_luma / energy, 0.0, 1.0);
+                }
+                let choice = choose_light_at_hit(
+                    kind,
+                    hit_point,
+                    hit_normal,
+                    view,
+                    diffuse_albedo,
+                    specular_energy,
+                    hit_surface.roughness,
+                    random(state),
+                );
                 if choice.index != NO_LIGHT {
                     let emitter = sample_emitter(choice.index, random(state), random(state));
                     let contribution =
                         light_contribution(hit_point, hit_normal, choice.index, emitter)
                         * choice.inverse;
-                    var value = throughput * contribution;
+                    var value = path_throughput * (diffuse_albedo * contribution);
                     if any(contribution > vec3f(0.0)) {
                         // The specular reflection of this light travels back
                         // toward the previous vertex, opposite the traced ray.
                         let incoming = light_toward(choice.index, hit_point, emitter);
-                        let specular = specular_brdf(
+                        let specular = specular_lobe(
                             material,
                             hit_surface,
                             hit_normal,
                             incoming,
-                            -direction,
+                            view,
                         );
-                        // `contribution` is the incident E/pi, so the BRDF's
+                        // `contribution` is the incident E/pi, so the lobe's
                         // radiance term is pi times it.
                         value = value + path_throughput * (contribution * specular) * PI;
                     }
@@ -1048,6 +1415,65 @@ fn indirect_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> 
                         );
                     }
                     sums[kind] = sums[kind] + clamp_contribution(value);
+                }
+
+                // The continuation samples one lobe with its own probability
+                // and its matching direction density. The light NEE above reads
+                // the pre-hit throughput, so it does not depend on this split.
+                let lobe_pick = random(state);
+                if specular_pick > 0.0 && lobe_pick < specular_pick {
+                    if specular_depth >= uniforms.glossy_bounces {
+                        ended = true;
+                    } else {
+                    specular_depth = specular_depth + 1u;
+                    let half = sample_ggx_half(
+                        hit_normal,
+                        hit_surface.roughness,
+                        random(state),
+                        random(state),
+                    );
+                    let view_dot_half = dot(view, half);
+                    let next_direction = 2.0 * view_dot_half * half - view;
+                    let next_cosine = dot(hit_normal, next_direction);
+                    var carried = false;
+                    if view_dot_half > 0.0 && next_cosine > 0.0 {
+                        let pdf = ggx_pdf(
+                            hit_normal,
+                            view,
+                            half,
+                            hit_surface.roughness,
+                        );
+                        if pdf > 1e-12 {
+                            let specular = specular_lobe(
+                                material,
+                                hit_surface,
+                                hit_normal,
+                                normalize(next_direction),
+                                view,
+                            );
+                            throughput = path_throughput
+                                * specular
+                                * (next_cosine / (specular_pick * pdf));
+                            direction = normalize(next_direction);
+                            carried = true;
+                        }
+                    }
+                    if !carried {
+                        ended = true;
+                    }
+                    }
+                } else {
+                    let diffuse_pick = 1.0 - specular_pick;
+                    if diffuse_pick > 0.0 {
+                        throughput = path_throughput * diffuse_albedo / diffuse_pick;
+                        direction = cosine_hemisphere(
+                            hit_normal,
+                            random(state),
+                            random(state),
+                        );
+                    } else {
+                        ended = true;
+                    }
                 }
 
                 origin = hit_point;
@@ -1125,6 +1551,12 @@ fn shade(index: u32) {
     let material_uv =
         triangle.uv0.zw * surface.weights.x + triangle.uv1.zw * surface.weights.y + triangle.uv2.zw * surface.weights.z;
     let alpha = material_alpha(material, material_uv);
+    // The DIFFUSE pass stores the primary surface's diffuse presence. A full
+    // metal has no diffuse closure, so its texel is exactly zero; a partial
+    // metal keeps the incident field, because the consumer applies its own
+    // diffuse colour and the metalness down-weight live.
+    let primary = material_surface(material, material_uv);
+    let presence = select(1.0, 0.0, primary.metallic >= 1.0);
 
     var state = uniforms.seed ^ (texel.page * 747796405u) + 1u;
     let direct = direct_lighting(surface.point, surface.normal, &state);
@@ -1140,7 +1572,7 @@ fn shade(index: u32) {
     // applies that post-process first. A zero alpha stores zero but still
     // traces the light; an early return there is a possible later optimisation,
     // not a correctness change.
-    out[texel.page] = vec4f((direct + indirect) * alpha, 1.0);
+    out[texel.page] = vec4f((direct + indirect) * (alpha * presence), 1.0);
 }
 
 /// A vector at unit length, or the fallback below the reference's floor.

@@ -15,9 +15,11 @@ use tandoor_core::bake::{
     BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SceneRef, Settings,
 };
 use tandoor_core::bvh::{Bvh, Ray};
-use tandoor_core::light::{LightRecord, LightSet, Random};
+use tandoor_core::light::{LightRecord, LightSet, Random, kind_index};
 use tandoor_core::raster::{Rasterised, rasterise};
-use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene, specular_energy_weight};
+use tandoor_core::scene::{
+    AlphaMode, Material, Mesh, Scene, specular_energy_weight, white_albedo, white_albedo_average,
+};
 use tandoor_core::texture::{MaterialTextureRef, TextureImage, TextureTransform, WrapMode};
 use tandoor_gpu::{TraceInputs, TraceReport, open_device, texture_memory, trace_page};
 
@@ -207,6 +209,7 @@ fn furnace_bake(samples: u32, bounces: u32) -> BakeDescription {
             samples,
             bounces,
             diffuse_bounces: bounces,
+            glossy_bounces: bounces,
             indirect_clamp: 0.0,
             seed: 0,
             gain: 1.0,
@@ -416,6 +419,113 @@ impl<'a> Mirror<'a> {
         }
     }
 
+    /// The expected value of one light at the hit, mirroring the kernel.
+    #[allow(clippy::too_many_arguments)]
+    fn choice_weight(
+        &self,
+        index: usize,
+        point: [f32; 3],
+        normal: [f32; 3],
+        view: [f32; 3],
+        diffuse_albedo: [f32; 3],
+        specular_energy: [f32; 3],
+        roughness: f32,
+    ) -> f32 {
+        let light = &self.set.lights[index];
+        let base = light.selection_weight(point);
+        if base <= 0.0 {
+            return 0.0;
+        }
+        let incoming = if light.kind == LightKind::Sun {
+            light.direction
+        } else {
+            normalize(sub(light.position, point))
+        };
+        let half_sum = add(incoming, view);
+        let mut distribution = 0.0;
+        if dot(half_sum, half_sum) > 1e-12 {
+            let half = normalize(half_sum);
+            let n_dot_h = dot(normal, half).max(0.0);
+            let limited = roughness.clamp(1e-3, 1.0);
+            let alpha = limited * limited;
+            distribution = ggx_distribution(n_dot_h, alpha * alpha);
+        }
+        let diffuse = dot(diffuse_albedo, LIGHT_LUMA);
+        let specular = std::f32::consts::PI * distribution * dot(specular_energy, LIGHT_LUMA);
+        base * (diffuse + specular).max(1e-6)
+    }
+
+    /// Choose a light of a kind in proportion to its diffuse and specular
+    /// value at the hit, mirroring the kernel's selection.
+    #[allow(clippy::too_many_arguments)]
+    fn choose_light(
+        &self,
+        kind: u32,
+        point: [f32; 3],
+        normal: [f32; 3],
+        view: [f32; 3],
+        diffuse_albedo: [f32; 3],
+        specular_energy: [f32; 3],
+        roughness: f32,
+        u: f32,
+    ) -> Option<(usize, f32)> {
+        let mut total = 0.0;
+        for (index, light) in self.set.lights.iter().enumerate() {
+            if kind_index(light.kind) != kind as usize {
+                continue;
+            }
+            total += self.choice_weight(
+                index,
+                point,
+                normal,
+                view,
+                diffuse_albedo,
+                specular_energy,
+                roughness,
+            );
+        }
+        if total <= 0.0 {
+            return None;
+        }
+        let threshold = u.clamp(0.0, 0.999_999) * total;
+        let mut accumulated = 0.0;
+        let mut chosen = None;
+        for (index, light) in self.set.lights.iter().enumerate() {
+            if kind_index(light.kind) != kind as usize {
+                continue;
+            }
+            let weight = self.choice_weight(
+                index,
+                point,
+                normal,
+                view,
+                diffuse_albedo,
+                specular_energy,
+                roughness,
+            );
+            if weight <= 0.0 {
+                continue;
+            }
+            accumulated += weight;
+            chosen = Some(index);
+            if accumulated >= threshold {
+                return Some((index, total / weight));
+            }
+        }
+        chosen.map(|index| {
+            let weight = self.choice_weight(
+                index,
+                point,
+                normal,
+                view,
+                diffuse_albedo,
+                specular_energy,
+                roughness,
+            );
+            (index, total / weight)
+        })
+    }
+
     /// The expected radiance at a page texel after `bounces` diffuse bounces.
     fn radiance(&self, raster: &Rasterised, index: usize, samples: u32, bounces: u32) -> [f32; 3] {
         let texel = raster.texels[index];
@@ -434,9 +544,11 @@ impl<'a> Mirror<'a> {
             let mut origin = point;
             let mut shading_normal = normal;
             let mut throughput = [1.0_f32; 3];
+            // The primary surface's own BSDF is excluded, so the first
+            // direction is cosine-weighted.
+            let mut direction = cosine_hemisphere(shading_normal, rng.uniform(), rng.uniform());
             let mut ended = false;
             for _ in 0..bounces {
-                let direction = cosine_hemisphere(shading_normal, rng.uniform(), rng.uniform());
                 let mut ray_origin = add(origin, mul(shading_normal, 1e-4));
                 let mut transparent_hits = 0_u32;
                 loop {
@@ -490,54 +602,109 @@ impl<'a> Mirror<'a> {
                         ray_origin = add(hit_point, mul(direction, 1e-4));
                         continue;
                     }
-                    let hit_surface =
-                        material_sample(material, material_uv, &self.scene.images);
-                    let path_throughput = throughput;
-                    throughput = cmul(
-                        throughput,
-                        diffuse_albedo(material, &hit_surface),
-                    );
 
-                    let choice = self
-                        .set
-                        .choose_in_kind_at(kind, hit_point, rng.uniform())
-                        .expect("a light that reaches the hit");
-                    let light = &self.set.lights[choice.0];
-                    let emitter = light.sample_emitter(rng.uniform(), rng.uniform());
-                    let contribution = mul(
-                        light.contribution_over_pi(hit_point, hit_normal, emitter),
-                        choice.1,
-                    );
-                    let mut value = cmul(throughput, contribution);
-                    let incoming = if light.kind == LightKind::Sun {
-                        light.direction
+                    let hit_surface = material_sample(material, material_uv, &self.scene.images);
+                    let diffuse = diffuse_albedo(material, &hit_surface);
+                    let specular_energy = specular_energy(material, &hit_surface);
+                    let view = mul(direction, -1.0);
+                    let path_throughput = throughput;
+                    let diffuse_luma = dot(diffuse, LIGHT_LUMA);
+                    let specular_luma = dot(specular_energy, LIGHT_LUMA);
+                    let energy = diffuse_luma + specular_luma;
+                    let specular_pick = if energy > 0.0 {
+                        (specular_luma / energy).clamp(0.0, 1.0)
                     } else {
-                        normalize(sub(emitter, hit_point))
+                        0.0
                     };
-                    let specular = specular_brdf(
-                        material,
-                        &hit_surface,
+
+                    let choice = self.choose_light(
+                        kind,
+                        hit_point,
                         hit_normal,
-                        incoming,
-                        mul(direction, -1.0),
+                        view,
+                        diffuse,
+                        specular_energy,
+                        hit_surface.roughness,
+                        rng.uniform(),
                     );
-                    value = add(
-                        value,
-                        cmul(
-                            cmul(path_throughput, contribution),
-                            mul(specular, std::f32::consts::PI),
-                        ),
-                    );
-                    if light.cast_shadows && value.iter().any(|channel| *channel > 0.0) {
-                        value = mul(
-                            value,
-                            self.shadow_transmission(hit_point, hit_normal, light, emitter),
+                    if let Some((index, inverse)) = choice {
+                        let light = &self.set.lights[index];
+                        let emitter = light.sample_emitter(rng.uniform(), rng.uniform());
+                        let contribution = mul(
+                            light.contribution_over_pi(hit_point, hit_normal, emitter),
+                            inverse,
                         );
+                        let mut value = cmul(path_throughput, cmul(diffuse, contribution));
+                        let incoming = if light.kind == LightKind::Sun {
+                            light.direction
+                        } else {
+                            normalize(sub(emitter, hit_point))
+                        };
+                        let specular =
+                            specular_lobe(material, &hit_surface, hit_normal, incoming, view);
+                        value = add(
+                            value,
+                            mul(
+                                cmul(cmul(path_throughput, contribution), specular),
+                                std::f32::consts::PI,
+                            ),
+                        );
+                        if light.cast_shadows && value.iter().any(|channel| *channel > 0.0) {
+                            value = mul(
+                                value,
+                                self.shadow_transmission(hit_point, hit_normal, light, emitter),
+                            );
+                        }
+                        let sums = &mut sums[kind as usize];
+                        for (sum, value) in sums.iter_mut().zip(value.iter()) {
+                            *sum += value;
+                        }
                     }
-                    let sums = &mut sums[kind as usize];
-                    for (sum, value) in sums.iter_mut().zip(value.iter()) {
-                        *sum += value;
+
+                    let lobe_pick = rng.uniform();
+                    if specular_pick > 0.0 && lobe_pick < specular_pick {
+                        let half = sample_ggx_half(
+                            hit_normal,
+                            hit_surface.roughness,
+                            rng.uniform(),
+                            rng.uniform(),
+                        );
+                        let view_dot_half = dot(view, half);
+                        let next_direction = sub(mul(half, 2.0 * view_dot_half), view);
+                        let next_cosine = dot(hit_normal, next_direction);
+                        let mut carried = false;
+                        if view_dot_half > 0.0 && next_cosine > 0.0 {
+                            let pdf = ggx_pdf(hit_normal, view, half, hit_surface.roughness);
+                            if pdf > 1e-12 {
+                                let specular = specular_lobe(
+                                    material,
+                                    &hit_surface,
+                                    hit_normal,
+                                    normalize(next_direction),
+                                    view,
+                                );
+                                throughput = mul(
+                                    cmul(path_throughput, specular),
+                                    next_cosine / (specular_pick * pdf),
+                                );
+                                direction = normalize(next_direction);
+                                carried = true;
+                            }
+                        }
+                        if !carried {
+                            ended = true;
+                        }
+                    } else {
+                        let diffuse_pick = 1.0 - specular_pick;
+                        if diffuse_pick > 0.0 {
+                            throughput = mul(path_throughput, 1.0 / diffuse_pick);
+                            throughput = cmul(throughput, diffuse);
+                            direction = cosine_hemisphere(hit_normal, rng.uniform(), rng.uniform());
+                        } else {
+                            ended = true;
+                        }
                     }
+
                     origin = hit_point;
                     shading_normal = hit_normal;
                     break;
@@ -655,11 +822,7 @@ struct MaterialSample {
     roughness: f32,
 }
 
-fn material_sample(
-    material: &Material,
-    uv: [f32; 2],
-    images: &[TextureImage],
-) -> MaterialSample {
+fn material_sample(material: &Material, uv: [f32; 2], images: &[TextureImage]) -> MaterialSample {
     let mut base = material.base_color;
     let mut metallic = material.metallic;
     let mut roughness = material.roughness;
@@ -682,9 +845,8 @@ fn material_sample(
 }
 
 fn diffuse_weight(material: &Material, roughness: f32) -> f32 {
-    let share = ((1.0 - specular_energy_weight(roughness))
-        * material.specular_share_scale())
-    .clamp(0.0, 1.0);
+    let share = ((1.0 - specular_energy_weight(roughness)) * material.specular_share_scale())
+        .clamp(0.0, 1.0);
     1.0 - share
 }
 
@@ -695,47 +857,148 @@ fn diffuse_albedo(material: &Material, sample: &MaterialSample) -> [f32; 3] {
     )
 }
 
+const LIGHT_LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
 fn smith_g1(cosine: f32, alpha_sq: f32) -> f32 {
     2.0 * cosine / (cosine + (alpha_sq + (1.0 - alpha_sq) * cosine * cosine).sqrt())
 }
 
-fn specular_brdf(
+fn ggx_distribution(n_dot_h: f32, alpha_sq: f32) -> f32 {
+    let n_dot_h_sq = n_dot_h * n_dot_h;
+    let denominator = n_dot_h_sq * alpha_sq + (1.0 - n_dot_h_sq);
+    alpha_sq / (std::f32::consts::PI * denominator * denominator)
+}
+
+fn specular_energy(material: &Material, sample: &MaterialSample) -> [f32; 3] {
+    let complement =
+        (1.0 - specular_energy_weight(sample.roughness)) * material.specular_share_scale();
+    std::array::from_fn(|channel| {
+        complement * (1.0 - sample.metallic) + sample.base[channel] * sample.metallic
+    })
+}
+
+fn white_multiple(normal: [f32; 3], incoming: [f32; 3], outgoing: [f32; 3], roughness: f32) -> f32 {
+    let n_dot_i = dot(normal, incoming);
+    let n_dot_o = dot(normal, outgoing);
+    if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
+        return 0.0;
+    }
+    let limited = roughness.clamp(1e-3, 1.0);
+    let inside = white_albedo(n_dot_i.clamp(0.0, 1.0), limited);
+    let outside = white_albedo(n_dot_o.clamp(0.0, 1.0), limited);
+    let average = white_albedo_average(limited);
+    (1.0 - inside) * (1.0 - outside) / (std::f32::consts::PI * (1.0 - average).max(1e-4))
+}
+
+fn dielectric_specular(
+    material: &Material,
+    sample: &MaterialSample,
+    normal: [f32; 3],
+    incoming: [f32; 3],
+    outgoing: [f32; 3],
+) -> f32 {
+    let n_dot_i = dot(normal, incoming);
+    let n_dot_o = dot(normal, outgoing);
+    if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
+        return 0.0;
+    }
+    let half_sum = add(incoming, outgoing);
+    if dot(half_sum, half_sum) < 1e-12 {
+        return 0.0;
+    }
+    let half = normalize(half_sum);
+    let n_dot_h = dot(normal, half).max(0.0);
+    if n_dot_h <= 0.0 {
+        return 0.0;
+    }
+    let roughness = sample.roughness.clamp(1e-3, 1.0);
+    let alpha = roughness * roughness;
+    let alpha_sq = alpha * alpha;
+    let distribution = ggx_distribution(n_dot_h, alpha_sq);
+    let geometry = smith_g1(n_dot_i, alpha_sq) * smith_g1(n_dot_o, alpha_sq);
+    let f0 = (0.04 * material.specular_share_scale()).clamp(0.0, 1.0);
+    let f90 = material.specular_factor.clamp(0.0, 1.0);
+    let fresnel_cosine = dot(half, outgoing).clamp(0.0, 1.0);
+    let fresnel = f0 + (f90 - f0) * (1.0 - fresnel_cosine).powi(5);
+    let cosines = 4.0 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4);
+    let single = distribution * geometry * fresnel / cosines;
+    let average_fresnel = f0 + (f90 - f0) / 21.0;
+    let multiple =
+        average_fresnel * average_fresnel * white_multiple(normal, incoming, outgoing, roughness);
+    single + multiple
+}
+
+fn white_specular(normal: [f32; 3], incoming: [f32; 3], outgoing: [f32; 3], roughness: f32) -> f32 {
+    let n_dot_i = dot(normal, incoming);
+    let n_dot_o = dot(normal, outgoing);
+    if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
+        return 0.0;
+    }
+    let half_sum = add(incoming, outgoing);
+    if dot(half_sum, half_sum) < 1e-12 {
+        return 0.0;
+    }
+    let half = normalize(half_sum);
+    let n_dot_h = dot(normal, half).max(0.0);
+    if n_dot_h <= 0.0 {
+        return 0.0;
+    }
+    let limited = roughness.clamp(1e-3, 1.0);
+    let alpha = limited * limited;
+    let alpha_sq = alpha * alpha;
+    let distribution = ggx_distribution(n_dot_h, alpha_sq);
+    let geometry = smith_g1(n_dot_i, alpha_sq) * smith_g1(n_dot_o, alpha_sq);
+    let single = distribution * geometry / (4.0 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4));
+    single + white_multiple(normal, incoming, outgoing, limited)
+}
+
+fn specular_lobe(
     material: &Material,
     sample: &MaterialSample,
     normal: [f32; 3],
     incoming: [f32; 3],
     outgoing: [f32; 3],
 ) -> [f32; 3] {
-    let n_dot_i = dot(normal, incoming);
-    let n_dot_o = dot(normal, outgoing);
-    if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
-        return [0.0; 3];
-    }
-    let half_sum = add(incoming, outgoing);
-    if dot(half_sum, half_sum) < 1e-12 {
-        return [0.0; 3];
-    }
-    let half = normalize(half_sum);
-    let n_dot_h = dot(normal, half).max(0.0);
-    if n_dot_h <= 0.0 {
-        return [0.0; 3];
-    }
-    let roughness = sample.roughness.clamp(1e-3, 1.0);
-    let alpha = roughness * roughness;
-    let alpha_sq = alpha * alpha;
-    let n_dot_h_sq = n_dot_h * n_dot_h;
-    let denominator = n_dot_h_sq * alpha_sq + (1.0 - n_dot_h_sq);
-    let distribution = alpha_sq / (std::f32::consts::PI * denominator * denominator);
-    let geometry = smith_g1(n_dot_i, alpha_sq) * smith_g1(n_dot_o, alpha_sq);
-    let dielectric_f0 = (0.04 * material.specular_share_scale()).clamp(0.0, 1.0);
-    let cosine = (1.0 - dot(half, outgoing).clamp(0.0, 1.0)).powf(5.0);
-    let cosines = 4.0 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4);
+    let dielectric = dielectric_specular(material, sample, normal, incoming, outgoing);
+    let white = white_specular(normal, incoming, outgoing, sample.roughness);
     std::array::from_fn(|channel| {
-        let f0 = dielectric_f0 * (1.0 - sample.metallic)
-            + sample.base[channel] * sample.metallic;
-        let fresnel = f0 + (1.0 - f0) * cosine;
-        distribution * geometry * fresnel / cosines
+        dielectric * (1.0 - sample.metallic) + sample.base[channel] * white * sample.metallic
     })
+}
+
+fn sample_ggx_half(normal: [f32; 3], roughness: f32, u1: f32, u2: f32) -> [f32; 3] {
+    let limited = roughness.clamp(1e-3, 1.0);
+    let alpha = limited * limited;
+    let alpha_sq = alpha * alpha;
+    let u1 = u1.clamp(1e-6, 1.0 - 1e-6);
+    let cos_h = ((1.0 - u1) / (1.0 + (alpha_sq - 1.0) * u1)).max(0.0).sqrt();
+    let sin_h = (1.0 - cos_h * cos_h).max(0.0).sqrt();
+    let phi = 2.0 * std::f32::consts::PI * u2;
+    let helper = if normal[0].abs() > 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let tangent = normalize(cross(helper, normal));
+    let bitangent = cross(normal, tangent);
+    normalize(add(
+        add(
+            mul(tangent, sin_h * phi.cos()),
+            mul(bitangent, sin_h * phi.sin()),
+        ),
+        mul(normal, cos_h),
+    ))
+}
+
+fn ggx_pdf(normal: [f32; 3], view: [f32; 3], half: [f32; 3], roughness: f32) -> f32 {
+    let n_dot_h = dot(normal, half).max(0.0);
+    let v_dot_h = dot(view, half).max(0.0);
+    if n_dot_h <= 0.0 || v_dot_h <= 0.0 {
+        return 0.0;
+    }
+    let limited = roughness.clamp(1e-3, 1.0);
+    let alpha = limited * limited;
+    ggx_distribution(n_dot_h, alpha * alpha) * n_dot_h / (4.0 * v_dot_h)
 }
 
 fn open() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
@@ -829,12 +1092,7 @@ fn a_constant_srgb_texture_decodes_to_linear_light() {
 
 /// A grey ceiling at one roughness, metallic factor and specular factor over
 /// the white floor.
-fn roughness_furnace(
-    roughness: f32,
-    metallic: f32,
-    base: f32,
-    specular_factor: f32,
-) -> Scene {
+fn roughness_furnace(roughness: f32, metallic: f32, base: f32, specular_factor: f32) -> Scene {
     let mut ceiling = white_material();
     ceiling.base_color = [base; 3];
     ceiling.roughness = roughness;
@@ -1304,6 +1562,7 @@ fn direct_bake() -> BakeDescription {
             samples: 1,
             bounces: 0,
             diffuse_bounces: 0,
+            glossy_bounces: 0,
             indirect_clamp: 0.0,
             seed: 0,
             gain: 1.0,

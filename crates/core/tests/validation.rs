@@ -315,12 +315,20 @@ fn the_tracing_settings_must_be_sane() {
     let mut value = minimal();
     value.settings.bounces = 2;
     value.settings.diffuse_bounces = 2;
+    value.settings.glossy_bounces = 2;
     value.validate().expect("equal bounce counts are allowed");
 
     let mut value = minimal();
     value.settings.bounces = 2;
     value.settings.diffuse_bounces = 3;
+    value.settings.glossy_bounces = 2;
     assert_problem(&value, "settings.diffuseBounces is above settings.bounces");
+
+    let mut value = minimal();
+    value.settings.bounces = 2;
+    value.settings.diffuse_bounces = 2;
+    value.settings.glossy_bounces = 3;
+    assert_problem(&value, "settings.glossyBounces is above settings.bounces");
 
     for clamp in [0.0, 1.0] {
         let mut value = minimal();
@@ -512,6 +520,7 @@ fn omitted_fields_take_their_defaults() {
     assert_eq!(value.settings.samples, 1024);
     assert_eq!(value.settings.bounces, 10);
     assert_eq!(value.settings.diffuse_bounces, 8);
+    assert_eq!(value.settings.glossy_bounces, 8);
     assert_eq!(value.settings.indirect_clamp, 1.0);
     assert_eq!(value.settings.seed, 0);
     assert_eq!(value.settings.gain, 1.0);
@@ -520,6 +529,22 @@ fn omitted_fields_take_their_defaults() {
     assert_eq!(value.settings.footprint_loaded_size, 2048);
     assert_eq!(value.settings.footprint_epsilon, 0.000002);
     assert_eq!(value.settings.footprint_target_epsilon, 0.001);
+}
+
+#[test]
+fn the_glossy_bounce_count_round_trips() {
+    let settings: Settings =
+        serde_json::from_value(serde_json::json!({})).expect("the omitted setting defaults");
+    assert_eq!(settings.glossy_bounces, 8, "the production depth");
+
+    let settings: Settings = serde_json::from_value(serde_json::json!({ "glossyBounces": 3 }))
+        .expect("the camel-case setting");
+    assert_eq!(settings.glossy_bounces, 3);
+
+    let text = serde_json::to_string(&settings).expect("the settings serialize");
+    assert!(text.contains("\"glossyBounces\":3"), "{text}");
+    let back: Settings = serde_json::from_str(&text).expect("the settings parse again");
+    assert_eq!(back.glossy_bounces, 3);
 }
 
 #[test]
@@ -650,6 +675,7 @@ fn the_sample_and_bounce_counts_stay_inside_a_footprint_counter() {
     value.settings.samples = 1024;
     value.settings.bounces = 8;
     value.settings.diffuse_bounces = 8;
+    value.settings.glossy_bounces = 8;
     value
         .validate()
         .expect("a production setting fits one counter");

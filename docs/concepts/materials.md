@@ -43,14 +43,26 @@ Fresnel F0 ratio to IOR 1.5. The diffuse weight follows a table measured from
 uniform panel references at that neutral level, across the roughness range. The
 table is linear between the measured points.
 
+The measured quantity is the diffuse retention at normal incidence. Its
+complement is the normal-incidence specular share, not the lobe's average over
+the sphere: the uniform panels measured the normal-direction value.
+
 The specular factor scales the share: 1.0 keeps the measured share, 0 leaves
 the whole diffuse lobe, and a factor above the neutral enlarges the share. The
 diffuse weight takes the remainder. At an indirect hit, a dielectric reflects
-its diffuse colour times that remaining weight and keeps the complementary
-specular share. That share is achromatic. A metal reflects its coloured base
-colour times its metalness. This metal share is
-an energy-only approximation: the bake does not model the metal lobe's direction
-or roughness, so a scene with large metal areas can differ from the reference.
+its diffuse colour times that remaining weight and a directional GGX specular
+lobe. The lobe keeps its Fresnel rise toward grazing; it is sampled into the
+path and its reflection continues to the next surface, so specular
+interreflection is traced. The continuation depth is `glossyBounces` in the bake
+description; the map's specular content saturates by depth two, and the
+production depth has headroom. A metal reflects its coloured base colour through
+a white lobe with the multiple-scatter energy that restores a rough metal's
+reflectance toward its base colour.
+
+The stored map carries the incident light divided by pi. A texel whose primary
+surface is a full metal stores zero, because the diffuse closure does not
+exist there; a partial metal stores the same incident light as a dielectric,
+and the consumer applies its diffuse colour and metalness at run time.
 
 The bake does not read `specularColorFactor` or the specular texture. A coloured
 or textured specular reflection is a known limitation of the model.

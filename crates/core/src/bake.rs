@@ -377,6 +377,14 @@ pub struct Settings {
     /// Diffuse bounces.
     #[serde(default = "default_diffuse_bounces")]
     pub diffuse_bounces: u32,
+    /// Glossy continuation bounces.
+    ///
+    /// The depth a path may follow the specular lobe. One continuation traces
+    /// the specular interreflection that the reference's diffuse pass carries;
+    /// the level saturates by depth two, and the production depth is eight so a
+    /// converged value leaves headroom.
+    #[serde(default = "default_glossy_bounces")]
+    pub glossy_bounces: u32,
     /// The indirect clamp. Zero means no clamp.
     #[serde(default = "default_clamp")]
     pub indirect_clamp: f32,
@@ -436,6 +444,7 @@ impl Default for Settings {
             samples: default_samples(),
             bounces: default_bounces(),
             diffuse_bounces: default_diffuse_bounces(),
+            glossy_bounces: default_glossy_bounces(),
             indirect_clamp: default_clamp(),
             seed: default_seed(),
             gain: one(),
@@ -856,6 +865,9 @@ impl BakeDescription {
         if self.settings.diffuse_bounces > self.settings.bounces {
             problems.push("settings.diffuseBounces is above settings.bounces".to_owned());
         }
+        if self.settings.glossy_bounces > self.settings.bounces {
+            problems.push("settings.glossyBounces is above settings.bounces".to_owned());
+        }
         let footprint_hits_per_texel = u64::from(self.settings.samples)
             .saturating_mul(u64::from(self.settings.diffuse_bounces) + 1)
             .saturating_mul(FOOTPRINT_HITS_PER_BOUNCE);
@@ -932,6 +944,10 @@ fn default_bounces() -> u32 {
 }
 
 fn default_diffuse_bounces() -> u32 {
+    8
+}
+
+fn default_glossy_bounces() -> u32 {
     8
 }
 

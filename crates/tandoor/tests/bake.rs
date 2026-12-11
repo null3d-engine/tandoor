@@ -112,6 +112,7 @@ fn scaled_description(scene: &std::path::Path, unit_scale: f32, divide: f32, tag
     description.settings.samples = 1;
     description.settings.bounces = 0;
     description.settings.diffuse_bounces = 0;
+    description.settings.glossy_bounces = 0;
     description.settings.indirect_clamp = 0.0;
     let light = &mut description.lights[0];
     light.position = Some([0.8 / divide, 1.5 / divide, 0.8 / divide]);
@@ -301,6 +302,10 @@ fn a_gpu_bake_reports_the_traced_settings() {
         let settings = BakeDescription::load(&description).expect("bake").settings;
         settings.diffuse_bounces.min(settings.bounces)
     };
+    let expected_glossy = {
+        let settings = BakeDescription::load(&description).expect("bake").settings;
+        settings.glossy_bounces
+    };
     let mut events = Vec::new();
     let report = bake(&options, &CancellationToken::new(), |progress| {
         events.push(progress)
@@ -309,6 +314,7 @@ fn a_gpu_bake_reports_the_traced_settings() {
 
     assert_eq!(report.mode, TraceMode::Hardware);
     assert_eq!(report.diffuse_bounces, expected_bounces);
+    assert_eq!(report.glossy_bounces, expected_glossy);
     assert_eq!(report.samples, 2, "the override is the traced count");
     assert!(report.texels.valid_texels > 0);
     assert!(!report.adapter.name.is_empty());
@@ -334,6 +340,7 @@ fn a_gpu_bake_reports_the_traced_settings() {
     assert_eq!(value["trace"]["mode"], "hardware");
     assert_eq!(value["trace"]["diffuseBounces"], expected_bounces);
     assert_eq!(value["settings"]["diffuseBounces"], expected_bounces);
+    assert_eq!(value["settings"]["glossyBounces"], expected_glossy);
     assert_eq!(value["trace"]["samples"], 2);
     assert_eq!(value["trace"]["bvhNodes"], 0);
     assert!(value["timings"]["structures"].is_number());
@@ -698,6 +705,7 @@ fn the_demo_page_reports_its_footprint_share() {
     description.scene.file = demo_dir().join("demo-room.glb").display().to_string();
     description.settings.bounces = 1;
     description.settings.diffuse_bounces = 1;
+    description.settings.glossy_bounces = 1;
     description.settings.samples = 1;
     let path = write_description(&description, "footprint");
     let mut options = options();
@@ -851,6 +859,7 @@ fn a_one_target_page_relies_on_its_target_band() {
         description.settings.samples = 16;
         description.settings.bounces = 10;
         description.settings.diffuse_bounces = 8;
+        description.settings.glossy_bounces = 8;
         description.settings.footprint_ring_texels = ring;
         description.settings.footprint_epsilon = 2e-6;
         description.settings.footprint_target_epsilon = target_epsilon;
@@ -874,6 +883,7 @@ fn a_one_target_page_relies_on_its_target_band() {
     full.settings.samples = 16;
     full.settings.bounces = 1;
     full.settings.diffuse_bounces = 1;
+    full.settings.glossy_bounces = 1;
     full.settings.footprint_epsilon = 2e-6;
     full.settings.footprint_target_epsilon = 1e-3;
     let path = write_description(&full, "subset-full");
@@ -1069,6 +1079,7 @@ fn a_page_sampled_size_reaches_the_manifest() {
     description.settings.samples = 1;
     description.settings.bounces = 0;
     description.settings.diffuse_bounces = 0;
+    description.settings.glossy_bounces = 0;
     let path = write_description(&description, "page-sampled");
     let output = temp_dir("page-sampled-out");
 

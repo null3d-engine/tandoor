@@ -156,6 +156,90 @@ pub fn specular_energy_weight(roughness: f32) -> f32 {
     POINTS[index] + (POINTS[index + 1] - POINTS[index]) * fraction
 }
 
+/// The cosine-weighted average of [`WHITE_ALBEDO`] over the view hemisphere.
+pub const WHITE_ALBEDO_AVERAGE: [f32; 21] = [
+    0.998698, 0.998668, 0.9982678, 0.9965675, 0.9927811, 0.9857764, 0.974667, 0.9589047, 0.9381856,
+    0.9107817, 0.8788066, 0.839847, 0.7958991, 0.7484389, 0.6961488, 0.6419913, 0.5856305,
+    0.5316395, 0.4772483, 0.4252207, 0.376062,
+];
+
+/// The single-scatter white GGX directional reflectance at 17 view cosines
+/// between zero and one, for each roughness step. Row-major.
+pub const WHITE_ALBEDO: [f32; 357] = [
+    0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0,
+    0.9991142, 0.9997728, 0.9999463, 0.9998869, 1.000012, 0.9999479, 1.00002, 0.9999602, 0.9999602,
+    0.9999776, 0.9999695, 0.9999812, 0.9999982, 0.9999954, 0.9999885, 0.9999933, 0.0, 0.9842422,
+    0.9963156, 0.9982913, 0.9991565, 0.9993911, 0.9993976, 0.9996993, 0.9997712, 0.9997852,
+    0.9998035, 0.9998512, 0.9998868, 0.9998129, 0.9998977, 0.999913, 0.9999005, 0.0, 0.9358637,
+    0.9800568, 0.9908906, 0.9946366, 0.9967557, 0.9977306, 0.9983218, 0.9988467, 0.9988882,
+    0.9989232, 0.9991694, 0.9991723, 0.999321, 0.9993829, 0.999489, 0.9994752, 0.0, 0.8930191,
+    0.9460527, 0.9720168, 0.9831482, 0.9892094, 0.9923237, 0.994291, 0.9953058, 0.9965398,
+    0.9968069, 0.9973455, 0.9975925, 0.9981555, 0.9979086, 0.9982185, 0.9984094, 0.0, 0.8761524,
+    0.907651, 0.9398851, 0.9606886, 0.9730329, 0.9807009, 0.9845718, 0.9886992, 0.9910055,
+    0.991437, 0.9933689, 0.9937919, 0.9945401, 0.9949268, 0.9954423, 0.9956073, 0.0, 0.8803935,
+    0.8798743, 0.9048196, 0.9299508, 0.9476318, 0.9601908, 0.9690952, 0.9740073, 0.9787116,
+    0.9821991, 0.9846554, 0.9864454, 0.988125, 0.9893842, 0.9900501, 0.9907944, 0.0, 0.882209,
+    0.8684862, 0.8788419, 0.8975182, 0.9181052, 0.9315902, 0.9439651, 0.9541223, 0.9608733,
+    0.9662165, 0.9709791, 0.9738023, 0.9764428, 0.9784105, 0.980817, 0.9820883, 0.0, 0.8777533,
+    0.8573632, 0.8634495, 0.8734371, 0.885512, 0.9017167, 0.9144534, 0.9266864, 0.9356026,
+    0.9442589, 0.9507158, 0.9548388, 0.9592476, 0.9610735, 0.965127, 0.9673454, 0.0, 0.8818208,
+    0.8552154, 0.8429261, 0.8480615, 0.8561133, 0.8688005, 0.8796022, 0.8901528, 0.9013935,
+    0.9120509, 0.919822, 0.9277529, 0.9325659, 0.9386448, 0.9420917, 0.9466061, 0.0, 0.8697822,
+    0.8464532, 0.8339041, 0.8293565, 0.8300629, 0.8340713, 0.8469253, 0.8574452, 0.8653375,
+    0.8747941, 0.8830026, 0.8912684, 0.8994328, 0.9060452, 0.910834, 0.9164211, 0.0, 0.8605306,
+    0.8334071, 0.8167223, 0.8085217, 0.8018643, 0.8049117, 0.8092104, 0.8160291, 0.8243757,
+    0.8331535, 0.8407326, 0.8485361, 0.8539804, 0.862648, 0.869305, 0.8754265, 0.0, 0.8340334,
+    0.818789, 0.7952237, 0.7830184, 0.778146, 0.7729236, 0.7755771, 0.7761513, 0.780968, 0.7846189,
+    0.79117, 0.7981929, 0.8045339, 0.8112546, 0.818724, 0.8254138, 0.0, 0.8178115, 0.7927916,
+    0.7778843, 0.7610895, 0.7496246, 0.7430306, 0.737697, 0.7370461, 0.7346454, 0.7366962,
+    0.7401394, 0.7450901, 0.7486668, 0.7547176, 0.7602245, 0.7645203, 0.0, 0.7932086, 0.7680288,
+    0.7459656, 0.7295206, 0.7153153, 0.7071927, 0.6995559, 0.6929786, 0.6881856, 0.685616,
+    0.6864035, 0.6872587, 0.6882595, 0.6902179, 0.6955817, 0.6982751, 0.0, 0.7631929, 0.7363774,
+    0.7155155, 0.697876, 0.6787761, 0.6676289, 0.656004, 0.6468157, 0.6408713, 0.6336998,
+    0.6306537, 0.6292188, 0.6274271, 0.6263931, 0.6266455, 0.6276105, 0.0, 0.7266523, 0.7012973,
+    0.6814053, 0.6583202, 0.6403583, 0.6251782, 0.6123233, 0.6006482, 0.5899855, 0.5788494,
+    0.5748822, 0.5694229, 0.5628766, 0.5606055, 0.5563611, 0.5544527, 0.0, 0.6930145, 0.668275,
+    0.6427459, 0.6191991, 0.6001776, 0.5833005, 0.5672695, 0.5539186, 0.540444, 0.5306367,
+    0.5213666, 0.5109298, 0.5044402, 0.497443, 0.4905544, 0.4845365, 0.0, 0.6576055, 0.6290328,
+    0.6034156, 0.5809747, 0.5568617, 0.5368784, 0.5209719, 0.5039784, 0.491076, 0.4789994,
+    0.4663091, 0.455633, 0.4434003, 0.4342096, 0.4269445, 0.4212469, 0.0, 0.6183801, 0.5877496,
+    0.5578598, 0.5352152, 0.5137922, 0.4904091, 0.4733977, 0.4573303, 0.4416077, 0.4268088,
+    0.4140588, 0.401169, 0.389487, 0.3792852, 0.3690446, 0.3594719, 0.0, 0.5780674, 0.5449239,
+    0.5164681, 0.4887484, 0.465856, 0.4471432, 0.4270735, 0.4094348, 0.394222, 0.3776711,
+    0.3632561, 0.3511361, 0.3374298, 0.3277, 0.3183912, 0.3066471,
+];
+
+/// The white lobe's hemisphere-average reflectance at one roughness.
+pub fn white_albedo_average(roughness: f32) -> f32 {
+    let scaled = roughness.clamp(0.0, 1.0) * 20.0;
+    let index = scaled.floor() as usize;
+    if index >= 20 {
+        return WHITE_ALBEDO_AVERAGE[20];
+    }
+    let fraction = scaled - index as f32;
+    WHITE_ALBEDO_AVERAGE[index]
+        + (WHITE_ALBEDO_AVERAGE[index + 1] - WHITE_ALBEDO_AVERAGE[index]) * fraction
+}
+
+/// The white lobe's directional reflectance at one view cosine and roughness.
+pub fn white_albedo(cosine: f32, roughness: f32) -> f32 {
+    let scaled = roughness.clamp(0.0, 1.0) * 20.0;
+    let row = scaled.floor() as usize;
+    let next_row = (row + 1).min(20);
+    let fraction_row = scaled - row as f32;
+    let scaled_column = cosine.clamp(0.0, 1.0) * 16.0;
+    let column = (scaled_column.floor() as usize).min(16);
+    let next_column = (column + 1).min(16);
+    let fraction_column = scaled_column - column as f32;
+    let low = WHITE_ALBEDO[row * 17 + column]
+        + (WHITE_ALBEDO[row * 17 + next_column] - WHITE_ALBEDO[row * 17 + column])
+            * fraction_column;
+    let high = WHITE_ALBEDO[next_row * 17 + column]
+        + (WHITE_ALBEDO[next_row * 17 + next_column] - WHITE_ALBEDO[next_row * 17 + column])
+            * fraction_column;
+    low + (high - low) * fraction_row
+}
+
 impl Material {
     /// The scale of the measured neutral specular share.
     ///
@@ -1560,5 +1644,144 @@ mod tests {
         let middle = (MEASURED[0] + MEASURED[1]) * 0.5;
         assert!((specular_energy_weight(0.025) - middle).abs() <= 1e-6);
         assert_eq!(specular_energy_weight(1.5), MEASURED[20]);
+    }
+
+    /// A deterministic uniform draw for the optical tests.
+    fn test_uniform(state: &mut u32) -> f32 {
+        *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*state >> 8) as f32 / 16_777_216.0
+    }
+
+    fn test_smith_g1(cosine: f32, alpha_sq: f32) -> f32 {
+        2.0 * cosine / (cosine + (alpha_sq + (1.0 - alpha_sq) * cosine * cosine).sqrt())
+    }
+
+    /// The dielectric lobe restores the energy single scattering loses.
+    ///
+    /// The reference-direction DHR is the single-scatter integral plus the
+    /// Kulla-Conty multiple-scatter term: the average Fresnel squared times the
+    /// white lobe's lost energy. The term is physical, so the result stays
+    /// within the energy bounds rather than being fitted to a measured
+    /// complement.
+    #[test]
+    fn the_dielectric_lobe_restores_its_lost_energy() {
+        let mut state = 0x9e37_79b9u32;
+        for factor in [1.0_f32, 0.5, 0.0] {
+            for index in 0..21 {
+                let roughness = index as f32 / 20.0;
+                let f0 = (0.04 * factor).clamp(0.0, 1.0);
+                let f90 = factor.clamp(0.0, 1.0);
+                let alpha = roughness * roughness;
+                let alpha_sq = alpha * alpha;
+                let samples = 100_000;
+                let mut sum = 0.0_f64;
+                for _ in 0..samples {
+                    let u1 = test_uniform(&mut state);
+                    let _ = test_uniform(&mut state);
+                    let cos_h = ((1.0 - u1) / (1.0 + (alpha_sq - 1.0) * u1)).max(0.0).sqrt();
+                    let incident_cosine = 2.0 * cos_h * cos_h - 1.0;
+                    if incident_cosine > 0.0 {
+                        let geometry = test_smith_g1(incident_cosine, alpha_sq);
+                        let fresnel = f0 + (f90 - f0) * (1.0 - cos_h).powi(5);
+                        sum += f64::from(geometry * fresnel);
+                    }
+                }
+                let single = (sum / samples as f64) as f32;
+                let average_fresnel = f0 + (f90 - f0) / 21.0;
+                let multiple =
+                    average_fresnel * average_fresnel * (1.0 - white_albedo(1.0, roughness));
+                assert!(multiple >= 0.0, "factor {factor} roughness {roughness}");
+                let dhr = single + multiple;
+                assert!(
+                    dhr >= single && dhr <= 1.0 + 1e-3,
+                    "factor {factor} roughness {roughness}: DHR {dhr} from single {single}"
+                );
+            }
+        }
+    }
+
+    /// The Fresnel profile stays physical: the reference direction is not
+    /// forced to the complement, so grazing reflectance rises with the angle.
+    #[test]
+    fn the_dielectric_lobe_keeps_its_fresnel_profile() {
+        let mut state = 0xdead_beefu32;
+        for roughness in [0.3_f32, 0.6, 1.0] {
+            let alpha = roughness * roughness;
+            let alpha_sq = alpha * alpha;
+            let samples = 100_000;
+            let mut dhr = [0.0_f32; 2];
+            for (slot, view_cosine) in [1.0_f32, 0.01].into_iter().enumerate() {
+                let sine = (1.0 - view_cosine * view_cosine).max(0.0).sqrt();
+                let mut sum = 0.0_f64;
+                for _ in 0..samples {
+                    let u1 = test_uniform(&mut state);
+                    let u2 = test_uniform(&mut state);
+                    let cos_h = ((1.0 - u1) / (1.0 + (alpha_sq - 1.0) * u1)).max(0.0).sqrt();
+                    let sin_h = (1.0 - cos_h * cos_h).max(0.0).sqrt();
+                    let phi = 2.0 * std::f32::consts::PI * u2;
+                    let view_dot_half = sine * sin_h * phi.cos() + view_cosine * cos_h;
+                    if view_dot_half <= 0.0 {
+                        continue;
+                    }
+                    let incident_cosine = 2.0 * view_dot_half * cos_h - view_cosine;
+                    if incident_cosine > 0.0 {
+                        let geometry = test_smith_g1(incident_cosine, alpha_sq)
+                            * test_smith_g1(view_cosine, alpha_sq);
+                        let fresnel = 0.04 + 0.96 * (1.0 - view_dot_half).powi(5);
+                        sum +=
+                            f64::from(geometry * fresnel * view_dot_half / (view_cosine * cos_h));
+                    }
+                }
+                dhr[slot] = (sum / samples as f64) as f32;
+            }
+            assert!(
+                dhr[1].is_finite() && dhr[1] > dhr[0],
+                "roughness {roughness}: grazing {} must exceed normal {}",
+                dhr[1],
+                dhr[0]
+            );
+        }
+    }
+
+    /// The white-metal lobe returns the base reflectance.
+    ///
+    /// The single-scatter part is integrated with GGX sampling; the
+    /// multiple-scatter part is integrated with cosine sampling against the
+    /// table. A full metal therefore reflects its base colour at every
+    /// roughness.
+    #[test]
+    fn the_white_metal_lobe_returns_the_base_reflectance() {
+        let mut state = 0x1234_5678u32;
+        for index in 0..21 {
+            let roughness = index as f32 / 20.0;
+            let alpha = roughness * roughness;
+            let alpha_sq = alpha * alpha;
+            let samples = 100_000;
+            let mut single = 0.0_f64;
+            let mut multiple = 0.0_f64;
+            for _ in 0..samples {
+                let u1 = test_uniform(&mut state);
+                let _ = test_uniform(&mut state);
+                let cos_h = ((1.0 - u1) / (1.0 + (alpha_sq - 1.0) * u1)).max(0.0).sqrt();
+                let incident_cosine = 2.0 * cos_h * cos_h - 1.0;
+                if incident_cosine > 0.0 {
+                    single += f64::from(test_smith_g1(incident_cosine, alpha_sq));
+                }
+                // A cosine-weighted incident direction for the multiple term.
+                let incident = (1.0 - u1).max(0.0).sqrt();
+                multiple += f64::from(
+                    (1.0 - white_albedo(incident, roughness))
+                        / (1.0 - white_albedo_average(roughness)).max(1e-4),
+                );
+            }
+            let single = (single / samples as f64) as f32;
+            let multiple = (multiple / samples as f64) as f32;
+            let outside = white_albedo(1.0, roughness);
+            let dhr = single + multiple * (1.0 - outside);
+            assert!(
+                (dhr - 1.0).abs() <= 0.02,
+                "roughness {roughness}: the white metal DHR is {dhr}"
+            );
+        }
     }
 }

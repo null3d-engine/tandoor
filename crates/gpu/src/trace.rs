@@ -274,7 +274,8 @@ struct GpuMaterial {
     /// colour factor's alpha and the glTF specular factor times the IOR F0
     /// scale.
     alpha: [f32; 4],
-    /// The base and metallic-roughness bucket indices, then two spare words.
+    /// The base and metallic-roughness bucket indices, the glTF specular
+    /// factor's bits and a spare word.
     buckets: [u32; 4],
 }
 
@@ -308,6 +309,8 @@ struct Uniforms {
     page_end: u32,
     light_count: u32,
     bounces: u32,
+    /// The depth a path may follow the specular lobe.
+    glossy_bounces: u32,
     cull_mask: u32,
     direct_count: u32,
     direction_count: u32,
@@ -317,7 +320,6 @@ struct Uniforms {
     direction_offset: f32,
     /// The squared radius of the loader's padding ring, in bake-page texels.
     band_squared: f32,
-    pad2: f32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -594,6 +596,12 @@ pub fn trace_page(
         .settings
         .diffuse_bounces
         .min(inputs.bake.settings.bounces);
+    // The glossy continuation depth is capped by the same total bounce count.
+    let glossy_bounces = inputs
+        .bake
+        .settings
+        .glossy_bounces
+        .min(inputs.bake.settings.bounces);
     let width = inputs.raster.width;
     let height = inputs.raster.height;
     // The loader's ring is a UV distance; the kernel compares it against the
@@ -730,6 +738,7 @@ pub fn trace_page(
                 page_end: chunk_end as u32,
                 light_count: trace.light_count,
                 bounces,
+                glossy_bounces,
                 cull_mask: 0,
                 direct_count: trace.direct_count,
                 direction_count: trace.direction_count,
@@ -737,7 +746,6 @@ pub fn trace_page(
                 clamp: inputs.bake.settings.indirect_clamp,
                 direction_offset: trace.direction_offset,
                 band_squared,
-                pad2: 0.0,
             };
             expected_texels += (chunk_end - chunk_start) as u64;
 
@@ -1069,6 +1077,7 @@ fn trace_direction(
                 page_end: chunk_end as u32,
                 light_count: 0,
                 bounces: 0,
+                glossy_bounces: 0,
                 cull_mask: 0,
                 direct_count: 0,
                 direction_count: trace.direction_count,
@@ -1076,7 +1085,6 @@ fn trace_direction(
                 clamp: 0.0,
                 direction_offset: trace.direction_offset,
                 band_squared: 0.0,
-                pad2: 0.0,
             };
             expected += (chunk_end - chunk_start) as u64;
 
@@ -2630,7 +2638,12 @@ fn material_records(scene: &Scene, textures: &UploadedTextures) -> Vec<GpuMateri
                     pack_wrap(material.base_color_texture),
                     pack_wrap(material.metallic_roughness_texture),
                 ],
-                buckets: [base_bucket, metallic_bucket, 0, 0],
+                buckets: [
+                    base_bucket,
+                    metallic_bucket,
+                    material.specular_factor.max(0.0).to_bits(),
+                    0,
+                ],
                 base_transform: transform_record(material.base_color_texture),
                 base_scale: scale_record(material.base_color_texture),
                 metallic_transform: transform_record(material.metallic_roughness_texture),
