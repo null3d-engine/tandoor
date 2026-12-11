@@ -109,8 +109,6 @@ struct Uniforms {
 /// xyz is the primary direct light, w the primary alpha times the metal
 /// presence.
 @group(0) @binding(47) var<storage, read_write> batch_head: array<vec4f>;
-/// The finalize pass's own coverage counter, separate from the batch counter.
-@group(0) @binding(48) var<storage, read_write> finalize_texels: atomic<u32>;
 
 /// One light of the direction map.
 ///
@@ -1726,13 +1724,15 @@ fn shade(index: u32) {
 }
 
 /// Write the radiance of one batched texel from its accumulated paths.
+///
+/// The stored alpha of one is also the pass's coverage mark: the host reads the
+/// page after the pass and requires it on every shaded texel.
 @compute @workgroup_size(64)
 fn finalize(@builtin(global_invocation_id) id: vec3u) {
     let index = uniforms.page_start + id.x;
     if index >= uniforms.page_end {
         return;
     }
-    atomicAdd(&finalize_texels, 1u);
     let texel = texels[index];
     var total = vec3f(0.0);
     for (var kind = 0u; kind < 4u; kind = kind + 1u) {

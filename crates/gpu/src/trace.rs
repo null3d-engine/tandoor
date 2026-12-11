@@ -625,21 +625,20 @@ pub fn trace_page_with_batch(
     )
 }
 
-/// Trace a page with a chosen sample batch size and an optional dirty finalize
-/// counter.
+/// Trace a batched page with the finalize pass left out.
 ///
-/// A dirty write lands before the finalize's clear, so a test can prove the
-/// clear runs: the trace must still report the exact texel count.
+/// The uncovered texels must fail the trace, so a test can prove the coverage
+/// check sees a pass that did not run.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub fn trace_page_with_batch_dirty(
+pub fn trace_page_with_batch_unfinalized(
     device: &Device,
     queue: &Queue,
     inputs: &TraceInputs<'_>,
     samples: u32,
     software: bool,
     sample_batch: u32,
-    dirty_finalize: bool,
+    skip_finalize: bool,
     on_band: impl FnMut(&BandTiming, f32) -> bool,
 ) -> Result<TraceReport> {
     trace_page_batched(
@@ -649,7 +648,7 @@ pub fn trace_page_with_batch_dirty(
         samples,
         software,
         sample_batch,
-        dirty_finalize,
+        skip_finalize,
         on_band,
     )
 }
@@ -662,7 +661,7 @@ fn trace_page_batched(
     samples: u32,
     software: bool,
     sample_batch: u32,
-    dirty_finalize: bool,
+    skip_finalize: bool,
     mut on_band: impl FnMut(&BandTiming, f32) -> bool,
 ) -> Result<TraceReport> {
     if samples == 0 {
@@ -725,8 +724,6 @@ fn trace_page_batched(
         batch_sums,
         batch_counts,
         batch_head,
-        finalize_progress,
-        finalize_readback,
     ) = gpu_scope(device, "the page buffers", || {
         let output = device.create_buffer(&BufferDescriptor {
             label: Some("page radiance"),
@@ -780,22 +777,6 @@ fn trace_page_batched(
                 empty_storage(device, "batch head"),
             )
         };
-        // The finalize pass's own counter. The clear, the dispatch and both
-        // reads of this word travel in one command buffer, so no host write or
-        // separate submission can leave a stale value in the readback.
-        let finalize_progress = device.create_buffer(&BufferDescriptor {
-            label: Some("finalize texel count"),
-            size: 4,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        // The counter read before and after the dispatch, in two words.
-        let finalize_readback = device.create_buffer(&BufferDescriptor {
-            label: Some("finalize count readback"),
-            size: 8,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         Ok((
             output,
             readback,
@@ -807,8 +788,6 @@ fn trace_page_batched(
             batch_sums,
             batch_counts,
             batch_head,
-            finalize_progress,
-            finalize_readback,
         ))
     })?;
     let zero_counters = vec![0_u8; trace.counter_bytes as usize];
@@ -827,16 +806,12 @@ fn trace_page_batched(
             sums: &batch_sums,
             counts: &batch_counts,
             head: &batch_head,
-            finalize: &finalize_progress,
         },
     )?;
 
     let started = Instant::now();
     let mut bands = Vec::new();
     let mut ray_total = 0_u64;
-    // The last batch's ray count names the work the finalize follows; it goes
-    // into a coverage failure so a misread counter can be recognised.
-    let mut last_batch_rays = 0_u64;
     let mut shaded_total = 0_u64;
     let mut expected_texels = 0_u64;
     if trace.footprint_distance {
@@ -957,7 +932,6 @@ fn trace_page_batched(
                     &trace.textures_memory,
                 )?;
                 ray_total += u64::from(counters[0]);
-                last_batch_rays = u64::from(counters[0]);
                 if first_batch {
                     shaded_total += batch_shaded;
                     first_batch = false;
@@ -965,25 +939,14 @@ fn trace_page_batched(
                 batch_start += batch_count;
             }
 
-            if batched {
-                let label = format!(
-                    "the finalize pass, page {page_name} ({width}x{height}), rows {row_start}..{row_end}, chunk {chunk_start}..{chunk_end}"
-                );
-                // The clear, the dispatch and both counter reads share one
-                // command buffer. The first read proves the clear reached the
-                // buffer; the second is the pass's own coverage count. A
-                // separate submission for the readback could observe the
-                // previous contents, and a host write could race the dispatch.
+            if batched && !skip_finalize {
+                // The pass writes every shaded texel's radiance and its alpha
+                // of one. The page readback afterwards proves the coverage, so
+                // no counter or extra readback is involved.
                 gpu_scope(device, "the finalize dispatch", || {
-                    if dirty_finalize {
-                        // The clear below must erase this value.
-                        queue.write_buffer(&finalize_progress, 0, &u32::MAX.to_le_bytes());
-                    }
                     let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
                         label: Some("trace finalize"),
                     });
-                    encoder.clear_buffer(&finalize_progress, 0, None);
-                    encoder.copy_buffer_to_buffer(&finalize_progress, 0, &finalize_readback, 0, 4);
                     {
                         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
                             label: Some("trace finalize pass"),
@@ -993,24 +956,12 @@ fn trace_page_batched(
                         pass.set_bind_group(0, &bind_group, &[]);
                         pass.dispatch_workgroups(chunk_texels.div_ceil(WORKGROUP), 1, 1);
                     }
-                    encoder.copy_buffer_to_buffer(&finalize_progress, 0, &finalize_readback, 4, 4);
                     queue.submit(Some(encoder.finish()));
                     device
                         .poll(PollType::wait_indefinitely())
                         .context("a trace finalize did not finish")?;
                     Ok(())
                 })?;
-                let counters = gpu_scope(device, "the finalize counters readback", || {
-                    read_values::<u32>(device, &finalize_readback, 8)
-                })?;
-                ensure_finalize_coverage(
-                    &label,
-                    counters[0],
-                    counters[1],
-                    chunk_texels,
-                    last_batch_rays,
-                    &trace.textures_memory,
-                )?;
             }
 
             let footprint_counters = gpu_scope(device, "the dispatch counters readback", || {
@@ -1067,6 +1018,9 @@ fn trace_page_batched(
             .context("the page readback did not finish")?;
         read_values::<[f32; 4]>(device, &readback, page_bytes)
     })?;
+    if batched {
+        ensure_finalized(page_name, width, inputs.raster, &radiance)?;
+    }
     let seconds = started.elapsed().as_secs_f64();
 
     let footprint_distance = if trace.footprint_distance {
@@ -1519,7 +1473,6 @@ pub fn probe_ray_hits(
             sums: &empty_batch,
             counts: &empty_batch,
             head: &empty_batch,
-            finalize: &empty_batch,
         },
     )?;
 
@@ -1560,7 +1513,6 @@ struct BatchBuffers<'a> {
     sums: &'a Buffer,
     counts: &'a Buffer,
     head: &'a Buffer,
-    finalize: &'a Buffer,
 }
 
 /// The GPU resources that both entry points share.
@@ -2027,10 +1979,6 @@ impl GpuTrace {
                 binding: 47,
                 resource: batch.head.as_entire_binding(),
             });
-            entries.push(BindGroupEntry {
-                binding: 48,
-                resource: batch.finalize.as_entire_binding(),
-            });
             if !self.software {
                 let uploaded = uploaded.expect("the hardware bind group needs structures");
                 entries.push(BindGroupEntry {
@@ -2278,50 +2226,64 @@ fn check_shaded(label: &str, shaded: u64, expected: u64, textures: &TextureMemor
     anyhow::bail!("{}", shaded_error(label, shaded, expected, &detail))
 }
 
-/// Check the finalize pass's own counter.
+/// The number of unfinalized texels one error names.
+const FINALIZE_LIST_LIMIT: usize = 16;
+
+/// Prove the finalize pass wrote every shaded texel.
 ///
-/// The first value is read after the clear and before the dispatch, so it must
-/// be zero. The second is read after the dispatch and must equal the chunk's
-/// texel count. A failure names both values and the rays the last batch traced,
-/// which tells a misread counter from a dropped command.
-fn ensure_finalize_coverage(
-    label: &str,
-    before: u32,
-    after: u32,
-    expected: u32,
-    last_batch_rays: u64,
-    textures: &TextureMemory,
+/// The pass stores an alpha of one with each radiance. A texel it skipped keeps
+/// the buffer's zero-initialized alpha, so the page readback the report already
+/// carries decides coverage without a counter, a clear, or an extra readback.
+fn ensure_finalized(
+    page: &str,
+    width: u32,
+    raster: &Rasterised,
+    radiance: &[[f32; 4]],
 ) -> Result<()> {
-    if before == 0 && after == expected {
+    let width = width.max(1);
+    let mut listed = Vec::new();
+    let mut missing = 0u64;
+    for texel in &raster.texels {
+        let index = texel.page;
+        if radiance
+            .get(index as usize)
+            .is_some_and(|value| value[3] == 1.0)
+        {
+            continue;
+        }
+        missing += 1;
+        if listed.len() < FINALIZE_LIST_LIMIT {
+            listed.push(index);
+        }
+    }
+    if missing == 0 {
         return Ok(());
     }
-    let detail = texture_fault_detail(textures);
     anyhow::bail!(
         "{}",
-        finalize_error(label, before, after, expected, last_batch_rays, &detail)
+        finalize_error(page, width, &listed, missing, raster.texels.len())
     )
 }
 
-/// The named error for a finalize counter that is not zero or not covered.
-fn finalize_error(
-    label: &str,
-    before: u32,
-    after: u32,
-    expected: u32,
-    last_batch_rays: u64,
-    detail: &str,
-) -> String {
-    let count = format!("The last batch counted {last_batch_rays} rays. {detail}");
-    if before != 0 {
-        format!(
-            "{label}: the finalize counter held {before} before its dispatch, so the clear did not reach the buffer, and {after} after it, but the chunk has {expected} texel(s). {count}"
-        )
-    } else {
-        let mut message = shaded_error(label, u64::from(after), u64::from(expected), detail);
-        message.push(' ');
-        message.push_str(&count);
-        message
+/// The named error for a finalize pass that left shaded texels unwritten.
+fn finalize_error(page: &str, width: u32, listed: &[u32], missing: u64, total: usize) -> String {
+    let mut details: Vec<String> = listed
+        .iter()
+        .map(|index| {
+            format!(
+                "texel {index} (row {}, column {})",
+                index / width,
+                index % width
+            )
+        })
+        .collect();
+    if missing as usize > listed.len() {
+        details.push(format!("... and {} more", missing as usize - listed.len()));
     }
+    format!(
+        "the finalize pass did not write {missing} of {total} shaded texel(s) on page {page}:\n{}",
+        details.join("\n")
+    )
 }
 
 /// The named error for a dispatch that shaded the wrong texel count.
@@ -3103,7 +3065,6 @@ fn bind_group_entries(software: bool) -> Vec<BindGroupLayoutEntry> {
     entries.push(storage_entry(45, false));
     entries.push(storage_entry(46, false));
     entries.push(storage_entry(47, false));
-    entries.push(storage_entry(48, false));
     entries
 }
 
@@ -3346,35 +3307,17 @@ mod tests {
         );
     }
 
-    /// A dirty finalize counter cannot pass the coverage check.
-    ///
-    /// The first read is taken after the clear, so a nonzero value there names
-    /// a clear that did not reach the buffer rather than a dropped dispatch.
+    /// A finalize failure names the texels it did not write.
     #[test]
-    fn a_dirty_finalize_counter_cannot_pass() {
-        let label = "the finalize pass, page box (1x1), rows 0..1, chunk 0..1";
-        let dirty = finalize_error(label, 1_048_510, 0, 1, 1_048_510, "detail");
+    fn an_unwritten_texel_is_named_by_its_row_and_column() {
+        let message = finalize_error("box", 4, &[9, 14], 18, 32);
         assert!(
-            dirty.contains("held 1048510 before its dispatch"),
-            "{dirty}"
+            message.contains("did not write 18 of 32 shaded texel(s) on page box"),
+            "{message}"
         );
-        assert!(
-            dirty.contains("the clear did not reach the buffer"),
-            "{dirty}"
-        );
-        assert!(
-            dirty.contains("The last batch counted 1048510 rays"),
-            "{dirty}"
-        );
-        let inflated = finalize_error(label, 0, 1_048_510, 1, 1_048_510, "detail");
-        assert!(
-            inflated.contains("shaded 1048510 valid texels but dispatched only 1"),
-            "{inflated}"
-        );
-        assert!(
-            inflated.contains("The last batch counted 1048510 rays"),
-            "{inflated}"
-        );
+        assert!(message.contains("texel 9 (row 2, column 1)"), "{message}");
+        assert!(message.contains("texel 14 (row 3, column 2)"), "{message}");
+        assert!(message.contains("... and 16 more"), "{message}");
     }
 
     #[test]

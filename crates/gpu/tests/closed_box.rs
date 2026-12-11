@@ -36,7 +36,7 @@ use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_gpu::{
     TraceInputs, UploadedScene, open_device, skip_without_adapter, trace_page,
-    trace_page_with_batch, trace_page_with_batch_dirty, upload_scene,
+    trace_page_with_batch, trace_page_with_batch_unfinalized, upload_scene,
 };
 
 /// Half the interior side, in metres: the cube spans -1 to 1 on every axis.
@@ -497,18 +497,18 @@ fn a_full_metal_box_at_eight_glossy_bounces_stays_finite() {
     );
 }
 
-/// The finalize counter is cleared before its dispatch.
+/// A missing finalize pass names every texel it left unwritten.
 ///
-/// The test pre-dirties the counter after the batches and before the clear.
-/// The counter is read between the clear and the dispatch, so a clear that did
-/// not run fails the trace before the dispatch; the trace must succeed.
+/// The pass stores its coverage as an alpha of one with the radiance. Leaving
+/// the pass out must fail the trace and name the texel, so the check proves the
+/// pass ran rather than trusting a counter.
 #[test]
-fn the_finalize_counter_is_cleared_before_its_dispatch() {
+fn a_missing_finalize_pass_is_a_named_error() {
     let scene = box_scene();
     let bake = box_bake(2);
     let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
     let Ok((_adapter, device, queue)) = open_device(false) else {
-        skip_without_adapter("no GPU adapter for the finalize counter test");
+        skip_without_adapter("no GPU adapter for the missing finalize test");
         return;
     };
     let lights = bake
@@ -524,14 +524,17 @@ fn the_finalize_counter_is_cleared_before_its_dispatch() {
         direction: None,
         footprint_distance: false,
     };
-    let report =
-        trace_page_with_batch_dirty(&device, &queue, &inputs, 64, true, 16, true, |_, _| true)
-            .expect("a dirty finalize counter must be cleared");
+    let error =
+        trace_page_with_batch_unfinalized(&device, &queue, &inputs, 64, true, 16, true, |_, _| {
+            true
+        })
+        .expect_err("a missing finalize pass must fail");
+    let message = error.to_string();
     assert!(
-        report.radiance[0][..3]
-            .iter()
-            .all(|channel| channel.is_finite())
+        message.contains("the finalize pass did not write 1 of 1 shaded texel(s) on page box"),
+        "{message}"
     );
+    assert!(message.contains("texel 0 (row 0, column 0)"), "{message}");
 }
 
 /// The continuation depth changes the result and then saturates.
