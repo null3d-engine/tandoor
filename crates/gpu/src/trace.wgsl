@@ -1041,8 +1041,11 @@ fn specular_lobe(
     let n_dot_o = dot(normal, outgoing);
     let energy = clamp(white_albedo(n_dot_o, surface.roughness), 1.0e-3, 1.0);
     let average_energy = clamp(white_albedo_average(surface.roughness), 0.0, 1.0);
-    let metal_fresnel = surface.base * average_energy
-        / max(vec3f(1.0) - surface.base * (1.0 - average_energy), vec3f(1.0e-4));
+    // The F82 conductor Fresnel's default-tint average is F0 plus the grazing
+    // end over 21; a white metal keeps its unit average.
+    let metal_average = surface.base + (vec3f(1.0) - surface.base) / 21.0;
+    let metal_fresnel = metal_average * average_energy
+        / max(vec3f(1.0) - metal_average * (1.0 - average_energy), vec3f(1.0e-4));
     let metal = surface.base * single
         * (1.0 + metal_fresnel * (1.0 - energy) / energy);
     return mix(dielectric, metal, surface.metallic);

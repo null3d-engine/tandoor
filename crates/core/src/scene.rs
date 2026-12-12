@@ -1884,13 +1884,14 @@ mod tests {
     fn the_coloured_metal_lobe_carries_the_base_twice_in_the_multiple_scatter() {
         let mut state = 0x8765_4321u32;
         for base in [0.8_f32, 0.5, 0.3] {
-            for index in [2_usize, 6, 12, 20] {
+            for index in [2_usize, 6, 10, 12, 20] {
                 let roughness = index as f32 / 20.0;
                 let (single, _) = white_lobe_parts(roughness, &mut state);
                 let outside = white_albedo(1.0, roughness);
                 let average_energy = white_albedo_average(roughness);
+                let average = base + (1.0 - base) / 21.0;
                 let metal_fresnel =
-                    base * average_energy / (1.0 - base * (1.0 - average_energy)).max(1e-4);
+                    average * average_energy / (1.0 - average * (1.0 - average_energy)).max(1e-4);
                 let metal = base * single + base * metal_fresnel * (1.0 - outside);
                 assert!(
                     metal < base,

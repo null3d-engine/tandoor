@@ -1061,7 +1061,8 @@ fn specular_lobe(
     let average_energy = white_albedo_average(sample.roughness).clamp(0.0, 1.0);
     std::array::from_fn(|channel| {
         let base = sample.base[channel];
-        let fresnel = base * average_energy / (1.0 - base * (1.0 - average_energy)).max(1e-4);
+        let average = base + (1.0 - base) / 21.0;
+        let fresnel = average * average_energy / (1.0 - average * (1.0 - average_energy)).max(1e-4);
         let metal = base * single * (1.0 + fresnel * (1.0 - energy) / energy);
         dielectric * (1.0 - sample.metallic) + metal * sample.metallic
     })
