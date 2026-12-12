@@ -7,9 +7,10 @@ summary: "A fast, engine-agnostic light-map baker for glTF scenes. It writes lin
 # tandoor
 
 The <a href="./index.html" target="_blank"
-rel="noreferrer">site home</a> shows a live demo: the repository’s demo room,
-lit by a light map that this baker made and drawn in the browser by the null3D
-engine.
+rel="noreferrer">site home</a> shows a live demo of the repository’s demo room,
+with day and night lighting. Each state comes from its own bake: the night bake
+removes the sun and keeps all twelve lamps. The room is drawn in the browser by
+the null3D engine.
 
 tandoor traces the light that falls on a scene's surfaces and writes linear
 OpenEXR maps plus a JSON manifest. It uses GPU ray queries where the adapter
@@ -32,8 +33,9 @@ Metals are lit by the engine's live reflection probe, not the baked map.
   Blender and 31.1 s in tandoor on a shared Apple M3 Max. The [performance
   page](reference/performance.md#compare-with-blender) records the settings,
   runs and load readings.
-- **One upload, not one bake per light.** The direct light, the diffuse bounces
-  and the direction map are built in one run; there is no bake per light.
+- **One run per lighting state, not one bake per light.** The direct light, the
+  diffuse bounces and the direction map are built in one run for each lighting
+  state; there is no bake per light.
 - **No Blender at bake time.** The input is a glTF scene and a versioned JSON
   bake description. The output is an EXR and a manifest, for any engine.
 - **Deterministic.** The same inputs, seed and GPU give the same output.

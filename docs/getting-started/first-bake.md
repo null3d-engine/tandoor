@@ -37,7 +37,7 @@ encoder.
 One consumer's encoder, Null3D's, turns them into its light-map file:
 
 ```sh
-bunx @null3d/cli@0.2.10 assets lightmap encode out/demo.exr out/demo.json \
+bunx @null3d/cli@0.2.11 assets lightmap encode out/demo.exr out/demo.json \
   --gltf fixtures/demo/demo-room.glb
 ```
 

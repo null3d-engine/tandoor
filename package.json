@@ -18,7 +18,7 @@
     "site:typecheck": "tsc -p site/tsconfig.json"
   },
   "devDependencies": {
-    "@null3d/vite-plugin": "0.2.10",
+    "@null3d/vite-plugin": "0.2.11",
     "typescript": "6.0.3",
     "vite": "8.3.3",
     "vitepress": "1.6.4"
@@ -27,7 +27,7 @@
     "@fontsource/ibm-plex-mono": "5.3.2",
     "@fontsource/inter": "5.3.1",
     "@fontsource/space-grotesk": "5.3.1",
-    "@null3d/controls": "0.2.10",
-    "@null3d/engine": "0.2.10"
+    "@null3d/controls": "0.2.11",
+    "@null3d/engine": "0.2.11"
   }
 }

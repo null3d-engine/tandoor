@@ -69,6 +69,19 @@ body.is-live .stage .still {
 	transition-delay: 0s, 700ms;
 }
 
+/* The first live paint shows the scene that the page prepared at once, so a
+   visitor sees the day or night map without a still frame in between. */
+body.is-live.first-live .stage canvas {
+	opacity: 1;
+	transition: none;
+}
+
+body.is-live.first-live .stage .still {
+	opacity: 0;
+	visibility: hidden;
+	transition: none;
+}
+
 .topbar {
 	position: fixed;
 	top: 16px;
@@ -129,6 +142,49 @@ body.is-live .stage .still {
 .topbar__link:hover,
 .topbar__link:focus-visible {
 	color: var(--heading);
+}
+
+.mode-cycle {
+	display: inline-grid;
+	place-items: center;
+	width: 32px;
+	height: 32px;
+	padding: 0;
+	border: 0;
+	border-radius: 999px;
+	background: transparent;
+	color: var(--body);
+	cursor: pointer;
+}
+
+.mode-cycle[hidden] {
+	display: none;
+}
+
+.mode-cycle:hover,
+.mode-cycle:focus-visible {
+	color: var(--heading);
+}
+
+.mode-cycle:focus-visible {
+	outline: 2px solid var(--emerald);
+	outline-offset: 2px;
+}
+
+.mode-cycle svg {
+	display: block;
+	width: 17px;
+	height: 17px;
+	fill: none;
+	stroke: currentColor;
+	stroke-width: 1.4;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+
+.mode-cycle svg .fill {
+	fill: currentColor;
+	stroke: none;
 }
 
 .overlay {

@@ -1,8 +1,21 @@
 {
 	"scene": "demo-room.glb",
 	"lightMap": "light-map.json",
+	"nightLightMap": "light-map-night.json",
 	"uvSet": 1,
 	"lightMapIntensity": 3.141592653589793,
+	"look": {
+		"day": {
+			"background": "#8ec5f0",
+			"environment": 1,
+			"exposure": 1.05
+		},
+		"night": {
+			"background": "#0a1220",
+			"environment": 0.3,
+			"exposure": 1.15
+		}
+	},
 	"litMaterials": [
 		"brass",
 		"ceiling",

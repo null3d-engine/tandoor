@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Build the demo site's generated assets.
 
-The live page needs three files that the repository does not author by hand: a
-baked light map, a page configuration, and a still picture for a browser without
-the live scene. This script makes them, and it copies the demo scene and the map
-into the site's static folder.
+The live page needs files that the repository does not author by hand: a day
+light map, a night light map, a page configuration, and a still picture for a
+browser without the live scene. This script makes them, and it copies the demo
+scene and the maps into the site's static folder.
 
-The site bakes the committed description's settings without a change. Its page
-side is 1024 rather than the fixture's 2048, so the map and the scene stay within
-the demo's delivery budget; every other page, light and setting comes from the
-committed file.
+The site bakes the committed description's settings without a change. The day
+page side is 1024 and the night page side is 512, rather than the fixture's
+2048, so the maps and the scene stay within the demo's delivery budget; every
+other page, light and setting comes from the committed file. The night
+description is the committed description with its daylight removed and every
+interior lamp kept.
 
 Run ``--bake`` on a machine with a GPU to trace the scene and encode the map.
 The committed outputs then let a machine without a GPU build the site:
@@ -33,9 +35,18 @@ import sys
 import tempfile
 from pathlib import Path
 
-CLI_VERSION = "0.2.10"
-ENGINE_VERSION = "0.2.10"
+CLI_VERSION = "0.2.11"
+ENGINE_VERSION = "0.2.11"
 PAGE_SIDE = 1024
+# A smaller night page packs the same charts closer than the bake's required
+# margin, so this side is the least that clears its audit and fits the budget.
+NIGHT_PAGE_SIDE = 896
+NIGHT_PAGE_NOTE = (
+    "The night page clears the bake's 8-texel chart margin; a smaller page "
+    "packs the same charts closer than the margin allows."
+)
+# The night bake keeps every interior lamp and removes the scene's only daylight.
+NIGHT_REMOVED_LIGHTS = ("sun",)
 ENCODING = "rgb8"
 PERCENTILE = 99.9
 TARGET = 0.9
@@ -57,6 +68,7 @@ FIXTURE = ROOT / "fixtures" / "demo"
 DESCRIPTION = FIXTURE / "demo-room.bake.json"
 SCENE = FIXTURE / "demo-room.glb"
 PUBLIC = ROOT / "site" / "public" / "demo"
+BRAND = ROOT / "site" / "public" / "brand"
 MANIFEST = ROOT / "site" / "assets.json"
 
 
@@ -111,7 +123,22 @@ def material_names(model: dict, node_names: list[str], role: str) -> set[str]:
     return found
 
 
-def derive_description() -> tuple[dict, dict]:
+def derived_description(
+    description: dict, page_side: int, note: str | None = None
+) -> dict:
+    """Copy the committed description with the delivery page side and scene name."""
+    site_description = json.loads(json.dumps(description))
+    site_description["scene"]["file"] = "demo-room.glb"
+    site_description["pages"][0]["width"] = page_side
+    site_description["pages"][0]["height"] = page_side
+    if note:
+        site_description["nightPageNote"] = note
+    if site_description["settings"] != description["settings"]:
+        raise SystemExit("the site settings differ from the committed settings")
+    return site_description
+
+
+def derive_description() -> tuple[dict, dict, dict]:
     description = json.loads(DESCRIPTION.read_text(encoding="utf-8"))
     pages = description.get("pages", [])
     if len(pages) != 1:
@@ -119,15 +146,21 @@ def derive_description() -> tuple[dict, dict]:
     page = pages[0]
     if page.get("name") != "demo":
         raise SystemExit("the demo description's page must be named demo")
-    settings = description["settings"]
 
-    site_description = json.loads(json.dumps(description))
-    site_description["scene"]["file"] = "demo-room.glb"
-    site_description["pages"][0]["width"] = PAGE_SIDE
-    site_description["pages"][0]["height"] = PAGE_SIDE
-    if site_description["settings"] != settings:
-        raise SystemExit("the site settings differ from the committed settings")
-    return description, site_description
+    site_description = derived_description(description, PAGE_SIDE)
+    night_description = derived_description(
+        description, NIGHT_PAGE_SIDE, NIGHT_PAGE_NOTE
+    )
+    names = [light.get("name") for light in night_description.get("lights", [])]
+    for name in NIGHT_REMOVED_LIGHTS:
+        if name not in names:
+            raise SystemExit(f"the night bake removes no light named {name!r}")
+    night_description["lights"] = [
+        light
+        for light in night_description.get("lights", [])
+        if light.get("name") not in NIGHT_REMOVED_LIGHTS
+    ]
+    return description, site_description, night_description
 
 
 def page_config(description: dict, model: dict) -> dict:
@@ -144,8 +177,13 @@ def page_config(description: dict, model: dict) -> dict:
     return {
         "scene": "demo-room.glb",
         "lightMap": "light-map.json",
+        "nightLightMap": "light-map-night.json",
         "uvSet": UV_SET,
         "lightMapIntensity": LIGHT_MAP_INTENSITY,
+        "look": {
+            "day": {"background": "#8ec5f0", "environment": 1, "exposure": 1.05},
+            "night": {"background": "#0a1220", "environment": 0.3, "exposure": 1.15},
+        },
         "litMaterials": sorted(target_materials),
         "lightNames": sorted(light["name"] for light in description.get("lights", [])),
         "camera": CAMERA,
@@ -165,7 +203,55 @@ def run(command: list[str], cwd: Path | None = None) -> None:
     subprocess.run(command, cwd=cwd, check=True)
 
 
-def bake_and_encode(description: dict, site_description: dict) -> None:
+def encode_map(
+    scratch: Path, radiance: str, output: str, payload_name: str, side: int
+) -> tuple[Path, Path]:
+    """Encode one baked radiance file and check the metadata it writes."""
+    encoded = scratch / "out" / output
+    encoded.parent.mkdir(parents=True, exist_ok=True)
+    run(
+        [
+            "npx",
+            "--yes",
+            f"@null3d/cli@{CLI_VERSION}",
+            "assets",
+            "lightmap",
+            "encode",
+            radiance,
+            f"out/{output}",
+            "--gltf",
+            "demo-room.glb",
+            "--uv",
+            str(UV_SET),
+            "--encoding",
+            ENCODING,
+            "--percentile",
+            str(PERCENTILE),
+            "--target",
+            str(TARGET),
+            "--radiance-file",
+            payload_name,
+        ],
+        cwd=scratch,
+    )
+    metadata = json.loads(encoded.read_text(encoding="utf-8"))
+    if metadata.get("format") != "null3d.baked-light" or metadata.get("version") != 2:
+        raise SystemExit("the encoder wrote a file that is not a version 2 light map")
+    if CLI_VERSION not in metadata.get("generator", ""):
+        raise SystemExit(
+            f"the encoder did not name the pinned version: {metadata.get('generator')!r}"
+        )
+    if metadata.get("width") != side or metadata.get("height") != side:
+        raise SystemExit(f"the encoded map {output} has the wrong size")
+    payload = encoded.with_name(metadata["radianceFile"])
+    if not payload.is_file():
+        raise SystemExit(f"the encoder wrote no payload at {payload}")
+    return encoded, payload
+
+
+def bake_and_encode(
+    site_description: dict, night_description: dict
+) -> None:
     binary = ROOT / "target" / "release" / "tandoor"
     run(["cargo", "build", "--release", "-p", "tandoor-cli"], cwd=ROOT)
     if not binary.is_file():
@@ -175,6 +261,8 @@ def bake_and_encode(description: dict, site_description: dict) -> None:
         scratch = Path(temporary)
         shutil.copy2(SCENE, scratch / "demo-room.glb")
         write_json(scratch / "site.bake.json", site_description)
+        write_json(scratch / "site-night.bake.json", night_description)
+
         run(
             [
                 str(binary),
@@ -187,54 +275,41 @@ def bake_and_encode(description: dict, site_description: dict) -> None:
             ],
             cwd=scratch,
         )
-
-        radiance = scratch / "bake" / "demo.exr"
-        if not radiance.is_file():
-            raise SystemExit(f"the bake wrote no radiance file at {radiance}")
-        encoded = scratch / "out" / "light-map.json"
-        encoded.parent.mkdir(parents=True, exist_ok=True)
         run(
             [
-                "npx",
-                "--yes",
-                f"@null3d/cli@{CLI_VERSION}",
-                "assets",
-                "lightmap",
-                "encode",
-                "bake/demo.exr",
-                "out/light-map.json",
-                "--gltf",
+                str(binary),
+                "bake",
                 "demo-room.glb",
-                "--uv",
-                str(UV_SET),
-                "--encoding",
-                ENCODING,
-                "--percentile",
-                str(PERCENTILE),
-                "--target",
-                str(TARGET),
-                "--radiance-file",
-                "light-map-radiance.bin",
+                "site-night.bake.json",
+                "--out",
+                "bake-night",
+                "--force",
             ],
             cwd=scratch,
         )
 
-        metadata = json.loads(encoded.read_text(encoding="utf-8"))
-        if metadata.get("format") != "null3d.baked-light" or metadata.get("version") != 2:
-            raise SystemExit("the encoder wrote a file that is not a version 2 light map")
-        if CLI_VERSION not in metadata.get("generator", ""):
-            raise SystemExit(
-                f"the encoder did not name the pinned version: {metadata.get('generator')!r}"
-            )
-        if metadata.get("width") != PAGE_SIDE or metadata.get("height") != PAGE_SIDE:
-            raise SystemExit("the encoded map has the wrong size")
-        payload = encoded.with_name(metadata["radianceFile"])
-        if not payload.is_file():
-            raise SystemExit(f"the encoder wrote no payload at {payload}")
+        day_radiance = scratch / "bake" / "demo.exr"
+        night_radiance = scratch / "bake-night" / "demo.exr"
+        for radiance in (day_radiance, night_radiance):
+            if not radiance.is_file():
+                raise SystemExit(f"the bake wrote no radiance file at {radiance}")
+
+        day_metadata, day_payload = encode_map(
+            scratch, "bake/demo.exr", "light-map.json", "light-map-radiance.bin", PAGE_SIDE
+        )
+        night_metadata, night_payload = encode_map(
+            scratch,
+            "bake-night/demo.exr",
+            "light-map-night.json",
+            "light-map-night-radiance.bin",
+            NIGHT_PAGE_SIDE,
+        )
 
         PUBLIC.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(encoded, PUBLIC / "light-map.json")
-        shutil.copy2(payload, PUBLIC / "light-map-radiance.bin")
+        shutil.copy2(day_metadata, PUBLIC / "light-map.json")
+        shutil.copy2(day_payload, PUBLIC / "light-map-radiance.bin")
+        shutil.copy2(night_metadata, PUBLIC / "light-map-night.json")
+        shutil.copy2(night_payload, PUBLIC / "light-map-night-radiance.bin")
 
 
 def copy_textures(external: list[str]) -> None:
@@ -248,11 +323,15 @@ def copy_textures(external: list[str]) -> None:
 
 
 def copy_assets(
-    config: dict, site_description: dict, external: list[str]
+    config: dict,
+    site_description: dict,
+    night_description: dict,
+    external: list[str],
 ) -> None:
     PUBLIC.mkdir(parents=True, exist_ok=True)
     shutil.copy2(SCENE, PUBLIC / "demo-room.glb")
     write_json(PUBLIC / "site.bake.json", site_description)
+    write_json(PUBLIC / "site-night.bake.json", night_description)
     copy_textures(external)
     still = ROOT / STILL_SOURCE
     if not still.is_file():
@@ -279,17 +358,21 @@ def refresh_still() -> None:
 def manifest(
     description: dict,
     site_description: dict,
+    night_description: dict,
     config: dict,
     model: dict,
     external: list[str],
 ) -> dict:
-    metadata_path = PUBLIC / "light-map.json"
-    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    payload_path = metadata_path.with_name(metadata["radianceFile"])
-    if not payload_path.is_file():
-        raise SystemExit(
-            f"{metadata['radianceFile']} is missing; run scripts/site_assets.py --bake"
-        )
+    maps: list[tuple[Path, Path]] = []
+    for name in ("light-map.json", "light-map-night.json"):
+        metadata_path = PUBLIC / name
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        payload_path = metadata_path.with_name(metadata["radianceFile"])
+        if not payload_path.is_file():
+            raise SystemExit(
+                f"{metadata['radianceFile']} is missing; run scripts/site_assets.py --bake"
+            )
+        maps.append((metadata_path, payload_path))
     source_textures = sorted((FIXTURE / "textures").glob("*"))
     textures = [
         {
@@ -300,13 +383,19 @@ def manifest(
         for path in source_textures
         if path.is_file()
     ]
+    (day_metadata, day_payload), (night_metadata, night_payload) = maps
     file_pairs = [
         (SCENE, "demo/demo-room.glb"),
-        (metadata_path, "demo/light-map.json"),
-        (payload_path, "demo/light-map-radiance.bin"),
+        (day_metadata, "demo/light-map.json"),
+        (day_payload, "demo/light-map-radiance.bin"),
+        (night_metadata, "demo/light-map-night.json"),
+        (night_payload, "demo/light-map-night-radiance.bin"),
         (PUBLIC / "demo.json", "demo/demo.json"),
         (PUBLIC / "site.bake.json", "demo/site.bake.json"),
+        (PUBLIC / "site-night.bake.json", "demo/site-night.bake.json"),
         (PUBLIC / "still.webp", "demo/still.webp"),
+        (BRAND / "tandoor-mark.svg", "brand/tandoor-mark.svg"),
+        (BRAND / "tandoor-favicon.svg", "brand/tandoor-favicon.svg"),
     ]
     file_pairs.extend((PUBLIC / uri, f"demo/{uri}") for uri in external)
     files = []
@@ -337,11 +426,21 @@ def manifest(
             "target/release/tandoor bake <scratch>/demo-room.glb "
             "<scratch>/site.bake.json --out <scratch>/bake --force"
         ),
+        "nightBakeCommand": (
+            "target/release/tandoor bake <scratch>/demo-room.glb "
+            "<scratch>/site-night.bake.json --out <scratch>/bake-night --force"
+        ),
         "encodeCommand": (
             f"npx --yes @null3d/cli@{CLI_VERSION} assets lightmap encode "
             "bake/demo.exr out/light-map.json --gltf demo-room.glb "
             f"--uv {UV_SET} --encoding {ENCODING} --percentile {PERCENTILE} "
             f"--target {TARGET} --radiance-file light-map-radiance.bin"
+        ),
+        "nightEncodeCommand": (
+            f"npx --yes @null3d/cli@{CLI_VERSION} assets lightmap encode "
+            "bake-night/demo.exr out/light-map-night.json --gltf demo-room.glb "
+            f"--uv {UV_SET} --encoding {ENCODING} --percentile {PERCENTILE} "
+            f"--target {TARGET} --radiance-file light-map-night-radiance.bin"
         ),
         "tandoorCommit": subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
@@ -360,7 +459,15 @@ def manifest(
             "sha256": sha256(PUBLIC / "site.bake.json"),
             "pageSide": PAGE_SIDE,
         },
+        "nightDerivedBakeDescription": {
+            "path": "site/public/demo/site-night.bake.json",
+            "sha256": sha256(PUBLIC / "site-night.bake.json"),
+            "pageSide": NIGHT_PAGE_SIDE,
+            "removedLights": list(NIGHT_REMOVED_LIGHTS),
+        },
         "pageSide": PAGE_SIDE,
+        "nightPageSide": NIGHT_PAGE_SIDE,
+        "nightPageNote": NIGHT_PAGE_NOTE,
         "settings": description["settings"],
         "encoding": ENCODING,
         "uvSet": UV_SET,
@@ -381,13 +488,13 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    description, site_description = derive_description()
+    description, site_description, night_description = derive_description()
     model = glb_json(SCENE)
     external = external_textures(model)
     config = page_config(description, model)
 
     if not args.bake:
-        copy_assets(config, site_description, external)
+        copy_assets(config, site_description, night_description, external)
         if not MANIFEST.is_file():
             raise SystemExit("site/assets.json is missing; run --bake")
         refresh_still()
@@ -399,9 +506,16 @@ def main() -> None:
         return
 
     write_json(PUBLIC / "demo.json", config)
-    bake_and_encode(description, site_description)
-    copy_assets(config, site_description, external)
-    data = manifest(description, site_description, config, model, external)
+    bake_and_encode(site_description, night_description)
+    copy_assets(config, site_description, night_description, external)
+    data = manifest(
+        description,
+        site_description,
+        night_description,
+        config,
+        model,
+        external,
+    )
     write_json(MANIFEST, data)
     print(
         f"wrote {len(data['files'])} site files, {data['totalBytes']:,} bytes "

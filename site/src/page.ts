@@ -10,6 +10,7 @@ import "@fontsource/ibm-plex-mono/latin-400.css";
 import "@fontsource/ibm-plex-mono/latin-500.css";
 import "./page.css";
 import { createControls } from "./ui/controls";
+import { createModeSwitch } from "./ui/mode";
 
 function required<T extends Element>(id: string): T {
 	const element = document.getElementById(id);
@@ -23,8 +24,15 @@ const hide = required<HTMLButtonElement>("hide-text");
 const mount = required<HTMLElement>("controls");
 const status = required<HTMLElement>("status");
 const fallback = required<HTMLElement>("fallback");
+const modeButton = required<HTMLButtonElement>("mode");
+/** The most the page waits for the night map before it shows the scene anyway. */
+const NIGHT_WAIT_MS = 20_000;
 
 let engine: Awaited<ReturnType<typeof createEngine>> | undefined;
+
+const mode = createModeSwitch(modeButton, (target, reduced) => {
+	engine?.postToSketch("mode", { target, reduced });
+});
 
 hide.addEventListener("click", () => {
 	const hidden = !card.hidden;
@@ -53,7 +61,7 @@ createControls({
 
 async function start(): Promise<void> {
 	try {
-		engine = await createEngine({
+		const runtime = await createEngine({
 			canvas,
 			sketch: new URL("./sketch.ts", import.meta.url),
 			sketchData: { base: `${import.meta.env.BASE_URL}demo/` },
@@ -63,13 +71,41 @@ async function start(): Promise<void> {
 				}
 			},
 		});
-		await engine.firstFrame;
+		engine = runtime;
+		let settleNight: (ready: boolean) => void = () => undefined;
+		const nightReady = new Promise<boolean>((resolve) => {
+			settleNight = resolve;
+		});
+		runtime.onSketchMessage((name) => {
+			if (name === "night-ready") settleNight(true);
+			else if (name === "night-failed") settleNight(false);
+		});
+		await runtime.firstFrame;
 		status.textContent = "Finishing the room…";
-		await engine.settled;
-		document.body.classList.add("is-live");
+		await runtime.settled;
+		if (mode.target() === "night") {
+			// The canvas stays hidden until the night map has replaced the day
+			// map, so a dark device's first live frame is the night room.
+			runtime.postToSketch("mode", { target: "night", reduced: true });
+			const nightTimer = window.setTimeout(
+				() => settleNight(false),
+				NIGHT_WAIT_MS,
+			);
+			await nightReady;
+			clearTimeout(nightTimer);
+		} else {
+			runtime.postToSketch("preload");
+			runtime.postToSketch("mode", {
+				target: "day",
+				reduced: mode.reduced(),
+			});
+		}
+		document.body.classList.add("first-live", "is-live");
+		modeButton.hidden = false;
 		status.textContent = "";
 	} catch (error) {
 		document.body.classList.add("is-failed");
+		modeButton.hidden = true;
 		fallback.hidden = false;
 		fallback.textContent =
 			error instanceof EngineError

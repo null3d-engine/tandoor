@@ -1,11 +1,26 @@
-import { defineSketch } from "@null3d/engine";
+import {
+	defineSketch,
+	type LightMapData,
+	type Material,
+	type StandardValues,
+} from "@null3d/engine";
 import { createFirstPersonControls } from "@null3d/controls";
+
+type Mode = "day" | "night";
+
+interface Look {
+	background: string;
+	environment: number;
+	exposure: number;
+}
 
 interface DemoConfig {
 	scene: string;
 	lightMap: string;
+	nightLightMap: string;
 	uvSet: 0 | 1;
 	lightMapIntensity: number;
+	look: Record<Mode, Look>;
 	litMaterials: string[];
 	lightNames: string[];
 	camera: {
@@ -15,9 +30,20 @@ interface DemoConfig {
 	};
 }
 
+interface BakedMap {
+	texture: LightMapData["texture"];
+	directionTexture: LightMapData["directionTexture"];
+	floor: number;
+}
+
 interface SketchData {
 	base: string;
 }
+
+/** How long the exposure dip lasts around a map swap, in seconds. */
+const SWAP_SECONDS = 0.3;
+/** The exposure at the middle of the dip, as a share of the darker look. */
+const DIP_SHARE = 0.3;
 
 /**
  * A node of a loaded model that can take a light intensity, such as a glTF
@@ -42,10 +68,18 @@ export default defineSketch(async (ctx) => {
 		assets.builtinEnvironment("room"),
 	]);
 
-	const floor = lightMap.metadata.minRadiance;
-	const minRadiance = typeof floor === "number" ? floor : 0;
+	const baked = (map: LightMapData): BakedMap => {
+		const floor = map.metadata.minRadiance;
+		return {
+			texture: map.texture,
+			directionTexture: map.directionTexture,
+			floor: typeof floor === "number" ? floor : 0,
+		};
+	};
+	const dayMap = baked(lightMap);
 
 	const lit = new Set(config.litMaterials);
+	const litMaterials: Material<StandardValues>[] = [];
 	for (const entry of prefab.materialValues) {
 		if (entry.unlit || !lit.has(entry.name)) continue;
 		// The map holds the diffuse light. A metal has no diffuse response, so
@@ -53,15 +87,16 @@ export default defineSketch(async (ctx) => {
 		const metal = (entry.values.metalness ?? 1) >= 0.5;
 		for (const material of entry.materials) {
 			material.setMaps({
-				lightMap: lightMap.texture,
-				lightMapDirection: lightMap.directionTexture,
+				lightMap: dayMap.texture,
+				lightMapDirection: dayMap.directionTexture,
 			});
 			material.set({
 				lightMapIntensity: config.lightMapIntensity,
-				lightMapMinRadiance: minRadiance,
+				lightMapMinRadiance: dayMap.floor,
 				probeReflections: metal,
 				envIntensity: metal ? 1 : 0,
 			});
+			litMaterials.push(material);
 		}
 	}
 
@@ -72,16 +107,16 @@ export default defineSketch(async (ctx) => {
 	// light map cannot light. The built-in environment keeps them lit where a
 	// low quality preset turns the captured probe off.
 	const bounds = prefab.bounds;
-	scene.setEnvironment(environment, { intensity: 1 });
-	scene.createReflectionProbe({
+	const probe = scene.createReflectionProbe({
 		box: { min: [...bounds.min], max: [...bounds.max] },
 		position: [...bounds.center],
 		blend: 0.5,
 		intensity: 1,
 	});
 
-	scene.setBackground("#8ec5f0");
-	post.set({ toneMapping: "agx", exposure: 1.05 });
+	scene.setEnvironment(environment, { intensity: config.look.day.environment });
+	scene.setBackground(config.look.day.background);
+	post.set({ toneMapping: "agx", exposure: config.look.day.exposure });
 
 	const camera = scene.createPerspectiveCamera({
 		fov: config.camera.fov,
@@ -122,7 +157,88 @@ export default defineSketch(async (ctx) => {
 	const zoomCurrent = [...start.position];
 	const forward = [0, 0, 0];
 
+	// The day map is drawn first. The night map arrives once the scene is live,
+	// so the first switch does not wait. Neither map carries a direction.
+	let current: Mode = "day";
+	let desired: Mode = "day";
+	let nightMap: BakedMap | null = null;
+	let nightLoading = false;
+	let nightInstant = false;
+	let readyFrames = 0;
+	let swap: { elapsed: number; target: Mode } | null = null;
+
+	function paint(map: BakedMap): void {
+		for (const material of litMaterials) {
+			material.setMaps({
+				lightMap: map.texture,
+				lightMapDirection: map.directionTexture,
+			});
+			material.set({ lightMapMinRadiance: map.floor });
+		}
+	}
+
+	function dress(mode: Mode): void {
+		const look = config.look[mode];
+		paint(mode === "day" ? dayMap : nightMap!);
+		scene.setEnvironment(environment, { intensity: look.environment });
+		scene.setBackground(look.background);
+		post.set({ exposure: look.exposure });
+		probe.capture();
+		current = mode;
+	}
+
+	function switchTo(target: Mode, instant: boolean): void {
+		desired = target;
+		nightInstant = instant;
+		if (target === current) {
+			swap = null;
+			post.set({ exposure: config.look[current].exposure });
+			return;
+		}
+		if (target === "night" && !nightMap) {
+			void loadNight();
+			return;
+		}
+		if (instant) {
+			swap = null;
+			dress(target);
+			return;
+		}
+		swap = { elapsed: 0, target };
+	}
+
+	async function loadNight(): Promise<void> {
+		if (nightMap || nightLoading) return;
+		nightLoading = true;
+		try {
+			const map = await assets.loadLightMap(`${base}${config.nightLightMap}`, {
+				uvSet: config.uvSet,
+			});
+			nightMap = baked(map);
+			if (desired === "night") switchTo("night", nightInstant);
+			// Let the frames that draw the night map finish before the page
+			// shows the canvas.
+			readyFrames = 2;
+		} catch (error) {
+			console.error(error);
+			page.post("night-failed");
+		} finally {
+			nightLoading = false;
+		}
+	}
+
 	page.onMessage((type, value) => {
+		if (type === "preload") {
+			void loadNight();
+			return;
+		}
+		if (type === "mode") {
+			const message = value as { target?: unknown; reduced?: unknown } | null;
+			if (message && (message.target === "day" || message.target === "night")) {
+				switchTo(message.target, message.reduced === true);
+			}
+			return;
+		}
 		if (type === "reset") {
 			for (let k = 0; k < 3; k++) {
 				zoomTarget[k] = start.position[k];
@@ -150,6 +266,28 @@ export default defineSketch(async (ctx) => {
 	return {
 		onUpdate(dt) {
 			controls.update(dt);
+			if (readyFrames > 0) {
+				readyFrames -= 1;
+				if (readyFrames === 0) page.post("night-ready");
+			}
+			if (swap) {
+				swap.elapsed += dt;
+				if (swap.elapsed >= SWAP_SECONDS / 2 && current !== swap.target) {
+					dress(swap.target);
+				}
+				const t = Math.min(1, swap.elapsed / SWAP_SECONDS);
+				const swell = t < 0.5 ? t * 2 : (1 - t) * 2;
+				const eased = swell * swell * (3 - 2 * swell);
+				const look = config.look[current];
+				const dip =
+					DIP_SHARE *
+					Math.min(config.look.day.exposure, config.look.night.exposure);
+				post.set({ exposure: look.exposure + (dip - look.exposure) * eased });
+				if (t >= 1) {
+					post.set({ exposure: config.look[current].exposure });
+					swap = null;
+				}
+			}
 			const forwardKey =
 				(input.isDown("KeyW") ? 1 : 0) - (input.isDown("KeyS") ? 1 : 0);
 			const strafeKey =

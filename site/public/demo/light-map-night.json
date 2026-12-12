@@ -1,0 +1,24 @@
+{
+	"format": "null3d.baked-light",
+	"version": 2,
+	"kind": "light-map",
+	"width": 896,
+	"height": 896,
+	"encoding": "rgb8",
+	"scale": 1.6325794458389282,
+	"minRadiance": 0.002428215928375721,
+	"radianceFile": "light-map-night-radiance.bin",
+	"generator": "null3D asset tool 0.2.11 lightmap encode",
+	"extras": {
+		"sources": {
+			"radiance": {
+				"file": "bake-night/demo.exr",
+				"sha256": "c038639e36f3a361348d68eb6c63cf0965503afbf90c55625ae1113b1d272290"
+			},
+			"gltf": {
+				"file": "demo-room.glb",
+				"sha256": "4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5"
+			}
+		}
+	}
+}

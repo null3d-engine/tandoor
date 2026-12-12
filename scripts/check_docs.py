@@ -45,6 +45,7 @@ SITE_MANIFEST = "site/assets.json"
 SITE_TOTAL_CEILING = 10 * 1024 * 1024
 SITE_FILE_CEILING = 8 * 1024 * 1024
 SITE_URL_PREFIX = "demo/"
+SITE_URL_PREFIXES = (SITE_URL_PREFIX, "brand/")
 LIGHT_MAP_ENCODINGS = {"rgb8": 3, "rgba16float": 8}
 IMAGE_SUFFIXES = {".webp", ".avif", ".svg"}
 RASTER_SUFFIXES = {
@@ -801,6 +802,148 @@ def check_link_reference(
             )
 
 
+def check_derived_description(
+    root: Path,
+    data: dict,
+    description: dict,
+    key: str,
+    expected_side: object,
+    require_removal: bool,
+    note: str | None = None,
+) -> list[str]:
+    """Check a bake description against the base, its page side and its removed lights."""
+    errors: list[str] = []
+    if require_removal and (not isinstance(note, str) or not note):
+        errors.append(f"{SITE_MANIFEST} has no nightPageNote")
+    derived = data.get(key)
+    if not isinstance(derived, dict):
+        return [f"{SITE_MANIFEST} names no {key}"]
+    page_side = derived.get("pageSide")
+    if page_side != expected_side:
+        errors.append(
+            f"{SITE_MANIFEST} {key} page side {page_side!r} differs from "
+            f"{expected_side!r}"
+        )
+    removed = derived.get("removedLights", [])
+    if removed is None:
+        removed = []
+    if not isinstance(removed, list) or not all(
+        isinstance(name, str) and name for name in removed
+    ):
+        errors.append(f"{SITE_MANIFEST} {key} has invalid removed lights")
+        removed = []
+    elif require_removal and not removed:
+        errors.append(f"{SITE_MANIFEST} {key} removes no light")
+    base_lights = [light.get("name") for light in description.get("lights", [])]
+    for name in removed:
+        if name not in base_lights:
+            errors.append(
+                f"{SITE_MANIFEST} {key} removes a light the base bake does not "
+                f"hold: {name!r}"
+            )
+    path = derived.get("path")
+    chapter = root / path if isinstance(path, str) else None
+    if chapter is None or not chapter.is_file():
+        errors.append(f"{SITE_MANIFEST} names no existing {key}")
+        return errors
+    if hashlib.sha256(chapter.read_bytes()).hexdigest() != derived.get("sha256"):
+        errors.append(f"{path} does not match its recorded sha256")
+    try:
+        applied = json.loads(chapter.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return errors + [f"{path} is not valid JSON"]
+    if description:
+        try:
+            expected = json.loads(json.dumps(description))
+            expected["scene"]["file"] = "demo-room.glb"
+            expected["pages"][0]["width"] = page_side
+            expected["pages"][0]["height"] = page_side
+            expected["lights"] = [
+                light
+                for light in expected.get("lights", [])
+                if light.get("name") not in removed
+            ]
+            if note:
+                expected["nightPageNote"] = note
+        except (KeyError, IndexError, TypeError):
+            errors.append(f"{SITE_MANIFEST} base description is malformed")
+        else:
+            if applied != expected:
+                errors.append(
+                    f"{path} is not the base description with the site page side, "
+                    "scene name and removed lights"
+                )
+    return errors
+
+
+def check_light_map(
+    root: Path,
+    entries: dict[str, dict],
+    suffix: str,
+    expected_side: object,
+) -> list[str]:
+    """Check one encoded light map and its radiance payload against the manifest."""
+    errors: list[str] = []
+    metadata_path = next(
+        (path for path in entries if path.endswith(suffix)), None
+    )
+    if metadata_path is None:
+        return [f"{SITE_MANIFEST} names no {suffix.lstrip('/')}"]
+    try:
+        metadata = json.loads((root / metadata_path).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        return [f"{metadata_path} is not valid JSON: {error}"]
+    if metadata.get("format") != "null3d.baked-light":
+        errors.append(f"{metadata_path} is not a Null3D baked-light file")
+    if metadata.get("version") != 2 or metadata.get("kind") != "light-map":
+        errors.append(f"{metadata_path} is not a version 2 light map")
+    encoding = metadata.get("encoding")
+    if encoding not in LIGHT_MAP_ENCODINGS:
+        errors.append(f"{metadata_path} has an unknown encoding {encoding!r}")
+    width = metadata.get("width")
+    height = metadata.get("height")
+    if (
+        not isinstance(width, int)
+        or not isinstance(height, int)
+        or width < 1
+        or height < 1
+    ):
+        errors.append(f"{metadata_path} has an invalid size")
+        width = height = 0
+    if expected_side != width or width != height:
+        errors.append(
+            f"{metadata_path} is {width} x {height}, not the recorded page side "
+            f"{expected_side!r}"
+        )
+    payload_name = metadata.get("radianceFile")
+    if (
+        not isinstance(payload_name, str)
+        or not payload_name
+        or Path(payload_name).name != payload_name
+        or payload_name in (".", "..")
+    ):
+        errors.append(f"{metadata_path} names an invalid radiance file")
+        return errors
+    payload_path = (root / metadata_path).with_name(payload_name)
+    relative_payload = str(payload_path.relative_to(root))
+    entry = entries.get(relative_payload)
+    if entry is None:
+        errors.append(f"{SITE_MANIFEST} does not list the payload {relative_payload}")
+    elif entry.get("url") != f"{SITE_URL_PREFIX}{payload_name}":
+        errors.append(f"{relative_payload} has the wrong site url")
+    if not payload_path.is_file():
+        errors.append(f"{relative_payload} is missing")
+    elif encoding in LIGHT_MAP_ENCODINGS:
+        expected = width * height * LIGHT_MAP_ENCODINGS[encoding]
+        actual = payload_path.stat().st_size
+        if actual != expected:
+            errors.append(
+                f"{relative_payload} is {actual:,} bytes; "
+                f"{width} x {height} {encoding} needs {expected:,}"
+            )
+    return errors
+
+
 def check_site_assets(root: Path, dist: Path) -> list[str]:
     """Check the demo's generated binaries against their manifest and budget."""
     manifest_path = root / SITE_MANIFEST
@@ -827,7 +970,9 @@ def check_site_assets(root: Path, dist: Path) -> list[str]:
     for field in (
         "buildCommand",
         "bakeCommand",
+        "nightBakeCommand",
         "encodeCommand",
+        "nightEncodeCommand",
         "cliVersion",
         "engineVersion",
     ):
@@ -849,9 +994,13 @@ def check_site_assets(root: Path, dist: Path) -> list[str]:
                 f"package.json pins {name} at {pinned.get(name)!r}, "
                 f"but the site manifest names {data.get('engineVersion')!r}"
             )
-    cli = data.get("encodeCommand", "")
-    if isinstance(data.get("cliVersion"), str) and data["cliVersion"] not in cli:
-        errors.append(f"{SITE_MANIFEST} encode command does not name its CLI version")
+    if isinstance(data.get("cliVersion"), str):
+        for field in ("encodeCommand", "nightEncodeCommand"):
+            command = data.get(field, "")
+            if data["cliVersion"] not in command:
+                errors.append(
+                    f"{SITE_MANIFEST} {field} does not name its CLI version"
+                )
 
     base_path = data.get("baseBakeDescription")
     description: dict = {}
@@ -872,46 +1021,32 @@ def check_site_assets(root: Path, dist: Path) -> list[str]:
                 f"{SITE_MANIFEST} settings differ from {base_path}"
             )
 
-    derived = data.get("derivedBakeDescription")
-    if not isinstance(derived, dict):
-        errors.append(f"{SITE_MANIFEST} names no derived bake description")
-    else:
-        page_side = derived.get("pageSide")
-        if page_side != data.get("pageSide"):
-            errors.append(
-                f"{SITE_MANIFEST} derived page side {page_side!r} differs from "
-                f"{data.get('pageSide')!r}"
-            )
-        derived_path = derived.get("path")
-        derived_file = root / derived_path if isinstance(derived_path, str) else None
-        if derived_file is None or not derived_file.is_file():
-            errors.append(f"{SITE_MANIFEST} names no existing derived bake description")
-        else:
-            if hashlib.sha256(derived_file.read_bytes()).hexdigest() != derived.get(
-                "sha256"
-            ):
-                errors.append(
-                    f"{derived_path} does not match its recorded sha256"
-                )
-            try:
-                applied = json.loads(derived_file.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                applied = None
-                errors.append(f"{derived_path} is not valid JSON")
-            if applied is not None and description:
-                try:
-                    expected = json.loads(json.dumps(description))
-                    expected["scene"]["file"] = "demo-room.glb"
-                    expected["pages"][0]["width"] = page_side
-                    expected["pages"][0]["height"] = page_side
-                except (KeyError, IndexError, TypeError):
-                    errors.append(f"{SITE_MANIFEST} base description is malformed")
-                else:
-                    if applied != expected:
-                        errors.append(
-                            f"{derived_path} is not the base description with the "
-                            "site page side and scene name"
-                        )
+    if not isinstance(data.get("pageSide"), int):
+        errors.append(f"{SITE_MANIFEST} has no pageSide")
+    night_side = data.get("nightPageSide")
+    if not isinstance(night_side, int) or night_side < 1:
+        errors.append(f"{SITE_MANIFEST} has no nightPageSide")
+    errors.extend(
+        check_derived_description(
+            root,
+            data,
+            description,
+            "derivedBakeDescription",
+            data.get("pageSide"),
+            False,
+        )
+    )
+    errors.extend(
+        check_derived_description(
+            root,
+            data,
+            description,
+            "nightDerivedBakeDescription",
+            night_side,
+            True,
+            data.get("nightPageNote"),
+        )
+    )
 
     files = data.get("files")
     if not isinstance(files, list) or not files:
@@ -959,14 +1094,16 @@ def check_site_assets(root: Path, dist: Path) -> list[str]:
             )
         entries[path_value] = entry
         total += size
-        if isinstance(url, str) and url.startswith(SITE_URL_PREFIX):
+        if isinstance(url, str) and url.startswith(SITE_URL_PREFIXES):
             built = dist / url
             if not built.is_file():
                 errors.append(f"{where} has no built copy at {url}")
             elif hashlib.sha256(built.read_bytes()).hexdigest() != digest:
                 errors.append(f"{where} built copy at {url} differs from its source")
         else:
-            errors.append(f"{where} url must start with {SITE_URL_PREFIX!r}")
+            errors.append(
+                f"{where} url must start with one of {SITE_URL_PREFIXES!r}"
+            )
 
     if total > total_budget:
         errors.append(
@@ -977,59 +1114,18 @@ def check_site_assets(root: Path, dist: Path) -> list[str]:
             f"{SITE_MANIFEST} records {recorded_total!r} total bytes, not {total:,}"
         )
 
-    metadata_path = next(
+    day_map = next(
         (path for path in entries if path.endswith("/light-map.json")), None
     )
-    if metadata_path is None:
-        errors.append(f"{SITE_MANIFEST} names no light-map.json")
-        return errors
-    try:
-        metadata = json.loads((root / metadata_path).read_text(encoding="utf-8"))
-    except json.JSONDecodeError as error:
-        return errors + [f"{metadata_path} is not valid JSON: {error}"]
-    if metadata.get("format") != "null3d.baked-light":
-        errors.append(f"{metadata_path} is not a Null3D baked-light file")
-    if metadata.get("version") != 2 or metadata.get("kind") != "light-map":
-        errors.append(f"{metadata_path} is not a version 2 light map")
-    encoding = metadata.get("encoding")
-    if encoding not in LIGHT_MAP_ENCODINGS:
-        errors.append(f"{metadata_path} has an unknown encoding {encoding!r}")
-    width = metadata.get("width")
-    height = metadata.get("height")
-    if not isinstance(width, int) or not isinstance(height, int) or width < 1 or height < 1:
-        errors.append(f"{metadata_path} has an invalid size")
-        width = height = 0
-    if data.get("pageSide") != width or width != height:
-        errors.append(
-            f"{metadata_path} is {width} x {height}, not the recorded page side "
-            f"{data.get('pageSide')!r}"
-        )
-    payload_name = metadata.get("radianceFile")
-    if (
-        not isinstance(payload_name, str)
-        or not payload_name
-        or Path(payload_name).name != payload_name
-        or payload_name in (".", "..")
-    ):
-        errors.append(f"{metadata_path} names an invalid radiance file")
-        return errors
-    payload_path = (root / metadata_path).with_name(payload_name)
-    relative_payload = str(payload_path.relative_to(root))
-    entry = entries.get(relative_payload)
-    if entry is None:
-        errors.append(f"{SITE_MANIFEST} does not list the payload {relative_payload}")
-    elif entry.get("url") != f"{SITE_URL_PREFIX}{payload_name}":
-        errors.append(f"{relative_payload} has the wrong site url")
-    if not payload_path.is_file():
-        errors.append(f"{relative_payload} is missing")
-    elif encoding in LIGHT_MAP_ENCODINGS:
-        expected = width * height * LIGHT_MAP_ENCODINGS[encoding]
-        actual = payload_path.stat().st_size
-        if actual != expected:
-            errors.append(
-                f"{relative_payload} is {actual:,} bytes; "
-                f"{width} x {height} {encoding} needs {expected:,}"
-            )
+    night_map = next(
+        (path for path in entries if path.endswith("/light-map-night.json")), None
+    )
+    errors.extend(
+        check_light_map(root, entries, "/light-map.json", data.get("pageSide"))
+    )
+    errors.extend(
+        check_light_map(root, entries, "/light-map-night.json", night_side)
+    )
 
     config_entry = next(
         (path for path in entries if path.endswith("/demo.json")), None
@@ -1077,6 +1173,53 @@ def check_site_assets(root: Path, dist: Path) -> list[str]:
                         )
                     ):
                         errors.append(f"{config_entry} camera has no valid {field}")
+            uv_set = config.get("uvSet")
+            if (
+                not isinstance(uv_set, int)
+                or isinstance(uv_set, bool)
+                or uv_set not in (0, 1)
+            ):
+                errors.append(f"{config_entry} has no uvSet of 0 or 1")
+            for field, map_path in (
+                ("lightMap", day_map),
+                ("nightLightMap", night_map),
+            ):
+                if map_path is None or config.get(field) != Path(map_path).name:
+                    errors.append(
+                        f"{config_entry} {field} does not name the {field} asset"
+                    )
+            look = config.get("look")
+            if not isinstance(look, dict):
+                errors.append(f"{config_entry} has no day and night look")
+            else:
+                for mode in ("day", "night"):
+                    values = look.get(mode)
+                    if not isinstance(values, dict):
+                        errors.append(f"{config_entry} has no {mode} look")
+                        continue
+                    background = values.get("background")
+                    environment = values.get("environment")
+                    exposure = values.get("exposure")
+                    if not isinstance(background, str) or not background:
+                        errors.append(
+                            f"{config_entry} {mode} look has no background"
+                        )
+                    if (
+                        not isinstance(environment, (int, float))
+                        or isinstance(environment, bool)
+                        or environment < 0
+                    ):
+                        errors.append(
+                            f"{config_entry} {mode} look has no environment strength"
+                        )
+                    if (
+                        not isinstance(exposure, (int, float))
+                        or isinstance(exposure, bool)
+                        or exposure <= 0
+                    ):
+                        errors.append(
+                            f"{config_entry} {mode} look has no positive exposure"
+                        )
     return errors
 
 
@@ -1706,10 +1849,10 @@ def self_test() -> None:
             json.dumps(
                 {
                     "dependencies": {
-                        "@null3d/engine": "0.2.10",
-                        "@null3d/controls": "0.2.10",
+                        "@null3d/engine": "0.2.11",
+                        "@null3d/controls": "0.2.11",
                     },
-                    "devDependencies": {"@null3d/vite-plugin": "0.2.10"},
+                    "devDependencies": {"@null3d/vite-plugin": "0.2.11"},
                 }
             ),
             encoding="utf-8",
@@ -1721,6 +1864,7 @@ def self_test() -> None:
         base_description = {
             "scene": {"file": "../demo-room.glb"},
             "pages": [{"name": "demo", "width": 2048, "height": 2048}],
+            "lights": [{"name": "sun"}, {"name": "key"}],
             "settings": {"samples": 1},
         }
         base_file = root / "fixtures" / "demo" / "site-base.bake.json"
@@ -1731,6 +1875,19 @@ def self_test() -> None:
         applied["pages"][0]["height"] = 2
         applied_text = json.dumps(applied, indent="\t") + "\n"
         (site_demo / "site.bake.json").write_text(applied_text, encoding="utf-8")
+        night = json.loads(json.dumps(base_description))
+        night["scene"]["file"] = "demo-room.glb"
+        night["pages"][0]["width"] = 1
+        night["pages"][0]["height"] = 1
+        night["lights"] = [
+            light for light in night["lights"] if light["name"] != "sun"
+        ]
+        night_note = "The night page clears the self-test chart margin."
+        night["nightPageNote"] = night_note
+        night_text = json.dumps(night, indent="\t") + "\n"
+        (site_demo / "site-night.bake.json").write_text(
+            night_text, encoding="utf-8"
+        )
         metadata = {
             "format": "null3d.baked-light",
             "version": 2,
@@ -1740,11 +1897,33 @@ def self_test() -> None:
             "encoding": "rgb8",
             "radianceFile": "light-map-radiance.bin",
         }
+        night_metadata = {
+            "format": "null3d.baked-light",
+            "version": 2,
+            "kind": "light-map",
+            "width": 1,
+            "height": 1,
+            "encoding": "rgb8",
+            "radianceFile": "light-map-night-radiance.bin",
+        }
         demo_config = {
             "scene": "demo-room.glb",
             "lightMap": "light-map.json",
+            "nightLightMap": "light-map-night.json",
             "uvSet": 1,
             "lightMapIntensity": 3.14,
+            "look": {
+                "day": {
+                    "background": "#ffffff",
+                    "environment": 1,
+                    "exposure": 1.05,
+                },
+                "night": {
+                    "background": "#000000",
+                    "environment": 0.3,
+                    "exposure": 1.15,
+                },
+            },
             "litMaterials": ["oak"],
             "lightNames": ["key"],
             "camera": {"position": [0, 0, 0], "target": [0, 0, 1]},
@@ -1753,6 +1932,8 @@ def self_test() -> None:
             "demo-room.glb": b"demo scene",
             "light-map.json": json.dumps(metadata).encode(),
             "light-map-radiance.bin": bytes(2 * 2 * 3),
+            "light-map-night.json": json.dumps(night_metadata).encode(),
+            "light-map-night-radiance.bin": bytes(1 * 1 * 3),
             "demo.json": json.dumps(demo_config).encode(),
             "still.webp": b"still",
         }
@@ -1761,6 +1942,9 @@ def self_test() -> None:
             (dist / "demo" / name).write_bytes(content)
         (dist / "demo" / "site.bake.json").write_text(
             applied_text, encoding="utf-8"
+        )
+        (dist / "demo" / "site-night.bake.json").write_text(
+            night_text, encoding="utf-8"
         )
 
         def site_file_entry(name: str, url: str) -> dict:
@@ -1778,8 +1962,16 @@ def self_test() -> None:
             site_file_entry(
                 "light-map-radiance.bin", "demo/light-map-radiance.bin"
             ),
+            site_file_entry(
+                "light-map-night.json", "demo/light-map-night.json"
+            ),
+            site_file_entry(
+                "light-map-night-radiance.bin",
+                "demo/light-map-night-radiance.bin",
+            ),
             site_file_entry("demo.json", "demo/demo.json"),
             site_file_entry("site.bake.json", "demo/site.bake.json"),
+            site_file_entry("site-night.bake.json", "demo/site-night.bake.json"),
             site_file_entry("still.webp", "demo/still.webp"),
         ]
         site_manifest = {
@@ -1787,9 +1979,11 @@ def self_test() -> None:
             "script": "scripts/site_assets.py",
             "buildCommand": "cargo build --release -p tandoor-cli",
             "bakeCommand": "tandoor bake",
-            "encodeCommand": "npx @null3d/cli@0.2.10 assets lightmap encode",
-            "cliVersion": "0.2.10",
-            "engineVersion": "0.2.10",
+            "nightBakeCommand": "tandoor bake --night",
+            "encodeCommand": "npx @null3d/cli@0.2.11 assets lightmap encode",
+            "nightEncodeCommand": "npx @null3d/cli@0.2.11 assets lightmap encode --night",
+            "cliVersion": "0.2.11",
+            "engineVersion": "0.2.11",
             "baseBakeDescription": "fixtures/demo/site-base.bake.json",
             "baseBakeDescriptionSha256": hashlib.sha256(
                 base_file.read_bytes()
@@ -1799,7 +1993,15 @@ def self_test() -> None:
                 "sha256": hashlib.sha256(applied_text.encode()).hexdigest(),
                 "pageSide": 2,
             },
+            "nightDerivedBakeDescription": {
+                "path": "site/public/demo/site-night.bake.json",
+                "sha256": hashlib.sha256(night_text.encode()).hexdigest(),
+                "pageSide": 1,
+                "removedLights": ["sun"],
+            },
             "pageSide": 2,
+            "nightPageSide": 1,
+            "nightPageNote": night_note,
             "settings": {"samples": 1},
             "budget": {"totalBytes": 4096, "fileBytes": 4096},
             "files": site_entries,
@@ -1828,7 +2030,59 @@ def self_test() -> None:
             )
 
         (site_demo / "site.bake.json").write_text(applied_text, encoding="utf-8")
-        site_manifest["files"][4]["sha256"] = "0" * 64
+        kept = json.loads(json.dumps(base_description))
+        kept["scene"]["file"] = "demo-room.glb"
+        kept["pages"][0]["width"] = 1
+        kept["pages"][0]["height"] = 1
+        kept["nightPageNote"] = night_note
+        kept_text = json.dumps(kept, indent="\t") + "\n"
+        (site_demo / "site-night.bake.json").write_text(
+            kept_text, encoding="utf-8"
+        )
+        (dist / "demo" / "site-night.bake.json").write_text(
+            kept_text, encoding="utf-8"
+        )
+        night_entry = next(
+            entry
+            for entry in site_manifest["files"]
+            if entry["url"].endswith("/site-night.bake.json")
+        )
+        night_entry["bytes"] = len(kept_text.encode())
+        night_entry["sha256"] = hashlib.sha256(kept_text.encode()).hexdigest()
+        site_manifest["nightDerivedBakeDescription"]["sha256"] = hashlib.sha256(
+            kept_text.encode()
+        ).hexdigest()
+        site_manifest["totalBytes"] = sum(
+            entry["bytes"] for entry in site_manifest["files"]
+        )
+        manifest_file.write_text(json.dumps(site_manifest), encoding="utf-8")
+        site_errors = check_site_assets(root, dist)
+        if not any("removed lights" in error for error in site_errors):
+            raise SystemExit(
+                "check_docs self-test did not catch a night description that "
+                "keeps the daylight"
+            )
+
+        (site_demo / "site-night.bake.json").write_text(
+            night_text, encoding="utf-8"
+        )
+        (dist / "demo" / "site-night.bake.json").write_text(
+            night_text, encoding="utf-8"
+        )
+        night_entry["bytes"] = len(night_text.encode())
+        night_entry["sha256"] = hashlib.sha256(night_text.encode()).hexdigest()
+        site_manifest["nightDerivedBakeDescription"]["sha256"] = hashlib.sha256(
+            night_text.encode()
+        ).hexdigest()
+        site_manifest["totalBytes"] = sum(
+            entry["bytes"] for entry in site_manifest["files"]
+        )
+        payload_entry = next(
+            entry
+            for entry in site_manifest["files"]
+            if entry["url"] == "demo/light-map-radiance.bin"
+        )
+        payload_entry["sha256"] = "0" * 64
         manifest_file.write_text(json.dumps(site_manifest), encoding="utf-8")
         site_errors = check_site_assets(root, dist)
         if not any("sha256 does not match" in error for error in site_errors):

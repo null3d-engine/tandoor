@@ -5,15 +5,15 @@
 	"width": 1024,
 	"height": 1024,
 	"encoding": "rgb8",
-	"scale": 2.0688159465789795,
+	"scale": 2.0808370113372803,
 	"minRadiance": 0.002428215928375721,
 	"radianceFile": "light-map-radiance.bin",
-	"generator": "null3D asset tool 0.2.10 lightmap encode",
+	"generator": "null3D asset tool 0.2.11 lightmap encode",
 	"extras": {
 		"sources": {
 			"radiance": {
 				"file": "bake/demo.exr",
-				"sha256": "08f60692cdfb385daa944abc83802ec4704b731721af240a4b92bfdf67e5a6f3"
+				"sha256": "2da9537b11cc6149708d94e8d698f4079d6d544f0cea3f5305093891cb8e13ef"
 			},
 			"gltf": {
 				"file": "demo-room.glb",

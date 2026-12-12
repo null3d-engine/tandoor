@@ -3,11 +3,13 @@
 	"script": "scripts/site_assets.py",
 	"buildCommand": "cargo build --release -p tandoor-cli",
 	"bakeCommand": "target/release/tandoor bake <scratch>/demo-room.glb <scratch>/site.bake.json --out <scratch>/bake --force",
-	"encodeCommand": "npx --yes @null3d/cli@0.2.10 assets lightmap encode bake/demo.exr out/light-map.json --gltf demo-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --radiance-file light-map-radiance.bin",
-	"tandoorCommit": "e9a335c",
-	"tandoorBinarySha256": "7aa7e4929f03d745841742215a7cd173b42a11aa0e5dc031f6eb770d0624b9d7",
-	"cliVersion": "0.2.10",
-	"engineVersion": "0.2.10",
+	"nightBakeCommand": "target/release/tandoor bake <scratch>/demo-room.glb <scratch>/site-night.bake.json --out <scratch>/bake-night --force",
+	"encodeCommand": "npx --yes @null3d/cli@0.2.11 assets lightmap encode bake/demo.exr out/light-map.json --gltf demo-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --radiance-file light-map-radiance.bin",
+	"nightEncodeCommand": "npx --yes @null3d/cli@0.2.11 assets lightmap encode bake-night/demo.exr out/light-map-night.json --gltf demo-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --radiance-file light-map-night-radiance.bin",
+	"tandoorCommit": "23ef521",
+	"tandoorBinarySha256": "25d654b55ced7929d563bfb37dae171c6b2f6c96e9806fd929c7172c2d5bc165",
+	"cliVersion": "0.2.11",
+	"engineVersion": "0.2.11",
 	"baseBakeDescription": "fixtures/demo/demo-room.bake.json",
 	"baseBakeDescriptionSha256": "1a7c8a7d0afe207d251c200df1a364b4850d9afccc1ade8f1b332b8e9e26259f",
 	"derivedBakeDescription": {
@@ -15,7 +17,17 @@
 		"sha256": "359ef90c6049f9bc4973acd1e080a1211905314575ae59ed7176bad8e4127469",
 		"pageSide": 1024
 	},
+	"nightDerivedBakeDescription": {
+		"path": "site/public/demo/site-night.bake.json",
+		"sha256": "365fc6f89d180af6e9268eab42b7b075ef869f451937fb958efd8b29e8566246",
+		"pageSide": 896,
+		"removedLights": [
+			"sun"
+		]
+	},
 	"pageSide": 1024,
+	"nightPageSide": 896,
+	"nightPageNote": "The night page clears the bake's 8-texel chart margin; a smaller page packs the same charts closer than the margin allows.",
 	"settings": {
 		"samples": 256,
 		"bounces": 10,
@@ -85,19 +97,31 @@
 			"path": "site/public/demo/light-map.json",
 			"url": "demo/light-map.json",
 			"bytes": 593,
-			"sha256": "5b41d13bee4e183d24f6efec0dfcdc24d000e50bf629a19993355cb6f82e8e1a"
+			"sha256": "58a8f7b68d73b7b4a3c4ec86b39a2153ca253738996568195c169a74d4624e9f"
 		},
 		{
 			"path": "site/public/demo/light-map-radiance.bin",
 			"url": "demo/light-map-radiance.bin",
 			"bytes": 3145728,
-			"sha256": "f70e9b44cdf9e420e69d37f4a2f0ebbfc75f63dddbc3d12befb7151d289d586d"
+			"sha256": "0f014607dda86dbda571f4f1dfc5614181a6ac9f1089864b564794fcecba40b2"
+		},
+		{
+			"path": "site/public/demo/light-map-night.json",
+			"url": "demo/light-map-night.json",
+			"bytes": 603,
+			"sha256": "10cd9d5dfcbe24aa1c377f5108b1df694e321d01902b9e80f0be1a0073da5f0f"
+		},
+		{
+			"path": "site/public/demo/light-map-night-radiance.bin",
+			"url": "demo/light-map-night-radiance.bin",
+			"bytes": 2408448,
+			"sha256": "3fa736ee8cbb7369913207096094967ccaf9d09eb725863e4d30ec1303906a00"
 		},
 		{
 			"path": "site/public/demo/demo.json",
 			"url": "demo/demo.json",
-			"bytes": 568,
-			"sha256": "8aa976b7aebed997c479d52c04a1450659e4ad9d3714d453b7bde5ba7fbbbe3e"
+			"bytes": 798,
+			"sha256": "2ba30607ddd0481dc932559d99865f97e8269cbfeb1b0ed1956d73bb195c347f"
 		},
 		{
 			"path": "site/public/demo/site.bake.json",
@@ -106,11 +130,29 @@
 			"sha256": "359ef90c6049f9bc4973acd1e080a1211905314575ae59ed7176bad8e4127469"
 		},
 		{
+			"path": "site/public/demo/site-night.bake.json",
+			"url": "demo/site-night.bake.json",
+			"bytes": 4864,
+			"sha256": "365fc6f89d180af6e9268eab42b7b075ef869f451937fb958efd8b29e8566246"
+		},
+		{
 			"path": "site/public/demo/still.webp",
 			"url": "demo/still.webp",
 			"bytes": 32744,
 			"sha256": "b8d45f0a148c1e6f5f6c3d92faad49979ce4b31272ee791407e731af2e4155b7"
+		},
+		{
+			"path": "site/public/brand/tandoor-mark.svg",
+			"url": "brand/tandoor-mark.svg",
+			"bytes": 3252,
+			"sha256": "8423e918c159f6befbc3ede3bbf22859695f59cb368e649df5855d552b3b442c"
+		},
+		{
+			"path": "site/public/brand/tandoor-favicon.svg",
+			"url": "brand/tandoor-favicon.svg",
+			"bytes": 517,
+			"sha256": "5f21899dea8c7a2b51861590036a6a65628519d748adc51b9df0f79fe3e65597"
 		}
 	],
-	"totalBytes": 8046496
+	"totalBytes": 10464410
 }
