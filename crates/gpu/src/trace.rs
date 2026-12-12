@@ -821,7 +821,14 @@ fn trace_page_batched(
             mapped_at_creation: false,
         });
         let probe_rays = empty_storage(device, "probe rays");
-        let probe_hits = empty_storage(device, "probe hits");
+        // The probe output's element is one record; the main trace never
+        // reads this buffer, so one element is the smallest binding a strict
+        // software driver accepts.
+        let probe_hits = create_storage(
+            device,
+            "probe hits",
+            &[0_u8; std::mem::size_of::<ProbeHit>()],
+        );
         let direction_page_bytes = inputs.direction.map(|direction| {
             u64::from(direction.raster.width) * u64::from(direction.raster.height) * 16
         });
