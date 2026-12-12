@@ -1,0 +1,14 @@
+{
+	"name": "tandoor-live-demo",
+	"private": true,
+	"type": "module",
+	"description": "Build metadata for the null3D Vite plugin only. Install from the repository root; npm ci there provides these packages.",
+	"dependencies": {
+		"@null3d/controls": "0.2.10",
+		"@null3d/engine": "0.2.10"
+	},
+	"devDependencies": {
+		"@null3d/vite-plugin": "0.2.10",
+		"vite": "8.3.3"
+	}
+}

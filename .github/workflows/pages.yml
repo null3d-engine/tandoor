@@ -26,8 +26,14 @@ jobs:
           cache: npm
       - name: Install the documentation tools
         run: npm ci
-      - name: Build the site
+      - name: Type check the live demo
+        run: npm run site:typecheck
+      - name: Copy the demo assets
+        run: python3 scripts/site_assets.py
+      - name: Build the documentation
         run: npm run docs:build
+      - name: Build the live demo
+        run: npm run site:build
       - name: Check links, images and privacy
         run: python3 scripts/check_docs.py --self-test && python3 scripts/check_docs.py
       - uses: actions/upload-pages-artifact@v3

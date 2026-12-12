@@ -1,0 +1,145 @@
+.demo-controls {
+	position: fixed;
+	z-index: 5;
+	right: 12px;
+	bottom: 12px;
+	display: flex;
+	flex-direction: column;
+	align-items: flex-end;
+	gap: 8px;
+	font-family: "Inter", "Helvetica Neue", Helvetica, Arial, sans-serif;
+}
+
+.demo-controls__camera {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 4px 6px;
+	border: 1px solid rgba(255, 255, 255, 0.16);
+	border-radius: 8px;
+	background: #101613;
+}
+
+.demo-controls__camera-label {
+	color: #b7c9bd;
+	font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+	font-size: 10px;
+	font-weight: 500;
+	letter-spacing: 0.14em;
+	text-transform: uppercase;
+}
+
+.demo-controls__segments {
+	display: flex;
+	gap: 2px;
+	padding: 2px;
+	border: 1px solid #d3d9d4;
+	border-radius: 6px;
+	background: #0c110e;
+}
+
+.demo-controls__segment {
+	padding: 4px 10px;
+	border: 0;
+	border-radius: 4px;
+	background: transparent;
+	color: #cfe0d5;
+	font-family: inherit;
+	font-size: 12px;
+	font-weight: 500;
+	cursor: pointer;
+}
+
+.demo-controls__segment:hover,
+.demo-controls__segment:focus-visible {
+	color: #fff;
+}
+
+.demo-controls__segment.is-active {
+	background: #ffffff;
+	color: #101613;
+}
+
+.demo-controls__row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+
+.demo-controls__hint {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	height: 32px;
+	margin: 0;
+	padding: 0 10px;
+	border: 1px solid rgba(255, 255, 255, 0.15);
+	border-radius: 6px;
+	background: #0c110e;
+	color: #ffffff;
+	font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+	font-size: 10px;
+	white-space: nowrap;
+}
+
+.demo-controls__hint kbd {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 18px;
+	height: 18px;
+	padding: 0 4px;
+	border: 1px solid rgba(255, 255, 255, 0.22);
+	border-bottom-width: 2px;
+	border-radius: 4px;
+	background: rgba(255, 255, 255, 0.06);
+	color: rgba(255, 255, 255, 0.9);
+	font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+	font-size: 10px;
+	font-weight: 500;
+	line-height: 1;
+}
+
+.demo-controls__icon {
+	display: grid;
+	place-items: center;
+	width: 32px;
+	height: 32px;
+	padding: 0;
+	border: 1px solid rgba(255, 255, 255, 0.16);
+	border-radius: 8px;
+	background: #0c110e;
+	color: #ffffff;
+	text-decoration: none;
+	cursor: pointer;
+}
+
+.demo-controls__icon:hover,
+.demo-controls__icon:focus-visible {
+	background: #1a231e;
+	color: #fff;
+}
+
+.demo-controls__icon svg {
+	width: 14px;
+	height: 14px;
+}
+
+body.is-failed .demo-controls__camera,
+body.is-failed .demo-controls__hint,
+body.is-failed [data-action="reset"] {
+	display: none;
+}
+
+@media (max-width: 720px), (max-height: 520px) {
+	.demo-controls__hint {
+		display: none;
+	}
+}
+
+@media (max-height: 520px) {
+	.demo-controls {
+		bottom: 8px;
+		right: 8px;
+	}
+}

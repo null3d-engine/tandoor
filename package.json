@@ -1,7 +1,7 @@
 {
   "name": "tandoor-docs",
   "private": true,
-  "description": "The tandoor user documentation site.",
+  "description": "The tandoor user documentation site and live demo.",
   "engines": {
     "node": ">=22"
   },
@@ -10,9 +10,24 @@
     "docs:build": "vitepress build docs",
     "docs:preview": "vitepress preview docs",
     "docs:check": "python3 scripts/check_docs.py",
-    "docs:chart": "python3 scripts/visuals/benchmark_chart.py"
+    "docs:chart": "python3 scripts/visuals/benchmark_chart.py",
+    "site:assets": "python3 scripts/site_assets.py",
+    "site:dev": "vite site",
+    "site:build": "vite build site",
+    "site:check": "python3 scripts/site_assets.py && npm run site:typecheck && npm run docs:build && npm run site:build && python3 scripts/check_docs.py",
+    "site:typecheck": "tsc -p site/tsconfig.json"
   },
   "devDependencies": {
+    "@null3d/vite-plugin": "0.2.10",
+    "typescript": "6.0.3",
+    "vite": "8.3.3",
     "vitepress": "1.6.4"
+  },
+  "dependencies": {
+    "@fontsource/ibm-plex-mono": "5.3.2",
+    "@fontsource/inter": "5.3.1",
+    "@fontsource/space-grotesk": "5.3.1",
+    "@null3d/controls": "0.2.10",
+    "@null3d/engine": "0.2.10"
   }
 }

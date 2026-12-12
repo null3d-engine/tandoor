@@ -1,0 +1,110 @@
+{
+	"source": "scripted",
+	"script": "scripts/site_assets.py",
+	"buildCommand": "cargo build --release -p tandoor-cli",
+	"bakeCommand": "target/release/tandoor bake <scratch>/demo-room.glb <scratch>/site.bake.json --out <scratch>/bake --force",
+	"encodeCommand": "npx --yes @null3d/cli@0.2.10 assets lightmap encode bake/demo.exr out/light-map.json --gltf demo-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --radiance-file light-map-radiance.bin",
+	"tandoorCommit": "2628277",
+	"tandoorBinarySha256": "7aa7e4929f03d745841742215a7cd173b42a11aa0e5dc031f6eb770d0624b9d7",
+	"cliVersion": "0.2.10",
+	"engineVersion": "0.2.10",
+	"bakeDescription": "fixtures/demo/demo-room.bake.json",
+	"bakeDescriptionSha256": "1a7c8a7d0afe207d251c200df1a364b4850d9afccc1ade8f1b332b8e9e26259f",
+	"derivedBakeDescription": {
+		"pageSide": 1024,
+		"scene": "demo-room.glb",
+		"sha256": "359ef90c6049f9bc4973acd1e080a1211905314575ae59ed7176bad8e4127469"
+	},
+	"pageSide": 1024,
+	"settings": {
+		"samples": 256,
+		"bounces": 10,
+		"diffuseBounces": 8,
+		"indirectClamp": 1.0,
+		"seed": 1,
+		"gain": 1.0,
+		"denoise": false,
+		"maxOutsideChartShare": 0.01,
+		"footprintRingTexels": 8,
+		"footprintLoadedSize": 2048,
+		"footprintEpsilon": 0.0,
+		"footprintTargetEpsilon": 0.001
+	},
+	"encoding": "rgb8",
+	"uvSet": 1,
+	"texturesInsideScene": true,
+	"textures": [
+		{
+			"path": "fixtures/demo/textures/cloth.png",
+			"bytes": 110283,
+			"sha256": "507c588e9d40d63a89a111e6abcfad034c8c4d759f258ee8a38db4ab961ad812"
+		},
+		{
+			"path": "fixtures/demo/textures/cloth_normal.png",
+			"bytes": 123155,
+			"sha256": "4e3e69dae1374d0dc7b7ca0146f35718015841c6311ba014d907fe24e436b0cc"
+		},
+		{
+			"path": "fixtures/demo/textures/label.png",
+			"bytes": 3727,
+			"sha256": "2f3d6b595e1574e317388e444ed94522cc4625bd7200e571b0353eba736a7889"
+		},
+		{
+			"path": "fixtures/demo/textures/marble.png",
+			"bytes": 63227,
+			"sha256": "f6e12b336656cfcc537167a3399271d2eb1f33ca4a45ca1ad76e4906ec792459"
+		},
+		{
+			"path": "fixtures/demo/textures/metal_orm.png",
+			"bytes": 30233,
+			"sha256": "5ba1d3817cf4fee50f02798b64cf8897d36ebb8a171d79518c96a715be32de91"
+		},
+		{
+			"path": "fixtures/demo/textures/wood.png",
+			"bytes": 58621,
+			"sha256": "4ff9328493001f0deffe71d3e3838b1aa4f71d7a4b7699dfae15ca82440c695c"
+		},
+		{
+			"path": "fixtures/demo/textures/wood_normal.png",
+			"bytes": 55479,
+			"sha256": "939bf1a50b84454f8d064ce14408ce4bc1fdb70965422e85a7a30be7f200049d"
+		}
+	],
+	"budget": {
+		"totalBytes": 10485760,
+		"fileBytes": 8388608
+	},
+	"files": [
+		{
+			"path": "fixtures/demo/demo-room.glb",
+			"url": "demo/demo-room.glb",
+			"bytes": 4861904,
+			"sha256": "4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5"
+		},
+		{
+			"path": "site/public/demo/light-map.json",
+			"url": "demo/light-map.json",
+			"bytes": 593,
+			"sha256": "5b41d13bee4e183d24f6efec0dfcdc24d000e50bf629a19993355cb6f82e8e1a"
+		},
+		{
+			"path": "site/public/demo/light-map-radiance.bin",
+			"url": "demo/light-map-radiance.bin",
+			"bytes": 3145728,
+			"sha256": "f70e9b44cdf9e420e69d37f4a2f0ebbfc75f63dddbc3d12befb7151d289d586d"
+		},
+		{
+			"path": "site/public/demo/demo.json",
+			"url": "demo/demo.json",
+			"bytes": 568,
+			"sha256": "8aa976b7aebed997c479d52c04a1450659e4ad9d3714d453b7bde5ba7fbbbe3e"
+		},
+		{
+			"path": "site/public/demo/still.webp",
+			"url": "demo/still.webp",
+			"bytes": 32744,
+			"sha256": "b8d45f0a148c1e6f5f6c3d92faad49979ce4b31272ee791407e731af2e4155b7"
+		}
+	],
+	"totalBytes": 8041537
+}

@@ -1,0 +1,47 @@
+{
+	"scene": "demo-room.glb",
+	"lightMap": "light-map.json",
+	"uvSet": 1,
+	"lightMapIntensity": 3.141592653589793,
+	"litMaterials": [
+		"brass",
+		"ceiling",
+		"ceramic",
+		"cloth",
+		"copper",
+		"iron",
+		"label",
+		"marble",
+		"oak",
+		"plaster",
+		"steel"
+	],
+	"lightNames": [
+		"accent_spot",
+		"area_panel",
+		"fill",
+		"key",
+		"range_lamp",
+		"spill",
+		"spot_east",
+		"spot_north",
+		"sun",
+		"wash_1",
+		"wash_2",
+		"wash_3",
+		"wash_4"
+	],
+	"camera": {
+		"position": [
+			2.3,
+			1.75,
+			1.5
+		],
+		"target": [
+			0.0,
+			0.9,
+			-0.55
+		],
+		"fov": 62
+	}
+}
