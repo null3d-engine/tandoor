@@ -4,8 +4,36 @@
 	right: 12px;
 	bottom: 12px;
 	display: flex;
+	align-items: center;
 	gap: 8px;
 	font-family: "Inter", "Helvetica Neue", Helvetica, Arial, sans-serif;
+}
+
+.demo-controls__bar {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	height: 32px;
+	margin: 0;
+	padding: 0 10px;
+	border: 1px solid rgba(255, 255, 255, 0.15);
+	border-radius: 8px;
+	background: rgba(0, 0, 0, 0.45);
+	-webkit-backdrop-filter: blur(8px);
+	backdrop-filter: blur(8px);
+	color: rgba(255, 255, 255, 0.6);
+	font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+	font-size: 10px;
+	line-height: 16px;
+	white-space: nowrap;
+}
+
+.demo-controls__bar .key {
+	color: rgba(255, 255, 255, 0.9);
+}
+
+.demo-controls__bar .dot {
+	color: rgba(255, 255, 255, 0.4);
 }
 
 .demo-controls__icon {

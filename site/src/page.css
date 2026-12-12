@@ -95,7 +95,14 @@ body.is-live .stage .still {
 	min-height: 32px;
 }
 
+.wordmark__mark {
+	display: block;
+	width: 24px;
+	height: 24px;
+}
+
 .wordmark {
+	gap: 8px;
 	color: var(--heading);
 	font-family: var(--display-font);
 	font-size: 15px;
@@ -105,9 +112,18 @@ body.is-live .stage .still {
 }
 
 .topbar__link {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
 	color: var(--body);
 	font-size: 12px;
 	text-decoration: none;
+}
+
+.topbar__icon {
+	display: block;
+	width: 14px;
+	height: 14px;
 }
 
 .topbar__link:hover,
@@ -192,28 +208,20 @@ body.is-live .stage .still {
 .meta {
 	position: fixed;
 	left: 16px;
-	bottom: 16px;
+	bottom: 56px;
 	z-index: 3;
-	max-width: calc(100vw - 120px);
+	max-width: calc(100vw - 32px);
 	margin: 0;
-	color: #000000;
+	color: #ffffff;
+	background: none;
 	font-family: var(--mono-font);
 	font-size: 10px;
 	line-height: 1.5;
 	letter-spacing: 0.01em;
-	text-shadow:
-		0 1px 0 #ffffff,
-		0 -1px 0 #ffffff,
-		1px 0 0 #ffffff,
-		-1px 0 0 #ffffff,
-		1px 1px 0 #ffffff,
-		-1px -1px 0 #ffffff,
-		1px -1px 0 #ffffff,
-		-1px 1px 0 #ffffff;
 }
 
 .meta a {
-	color: #000000;
+	color: #ffffff;
 	text-decoration: underline;
 	text-underline-offset: 2px;
 }

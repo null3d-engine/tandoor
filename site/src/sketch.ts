@@ -30,7 +30,7 @@ function switchOff(node: unknown): void {
 }
 
 export default defineSketch(async (ctx) => {
-	const { scene, assets, post, data, page } = ctx;
+	const { scene, assets, post, data, page, input } = ctx;
 	const { base } = data as SketchData;
 	const config = (await assets.loadJson(`${base}demo.json`)) as DemoConfig;
 
@@ -90,15 +90,16 @@ export default defineSketch(async (ctx) => {
 	});
 	scene.setActiveCamera(camera);
 
-	// A fixed-position look-around. A drag, or one finger, turns the view; the
-	// zero movement speed turns off the walking keys and the touch walk.
+	// The control looks; the site moves with the game's keys. Its own movement is
+	// off so a drag only looks and the wheel dolly owns the position.
 	const makeControls = () =>
 		createFirstPersonControls(ctx, camera, {
 			movementSpeed: 0,
-			lookSpeed: 0.06,
+			lookSpeed: 1,
 			pointerSpeed: 1,
 		});
 	let controls = makeControls();
+	const moveSpeed = 1.2;
 	const start = {
 		position: [...config.camera.position] as [number, number, number],
 		target: [...config.camera.target] as [number, number, number],
@@ -149,6 +150,34 @@ export default defineSketch(async (ctx) => {
 	return {
 		onUpdate(dt) {
 			controls.update(dt);
+			const forwardKey =
+				(input.isDown("KeyW") ? 1 : 0) - (input.isDown("KeyS") ? 1 : 0);
+			const strafeKey =
+				(input.isDown("KeyD") ? 1 : 0) - (input.isDown("KeyA") ? 1 : 0);
+			const liftKey =
+				(input.isDown("KeyR") ? 1 : 0) - (input.isDown("KeyF") ? 1 : 0);
+			if (forwardKey !== 0 || strafeKey !== 0 || liftKey !== 0) {
+				controls.getDirection(forward);
+				const length = Math.hypot(forward[0], forward[2]) || 1;
+				const fx = forward[0] / length;
+				const fz = forward[2] / length;
+				const step = moveSpeed * dt;
+				const delta = [
+					(fx * forwardKey - fz * strafeKey) * step,
+					liftKey * step,
+					(fz * forwardKey + fx * strafeKey) * step,
+				];
+				for (let k = 0; k < 3; k++) {
+					zoomTarget[k] = Math.min(
+						zoomMax[k],
+						Math.max(zoomMin[k], zoomTarget[k] + delta[k]),
+					);
+					zoomCurrent[k] = Math.min(
+						zoomMax[k],
+						Math.max(zoomMin[k], zoomCurrent[k] + delta[k]),
+					);
+				}
+			}
 			const share = 1 - Math.exp(-12 * dt);
 			for (let k = 0; k < 3; k++) {
 				zoomCurrent[k] += (zoomTarget[k] - zoomCurrent[k]) * share;

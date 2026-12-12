@@ -34,11 +34,28 @@ export function createControls({ mount, onReset }: ControlsOptions): void {
 	panel.setAttribute("role", "group");
 	panel.setAttribute("aria-label", "Demo controls");
 
+	const bar = document.createElement("p");
+	bar.className = "demo-controls__bar";
+	const key = (text: string) => {
+		const span = document.createElement("span");
+		span.className = "key";
+		span.textContent = text;
+		return span;
+	};
+	const dot = () => {
+		const span = document.createElement("span");
+		span.className = "dot";
+		span.textContent = "·";
+		return span;
+	};
+	const action = (text: string) => document.createTextNode(text);
+	bar.append(key("W A S D"), action("move"), dot(), key("R F"), action("lift"));
+
 	const reset = button("Reset the view", ICONS.reset);
 	reset.dataset.action = "reset";
 	const fullscreen = button("Enter fullscreen", ICONS.fullscreen);
 	fullscreen.dataset.action = "fullscreen";
-	panel.append(reset, fullscreen);
+	panel.append(bar, reset, fullscreen);
 	mount.append(panel);
 
 	function updateFullscreen(): void {
