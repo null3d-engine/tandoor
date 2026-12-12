@@ -1220,7 +1220,7 @@ fn trace_page_batched(
             width,
             height,
             samples,
-            bounces,
+            bounces: diffuse_bounces,
             light_count: trace.light_count,
             direct_count: trace.direct_count,
             software,
