@@ -1404,7 +1404,7 @@ fn direct_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> ve
 /// contribution there and weighted by the reciprocal of that density, which
 /// keeps the mean exact before the clamp. Each hit adds one light sample and
 /// clamps it as Cycles clamps indirect light.
-fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32) -> vec3f {
+fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u32) -> vec3f {
     // The kinds that hold any light that can emit. The per-hit choice reads the
     // weights again at the hit; this list only decides which kinds take turns.
     var kind_present = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
@@ -1569,7 +1569,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32) -> vec3
                     if uniforms.debug_dump != 0u && path < uniforms.debug_path_limit {
                         var listed = false;
                         for (var entry = 0u; entry < uniforms.debug_texel_count; entry = entry + 1u) {
-                            if debug_texels[entry] == texel {
+                            if debug_texels[entry] == page {
                                 listed = true;
                                 break;
                             }
@@ -1578,7 +1578,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32) -> vec3
                             let slot = atomicAdd(&debug_counter, 1u);
                             if slot < uniforms.debug_record_limit {
                                 let base = slot * 32u;
-                                debug_records[base + 0u] = f32(texel);
+                                debug_records[base + 0u] = f32(page);
                                 debug_records[base + 1u] = f32(path);
                                 debug_records[base + 2u] = f32(bounce);
                                 debug_records[base + 3u] = f32(kind);
@@ -1602,6 +1602,12 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32) -> vec3
                                 debug_records[base + 21u] = sampled.x;
                                 debug_records[base + 22u] = sampled.y;
                                 debug_records[base + 23u] = sampled.z;
+                                debug_records[base + 24u] = hit_point.x;
+                                debug_records[base + 25u] = hit_point.y;
+                                debug_records[base + 26u] = hit_point.z;
+                                debug_records[base + 27u] = hit_normal.x;
+                                debug_records[base + 28u] = hit_normal.y;
+                                debug_records[base + 29u] = hit_normal.z;
                             }
                         }
                     }
@@ -1813,7 +1819,7 @@ fn shade(index: u32) {
     }
     var indirect = vec3f(0.0);
     if uniforms.bounces > 0u {
-        indirect = indirect_lighting(surface.point, surface.normal, seed, index);
+        indirect = indirect_lighting(surface.point, surface.normal, seed, index, texel.page);
     }
 
     // Principled's alpha mixes the surface with a transparent BSDF, so the
