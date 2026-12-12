@@ -965,11 +965,17 @@ fn dielectric_specular(
     let single = distribution * geometry * fresnel
         / (4.0e8 * max(n_dot_i, 1e-4) * max(n_dot_o, 1e-4))
         * 1.0e8;
-    // Kulla-Conty restores the energy single scattering loses; the average
-    // Fresnel squared is the share that a second bounce adds back.
+    // The Turquin multiple-scatter compensation restores the energy single
+    // scattering loses. Its Fresnel share is the average Fresnel squared times
+    // the average energy over the one-minus-average complement, which is the
+    // form the reference's Principled surface uses.
     let average_fresnel = f0 + (f90 - f0) / 21.0;
-    let multiple = average_fresnel
+    let average_energy = clamp(white_albedo_average(roughness), 0.0, 1.0);
+    let multiple_fresnel = average_fresnel
         * average_fresnel
+        * average_energy
+        / max(1.0 - average_fresnel * (1.0 - average_energy), 1e-4);
+    let multiple = multiple_fresnel
         * white_multiple(normal, incoming, outgoing, roughness);
     return vec3f(single + multiple);
 }

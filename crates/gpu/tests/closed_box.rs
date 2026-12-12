@@ -70,17 +70,18 @@ const EXPECTED: [(u32, f32); 4] = [(1, 0.7477), (2, 1.0918), (3, 1.2598), (8, 1.
 ///
 /// The DIFFUSE-indirect pass stores the incident light with the bounce
 /// surface's unattenuated diffuse closure: the base colour times one minus
-/// metalness, 0.5 here. The raw specular lobe adds its sphere albedo,
-/// 0.0215537 at roughness one. The total per-bounce reflectance is 0.5215537,
-/// and `scripts/closed_box_reference.py` at that reflectance gives these
-/// cumulative means. The renderer's specular-layer attenuation is a separate
-/// conservation quantity and does not gate this pass.
+/// metalness, 0.5 here. The specular lobe adds its sphere albedo, 0.0187930 at
+/// roughness one with the Turquin multiple-scatter compensation. The total
+/// per-bounce reflectance is 0.5187930, and `scripts/closed_box_reference.py`
+/// at that reflectance gives these cumulative means. The renderer's
+/// specular-layer attenuation is a separate conservation quantity and does not
+/// gate this pass.
 ///
 /// This is a transport and parity check of the bounce series at the pass's
 /// own per-bounce reflectance. It is not an independent lobe-energy oracle;
 /// the lobe's energy is tested by the core white-metal and coloured-metal
 /// directional-reflectance integrals and their Cycles points.
-const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7800), (2, 1.1543), (3, 1.3450), (8, 1.5430)];
+const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7758), (2, 1.1462), (3, 1.3339), (8, 1.5268)];
 
 /// One inward-facing quad as four positions, four normals and two triangles.
 fn quad(corners: [[f32; 3]; 4], normal: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {

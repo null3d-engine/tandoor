@@ -976,8 +976,10 @@ fn dielectric_specular(
     let single =
         distribution * geometry * fresnel / (4.0e8 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4)) * 1.0e8;
     let average_fresnel = f0 + (f90 - f0) / 21.0;
-    let multiple =
-        average_fresnel * average_fresnel * white_multiple(normal, incoming, outgoing, roughness);
+    let average_energy = white_albedo_average(roughness).clamp(0.0, 1.0);
+    let multiple_fresnel = average_fresnel * average_fresnel * average_energy
+        / (1.0 - average_fresnel * (1.0 - average_energy)).max(1e-4);
+    let multiple = multiple_fresnel * white_multiple(normal, incoming, outgoing, roughness);
     single + multiple
 }
 
