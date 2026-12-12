@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 368 464" width="368" height="464" role="img" aria-label="Tandoor mark">
+<defs>
+  <linearGradient id="tandoor-face" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#CD7447"/><stop offset=".52" stop-color="#B4552D"/><stop offset="1" stop-color="#A74B27"/>
+  </linearGradient>
+  <linearGradient id="tandoor-side" x1="0" y1="0" x2="1" y2="1">
+    <stop stop-color="#8D4329"/><stop offset="1" stop-color="#442319"/>
+  </linearGradient>
+  <linearGradient id="tandoor-inner" x1="0" y1="0" x2="1" y2="1">
+    <stop stop-color="#48251A"/><stop offset="1" stop-color="#843E25"/>
+  </linearGradient>
+  <linearGradient id="tandoor-ember" x1="0" y1="0" x2="0" y2="1">
+    <stop stop-color="#E67432"/><stop offset="1" stop-color="#FF9B4E"/>
+  </linearGradient>
+  <linearGradient id="tandoor-ray" x1="0" y1="0" x2="0" y2="1">
+    <stop stop-color="#FF9447"/><stop offset="1" stop-color="#EE7730"/>
+  </linearGradient>
+</defs>
+<g id="tandoor-mark">
+<path fill="#59301F" d="M228.529,91.197 A160,174 0 1 1 167.471,91.197 L175.866,136.352 A116,128 0 1 0 220.134,136.352 Z"/>
+<path fill="url(#tandoor-side)" d="M196.529,111.197 A160,174 0 0 1 250.787,429.560 L282.787,409.560 A160,174 0 0 0 228.529,91.197 Z"/>
+<path fill="url(#tandoor-side)" d="M81.213,134.440 A160,174 0 0 1 135.471,111.197 L167.471,91.197 A160,174 0 0 0 113.213,114.440 Z"/>
+<path fill="url(#tandoor-inner)" d="M227.471,390.550 A116,128 0 0 1 104.529,173.450 L136.529,153.450 A116,128 0 0 0 259.471,370.550 Z"/>
+<path fill="#8A4025" d="M196.529,111.197 L228.529,91.197 L220.134,136.352 L188.134,156.352 Z"/>
+<path fill="#8A4025" d="M135.471,111.197 L167.471,91.197 L175.866,136.352 L143.866,156.352 Z"/>
+<path fill="url(#tandoor-ember)" d="M50,282 C64,344 111,377 166,377 C222,377 268,344 282,282 A116,128 0 0 1 50,282 Z"/>
+<path fill="url(#tandoor-face)" d="M196.529,111.197 A160,174 0 1 1 135.471,111.197 L143.866,156.352 A116,128 0 1 0 188.134,156.352 Z"/>
+<path fill="none" stroke="#DE9564" stroke-width="2.4" stroke-linecap="butt" d="M39.918,174.875 A160,174 0 0 1 135.471,111.197"/>
+<path fill="#71331E" d="M95.364,21.932 L114.021,10.274 L142.636,56.068 L123.979,67.726 Z"/>
+<path fill="#A64C27" d="M79.364,31.932 L95.364,21.932 L114.021,10.274 L98.021,20.274 Z"/>
+<path fill="#6F2F1B" d="M98.021,20.274 L114.021,10.274 L142.636,56.068 L126.636,66.068 Z"/>
+<path fill="url(#tandoor-ray)" d="M79.364,31.932 L98.021,20.274 L126.636,66.068 L107.979,77.726 Z"/>
+<path fill="#71331E" d="M171.000,8.000 L193.000,8.000 L193.000,62.000 L171.000,62.000 Z"/>
+<path fill="#A64C27" d="M155.000,18.000 L171.000,8.000 L193.000,8.000 L177.000,18.000 Z"/>
+<path fill="#6F2F1B" d="M177.000,18.000 L193.000,8.000 L193.000,62.000 L177.000,72.000 Z"/>
+<path fill="url(#tandoor-ray)" d="M155.000,18.000 L177.000,18.000 L177.000,72.000 L155.000,72.000 Z"/>
+<path fill="#71331E" d="M249.979,10.274 L268.636,21.932 L240.021,67.726 L221.364,56.068 Z"/>
+<path fill="#A64C27" d="M233.979,20.274 L249.979,10.274 L268.636,21.932 L252.636,31.932 Z"/>
+<path fill="#6F2F1B" d="M252.636,31.932 L268.636,21.932 L240.021,67.726 L224.021,77.726 Z"/>
+<path fill="url(#tandoor-ray)" d="M233.979,20.274 L252.636,31.932 L224.021,77.726 L205.364,66.068 Z"/>
+</g>
+</svg>

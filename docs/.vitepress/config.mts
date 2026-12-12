@@ -30,9 +30,25 @@ export default defineConfig({
   appearance: true,
   cleanUrls: false,
   lastUpdated: false,
+  head: [
+    [
+      "link",
+      { rel: "icon", type: "image/svg+xml", href: "/tandoor/brand/tandoor-favicon.svg" },
+    ],
+  ],
+  // The docs dev server serves one public folder. The brand images and the
+  // demo assets live in the demo site's public folder, so the dev server
+  // reads that folder. The demo build also writes its page into the docs
+  // output folder, so keep that page when the docs build runs alone.
+  vite: { publicDir: "../site/public", build: { emptyOutDir: false } },
   themeConfig: {
     // VitePress does not add the base to logoLink, so it carries the full path.
     logoLink: "/tandoor/overview.html",
+    logo: {
+      light: "/brand/tandoor-mark.svg",
+      dark: "/brand/tandoor-mark.svg",
+      alt: "tandoor",
+    },
     nav: [
       { text: "Live demo", link: "/index.html", target: "_blank" },
       { text: "Guide", link: "/getting-started/install" },

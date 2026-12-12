@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/tandoor-transparent-light-text.svg" />
+    <img src="assets/logo/tandoor-transparent-dark-text.svg" alt="tandoor" width="570" height="178" />
+  </picture>
+</p>
+
 # tandoor
 
 **A fast, engine-agnostic light-map baker for glTF scenes.**

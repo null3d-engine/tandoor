@@ -60,5 +60,39 @@
     "licence": "MIT OR Apache-2.0",
     "hash": "docs/images/index/readme-demo-still.webp",
     "sha256": "88692ff28b0ecd19c36e675bcad15d0f97e5a821a942196593b0746b325feccc"
+  },
+  {
+    "id": "brand/mark",
+    "pages": [
+      "overview.html"
+    ],
+    "source": "scripted",
+    "command": "python3 scripts/visuals/brand_assets.py",
+    "alt": "tandoor",
+    "caption": "tandoor",
+    "files": [
+      "scripts/visuals/brand_assets.py",
+      "assets/logo/tandoor-mark.svg"
+    ],
+    "licence": "MIT OR Apache-2.0",
+    "hash": "docs/images/brand/tandoor-mark.svg",
+    "sha256": "8423e918c159f6befbc3ede3bbf22859695f59cb368e649df5855d552b3b442c"
+  },
+  {
+    "id": "brand/favicon",
+    "pages": [
+      "overview.html"
+    ],
+    "source": "scripted",
+    "command": "python3 scripts/visuals/brand_assets.py",
+    "alt": "tandoor",
+    "caption": "tandoor",
+    "files": [
+      "scripts/visuals/brand_assets.py",
+      "assets/logo/tandoor-favicon.svg"
+    ],
+    "licence": "MIT OR Apache-2.0",
+    "hash": "docs/images/brand/tandoor-favicon.svg",
+    "sha256": "5f21899dea8c7a2b51861590036a6a65628519d748adc51b9df0f79fe3e65597"
   }
 ]
