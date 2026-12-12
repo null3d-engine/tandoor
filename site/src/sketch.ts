@@ -1,5 +1,5 @@
 import { defineSketch } from "@null3d/engine";
-import { createFirstPersonControls, createFlyControls } from "@null3d/controls";
+import { createFirstPersonControls } from "@null3d/controls";
 
 interface DemoConfig {
 	scene: string;
@@ -90,33 +90,70 @@ export default defineSketch(async (ctx) => {
 	});
 	scene.setActiveCamera(camera);
 
+	// A fixed-position look-around. A drag, or one finger, turns the view; the
+	// zero movement speed turns off the walking keys and the touch walk.
+	const makeControls = () =>
+		createFirstPersonControls(ctx, camera, {
+			movementSpeed: 0,
+			lookSpeed: 0.06,
+			pointerSpeed: 1,
+		});
+	let controls = makeControls();
 	const start = {
 		position: [...config.camera.position] as [number, number, number],
 		target: [...config.camera.target] as [number, number, number],
 	};
-	const walk = createFirstPersonControls(ctx, camera, {
-		movementSpeed: 2.2,
-		lookSpeed: 0.06,
-		pointerSpeed: 1,
-	});
-	const fly = createFlyControls(ctx, camera, {
-		movementSpeed: 2.6,
-		rollSpeed: Math.PI / 24,
-	});
-	let active: { update(dt: number): boolean } = walk;
+
+	// The wheel dollies the camera along the view. Keep it inside the room,
+	// clear of the walls and the floor and ceiling.
+	const wallMargin = 0.35;
+	const zoomMin = [
+		bounds.min[0] + wallMargin,
+		bounds.min[1] + wallMargin,
+		bounds.min[2] + wallMargin,
+	];
+	const zoomMax = [
+		bounds.max[0] - wallMargin,
+		bounds.max[1] - wallMargin,
+		bounds.max[2] - wallMargin,
+	];
+	const zoomTarget = [...start.position];
+	const zoomCurrent = [...start.position];
+	const forward = [0, 0, 0];
 
 	page.onMessage((type, value) => {
 		if (type === "reset") {
+			for (let k = 0; k < 3; k++) {
+				zoomTarget[k] = start.position[k];
+				zoomCurrent[k] = start.position[k];
+			}
 			camera.setPosition(...start.position);
 			camera.lookAt(...start.target);
-		} else if (type === "camera") {
-			active = value === "fly" ? fly : walk;
+			// Rebuild the control so its private look speed and drag state are
+			// discarded; the new one takes the exact start pose from the camera.
+			controls = makeControls();
+			return;
+		}
+		if (type !== "zoom" || typeof value !== "number" || !Number.isFinite(value)) {
+			return;
+		}
+		controls.getDirection(forward);
+		for (let k = 0; k < 3; k++) {
+			zoomTarget[k] = Math.min(
+				zoomMax[k],
+				Math.max(zoomMin[k], zoomTarget[k] + forward[k] * value),
+			);
 		}
 	});
 
 	return {
 		onUpdate(dt) {
-			active.update(dt);
+			controls.update(dt);
+			const share = 1 - Math.exp(-12 * dt);
+			for (let k = 0; k < 3; k++) {
+				zoomCurrent[k] += (zoomTarget[k] - zoomCurrent[k]) * share;
+			}
+			camera.setPosition(zoomCurrent[0], zoomCurrent[1], zoomCurrent[2]);
 		},
 	};
 });

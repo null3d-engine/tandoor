@@ -9,7 +9,7 @@ import "@fontsource/space-grotesk/latin-700.css";
 import "@fontsource/ibm-plex-mono/latin-400.css";
 import "@fontsource/ibm-plex-mono/latin-500.css";
 import "./page.css";
-import { createControls, type CameraMode } from "./ui/controls";
+import { createControls } from "./ui/controls";
 
 function required<T extends Element>(id: string): T {
 	const element = document.getElementById(id);
@@ -18,49 +18,37 @@ function required<T extends Element>(id: string): T {
 }
 
 const canvas = required<HTMLCanvasElement>("scene");
-const overlay = required<HTMLElement>("overlay");
-const topbar = required<HTMLElement>("topbar");
-const guide = required<HTMLElement>("guide");
-const modeLabel = required<HTMLElement>("mode-label");
+const card = required<HTMLElement>("overlay-text");
+const hide = required<HTMLButtonElement>("hide-text");
 const mount = required<HTMLElement>("controls");
 const status = required<HTMLElement>("status");
 const fallback = required<HTMLElement>("fallback");
 
-let mode: CameraMode = "walk";
 let engine: Awaited<ReturnType<typeof createEngine>> | undefined;
+
+hide.addEventListener("click", () => {
+	const hidden = !card.hidden;
+	card.hidden = hidden;
+	hide.setAttribute("aria-expanded", String(!hidden));
+	const label = hidden ? "Show text" : "Hide text";
+	hide.setAttribute("aria-label", label);
+	hide.title = label;
+});
+
+canvas.addEventListener(
+	"wheel",
+	(event) => {
+		event.preventDefault();
+		engine?.postToSketch("zoom", -event.deltaY * 0.0015);
+	},
+	{ passive: false },
+);
 
 createControls({
 	mount,
-	overlay,
-	topbar,
-	guide,
-	modeLabel,
-	initialMode: mode,
-	onCamera(next) {
-		mode = next;
-		if (next === "fly" && document.pointerLockElement) {
-			document.exitPointerLock();
-		}
-		engine?.postToSketch("camera", next);
-	},
 	onReset() {
 		engine?.postToSketch("reset");
 	},
-});
-
-canvas.addEventListener("click", () => {
-	// The fly camera steers from the pointer's place, so it takes no lock.
-	if (mode !== "walk") return;
-	// Browsers lock the pointer only during a user action. A refused lock is
-	// harmless: a drag still turns the view.
-	engine?.requestPointerLock().catch(() => undefined);
-});
-
-document.addEventListener("pointerlockchange", () => {
-	document.body.classList.toggle(
-		"is-locked",
-		document.pointerLockElement === canvas,
-	);
 });
 
 async function start(): Promise<void> {
