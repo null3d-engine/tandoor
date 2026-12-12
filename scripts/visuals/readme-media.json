@@ -1,0 +1,122 @@
+{
+	"format": "tandoor.readme-media",
+	"schemaVersion": 0,
+	"generatedBy": "scripts/visuals/compose_video.py",
+	"repository": "null3d-engine/tandoor",
+	"branch": "readme-media",
+	"baseUrl": "https://raw.githubusercontent.com/null3d-engine/tandoor/847b722caaeac1e1ae34b9684fecdbcf4fcff26d/",
+	"publishCommand": "scripts/visuals/publish_readme_media.sh",
+	"files": [
+		{
+			"path": "out/visuals/readme-media/readme-demo-still.png",
+			"bytes": 600503,
+			"sha256": "abac90565852d815e1f83b7b35dd459b6f028dc7630e8f0ddc8a84ecb97047d4",
+			"url": "https://raw.githubusercontent.com/null3d-engine/tandoor/847b722caaeac1e1ae34b9684fecdbcf4fcff26d/readme-demo-still.png"
+		},
+		{
+			"path": "out/visuals/readme-media/readme-demo-still.webp",
+			"bytes": 33784,
+			"sha256": "fdbf8c834b85d4c00725eed88c09e2d81522f9ca9c768396da1eede61ae1fbcd",
+			"url": "https://raw.githubusercontent.com/null3d-engine/tandoor/847b722caaeac1e1ae34b9684fecdbcf4fcff26d/readme-demo-still.webp"
+		},
+		{
+			"path": "out/visuals/readme-media/readme-demo-720.avif",
+			"bytes": 165143,
+			"sha256": "0303bb2064c1ebabedbc1aae1e4678a2801eb9e3737e6dd6fe693ec20bbb8c24",
+			"url": "https://raw.githubusercontent.com/null3d-engine/tandoor/847b722caaeac1e1ae34b9684fecdbcf4fcff26d/readme-demo-720.avif"
+		},
+		{
+			"path": "out/visuals/readme-media/readme-demo-960.webp",
+			"bytes": 704760,
+			"sha256": "3c99d86858c18a1f20d74dc30f767f64ec68bc8de514c8243bb5c263792110f6",
+			"url": "https://raw.githubusercontent.com/null3d-engine/tandoor/847b722caaeac1e1ae34b9684fecdbcf4fcff26d/readme-demo-960.webp"
+		}
+	],
+	"measurements": "scripts/visuals/tandoor-vs-cycles.measurements.json",
+	"settings": {
+		"page": [
+			2048,
+			2048
+		],
+		"samples": 256,
+		"bounces": 10,
+		"diffuseBounces": 8,
+		"glossyBounces": 8,
+		"indirectClamp": 1.0,
+		"seed": 1,
+		"cycles": {
+			"device": "CPU",
+			"maxBounces": 10,
+			"diffuseBounces": 8,
+			"glossyBounces": 8,
+			"transmissionBounces": 0,
+			"adaptiveSampling": false,
+			"clampIndirect": 0.3333333333333333,
+			"passes": [
+				"indirect: every light, no direct",
+				"direct: the direct-indirect group only"
+			]
+		},
+		"tandoor": {
+			"adapter": "Apple M3 Max (Metal)",
+			"mode": "hardware",
+			"passes": [
+				"direct: the direct-indirect group only",
+				"bounces: every light"
+			]
+		},
+		"clamp": {
+			"tandoorL1": 1.0,
+			"cyclesUi": 0.3333333432674408,
+			"cyclesStoredL1": 1.0,
+			"note": "The description's 1.0 is the L1 sum; Cycles shows one third of it, because Cycles stores three times the UI value."
+		}
+	},
+	"tandoorMedianWallSeconds": 31.058,
+	"cyclesProcessWallSeconds": 1047.0,
+	"cyclesToTandoor": 33.7,
+	"clip": {
+		"seconds": 16.0,
+		"fps": 30,
+		"frames": 480,
+		"simulatedEndSeconds": 209.4,
+		"shownCyclesShare": 0.2,
+		"shownAtTimesRealTime": 13.088
+	},
+	"commit": "847b722caaeac1e1ae34b9684fecdbcf4fcff26d",
+	"inputs": {
+		"scene": "fixtures/demo/demo-room.glb",
+		"sceneSha256": "4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5",
+		"description": "fixtures/demo/demo-room.bake.json",
+		"descriptionSha256": "1a7c8a7d0afe207d251c200df1a364b4850d9afccc1ade8f1b332b8e9e26259f",
+		"commit": "5b9791609321d89f709ce82fc6cd4eb36638bc92",
+		"dirty": true,
+		"tree": "dirty",
+		"dirtyNote": "The demo scene and bake description are unmodified at this commit; other files in the working tree were uncommitted."
+	},
+	"gate": {
+		"rule": "one-minute load average at or below 5.0 before and after the tandem batch",
+		"loadBefore": [
+			4.69,
+			8.46,
+			10.67
+		],
+		"loadAfter": [
+			15.69,
+			11.53,
+			11.6
+		],
+		"passed": false,
+		"note": "The gate failed; the times were taken under load and are not a bound."
+	},
+	"tandoorRangeWallSeconds": [
+		30.789,
+		31.964
+	],
+	"encoders": {
+		"still": "Pillow, 960 x 541, PNG optimize",
+		"avif": "Pillow AVIF, 720 x 406, save_all, duration 33 ms, loop 0, quality 68",
+		"webp": "img2webp -loop 0 -lossy -q 82 -m 6 -d 33 <480 PNG frames at 960 x 541> -o readme-demo-960.webp"
+	},
+	"reducedMotion": "readme-demo-still.webp"
+}

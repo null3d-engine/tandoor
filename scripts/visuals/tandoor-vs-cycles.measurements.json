@@ -1,0 +1,312 @@
+{
+	"format": "tandoor.compare",
+	"schemaVersion": 0,
+	"generatedBy": "scripts/visuals/tandoor_vs_cycles.py",
+	"generatedAt": "2026-12-12T00:54:21Z",
+	"machine": {
+		"name": "Apple M3 Max",
+		"os": "macOS 26.2",
+		"kernel": "25.2.0",
+		"architecture": "arm64",
+		"logicalCpus": 14,
+		"memoryBytes": 38654705664,
+		"loadAverage": [
+			4.69,
+			8.46,
+			10.67
+		]
+	},
+	"machineAfter": {
+		"name": "Apple M3 Max",
+		"os": "macOS 26.2",
+		"kernel": "25.2.0",
+		"architecture": "arm64",
+		"logicalCpus": 14,
+		"memoryBytes": 38654705664,
+		"loadAverage": [
+			15.69,
+			11.53,
+			11.6
+		]
+	},
+	"inputs": {
+		"scene": "fixtures/demo/demo-room.glb",
+		"sceneSha256": "4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5",
+		"description": "fixtures/demo/demo-room.bake.json",
+		"descriptionSha256": "1a7c8a7d0afe207d251c200df1a364b4850d9afccc1ade8f1b332b8e9e26259f",
+		"commit": "5b9791609321d89f709ce82fc6cd4eb36638bc92",
+		"dirty": true,
+		"tree": "dirty",
+		"dirtyNote": "The demo scene and bake description are unmodified at this commit; other files in the working tree were uncommitted."
+	},
+	"settings": {
+		"page": [
+			2048,
+			2048
+		],
+		"samples": 256,
+		"bounces": 10,
+		"diffuseBounces": 8,
+		"glossyBounces": 8,
+		"indirectClamp": 1.0,
+		"seed": 1,
+		"cycles": {
+			"device": "CPU",
+			"maxBounces": 10,
+			"diffuseBounces": 8,
+			"glossyBounces": 8,
+			"transmissionBounces": 0,
+			"adaptiveSampling": false,
+			"clampIndirect": 0.3333333333333333,
+			"passes": [
+				"indirect: every light, no direct",
+				"direct: the direct-indirect group only"
+			]
+		},
+		"tandoor": {
+			"adapter": "Apple M3 Max (Metal)",
+			"mode": "hardware",
+			"passes": [
+				"direct: the direct-indirect group only",
+				"bounces: every light"
+			]
+		},
+		"clamp": {
+			"tandoorL1": 1.0,
+			"cyclesUi": 0.3333333432674408,
+			"cyclesStoredL1": 1.0,
+			"note": "The description's 1.0 is the L1 sum; Cycles shows one third of it, because Cycles stores three times the UI value."
+		}
+	},
+	"tandoor": {
+		"binary": "target/release/tandoor",
+		"version": "tandoor 0.0.0",
+		"binarySha256": "7aa7e4929f03d745841742215a7cd173b42a11aa0e5dc031f6eb770d0624b9d7",
+		"runs": [
+			{
+				"index": 0,
+				"warmup": true,
+				"wallSeconds": 31.896,
+				"traceSeconds": 31.387,
+				"rays": 7019399323,
+				"validTexels": 2640884,
+				"page": [
+					2048,
+					2048
+				],
+				"adapter": "Apple M3 Max (Metal)",
+				"mode": "hardware",
+				"samples": 256,
+				"diffuseBounces": 8,
+				"glossyBounces": 8,
+				"indirectClamp": 1.0,
+				"seed": 1,
+				"audit": true,
+				"footprint": "passed",
+				"exr": "out/visuals/tandoor-runs/run-0/demo.exr",
+				"manifest": "out/visuals/tandoor-runs/run-0/manifest.json"
+			},
+			{
+				"index": 1,
+				"warmup": false,
+				"wallSeconds": 31.058,
+				"traceSeconds": 30.52,
+				"rays": 7019399323,
+				"validTexels": 2640884,
+				"page": [
+					2048,
+					2048
+				],
+				"adapter": "Apple M3 Max (Metal)",
+				"mode": "hardware",
+				"samples": 256,
+				"diffuseBounces": 8,
+				"glossyBounces": 8,
+				"indirectClamp": 1.0,
+				"seed": 1,
+				"audit": true,
+				"footprint": "passed",
+				"exr": "out/visuals/tandoor-runs/run-1/demo.exr",
+				"manifest": "out/visuals/tandoor-runs/run-1/manifest.json"
+			},
+			{
+				"index": 2,
+				"warmup": false,
+				"wallSeconds": 30.789,
+				"traceSeconds": 30.253,
+				"rays": 7019399323,
+				"validTexels": 2640884,
+				"page": [
+					2048,
+					2048
+				],
+				"adapter": "Apple M3 Max (Metal)",
+				"mode": "hardware",
+				"samples": 256,
+				"diffuseBounces": 8,
+				"glossyBounces": 8,
+				"indirectClamp": 1.0,
+				"seed": 1,
+				"audit": true,
+				"footprint": "passed",
+				"exr": "out/visuals/tandoor-runs/run-2/demo.exr",
+				"manifest": "out/visuals/tandoor-runs/run-2/manifest.json"
+			},
+			{
+				"index": 3,
+				"warmup": false,
+				"wallSeconds": 31.964,
+				"traceSeconds": 31.301,
+				"rays": 7019399323,
+				"validTexels": 2640884,
+				"page": [
+					2048,
+					2048
+				],
+				"adapter": "Apple M3 Max (Metal)",
+				"mode": "hardware",
+				"samples": 256,
+				"diffuseBounces": 8,
+				"glossyBounces": 8,
+				"indirectClamp": 1.0,
+				"seed": 1,
+				"audit": true,
+				"footprint": "passed",
+				"exr": "out/visuals/tandoor-runs/run-3/demo.exr",
+				"manifest": "out/visuals/tandoor-runs/run-3/manifest.json"
+			}
+		],
+		"timedRuns": 3,
+		"medianWallSeconds": 31.058,
+		"medianTraceSeconds": 30.52,
+		"adapter": "Apple M3 Max (Metal)",
+		"mode": "hardware",
+		"revealExr": "out/visuals/tandoor-runs/run-1/demo.exr",
+		"rangeWallSeconds": [
+			30.789,
+			31.964
+		],
+		"rangeTraceSeconds": [
+			30.253,
+			31.301
+		]
+	},
+	"cycles": {
+		"tool": "Blender Cycles",
+		"blender": "5.3.0",
+		"scene": "fixtures/demo/demo-room.glb",
+		"sceneSha256": "4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5",
+		"description": "fixtures/demo/demo-room.bake.json",
+		"descriptionSha256": "1a7c8a7d0afe207d251c200df1a364b4850d9afccc1ade8f1b332b8e9e26259f",
+		"page": "demo",
+		"pageSize": 2048,
+		"samples": 256,
+		"bounces": 10,
+		"diffuseBounces": 8,
+		"glossyBounces": 8,
+		"seed": 1,
+		"indirectClamp": 1.0,
+		"indirectClampCycles": 0.3333333432674408,
+		"uvSets": [
+			"UVMap.001"
+		],
+		"targets": 36,
+		"materials": 11,
+		"lights": 13,
+		"directLights": [
+			"spill"
+		],
+		"passes": {
+			"indirectSeconds": 521.6574312499724,
+			"directSeconds": 517.1956899170764,
+			"bakeSeconds": 1038.8531211670488,
+			"indirectMean": 0.4810362160205841,
+			"directMean": 0.02330348826944828,
+			"combinedMean": 0.5043396949768066
+		},
+		"outputs": {
+			"linear": "out/visuals/cycles-full/bake-linear.bin",
+			"exr": "out/visuals/cycles-full/bake.exr"
+		},
+		"processWallSeconds": 1047.0,
+		"wallSource": "measured process wall of the queued Blender job"
+	},
+	"ratio": {
+		"cyclesToTandoor": 33.7,
+		"statement": "Cycles took 33.7 times the median tandoor wall time"
+	},
+	"notes": [
+		"Wall time is the whole bake command, from process start to the last file written.",
+		"Tandoor's first run is a warm-up and is excluded; the published value is the median of every timed run, with the range in tandoor.rangeWallSeconds.",
+		"Cycles runs once because its bake takes minutes; no value is extrapolated.",
+		"The machine is shared; the load gate readings are recorded in gate, and a failed gate makes the times a reading under load, not a bound.",
+		"The working tree state at the run is recorded in inputs.tree; the demo scene and bake description hashes are the measured inputs.",
+		"Cycles has no area light in glTF, so the bake script rebuilds every light from the description.",
+		"The clamp pair is recorded in settings.clamp; Cycles stores three times the UI value."
+	],
+	"commands": [
+		[
+			"target/release/tandoor",
+			"bake",
+			"fixtures/demo/demo-room.glb",
+			"fixtures/demo/demo-room.bake.json",
+			"--out",
+			"out/visuals/tandoor-runs/run-0",
+			"--force"
+		],
+		[
+			"target/release/tandoor",
+			"bake",
+			"fixtures/demo/demo-room.glb",
+			"fixtures/demo/demo-room.bake.json",
+			"--out",
+			"out/visuals/tandoor-runs/run-1",
+			"--force"
+		],
+		[
+			"target/release/tandoor",
+			"bake",
+			"fixtures/demo/demo-room.glb",
+			"fixtures/demo/demo-room.bake.json",
+			"--out",
+			"out/visuals/tandoor-runs/run-2",
+			"--force"
+		],
+		[
+			"target/release/tandoor",
+			"bake",
+			"fixtures/demo/demo-room.glb",
+			"fixtures/demo/demo-room.bake.json",
+			"--out",
+			"out/visuals/tandoor-runs/run-3",
+			"--force"
+		],
+		[
+			"blender",
+			"--background",
+			"--python",
+			"scripts/visuals/bake_cycles.py",
+			"--",
+			"fixtures/demo/demo-room.glb",
+			"fixtures/demo/demo-room.bake.json",
+			"--out",
+			"out/visuals/cycles-full"
+		]
+	],
+	"gate": {
+		"rule": "one-minute load average at or below 5.0 before and after the tandem batch",
+		"loadBefore": [
+			4.69,
+			8.46,
+			10.67
+		],
+		"loadAfter": [
+			15.69,
+			11.53,
+			11.6
+		],
+		"passed": false,
+		"note": "The gate failed; the times were taken under load and are not a bound."
+	},
+	"finalizedAt": "2026-12-12T00:55:32Z"
+}
