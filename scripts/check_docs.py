@@ -41,6 +41,11 @@ from pathlib import Path
 
 MAX_WIDTH = 1600
 MAX_BYTES = 400 * 1024
+SITE_MANIFEST = "site/assets.json"
+SITE_TOTAL_CEILING = 10 * 1024 * 1024
+SITE_FILE_CEILING = 8 * 1024 * 1024
+SITE_URL_PREFIX = "demo/"
+LIGHT_MAP_ENCODINGS = {"rgb8": 3, "rgba16float": 8}
 IMAGE_SUFFIXES = {".webp", ".avif", ".svg"}
 RASTER_SUFFIXES = {
     ".webp",
@@ -66,6 +71,11 @@ TEXT_SUFFIXES = {
     ".txt",
     ".rs",
     ".sh",
+    ".html",
+    ".css",
+    ".ts",
+    ".mjs",
+    ".js",
 }
 SCRIPT_SUFFIXES = {".py", ".sh", ".js", ".mjs", ".ts", ".rb"}
 PRIVACY_GUARD = "scripts/check_privacy.py"
@@ -511,6 +521,9 @@ def check_privacy(root: Path, source_files: list[str]) -> list[str]:
         root / "README.md",
         root / "docs" / "images" / "shots.json",
         root / "docs" / ".vitepress" / "config.mts",
+        root / "package.json",
+        root / "site" / "assets.json",
+        root / "scripts" / "site_assets.py",
     }
     binary_files: set[Path] = set()
     docs = root / "docs"
@@ -519,6 +532,15 @@ def check_privacy(root: Path, source_files: list[str]) -> list[str]:
     visuals = root / "scripts" / "visuals"
     if visuals.is_dir():
         text_files.update(path for path in visuals.glob("*") if path.is_file())
+    site = root / "site"
+    if site.is_dir():
+        for path in site.rglob("*"):
+            if not path.is_file() or "node_modules" in path.parts:
+                continue
+            if path.suffix.lower() in TEXT_SUFFIXES:
+                text_files.add(path)
+            else:
+                binary_files.add(path)
     for source in source_files:
         candidate = root / source
         if candidate.is_dir():
@@ -779,6 +801,285 @@ def check_link_reference(
             )
 
 
+def check_site_assets(root: Path, dist: Path) -> list[str]:
+    """Check the demo's generated binaries against their manifest and budget."""
+    manifest_path = root / SITE_MANIFEST
+    if not manifest_path.is_file():
+        if (root / "site").is_dir():
+            return [f"{SITE_MANIFEST} is missing"]
+        return []
+    errors: list[str] = []
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        return [f"{SITE_MANIFEST} is not valid JSON: {error}"]
+    if not isinstance(data, dict):
+        return [f"{SITE_MANIFEST} must hold an object"]
+
+    if data.get("source") != "scripted":
+        errors.append(f"{SITE_MANIFEST} source must be scripted")
+    script = data.get("script")
+    if not isinstance(script, str) or not (root / script).is_file():
+        errors.append(f"{SITE_MANIFEST} names no existing script")
+    elif Path(script).suffix.lower() not in SCRIPT_SUFFIXES:
+        errors.append(f"{SITE_MANIFEST} script is not a script file")
+
+    for field in (
+        "buildCommand",
+        "bakeCommand",
+        "encodeCommand",
+        "cliVersion",
+        "engineVersion",
+    ):
+        if not isinstance(data.get(field), str) or not data[field].strip():
+            errors.append(f"{SITE_MANIFEST} has no {field}")
+
+    package_path = root / "package.json"
+    try:
+        package = json.loads(package_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        package = {}
+    pinned = {
+        **package.get("dependencies", {}),
+        **package.get("devDependencies", {}),
+    }
+    for name in ("@null3d/engine", "@null3d/controls", "@null3d/vite-plugin"):
+        if pinned.get(name) != data.get("engineVersion"):
+            errors.append(
+                f"package.json pins {name} at {pinned.get(name)!r}, "
+                f"but the site manifest names {data.get('engineVersion')!r}"
+            )
+    cli = data.get("encodeCommand", "")
+    if isinstance(data.get("cliVersion"), str) and data["cliVersion"] not in cli:
+        errors.append(f"{SITE_MANIFEST} encode command does not name its CLI version")
+
+    base_path = data.get("baseBakeDescription")
+    description: dict = {}
+    if not isinstance(base_path, str) or not (root / base_path).is_file():
+        errors.append(f"{SITE_MANIFEST} names no existing base bake description")
+    else:
+        base_file = root / base_path
+        if hashlib.sha256(base_file.read_bytes()).hexdigest() != data.get(
+            "baseBakeDescriptionSha256"
+        ):
+            errors.append(f"{base_path} does not match its recorded sha256")
+        try:
+            description = json.loads(base_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            description = {}
+        if description.get("settings") != data.get("settings"):
+            errors.append(
+                f"{SITE_MANIFEST} settings differ from {base_path}"
+            )
+
+    derived = data.get("derivedBakeDescription")
+    if not isinstance(derived, dict):
+        errors.append(f"{SITE_MANIFEST} names no derived bake description")
+    else:
+        page_side = derived.get("pageSide")
+        if page_side != data.get("pageSide"):
+            errors.append(
+                f"{SITE_MANIFEST} derived page side {page_side!r} differs from "
+                f"{data.get('pageSide')!r}"
+            )
+        derived_path = derived.get("path")
+        derived_file = root / derived_path if isinstance(derived_path, str) else None
+        if derived_file is None or not derived_file.is_file():
+            errors.append(f"{SITE_MANIFEST} names no existing derived bake description")
+        else:
+            if hashlib.sha256(derived_file.read_bytes()).hexdigest() != derived.get(
+                "sha256"
+            ):
+                errors.append(
+                    f"{derived_path} does not match its recorded sha256"
+                )
+            try:
+                applied = json.loads(derived_file.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                applied = None
+                errors.append(f"{derived_path} is not valid JSON")
+            if applied is not None and description:
+                try:
+                    expected = json.loads(json.dumps(description))
+                    expected["scene"]["file"] = "demo-room.glb"
+                    expected["pages"][0]["width"] = page_side
+                    expected["pages"][0]["height"] = page_side
+                except (KeyError, IndexError, TypeError):
+                    errors.append(f"{SITE_MANIFEST} base description is malformed")
+                else:
+                    if applied != expected:
+                        errors.append(
+                            f"{derived_path} is not the base description with the "
+                            "site page side and scene name"
+                        )
+
+    files = data.get("files")
+    if not isinstance(files, list) or not files:
+        return errors + [f"{SITE_MANIFEST} has no files"]
+    entries: dict[str, dict] = {}
+    total = 0
+    recorded_total = data.get("totalBytes")
+    budget = data.get("budget") if isinstance(data.get("budget"), dict) else {}
+    total_budget = budget.get("totalBytes")
+    file_budget = budget.get("fileBytes")
+    if not isinstance(total_budget, int) or total_budget > SITE_TOTAL_CEILING:
+        errors.append(
+            f"{SITE_MANIFEST} total budget must be at most {SITE_TOTAL_CEILING:,} bytes"
+        )
+        total_budget = SITE_TOTAL_CEILING
+    if not isinstance(file_budget, int) or file_budget > SITE_FILE_CEILING:
+        errors.append(
+            f"{SITE_MANIFEST} file budget must be at most {SITE_FILE_CEILING:,} bytes"
+        )
+        file_budget = SITE_FILE_CEILING
+
+    for index, entry in enumerate(files):
+        where = f"{SITE_MANIFEST} file {index}"
+        if not isinstance(entry, dict):
+            errors.append(f"{where} must be an object")
+            continue
+        path_value = entry.get("path")
+        url = entry.get("url")
+        if not isinstance(path_value, str) or not path_value:
+            errors.append(f"{where} has no path")
+            continue
+        source = root / path_value
+        if not source.is_file():
+            errors.append(f"{where} names a missing file: {path_value}")
+            continue
+        size = source.stat().st_size
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        if entry.get("bytes") != size:
+            errors.append(f"{where} records {entry.get('bytes')!r} bytes, not {size:,}")
+        if entry.get("sha256") != digest:
+            errors.append(f"{where} sha256 does not match {path_value}")
+        if size > file_budget:
+            errors.append(
+                f"{where} is {size:,} bytes, over the {file_budget:,}-byte budget"
+            )
+        entries[path_value] = entry
+        total += size
+        if isinstance(url, str) and url.startswith(SITE_URL_PREFIX):
+            built = dist / url
+            if not built.is_file():
+                errors.append(f"{where} has no built copy at {url}")
+            elif hashlib.sha256(built.read_bytes()).hexdigest() != digest:
+                errors.append(f"{where} built copy at {url} differs from its source")
+        else:
+            errors.append(f"{where} url must start with {SITE_URL_PREFIX!r}")
+
+    if total > total_budget:
+        errors.append(
+            f"the demo payload is {total:,} bytes, over the {total_budget:,}-byte budget"
+        )
+    if recorded_total != total:
+        errors.append(
+            f"{SITE_MANIFEST} records {recorded_total!r} total bytes, not {total:,}"
+        )
+
+    metadata_path = next(
+        (path for path in entries if path.endswith("/light-map.json")), None
+    )
+    if metadata_path is None:
+        errors.append(f"{SITE_MANIFEST} names no light-map.json")
+        return errors
+    try:
+        metadata = json.loads((root / metadata_path).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        return errors + [f"{metadata_path} is not valid JSON: {error}"]
+    if metadata.get("format") != "null3d.baked-light":
+        errors.append(f"{metadata_path} is not a Null3D baked-light file")
+    if metadata.get("version") != 2 or metadata.get("kind") != "light-map":
+        errors.append(f"{metadata_path} is not a version 2 light map")
+    encoding = metadata.get("encoding")
+    if encoding not in LIGHT_MAP_ENCODINGS:
+        errors.append(f"{metadata_path} has an unknown encoding {encoding!r}")
+    width = metadata.get("width")
+    height = metadata.get("height")
+    if not isinstance(width, int) or not isinstance(height, int) or width < 1 or height < 1:
+        errors.append(f"{metadata_path} has an invalid size")
+        width = height = 0
+    if data.get("pageSide") != width or width != height:
+        errors.append(
+            f"{metadata_path} is {width} x {height}, not the recorded page side "
+            f"{data.get('pageSide')!r}"
+        )
+    payload_name = metadata.get("radianceFile")
+    if (
+        not isinstance(payload_name, str)
+        or not payload_name
+        or Path(payload_name).name != payload_name
+        or payload_name in (".", "..")
+    ):
+        errors.append(f"{metadata_path} names an invalid radiance file")
+        return errors
+    payload_path = (root / metadata_path).with_name(payload_name)
+    relative_payload = str(payload_path.relative_to(root))
+    entry = entries.get(relative_payload)
+    if entry is None:
+        errors.append(f"{SITE_MANIFEST} does not list the payload {relative_payload}")
+    elif entry.get("url") != f"{SITE_URL_PREFIX}{payload_name}":
+        errors.append(f"{relative_payload} has the wrong site url")
+    if not payload_path.is_file():
+        errors.append(f"{relative_payload} is missing")
+    elif encoding in LIGHT_MAP_ENCODINGS:
+        expected = width * height * LIGHT_MAP_ENCODINGS[encoding]
+        actual = payload_path.stat().st_size
+        if actual != expected:
+            errors.append(
+                f"{relative_payload} is {actual:,} bytes; "
+                f"{width} x {height} {encoding} needs {expected:,}"
+            )
+
+    config_entry = next(
+        (path for path in entries if path.endswith("/demo.json")), None
+    )
+    if config_entry is None:
+        errors.append(f"{SITE_MANIFEST} names no demo.json")
+    else:
+        try:
+            config = json.loads((root / config_entry).read_text(encoding="utf-8"))
+        except json.JSONDecodeError as error:
+            errors.append(f"{config_entry} is not valid JSON: {error}")
+        else:
+            for field in ("litMaterials", "lightNames"):
+                values = config.get(field)
+                if (
+                    not isinstance(values, list)
+                    or not values
+                    or not all(isinstance(value, str) and value for value in values)
+                ):
+                    errors.append(f"{config_entry} has no {field}")
+                elif len(set(values)) != len(values):
+                    errors.append(f"{config_entry} repeats a name in {field}")
+            intensity = config.get("lightMapIntensity")
+            if (
+                not isinstance(intensity, (int, float))
+                or isinstance(intensity, bool)
+                or not intensity > 0
+            ):
+                errors.append(f"{config_entry} has no positive lightMapIntensity")
+            camera = config.get("camera")
+            if not isinstance(camera, dict):
+                errors.append(f"{config_entry} has no camera")
+            else:
+                for field in ("position", "target"):
+                    values = camera.get(field)
+                    if (
+                        not isinstance(values, list)
+                        or len(values) != 3
+                        or not all(
+                            isinstance(value, (int, float))
+                            and not isinstance(value, bool)
+                            and value == value
+                            and abs(value) != float("inf")
+                            for value in values
+                        )
+                    ):
+                        errors.append(f"{config_entry} camera has no valid {field}")
+    return errors
+
+
 def check_site(dist: Path, base: str, registered_hashes: dict[str, str]) -> list[str]:
     errors: list[str] = []
     if not dist.is_dir():
@@ -898,6 +1199,7 @@ def run_checks(root: Path, dist: Path, base: str) -> list[str]:
     manifest_errors, hashes, source_files = check_manifest(root, dist)
     errors = list(manifest_errors)
     errors.extend(check_public_folder(root))
+    errors.extend(check_site_assets(root, dist))
     errors.extend(check_privacy(root, source_files))
     errors.extend(check_readme_media_pin(root))
     errors.extend(check_site(dist, base, hashes))
@@ -1395,6 +1697,145 @@ def self_test() -> None:
             raise SystemExit(
                 "check_docs self-test did not fail closed without deny-list hashes"
             )
+
+        site = root / "site"
+        site_demo = site / "public" / "demo"
+        site_demo.mkdir(parents=True, exist_ok=True)
+        (dist / "demo").mkdir(parents=True, exist_ok=True)
+        (root / "package.json").write_text(
+            json.dumps(
+                {
+                    "dependencies": {
+                        "@null3d/engine": "0.2.10",
+                        "@null3d/controls": "0.2.10",
+                    },
+                    "devDependencies": {"@null3d/vite-plugin": "0.2.10"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (root / "scripts" / "site_assets.py").write_text(
+            "# The site asset script for the checker self-test.\n",
+            encoding="utf-8",
+        )
+        base_description = {
+            "scene": {"file": "../demo-room.glb"},
+            "pages": [{"name": "demo", "width": 2048, "height": 2048}],
+            "settings": {"samples": 1},
+        }
+        base_file = root / "fixtures" / "demo" / "site-base.bake.json"
+        base_file.write_text(json.dumps(base_description), encoding="utf-8")
+        applied = json.loads(json.dumps(base_description))
+        applied["scene"]["file"] = "demo-room.glb"
+        applied["pages"][0]["width"] = 2
+        applied["pages"][0]["height"] = 2
+        applied_text = json.dumps(applied, indent="\t") + "\n"
+        (site_demo / "site.bake.json").write_text(applied_text, encoding="utf-8")
+        metadata = {
+            "format": "null3d.baked-light",
+            "version": 2,
+            "kind": "light-map",
+            "width": 2,
+            "height": 2,
+            "encoding": "rgb8",
+            "radianceFile": "light-map-radiance.bin",
+        }
+        demo_config = {
+            "scene": "demo-room.glb",
+            "lightMap": "light-map.json",
+            "uvSet": 1,
+            "lightMapIntensity": 3.14,
+            "litMaterials": ["oak"],
+            "lightNames": ["key"],
+            "camera": {"position": [0, 0, 0], "target": [0, 0, 1]},
+        }
+        site_files = {
+            "demo-room.glb": b"demo scene",
+            "light-map.json": json.dumps(metadata).encode(),
+            "light-map-radiance.bin": bytes(2 * 2 * 3),
+            "demo.json": json.dumps(demo_config).encode(),
+            "still.webp": b"still",
+        }
+        for name, content in site_files.items():
+            (site_demo / name).write_bytes(content)
+            (dist / "demo" / name).write_bytes(content)
+        (dist / "demo" / "site.bake.json").write_text(
+            applied_text, encoding="utf-8"
+        )
+
+        def site_file_entry(name: str, url: str) -> dict:
+            content = (site_demo / name).read_bytes()
+            return {
+                "path": f"site/public/demo/{name}",
+                "url": url,
+                "bytes": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+            }
+
+        site_entries = [
+            site_file_entry("demo-room.glb", "demo/demo-room.glb"),
+            site_file_entry("light-map.json", "demo/light-map.json"),
+            site_file_entry(
+                "light-map-radiance.bin", "demo/light-map-radiance.bin"
+            ),
+            site_file_entry("demo.json", "demo/demo.json"),
+            site_file_entry("site.bake.json", "demo/site.bake.json"),
+            site_file_entry("still.webp", "demo/still.webp"),
+        ]
+        site_manifest = {
+            "source": "scripted",
+            "script": "scripts/site_assets.py",
+            "buildCommand": "cargo build --release -p tandoor-cli",
+            "bakeCommand": "tandoor bake",
+            "encodeCommand": "npx @null3d/cli@0.2.10 assets lightmap encode",
+            "cliVersion": "0.2.10",
+            "engineVersion": "0.2.10",
+            "baseBakeDescription": "fixtures/demo/site-base.bake.json",
+            "baseBakeDescriptionSha256": hashlib.sha256(
+                base_file.read_bytes()
+            ).hexdigest(),
+            "derivedBakeDescription": {
+                "path": "site/public/demo/site.bake.json",
+                "sha256": hashlib.sha256(applied_text.encode()).hexdigest(),
+                "pageSide": 2,
+            },
+            "pageSide": 2,
+            "settings": {"samples": 1},
+            "budget": {"totalBytes": 4096, "fileBytes": 4096},
+            "files": site_entries,
+        }
+        site_manifest["totalBytes"] = sum(
+            entry["bytes"] for entry in site_entries
+        )
+        manifest_file = site / "assets.json"
+        manifest_file.write_text(json.dumps(site_manifest), encoding="utf-8")
+        site_errors = check_site_assets(root, dist)
+        if site_errors:
+            raise SystemExit(
+                "check_docs self-test rejected the valid site assets: "
+                + "; ".join(site_errors)
+            )
+
+        (site_demo / "site.bake.json").write_text(
+            applied_text + " ", encoding="utf-8"
+        )
+        site_errors = check_site_assets(root, dist)
+        if not any(
+            "does not match its recorded sha256" in error for error in site_errors
+        ):
+            raise SystemExit(
+                "check_docs self-test did not catch a changed derived description"
+            )
+
+        (site_demo / "site.bake.json").write_text(applied_text, encoding="utf-8")
+        site_manifest["files"][4]["sha256"] = "0" * 64
+        manifest_file.write_text(json.dumps(site_manifest), encoding="utf-8")
+        site_errors = check_site_assets(root, dist)
+        if not any("sha256 does not match" in error for error in site_errors):
+            raise SystemExit(
+                "check_docs self-test did not catch a site asset hash"
+            )
+
     print("check_docs self-test passed")
 
 

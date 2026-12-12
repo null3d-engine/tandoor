@@ -175,6 +175,7 @@ body.is-live .stage .still {
 }
 
 .caption,
+.note,
 .provenance {
 	max-width: 31rem;
 	color: var(--body);
@@ -182,8 +183,13 @@ body.is-live .stage .still {
 	line-height: 1.5;
 }
 
-.caption {
+.caption,
+.note {
 	margin: 12px 0 0;
+}
+
+.note {
+	font-size: 0.78rem;
 }
 
 .provenance {
@@ -302,10 +308,6 @@ body.is-failed .guide {
 		font-size: clamp(1.5rem, 7vw, 2.1rem);
 	}
 
-	.overlay .provenance {
-		display: none;
-	}
-
 	.guide {
 		max-width: calc(100vw - 200px);
 		font-size: 11px;
@@ -328,7 +330,6 @@ body.is-failed .guide {
 	}
 
 	.overlay .lede,
-	.overlay .provenance,
 	.overlay .status,
 	.demo-controls__hint {
 		display: none;

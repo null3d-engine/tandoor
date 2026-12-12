@@ -4,16 +4,16 @@
 	"buildCommand": "cargo build --release -p tandoor-cli",
 	"bakeCommand": "target/release/tandoor bake <scratch>/demo-room.glb <scratch>/site.bake.json --out <scratch>/bake --force",
 	"encodeCommand": "npx --yes @null3d/cli@0.2.10 assets lightmap encode bake/demo.exr out/light-map.json --gltf demo-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --radiance-file light-map-radiance.bin",
-	"tandoorCommit": "2628277",
+	"tandoorCommit": "e9a335c",
 	"tandoorBinarySha256": "7aa7e4929f03d745841742215a7cd173b42a11aa0e5dc031f6eb770d0624b9d7",
 	"cliVersion": "0.2.10",
 	"engineVersion": "0.2.10",
-	"bakeDescription": "fixtures/demo/demo-room.bake.json",
-	"bakeDescriptionSha256": "1a7c8a7d0afe207d251c200df1a364b4850d9afccc1ade8f1b332b8e9e26259f",
+	"baseBakeDescription": "fixtures/demo/demo-room.bake.json",
+	"baseBakeDescriptionSha256": "1a7c8a7d0afe207d251c200df1a364b4850d9afccc1ade8f1b332b8e9e26259f",
 	"derivedBakeDescription": {
-		"pageSide": 1024,
-		"scene": "demo-room.glb",
-		"sha256": "359ef90c6049f9bc4973acd1e080a1211905314575ae59ed7176bad8e4127469"
+		"path": "site/public/demo/site.bake.json",
+		"sha256": "359ef90c6049f9bc4973acd1e080a1211905314575ae59ed7176bad8e4127469",
+		"pageSide": 1024
 	},
 	"pageSide": 1024,
 	"settings": {
@@ -100,11 +100,17 @@
 			"sha256": "8aa976b7aebed997c479d52c04a1450659e4ad9d3714d453b7bde5ba7fbbbe3e"
 		},
 		{
+			"path": "site/public/demo/site.bake.json",
+			"url": "demo/site.bake.json",
+			"bytes": 4959,
+			"sha256": "359ef90c6049f9bc4973acd1e080a1211905314575ae59ed7176bad8e4127469"
+		},
+		{
 			"path": "site/public/demo/still.webp",
 			"url": "demo/still.webp",
 			"bytes": 32744,
 			"sha256": "b8d45f0a148c1e6f5f6c3d92faad49979ce4b31272ee791407e731af2e4155b7"
 		}
 	],
-	"totalBytes": 8041537
+	"totalBytes": 8046496
 }
