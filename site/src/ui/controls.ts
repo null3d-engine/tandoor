@@ -58,6 +58,15 @@ const MODES: Record<
 	},
 };
 
+const TOUCH_HINT: ReadonlyArray<readonly [string, string]> = [
+	["1 finger", "look + walk"],
+	["2 fingers", "look + back"],
+];
+
+const TOUCH_GUIDE: Array<string> = [
+	"One finger looks around and walks forward. Two fingers look around and walk back.",
+];
+
 const ICONS = {
 	eye: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 8s2.5-4.5 7-4.5S15 8 15 8s-2.5 4.5-7 4.5S1 8 1 8Z" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="2" fill="currentColor"/></svg>',
 	eyeOff:
@@ -177,16 +186,24 @@ export function createControls({
 
 	let hidden = false;
 	let mode: CameraMode = initialMode;
+	const coarse = window.matchMedia("(pointer: coarse)");
 
 	function renderHint(): void {
+		// A touch screen with the walk camera has no click, key or pointer lock.
+		const touch = coarse.matches && mode === "walk";
+		const rows = touch ? TOUCH_HINT : MODES[mode].hint;
+		const guideParts = touch ? TOUCH_GUIDE : MODES[mode].guide;
 		hint.replaceChildren();
-		MODES[mode].hint.forEach(([codes, action], index) => {
+		rows.forEach(([codes, action], index) => {
 			if (index > 0) hint.append(document.createTextNode("·"));
+			const pair = document.createElement("span");
+			pair.className = "demo-controls__pair";
 			const key = document.createElement("kbd");
 			key.textContent = codes;
-			hint.append(key, document.createTextNode(action));
+			pair.append(key, document.createTextNode(action));
+			hint.append(pair);
 		});
-		guide.replaceChildren(guideContent(MODES[mode].guide));
+		guide.replaceChildren(guideContent(guideParts));
 		modeLabel.textContent = MODES[mode].label;
 	}
 
@@ -240,6 +257,7 @@ export function createControls({
 		}
 	});
 	document.addEventListener("fullscreenchange", updateFullscreen);
+	coarse.addEventListener("change", renderHint);
 
 	renderHint();
 	for (const [name, element] of modeButtons) {
