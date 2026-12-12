@@ -1262,11 +1262,11 @@ mod tests {
         let selection = value
             .lights_for_page(&value.pages[0])
             .expect("the demo page selection");
-        assert_eq!(selection.groups, vec!["room", "spill"]);
+        assert_eq!(selection.groups, vec!["room", "spill", "daylight"]);
         assert_eq!(selection.lights.len(), value.lights.len());
-        assert_eq!(selection.lights.len(), 13, "the demo rig holds 13 lights");
-        assert_eq!(selection.indirect_count(), 12);
-        assert_eq!(selection.direct_indirect_count(), 1);
+        assert_eq!(selection.lights.len(), 14, "the demo rig holds 14 lights");
+        assert_eq!(selection.indirect_count(), 11);
+        assert_eq!(selection.direct_indirect_count(), 3);
     }
 
     #[test]
