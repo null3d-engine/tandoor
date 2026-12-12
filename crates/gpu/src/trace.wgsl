@@ -1033,9 +1033,21 @@ const GGX_TRUNCATION: f32 = 1.0 - 2.0 * GGX_DRAW_FLOOR;
 
 /// Sample the visible GGX half-vector for one view direction.
 ///
+/// The visible-normal half density is
+///   p_h(h) = D(h) G1(v) (v.h) / (n.v).
+/// The reflection next = 2(v.h)h - v has the Jacobian 4(v.h), so the outgoing
+/// direction density is D(h) G1(v) / (4(n.v)); ggx_visible_pdf states that
+/// density directly, independently of this draw.
+///
 /// Sampling the distribution of visible normals, rather than the normal
 /// distribution, cancels the view's masking term in the weight: the single
 /// scatter's weight is the outgoing masking times the Fresnel, at most one.
+/// The draw follows the visible-normal construction: stretch the view, take a
+/// uniform point of the disk, warp its second coordinate toward the visible
+/// side by s = (1 + Vh.z)/2, lift it to the hemisphere with the post-warp
+/// height, then stretch and normalise. The warp is what makes the draw follow
+/// p_h at every view; without it the draw is a uniform hemisphere in the
+/// stretched frame and its density is not the visible-normal density.
 /// The draw keeps its parameter inside the truncated interval and the pdf
 /// divides by that interval's width, so the two describe one distribution.
 fn sample_ggx_visible(
@@ -1064,8 +1076,12 @@ fn sample_ggx_visible(
     let t2 = cross(stretched, t1);
     let radius = sqrt(u1);
     let phi = 2.0 * PI * u2;
-    let t = radius * cos(phi) * t1 + radius * sin(phi) * t2
-        + sqrt(max(1.0 - u1, 0.0)) * stretched;
+    let first = radius * cos(phi);
+    let second = radius * sin(phi);
+    let skew = 0.5 * (1.0 + stretched.z);
+    let warped = (1.0 - skew) * sqrt(max(1.0 - first * first, 0.0)) + skew * second;
+    let height = sqrt(max(0.0, 1.0 - first * first - warped * warped));
+    let t = first * t1 + warped * t2 + height * stretched;
     let local = vec3f(alpha * t.x, alpha * t.y, max(t.z, 1e-8));
     let half = normalize(local.x * tangent + local.y * bitangent + local.z * normal);
     return half;

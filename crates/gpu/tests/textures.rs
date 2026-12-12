@@ -1057,10 +1057,15 @@ fn sample_ggx_visible(
     let t2 = cross(stretched, t1);
     let radius = u1.sqrt();
     let phi = 2.0 * std::f32::consts::PI * u2;
-    let t = add(
-        add(mul(t1, radius * phi.cos()), mul(t2, radius * phi.sin())),
-        mul(stretched, (1.0 - u1).max(0.0).sqrt()),
-    );
+    let first = radius * phi.cos();
+    let second = radius * phi.sin();
+    // The visible-normal warp, as in the shader: without it the draw is a
+    // uniform hemisphere in the stretched frame and not the density the pdf
+    // names.
+    let skew = 0.5 * (1.0 + stretched[2]);
+    let warped = (1.0 - skew) * (1.0 - first * first).max(0.0).sqrt() + skew * second;
+    let height = (1.0 - first * first - warped * warped).max(0.0).sqrt();
+    let t = add(add(mul(t1, first), mul(t2, warped)), mul(stretched, height));
     let local = [alpha * t[0], alpha * t[1], t[2].max(1e-8)];
     normalize(add(
         add(mul(tangent, local[0]), mul(bitangent, local[1])),
