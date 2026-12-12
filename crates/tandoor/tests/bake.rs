@@ -353,23 +353,32 @@ fn a_gpu_bake_reports_the_traced_settings() {
         value["page"]["lightRig"]["groups"],
         serde_json::json!([
             { "name": "room", "mode": "indirect" },
-            { "name": "spill", "mode": "direct-indirect" }
+            { "name": "spill", "mode": "direct-indirect" },
+            { "name": "daylight", "mode": "direct-indirect" }
         ])
     );
-    assert_eq!(value["page"]["lightRig"]["lightCount"], 13);
+    assert_eq!(value["page"]["lightRig"]["lightCount"], 14);
     assert_eq!(
         value["page"]["lightRig"]["lights"]
             .as_array()
             .expect("rig lights")
             .len(),
-        13
+        14
+    );
+    assert_eq!(
+        value["page"]["lightRig"]["lights"][11],
+        serde_json::json!({ "name": "sun", "group": "daylight", "mode": "direct-indirect" })
     );
     assert_eq!(
         value["page"]["lightRig"]["lights"][12],
+        serde_json::json!({ "name": "window_sky", "group": "daylight", "mode": "direct-indirect" })
+    );
+    assert_eq!(
+        value["page"]["lightRig"]["lights"][13],
         serde_json::json!({ "name": "spill", "group": "spill", "mode": "direct-indirect" })
     );
-    assert_eq!(value["page"]["lightRig"]["directIndirect"], 1);
-    assert_eq!(value["page"]["lightRig"]["indirect"], 12);
+    assert_eq!(value["page"]["lightRig"]["directIndirect"], 3);
+    assert_eq!(value["page"]["lightRig"]["indirect"], 11);
     assert_eq!(
         value["page"]["lightRig"]["excludedUngrouped"],
         serde_json::json!([])

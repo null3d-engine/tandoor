@@ -2789,10 +2789,14 @@ mod report_tests {
                     name: "spill".to_owned(),
                     mode: LightMode::DirectIndirect,
                 },
+                LightRigGroup {
+                    name: "daylight".to_owned(),
+                    mode: LightMode::DirectIndirect,
+                },
             ]
         );
-        assert_eq!(rig.light_count, 13);
-        assert_eq!(rig.lights.len(), 13);
+        assert_eq!(rig.light_count, 14);
+        assert_eq!(rig.lights.len(), 14);
         assert_eq!(
             rig.lights[0],
             LightRigLight {
@@ -2802,15 +2806,31 @@ mod report_tests {
             }
         );
         assert_eq!(
+            rig.lights[11],
+            LightRigLight {
+                name: "sun".to_owned(),
+                group: Some("daylight".to_owned()),
+                mode: LightMode::DirectIndirect,
+            }
+        );
+        assert_eq!(
             rig.lights[12],
+            LightRigLight {
+                name: "window_sky".to_owned(),
+                group: Some("daylight".to_owned()),
+                mode: LightMode::DirectIndirect,
+            }
+        );
+        assert_eq!(
+            rig.lights[13],
             LightRigLight {
                 name: "spill".to_owned(),
                 group: Some("spill".to_owned()),
                 mode: LightMode::DirectIndirect,
             }
         );
-        assert_eq!(rig.direct_indirect, 1);
-        assert_eq!(rig.indirect, 12);
+        assert_eq!(rig.direct_indirect, 3);
+        assert_eq!(rig.indirect, 11);
         assert!(rig.excluded_ungrouped.is_empty());
 
         let audit = value.audit.as_ref().expect("audit");
