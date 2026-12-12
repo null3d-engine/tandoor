@@ -328,6 +328,14 @@ struct Uniforms {
     batched: u32,
     /// One when a batch writes the page's accumulated radiance.
     finalize: f32,
+    /// One when the per-path contribution diagnostic runs.
+    debug_dump: u32,
+    /// The listed page texels for the diagnostic.
+    debug_texel_count: u32,
+    /// The path cap for the diagnostic.
+    debug_path_limit: u32,
+    /// The record cap for the diagnostic.
+    debug_record_limit: u32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -377,6 +385,29 @@ pub struct ProbeHit {
     pub base: [f32; 4],
     /// Roughness, metalness, the specular share scale and alpha.
     pub factors: [f32; 4],
+}
+
+/// The floats in one per-path diagnostic record.
+pub const DEBUG_STRIDE: usize = 32;
+
+/// The selected page texels and caps for the per-path diagnostic.
+#[derive(Debug, Clone, Copy)]
+pub struct DebugInputs<'a> {
+    /// The page texels whose paths are recorded.
+    pub texels: &'a [u32],
+    /// The paths of each texel to record, from path zero.
+    pub path_limit: u32,
+    /// The most records the buffer holds.
+    pub record_limit: u32,
+}
+
+/// The per-path light-sample records, in append order.
+#[derive(Debug, Clone, Default)]
+pub struct DebugDump {
+    /// The records, each [`DEBUG_STRIDE`] floats wide.
+    pub records: Vec<f32>,
+    /// The number of records written before the cap.
+    pub count: u32,
 }
 
 /// The page, scene and bake description that one trace reads.
@@ -632,8 +663,10 @@ pub fn trace_page_with_batch(
         software,
         sample_batch,
         false,
+        None,
         on_band,
     )
+    .map(|(report, _)| report)
 }
 
 /// Trace a batched page with the batches' final write left out.
@@ -660,8 +693,37 @@ pub fn trace_page_with_batch_unfinalized(
         software,
         sample_batch,
         skip_finalize,
+        None,
         on_band,
     )
+    .map(|(report, _)| report)
+}
+
+/// Trace a page and return the per-path light-sample diagnostic as well.
+///
+/// The diagnostic is observer-only: the radiance is the same as a trace with
+/// no diagnostic, and the bake never reads the records.
+pub fn trace_page_debug(
+    device: &Device,
+    queue: &Queue,
+    inputs: &TraceInputs<'_>,
+    samples: u32,
+    software: bool,
+    debug: &DebugInputs<'_>,
+    on_band: impl FnMut(&BandTiming, f32) -> bool,
+) -> Result<(TraceReport, DebugDump)> {
+    let (report, dump) = trace_page_batched(
+        device,
+        queue,
+        inputs,
+        samples,
+        software,
+        SAMPLE_BATCH,
+        false,
+        Some(debug),
+        on_band,
+    )?;
+    Ok((report, dump.unwrap_or_default()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -673,8 +735,9 @@ fn trace_page_batched(
     software: bool,
     sample_batch: u32,
     skip_finalize: bool,
+    debug: Option<&DebugInputs<'_>>,
     mut on_band: impl FnMut(&BandTiming, f32) -> bool,
-) -> Result<TraceReport> {
+) -> Result<(TraceReport, Option<DebugDump>)> {
     if samples == 0 {
         anyhow::bail!("the sample count must be above 0");
     }
@@ -694,7 +757,7 @@ fn trace_page_batched(
         anyhow::bail!("the direction request selects no lights");
     }
 
-    let trace = GpuTrace::new(device, queue, inputs, software)?;
+    let trace = GpuTrace::new_with_debug(device, queue, inputs, software, debug)?;
     // Diffuse paths stop at the smaller limit. Zero keeps the direct-only fast
     // path that the fixture comparison uses.
     let bounces = inputs
@@ -902,6 +965,10 @@ fn trace_page_batched(
                     total_samples: samples,
                     batched: u32::from(batched),
                     finalize: if skip_finalize { 0.0 } else { 1.0 },
+                    debug_dump: u32::from(trace.debug_enabled),
+                    debug_texel_count: trace.debug_texel_count,
+                    debug_path_limit: trace.debug_path_limit,
+                    debug_record_limit: trace.debug_record_limit,
                 };
 
                 gpu_scope(device, "a trace dispatch", || {
@@ -1079,7 +1146,51 @@ fn trace_page_batched(
     let checked_total = targets.iter().map(|target| target.checked_hits).sum();
     let outside_total = targets.iter().map(|target| target.outside_chart_hits).sum();
 
-    Ok(TraceReport {
+    let debug_dump = if trace.debug_enabled {
+        let record_bytes =
+            u64::from(trace.debug_record_limit) * DEBUG_STRIDE as u64 * 4;
+        Some(gpu_scope(device, "the per-path diagnostic readback", || {
+            let counter_readback = device.create_buffer(&BufferDescriptor {
+                label: Some("debug counter readback"),
+                size: 4,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let records_readback = device.create_buffer(&BufferDescriptor {
+                label: Some("debug records readback"),
+                size: record_bytes.max(4),
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("debug readback"),
+            });
+            encoder.copy_buffer_to_buffer(&trace.debug_counter, 0, &counter_readback, 0, 4);
+            encoder.copy_buffer_to_buffer(
+                &trace.debug_records,
+                0,
+                &records_readback,
+                0,
+                record_bytes.max(4),
+            );
+            queue.submit(Some(encoder.finish()));
+            device
+                .poll(PollType::wait_indefinitely())
+                .context("the per-path diagnostic readback did not finish")?;
+            let count = read_values::<u32>(device, &counter_readback, 4)?[0]
+                .min(trace.debug_record_limit);
+            let records = read_values::<f32>(
+                device,
+                &records_readback,
+                u64::from(count) * DEBUG_STRIDE as u64 * 4,
+            )?;
+            Ok(DebugDump { records, count })
+        })?)
+    } else {
+        None
+    };
+
+    Ok((TraceReport {
         width,
         height,
         samples,
@@ -1101,7 +1212,7 @@ fn trace_page_batched(
         bvh_seconds: trace.bvh_seconds,
         direction,
         footprint_distance,
-    })
+    }, debug_dump))
 }
 
 /// Build the outside-hit distance histogram from the words the kernel wrote.
@@ -1253,6 +1364,10 @@ fn trace_direction(
                 total_samples: 0,
                 batched: 0,
                 finalize: 0.0,
+                debug_dump: 0,
+                debug_texel_count: 0,
+                debug_path_limit: 0,
+                debug_record_limit: 0,
             };
             expected += (chunk_end - chunk_start) as u64;
 
@@ -1571,6 +1686,13 @@ struct GpuTrace {
     light_count: u32,
     direct_count: u32,
     software: bool,
+    debug_texels: Buffer,
+    debug_records: Buffer,
+    debug_counter: Buffer,
+    debug_enabled: bool,
+    debug_texel_count: u32,
+    debug_path_limit: u32,
+    debug_record_limit: u32,
 }
 
 impl GpuTrace {
@@ -1580,8 +1702,18 @@ impl GpuTrace {
         inputs: &TraceInputs<'_>,
         software: bool,
     ) -> Result<Self> {
+        Self::new_with_debug(device, queue, inputs, software, None)
+    }
+
+    fn new_with_debug(
+        device: &Device,
+        queue: &Queue,
+        inputs: &TraceInputs<'_>,
+        software: bool,
+        debug: Option<&DebugInputs<'_>>,
+    ) -> Result<Self> {
         gpu_scope(device, "the trace setup", || {
-            Self::new_inner(device, queue, inputs, software)
+            Self::new_inner(device, queue, inputs, software, debug)
         })
     }
 
@@ -1590,6 +1722,7 @@ impl GpuTrace {
         queue: &Queue,
         inputs: &TraceInputs<'_>,
         software: bool,
+        debug: Option<&DebugInputs<'_>>,
     ) -> Result<Self> {
         if !software && inputs.uploaded.is_none() {
             anyhow::bail!("the hardware path needs acceleration structures");
@@ -1751,6 +1884,48 @@ impl GpuTrace {
             create_storage(device, "footprint distance placeholder", &[0_u8; 4])
         };
 
+        let debug_enabled = debug.is_some();
+        let debug_record_limit = debug.map_or(0, |debug| debug.record_limit);
+        let debug_path_limit = debug.map_or(0, |debug| debug.path_limit);
+        let debug_texel_count = debug.map_or(0, |debug| debug.texels.len() as u32);
+        let debug_texels = match debug {
+            Some(debug) => create_storage(
+                device,
+                "debug texels",
+                bytemuck::cast_slice(debug.texels),
+            ),
+            None => empty_storage(device, "debug texels placeholder"),
+        };
+        let debug_bytes =
+            (u64::from(debug_record_limit) * DEBUG_STRIDE as u64 * 4).max(4);
+        check_storage_limit("the per-path diagnostic records", debug_bytes, &limits)?;
+        let debug_records = if debug_enabled {
+            device.create_buffer(&BufferDescriptor {
+                label: Some("debug records"),
+                size: debug_bytes,
+                usage: BufferUsages::STORAGE
+                    | BufferUsages::COPY_SRC
+                    | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        } else {
+            empty_storage(device, "debug records placeholder")
+        };
+        let debug_counter = if debug_enabled {
+            let counter = device.create_buffer(&BufferDescriptor {
+                label: Some("debug counter"),
+                size: 4,
+                usage: BufferUsages::STORAGE
+                    | BufferUsages::COPY_SRC
+                    | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&counter, 0, &0_u32.to_le_bytes());
+            counter
+        } else {
+            empty_storage(device, "debug counter placeholder")
+        };
+
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some(if software {
                 "trace software"
@@ -1812,6 +1987,13 @@ impl GpuTrace {
             light_count: tables.records.len() as u32,
             direct_count: tables.direct_lights.len() as u32,
             software,
+            debug_texels,
+            debug_records,
+            debug_counter,
+            debug_enabled,
+            debug_texel_count,
+            debug_path_limit,
+            debug_record_limit,
         })
     }
 
@@ -1969,6 +2151,18 @@ impl GpuTrace {
             entries.push(BindGroupEntry {
                 binding: 47,
                 resource: batch.head.as_entire_binding(),
+            });
+            entries.push(BindGroupEntry {
+                binding: 48,
+                resource: self.debug_texels.as_entire_binding(),
+            });
+            entries.push(BindGroupEntry {
+                binding: 49,
+                resource: self.debug_records.as_entire_binding(),
+            });
+            entries.push(BindGroupEntry {
+                binding: 50,
+                resource: self.debug_counter.as_entire_binding(),
             });
             if !self.software {
                 let uploaded = uploaded.expect("the hardware bind group needs structures");
@@ -3073,6 +3267,9 @@ fn bind_group_entries(software: bool) -> Vec<BindGroupLayoutEntry> {
     entries.push(storage_entry(45, false));
     entries.push(storage_entry(46, false));
     entries.push(storage_entry(47, false));
+    entries.push(storage_entry(48, true));
+    entries.push(storage_entry(49, false));
+    entries.push(storage_entry(50, false));
     entries
 }
 

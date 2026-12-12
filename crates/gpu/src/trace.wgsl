@@ -98,6 +98,12 @@ struct Uniforms {
     batched: u32,
     // One when a batch writes the page's accumulated radiance.
     finalize: f32,
+    // The per-path diagnostic: one when it runs, the listed texels, the path
+    // and record caps.
+    debug_dump: u32,
+    debug_texel_count: u32,
+    debug_path_limit: u32,
+    debug_record_limit: u32,
 };
 
 /// The per-texel sample-batch accumulators, one set for each of four kinds.
@@ -111,6 +117,11 @@ struct Uniforms {
 /// xyz is the primary direct light, w the primary alpha times the metal
 /// presence.
 @group(0) @binding(47) var<storage, read_write> batch_head: array<vec4f>;
+// The per-path diagnostic: the listed page texels, the records and their
+// append counter. The bake binds placeholders and never writes to them.
+@group(0) @binding(48) var<storage, read> debug_texels: array<u32>;
+@group(0) @binding(49) var<storage, read_write> debug_records: array<f32>;
+@group(0) @binding(50) var<storage, read_write> debug_counter: atomic<u32>;
 
 /// One light of the direction map.
 ///
@@ -1527,6 +1538,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32) -> vec3
                         light_contribution(hit_point, hit_normal, choice.index, emitter)
                         * choice.inverse;
                     var value = path_throughput * (diffuse_albedo * contribution);
+                    var specular_value = vec3f(0.0);
                     if any(contribution > vec3f(0.0)) {
                         // The specular reflection of this light travels back
                         // toward the previous vertex, opposite the traced ray.
@@ -1539,10 +1551,12 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32) -> vec3
                             view,
                             half_vector(incoming, view),
                         );
+                        specular_value = specular;
                         // `contribution` is the incident E/pi, so the lobe's
                         // radiance term is pi times it.
                         value = value + path_throughput * (contribution * specular) * PI;
                     }
+                    let value_before_shadow = value;
                     if lights[choice.index].params2.x > 0.5 && any(value > vec3f(0.0)) {
                         value = value * shadow_transmission(
                             hit_point,
@@ -1552,6 +1566,45 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32) -> vec3
                         );
                     }
                     let sampled = clamp_contribution(value);
+                    if uniforms.debug_dump != 0u && path < uniforms.debug_path_limit {
+                        var listed = false;
+                        for (var entry = 0u; entry < uniforms.debug_texel_count; entry = entry + 1u) {
+                            if debug_texels[entry] == texel {
+                                listed = true;
+                                break;
+                            }
+                        }
+                        if listed {
+                            let slot = atomicAdd(&debug_counter, 1u);
+                            if slot < uniforms.debug_record_limit {
+                                let base = slot * 32u;
+                                debug_records[base + 0u] = f32(texel);
+                                debug_records[base + 1u] = f32(path);
+                                debug_records[base + 2u] = f32(bounce);
+                                debug_records[base + 3u] = f32(kind);
+                                debug_records[base + 4u] = f32(choice.index);
+                                debug_records[base + 5u] = choice.inverse;
+                                debug_records[base + 6u] = contribution.x;
+                                debug_records[base + 7u] = contribution.y;
+                                debug_records[base + 8u] = contribution.z;
+                                debug_records[base + 9u] = diffuse_albedo.x;
+                                debug_records[base + 10u] = diffuse_albedo.y;
+                                debug_records[base + 11u] = diffuse_albedo.z;
+                                debug_records[base + 12u] = specular_value.x;
+                                debug_records[base + 13u] = specular_value.y;
+                                debug_records[base + 14u] = specular_value.z;
+                                debug_records[base + 15u] = path_throughput.x;
+                                debug_records[base + 16u] = path_throughput.y;
+                                debug_records[base + 17u] = path_throughput.z;
+                                debug_records[base + 18u] = value_before_shadow.x;
+                                debug_records[base + 19u] = value_before_shadow.y;
+                                debug_records[base + 20u] = value_before_shadow.z;
+                                debug_records[base + 21u] = sampled.x;
+                                debug_records[base + 22u] = sampled.y;
+                                debug_records[base + 23u] = sampled.z;
+                            }
+                        }
+                    }
                     if uniforms.batched != 0u {
                         let slot = texel * 4u + kind;
                         batch_sums[slot] = batch_sums[slot] + vec4f(sampled, 0.0);
