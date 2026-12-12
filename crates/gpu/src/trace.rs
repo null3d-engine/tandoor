@@ -1147,72 +1147,78 @@ fn trace_page_batched(
     let outside_total = targets.iter().map(|target| target.outside_chart_hits).sum();
 
     let debug_dump = if trace.debug_enabled {
-        let record_bytes =
-            u64::from(trace.debug_record_limit) * DEBUG_STRIDE as u64 * 4;
-        Some(gpu_scope(device, "the per-path diagnostic readback", || {
-            let counter_readback = device.create_buffer(&BufferDescriptor {
-                label: Some("debug counter readback"),
-                size: 4,
-                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let records_readback = device.create_buffer(&BufferDescriptor {
-                label: Some("debug records readback"),
-                size: record_bytes.max(4),
-                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("debug readback"),
-            });
-            encoder.copy_buffer_to_buffer(&trace.debug_counter, 0, &counter_readback, 0, 4);
-            encoder.copy_buffer_to_buffer(
-                &trace.debug_records,
-                0,
-                &records_readback,
-                0,
-                record_bytes.max(4),
-            );
-            queue.submit(Some(encoder.finish()));
-            device
-                .poll(PollType::wait_indefinitely())
-                .context("the per-path diagnostic readback did not finish")?;
-            let count = read_values::<u32>(device, &counter_readback, 4)?[0]
-                .min(trace.debug_record_limit);
-            let records = read_values::<f32>(
-                device,
-                &records_readback,
-                u64::from(count) * DEBUG_STRIDE as u64 * 4,
-            )?;
-            Ok(DebugDump { records, count })
-        })?)
+        let record_bytes = u64::from(trace.debug_record_limit) * DEBUG_STRIDE as u64 * 4;
+        Some(gpu_scope(
+            device,
+            "the per-path diagnostic readback",
+            || {
+                let counter_readback = device.create_buffer(&BufferDescriptor {
+                    label: Some("debug counter readback"),
+                    size: 4,
+                    usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let records_readback = device.create_buffer(&BufferDescriptor {
+                    label: Some("debug records readback"),
+                    size: record_bytes.max(4),
+                    usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("debug readback"),
+                });
+                encoder.copy_buffer_to_buffer(&trace.debug_counter, 0, &counter_readback, 0, 4);
+                encoder.copy_buffer_to_buffer(
+                    &trace.debug_records,
+                    0,
+                    &records_readback,
+                    0,
+                    record_bytes.max(4),
+                );
+                queue.submit(Some(encoder.finish()));
+                device
+                    .poll(PollType::wait_indefinitely())
+                    .context("the per-path diagnostic readback did not finish")?;
+                let count = read_values::<u32>(device, &counter_readback, 4)?[0]
+                    .min(trace.debug_record_limit);
+                let records = read_values::<f32>(
+                    device,
+                    &records_readback,
+                    u64::from(count) * DEBUG_STRIDE as u64 * 4,
+                )?;
+                Ok(DebugDump { records, count })
+            },
+        )?)
     } else {
         None
     };
 
-    Ok((TraceReport {
-        width,
-        height,
-        samples,
-        bounces,
-        light_count: trace.light_count,
-        direct_count: trace.direct_count,
-        software,
-        radiance,
-        rays: ray_total,
-        seconds,
-        bands,
-        footprint: FootprintCounts {
-            checked_hits: checked_total,
-            outside_chart_hits: outside_total,
-            mask_bytes: trace.mask_bytes,
+    Ok((
+        TraceReport {
+            width,
+            height,
+            samples,
+            bounces,
+            light_count: trace.light_count,
+            direct_count: trace.direct_count,
+            software,
+            radiance,
+            rays: ray_total,
+            seconds,
+            bands,
+            footprint: FootprintCounts {
+                checked_hits: checked_total,
+                outside_chart_hits: outside_total,
+                mask_bytes: trace.mask_bytes,
+            },
+            targets,
+            bvh_nodes: trace.bvh.as_ref().map_or(0, |bvh| bvh.nodes().len()),
+            bvh_seconds: trace.bvh_seconds,
+            direction,
+            footprint_distance,
         },
-        targets,
-        bvh_nodes: trace.bvh.as_ref().map_or(0, |bvh| bvh.nodes().len()),
-        bvh_seconds: trace.bvh_seconds,
-        direction,
-        footprint_distance,
-    }, debug_dump))
+        debug_dump,
+    ))
 }
 
 /// Build the outside-hit distance histogram from the words the kernel wrote.
@@ -1889,23 +1895,18 @@ impl GpuTrace {
         let debug_path_limit = debug.map_or(0, |debug| debug.path_limit);
         let debug_texel_count = debug.map_or(0, |debug| debug.texels.len() as u32);
         let debug_texels = match debug {
-            Some(debug) => create_storage(
-                device,
-                "debug texels",
-                bytemuck::cast_slice(debug.texels),
-            ),
+            Some(debug) => {
+                create_storage(device, "debug texels", bytemuck::cast_slice(debug.texels))
+            }
             None => empty_storage(device, "debug texels placeholder"),
         };
-        let debug_bytes =
-            (u64::from(debug_record_limit) * DEBUG_STRIDE as u64 * 4).max(4);
+        let debug_bytes = (u64::from(debug_record_limit) * DEBUG_STRIDE as u64 * 4).max(4);
         check_storage_limit("the per-path diagnostic records", debug_bytes, &limits)?;
         let debug_records = if debug_enabled {
             device.create_buffer(&BufferDescriptor {
                 label: Some("debug records"),
                 size: debug_bytes,
-                usage: BufferUsages::STORAGE
-                    | BufferUsages::COPY_SRC
-                    | BufferUsages::COPY_DST,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         } else {
@@ -1915,9 +1916,7 @@ impl GpuTrace {
             let counter = device.create_buffer(&BufferDescriptor {
                 label: Some("debug counter"),
                 size: 4,
-                usage: BufferUsages::STORAGE
-                    | BufferUsages::COPY_SRC
-                    | BufferUsages::COPY_DST,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             queue.write_buffer(&counter, 0, &0_u32.to_le_bytes());
