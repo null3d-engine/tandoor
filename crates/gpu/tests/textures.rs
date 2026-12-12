@@ -911,6 +911,17 @@ fn smith_g1(cosine: f32, alpha_sq: f32) -> f32 {
     2.0 * cosine / (cosine + (alpha_sq + (1.0 - alpha_sq) * cosine * cosine).sqrt())
 }
 
+/// The Smith lambda at one direction cosine, floored for a grazing sample.
+fn smith_lambda(cosine: f32, alpha_sq: f32) -> f32 {
+    let c = cosine.max(1.0e-6);
+    0.5 * ((1.0 + alpha_sq * (1.0 - c * c) / (c * c)).sqrt() - 1.0)
+}
+
+/// The height-correlated Smith masking-shadowing term for a direction pair.
+fn smith_g2(n_dot_i: f32, n_dot_o: f32, alpha_sq: f32) -> f32 {
+    1.0 / (1.0 + smith_lambda(n_dot_i, alpha_sq) + smith_lambda(n_dot_o, alpha_sq))
+}
+
 fn ggx_distribution(n_dot_h: f32, alpha_sq: f32) -> f32 {
     let n_dot_h_sq = n_dot_h * n_dot_h;
     let denominator = n_dot_h_sq * alpha_sq + (1.0 - n_dot_h_sq);
@@ -967,7 +978,7 @@ fn dielectric_specular(
     let alpha = roughness * roughness;
     let alpha_sq = alpha * alpha;
     let distribution = ggx_distribution(n_dot_h, alpha_sq);
-    let geometry = smith_g1(n_dot_i, alpha_sq) * smith_g1(n_dot_o, alpha_sq);
+    let geometry = smith_g2(n_dot_i, n_dot_o, alpha_sq);
     let f0 = (0.04 * material.specular_share_scale()).clamp(0.0, 1.0);
     let f90 = material.specular_factor.clamp(0.0, 1.0);
     let fresnel_cosine = dot(half, outgoing).clamp(0.0, 1.0);
@@ -1003,8 +1014,46 @@ fn white_single(
     let alpha = limited * limited;
     let alpha_sq = alpha * alpha;
     let distribution = ggx_distribution(n_dot_h, alpha_sq);
-    let geometry = smith_g1(n_dot_i, alpha_sq) * smith_g1(n_dot_o, alpha_sq);
+    let geometry = smith_g2(n_dot_i, n_dot_o, alpha_sq);
     distribution * geometry / (4.0e8 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4)) * 1.0e8
+}
+
+/// The white single-scatter directional albedo carries the height-correlated
+/// Smith masking-shadowing term.
+///
+/// At roughness one and a 75-degree view the term gives 0.5903, while the
+/// separable product gives 0.4873: 17 per cent low where the room's rough
+/// grazing paths sit. The midpoint grid's error is far below the difference.
+#[test]
+fn the_white_lobe_carries_the_height_correlated_masking() {
+    let roughness = 1.0_f32;
+    let view = 75.0_f32.to_radians();
+    let incoming = [view.sin(), 0.0, view.cos()];
+    let normal = [0.0, 0.0, 1.0];
+    let steps = 512_usize;
+    let dtheta = std::f32::consts::FRAC_PI_2 / steps as f32;
+    let dphi = 2.0 * std::f32::consts::PI / steps as f32;
+    let mut integral = 0.0_f64;
+    for a in 0..steps {
+        let theta = (a as f32 + 0.5) * dtheta;
+        for b in 0..steps {
+            let phi = (b as f32 + 0.5) * dphi;
+            let outgoing = [
+                theta.sin() * phi.cos(),
+                theta.sin() * phi.sin(),
+                theta.cos(),
+            ];
+            let half = half_vector(incoming, outgoing);
+            let lobe = white_single(normal, incoming, outgoing, roughness, half);
+            integral += f64::from(lobe * theta.cos() * theta.sin() * dtheta * dphi);
+        }
+    }
+    let expected = 0.5903_f64;
+    assert!(
+        (integral - expected).abs() / expected < 0.01,
+        "the white directional albedo at roughness {roughness} and 75 degrees is \
+         {integral}, against the height-correlated term's {expected}"
+    );
 }
 
 fn specular_lobe(
