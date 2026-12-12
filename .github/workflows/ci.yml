@@ -85,11 +85,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Refuse game paths and large binaries
         run: |
-          names=$(printf '%s' 'ZmFsbW91dGgKcHJvd2Zpc2gKdmVsdmV0LXBvb2wK' | base64 -d | paste -s -d'|' -)
-          if git grep -n -i -E "$names" -- . ':!.github/workflows/ci.yml'; then
-            echo "A game name is in a committed file" >&2
-            exit 1
-          fi
+          python3 scripts/check_privacy.py
           large=$(find . -path ./.git -prune -o -type f -size +20M -print)
           if [ -n "$large" ]; then
             echo "These files are too large to commit:" >&2

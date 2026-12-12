@@ -14,7 +14,8 @@ The check enforces the rules in decision record D-0010:
   registered, byte-identical copy of a source image under ``docs/images``;
 * every internal link resolves to an exact built file or a directory index;
 * no page, manifest, manifest source, manifest directory or manifest binary
-  names a game asset or points into the git-ignored ``local/`` folder or the
+  names a private project or a game asset, or points into the git-ignored
+  ``local/`` folder or the
   private ``.internal/`` folder, including repeatedly percent-encoded and
   backslash forms.
 
@@ -67,6 +68,9 @@ TEXT_SUFFIXES = {
     ".sh",
 }
 SCRIPT_SUFFIXES = {".py", ".sh", ".js", ".mjs", ".ts", ".rb"}
+PRIVACY_GUARD = "scripts/check_privacy.py"
+PRIVACY_COMMAND = "python3 scripts/check_privacy.py"
+PRIVACY_TOKEN = re.compile(r"[a-z0-9_-]+")
 ALLOWED_SCHEMES = {"http", "https", "mailto"}
 GAME_ASSETS = re.compile(r"\.(?:uasset|umap|upk)\b", re.IGNORECASE)
 LOCAL_PATH = re.compile(r"(?:^|[^A-Za-z0-9_-])local/", re.IGNORECASE)
@@ -470,8 +474,8 @@ def check_public_folder(root: Path) -> list[str]:
     return errors
 
 
-def game_name_pattern(root: Path) -> tuple[re.Pattern[str] | None, str | None]:
-    """Read the deny list from the CI privacy step, the canonical copy."""
+def privacy_hashes(root: Path) -> tuple[set[str] | None, str | None]:
+    """Read the deny-list hashes from the CI privacy guard, the canonical copy."""
     workflow = root / ".github" / "workflows" / "ci.yml"
     try:
         text = workflow.read_text(encoding="utf-8")
@@ -480,18 +484,24 @@ def game_name_pattern(root: Path) -> tuple[re.Pattern[str] | None, str | None]:
             None,
             "cannot read .github/workflows/ci.yml; the privacy deny list is required",
         )
-    match = re.search(r"git grep -n -i -E '([^']+)'", text)
-    if not match:
+    if PRIVACY_COMMAND not in text:
         return None, "the CI privacy step has no privacy deny list"
     try:
-        return re.compile(match.group(1), re.IGNORECASE), None
-    except re.error as error:
-        return None, f"the privacy deny list is not a valid regular expression: {error}"
+        source = (root / PRIVACY_GUARD).read_text(encoding="utf-8")
+    except OSError:
+        return (
+            None,
+            f"cannot read {PRIVACY_GUARD}; the privacy deny list is required",
+        )
+    hashes = set(re.findall(r"\b[0-9a-f]{64}\b", source))
+    if not hashes:
+        return None, "the privacy deny list has no hashes"
+    return hashes, None
 
 
 def check_privacy(root: Path, source_files: list[str]) -> list[str]:
     errors: list[str] = []
-    names, problem = game_name_pattern(root)
+    hashes, problem = privacy_hashes(root)
     if problem:
         errors.append(problem)
 
@@ -530,9 +540,14 @@ def check_privacy(root: Path, source_files: list[str]) -> list[str]:
         for line_number, line in enumerate(text.splitlines(), start=1):
             normalized = decode_repeatedly(line)
             snippet = line.strip()[:120]
-            if (names is not None and names.search(normalized)) or GAME_ASSETS.search(
-                normalized
+            if hashes is not None and any(
+                hashlib.sha256(token.encode("utf-8")).hexdigest() in hashes
+                for token in PRIVACY_TOKEN.findall(normalized.lower())
             ):
+                errors.append(
+                    f"{path.relative_to(root)}:{line_number} names a private project"
+                )
+            if GAME_ASSETS.search(normalized):
                 errors.append(
                     f"{path.relative_to(root)}:{line_number} names a game asset: {snippet}"
                 )
@@ -550,9 +565,12 @@ def check_privacy(root: Path, source_files: list[str]) -> list[str]:
     for path in sorted(binary_files):
         raw = path.read_bytes()
         normalized = decode_repeatedly(raw.decode("latin-1", errors="replace"))
-        if names is not None and names.search(normalized):
+        if hashes is not None and any(
+            hashlib.sha256(token.encode("utf-8")).hexdigest() in hashes
+            for token in PRIVACY_TOKEN.findall(normalized.lower())
+        ):
             errors.append(
-                f"{path.relative_to(root)}: binary data names a game asset"
+                f"{path.relative_to(root)}: binary data names a private project"
             )
         if LOCAL_PATH.search(normalized):
             errors.append(
@@ -878,12 +896,18 @@ def self_test() -> None:
         if not actual_workflow.is_file():
             fail("the self-test needs .github/workflows/ci.yml for the deny list")
         workflow_text = actual_workflow.read_text(encoding="utf-8")
-        deny_match = re.search(r"git grep -n -i -E '([^']+)'", workflow_text)
-        if not deny_match:
-            fail("the self-test cannot read the CI privacy deny list")
-        first_name = deny_match.group(1).split("|")[0]
+        if PRIVACY_COMMAND not in workflow_text:
+            fail("the self-test needs the CI privacy step to run the guard")
         (root / ".github" / "workflows" / "ci.yml").write_text(
             workflow_text, encoding="utf-8"
+        )
+        self_name = "selftesttoken"
+        self_hash = hashlib.sha256(self_name.encode("utf-8")).hexdigest()
+        (root / "scripts" / "check_privacy.py").write_text(
+            "#!/usr/bin/env python3\n"
+            '"""Self-test guard."""\n\n'
+            f'DENIED = {{"{self_hash}"}}\n',
+            encoding="utf-8",
         )
 
         base = "/tandoor/"
@@ -902,14 +926,14 @@ def self_test() -> None:
         (docs / "public" / "public.svg").write_text(small, encoding="utf-8")
         (root / "fixtures" / "demo" / "textures").mkdir(parents=True, exist_ok=True)
         (root / "fixtures" / "demo" / "textures" / "notes.md").write_text(
-            f"# Texture notes\n\n{first_name}\n", encoding="utf-8"
+            f"# Texture notes\n\n{self_name}\n", encoding="utf-8"
         )
         (root / "fixtures" / "demo" / "model.glb").write_bytes(
-            b"\x00\x01" + first_name.encode("utf-8")
+            b"\x00\x01" + self_name.encode("utf-8")
         )
         (root / "scripts" / "fixture.py").write_text(
             "# The fixture script for the checker self-test.\n"
-            f"# {first_name}\n",
+            f"# {self_name}\n",
             encoding="utf-8",
         )
         (docs / "decisions" / "private.md").write_text(
@@ -924,7 +948,7 @@ def self_test() -> None:
             "..%252Flocal/notes.md\n"
             "local%252Fnotes.md\n"
             "%252Einternal/plan.md\n"
-            f"{first_name}\n",
+            f"{self_name}\n",
             encoding="utf-8",
         )
         (root / "README.md").write_text(
@@ -1189,15 +1213,18 @@ def self_test() -> None:
             "a double-encoded relative private path": ["..%252Flocal/notes.md", "local/ folder"],
             "a double-encoded bare private path": ["local%252Fnotes.md", "local/ folder"],
             "a double-encoded internal path": ["%252Einternal/plan.md", ".internal/ folder"],
-            "a game name in a page": ["private.md", "names a game asset"],
-            "a game name in a manifest source": ["scripts/fixture.py", "names a game asset"],
-            "a game name in a manifest directory": [
-                "fixtures/demo/textures/notes.md",
-                "names a game asset",
+            "a private name in a page": ["private.md", "names a private project"],
+            "a private name in a manifest source": [
+                "scripts/fixture.py",
+                "names a private project",
             ],
-            "a game name in a manifest binary": [
+            "a private name in a manifest directory": [
+                "fixtures/demo/textures/notes.md",
+                "names a private project",
+            ],
+            "a private name in a manifest binary": [
                 "fixtures/demo/model.glb",
-                "binary data names a game asset",
+                "binary data names a private project",
             ],
             "a missing manifest page": ["missing.html#nope", "does not exist"],
             "a manifest alt mismatch": ["Expected alt", "no image with the alt"],
@@ -1256,6 +1283,26 @@ def self_test() -> None:
         if not any("privacy deny list" in error for error in fail_closed):
             raise SystemExit(
                 "check_docs self-test did not fail closed without the deny list"
+            )
+        (root / ".github" / "workflows" / "ci.yml").write_text(
+            workflow_text, encoding="utf-8"
+        )
+        (root / "scripts" / "check_privacy.py").unlink()
+        missing_guard = check_privacy(root, ["scripts/fixture.py"])
+        if not any(
+            "cannot read scripts/check_privacy.py" in error
+            for error in missing_guard
+        ):
+            raise SystemExit(
+                "check_docs self-test did not fail closed without the privacy guard"
+            )
+        (root / "scripts" / "check_privacy.py").write_text(
+            "#!/usr/bin/env python3\n\nDENIED = set()\n", encoding="utf-8"
+        )
+        empty_guard = check_privacy(root, ["scripts/fixture.py"])
+        if not any("has no hashes" in error for error in empty_guard):
+            raise SystemExit(
+                "check_docs self-test did not fail closed without deny-list hashes"
             )
     print("check_docs self-test passed")
 
