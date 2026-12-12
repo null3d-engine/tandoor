@@ -89,16 +89,12 @@ share, rays and seconds.
 
 ## Parity
 
-The Null3D tool is one independent validator. On the demo's agreeing
-configuration (shadow-casting lights, opaque scene) the measured median angle is
-0.17 degrees and the p99 is 0.40 degrees; the gate is a median of at most 1
-degree and a p99 of at most 5 degrees.
-
-The tool has no shadowless-light flag and no alpha handling. Tandoor uses the
-radiance pass's visibility instead: a shadowless light contributes in full, and
-a shadow ray keeps the transmitted share through a transparent surface. The
-parity run reports the texels where the tool differs separately, so the tool's
-two gaps are visible and are not counted as bake error.
+The Null3D tool is one independent validator. It has no shadowless-light flag
+and no alpha handling. Tandoor uses the radiance pass's visibility instead: a
+shadowless light contributes in full, and a shadow ray keeps the transmitted
+share through a transparent surface. The parity run reports the texels where the
+tool differs separately, so the tool's two gaps are visible and are not counted
+as bake error.
 
 ## Next
 

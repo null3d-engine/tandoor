@@ -36,17 +36,20 @@ limits](fidelity-limits.md) page states it in full.
 
 ## Brightness
 
-A Cycles `DIFFUSE` bake holds the light that leaves a white surface, which is the
-irradiance divided by pi. The consumer multiplies a light map by the surface's
-diffuse colour and by `1 / pi`. A material that takes a Cycles bake sets
-`lightMapIntensity` to pi.
+The consumer's formula is:
 
-tandoor writes the same value as Cycles: `E / pi`, unnormalised, with no albedo.
-A consumer's encoder may normalise the atlas and record a scale; the material
-then keeps its intensity. Tandoor writes linear light and does not apply the sRGB
-display transform. A reference image saved through Blender's image save is
-display-encoded, not linear, unless the save is explicitly linear; D-0015
-records the contract.
+    L_out = diffuse colour × (1 / pi) × map × scale × lightMapIntensity
+
+A Cycles `DIFFUSE` bake holds the light that leaves a white surface, which is the
+irradiance divided by pi. A map that holds `E / pi` takes `lightMapIntensity =
+pi` times any look factor. `scale` is the encoder's atlas scale, and the loader
+applies it.
+
+tandoor writes `E / pi`, unnormalised, with no albedo. A consumer's encoder may
+normalise the atlas and record that scale; the material then keeps its intensity.
+Tandoor writes linear light and does not apply the sRGB display transform. A
+reference image saved through Blender's image save is display-encoded, not
+linear, unless the save is explicitly linear; D-0015 records the contract.
 
 ## Rows and axes
 

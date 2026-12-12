@@ -6,13 +6,13 @@ summary: "The measured time of the demo page at 64 samples and one diffuse bounc
 
 # Performance
 
-The measured run traces the demo room's 4096 x 4096 page at 64 samples and one
-diffuse bounce, on an Apple M3 Max with a release build, at commit `323e171`
-with binary SHA-256
+The measured run traces the synthetic demo scene's 4096 x 4096 page at 64
+samples and one diffuse bounce, on an Apple M3 Max with a release build, at
+commit `323e171` with binary SHA-256
 `3ff88f8686795fcda5d1d055f8e2f289452c9d0439cb1ba9084e75a485e335f7`. The counts
-are the stable evidence. The times come from recorded probes in a gated quiet
-window, so they change with the machine state. Treat them as about 2.2 s of
-trace time and 3.3-3.7 s of wall time, not a bound.
+are the stable evidence. The times come from recorded probes in a quiet window,
+so they change with the machine state. Treat them as about 2.2 s of trace time
+and 3.3-3.7 s of wall time, not a bound.
 
 ## The measured run
 
@@ -41,23 +41,62 @@ sum covers the counted stages, not the whole wall time.
 The runs used the current demo fixture (SHA-256
 `4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5`)
 on the hardware ray-query path at 4096 x 4096, 64 samples and one diffuse
-bounce. Before every probe the gate required no Blender, no tandoor, cargo or
-test process, a one-minute load at or below 5.0 and GPU utilisation at or below
-10 per cent; the observed gate readings were GPU 0 per cent and load 4.13-4.83.
-The first probe after the idle period is a warm-up (trace 2.12 s, wall 3.34 s)
-and is excluded; the band is the three timed probes.
+bounce. The measurement required no Blender, tandoor, cargo or test process, a
+one-minute load at or below 5.0 and GPU utilisation at or below 10 per cent; the
+observed readings were GPU 0 per cent and load 4.13-4.83. The first probe after
+the idle period is a warm-up (trace 2.12 s, wall 3.34 s) and is excluded; the
+band is the three timed probes.
 
-The ray count is 982,898,124, 44,944 below the earlier base, a count change from
-the rasteriser's stricter UV inside test on edge texels; the valid-texel and
-chart counts are unchanged.
-
-The chart count is the 4096 page's audit count. The shipped audit uses the 2048
-page: 2,640,884 valid texels, 186 charts, 0 overlaps and 0 margin conflicts. The
-256 page's 2.5-texel pack gap is below the default 8-texel margin, so the
-shipped runs audit the 2048 page, not 256.
+The chart count is the 4096 page's audit count. The 2048 page audit has
+2,640,884 valid texels and 186 charts, with 0 overlaps and 0 margin conflicts.
+The 256 page's 2.5-texel pack gap is below the default 8-texel margin, so the
+audit uses the 2048 page, not 256.
 
 The demo's committed bake description uses 256 samples and eight diffuse
 bounces. This page reports the public 64-sample run.
+
+## Compare with Blender Cycles
+
+The same demo fixture (SHA-256
+`4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5`)
+and its committed description (SHA-256
+`1a7c8a7d0afe207d251c200df1a364b4850d9afccc1ade8f1b332b8e9e26259f`)
+were baked at 2048 x 2048 with 256 samples, 10 bounces, 8 diffuse bounces,
+8 glossy bounces, indirect clamp 1.0 and seed 1, on an Apple M3 Max running
+macOS 26.2. The tandoor binary was SHA-256
+`7aa7e4929f03d745841742215a7cd173b42a11aa0e5dc031f6eb770d0624b9d7`,
+built from the tree at commit `5b9791609321d89f709ce82fc6cd4eb36638bc92`,
+which was dirty; the demo scene and bake description were unmodified. Tandoor
+used the hardware ray-query path; Blender Cycles 5.3.0 used the CPU.
+
+Tandoor ran once as a warm-up and three timed runs. The measured wall time is
+the whole bake command. The machine was shared:
+
+| Run | Wall time |
+| --- | --- |
+| Warm-up (excluded) | 31.896 s |
+| Timed 1 | 31.058 s |
+| Timed 2 | 30.789 s |
+| Timed 3 | 31.964 s |
+| Median of the timed runs | 31.058 s (range 30.789-31.964 s) |
+
+The load average was 4.69, 8.46 and 10.67 before the batch and 15.69, 11.53 and
+11.60 after it. The start reading met the repository's quiet-machine gate of 5;
+the end reading did not. The times are therefore labelled as taken under load,
+not as gated times, and they are not a bound; a later run on a quieter or busier
+machine can fall outside.
+
+Blender Cycles ran once, because its bake takes minutes. Its process wall time
+was 1,047.0 s, which includes Blender's import and export. The two bake passes
+sum to 1,038.853 s: 521.657 s indirect and 517.196 s direct. The passes match the
+description's light groups. The Cycles script rebuilds every light from the
+description, because glTF cannot carry an area light. Cycles' indirect clamp is
+one third of the description's L1 limit, because Cycles stores three times the
+UI value. Cycles took 33.7 times the median tandoor wall time
+(1,047.0 / 31.058).
+
+Every timed run checked 7,019,399,323 rays and 2,640,884 valid texels; the chart
+audit and footprint check passed.
 
 ## Reproduce the chart
 

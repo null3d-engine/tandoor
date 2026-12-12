@@ -86,7 +86,7 @@ items are planned work, not permanent limits.
 | A normal map whose surface bumps must bend the baked light | The bake reads the base-colour and metallic-roughness images only. A normal map does not change the result. |
 | A sun with a non-zero angular size, so its shadow edge should soften | The input has no sun-angle field, and the sun is a delta directional light with no angular extent. A future sun-angle field, such as `angleDeg`, would express the trigger. |
 | A point or spot light with a non-zero emitter radius, whose direction should spread across the texel | The radiance path uses the radius. The direction pass sums one delta direction per light and does not read a point or spot radius; an area light contributes its rectangle samples. |
-| A glossy or glass bounce that should carry a reflection or refraction lobe | The bake transports diffuse bounces. Glossy and glass bounce transport is not traced. |
+| A glass bounce that should carry a refracted lobe | Transparent surfaces pass a share of the light straight through; the path does not bend at the surface. Glossy reflection is traced to `glossyBounces`. |
 
 ## Next
 

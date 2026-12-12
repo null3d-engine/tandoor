@@ -151,7 +151,7 @@ aggregate at all. The page check therefore needs two contributing targets and
 the resolution floor; below either, the target check is the meaningful one and
 the page shares remain diagnostics.
 
-The demo's shipping 2048 page checked 2,518,762 hits at b70d9f7; 11,602
+The demo's 2048 page checked 2,518,762 hits at b70d9f7; 11,602
 (0.4606%) landed outside a chart, all in the 1-2 texel band, so 0 lay beyond the
 8-texel band. Its page epsilon is 0, so the page check has exact resolution and
 no floor; it runs
@@ -160,7 +160,7 @@ epsilon has 166,171 checked hits, below the 8,000,000 floor, so the page check
 does not run; its two beyond-ring hits are below the floor's resolution, and the
 target band decides. The default epsilon scopes this case: the demo's explicit 0
 is exact, so a 256 page for that description runs the page check and fails on the
-same two hits. That page is not tested or shipped.
+same two hits. That page is not part of the test set.
 
 ### Coordinates
 
@@ -362,10 +362,10 @@ The example shortens the 13-light `lights` list to three entries; a real
 manifest lists every selected light. It also shortens the footprint's `targets`
 list to one illustrative record; a real manifest lists every target.
 
-The example audits the 4096 page, so its chart count is 189. The shipped audit
-uses the 2048 page: 2,640,884 valid texels, 186 charts, 0 overlaps and 0 margin
+The example audits the 4096 page, so its chart count is 189. The 2048 page audit
+has 2,640,884 valid texels and 186 charts, with 0 overlaps and 0 margin
 conflicts. The 256 page's 2.5-texel pack gap is below the default 8-texel
-margin, so the shipped runs audit the 2048 page, not 256.
+margin, so the audit uses the 2048 page, not 256.
 
 When a named page leaves ungrouped lights out, the manifest's `warnings` gains
 one line: "A page that names groups leaves every ungrouped light out. The

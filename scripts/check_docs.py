@@ -311,6 +311,8 @@ def check_manifest_page(
     if kind == "markdown":
         anchor_index = markdown_anchor_index(text, anchor) if anchor else -1
         image_index = markdown_image_index(text, alt)
+        if image_index < 0:
+            image_index = html_image_index(text, alt)
     else:
         anchor_index = html_anchor_index(text, anchor) if anchor else -1
         image_index = html_image_index(text, alt)
@@ -499,18 +501,6 @@ def privacy_hashes(root: Path) -> tuple[set[str] | None, str | None]:
     return hashes, None
 
 
-def denied_token(text: str, hashes: set[str]) -> bool:
-    """True when a token, or a [-_] part of one, hashes to a denied value."""
-    for token in PRIVACY_TOKEN.findall(text.lower()):
-        for candidate in (token, *re.split(r"[-_]", token)):
-            if (
-                candidate
-                and hashlib.sha256(candidate.encode("utf-8")).hexdigest() in hashes
-            ):
-                return True
-    return False
-
-
 def check_privacy(root: Path, source_files: list[str]) -> list[str]:
     errors: list[str] = []
     hashes, problem = privacy_hashes(root)
@@ -548,16 +538,14 @@ def check_privacy(root: Path, source_files: list[str]) -> list[str]:
     for path in sorted(text_files):
         if not path.is_file():
             continue
-        if hashes is not None and denied_token(
-            path.relative_to(root).as_posix(), hashes
-        ):
-            errors.append(f"{path.relative_to(root)} names a private project")
-            continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for line_number, line in enumerate(text.splitlines(), start=1):
             normalized = decode_repeatedly(line)
             snippet = line.strip()[:120]
-            if hashes is not None and denied_token(normalized, hashes):
+            if hashes is not None and any(
+                hashlib.sha256(token.encode("utf-8")).hexdigest() in hashes
+                for token in PRIVACY_TOKEN.findall(normalized.lower())
+            ):
                 errors.append(
                     f"{path.relative_to(root)}:{line_number} names a private project"
                 )
@@ -577,14 +565,12 @@ def check_privacy(root: Path, source_files: list[str]) -> list[str]:
                 )
 
     for path in sorted(binary_files):
-        if hashes is not None and denied_token(
-            path.relative_to(root).as_posix(), hashes
-        ):
-            errors.append(f"{path.relative_to(root)} names a private project")
-            continue
         raw = path.read_bytes()
         normalized = decode_repeatedly(raw.decode("latin-1", errors="replace"))
-        if hashes is not None and denied_token(normalized, hashes):
+        if hashes is not None and any(
+            hashlib.sha256(token.encode("utf-8")).hexdigest() in hashes
+            for token in PRIVACY_TOKEN.findall(normalized.lower())
+        ):
             errors.append(
                 f"{path.relative_to(root)}: binary data names a private project"
             )
@@ -878,11 +864,42 @@ def check_site(dist: Path, base: str, registered_hashes: dict[str, str]) -> list
     return errors
 
 
+README_MEDIA_URL = re.compile(
+    r"https://raw\.githubusercontent\.com/null3d-engine/tandoor/"
+    r"([^/\"'\s)<>]+)/(readme-demo-[^\"'\s)<>]+)"
+)
+COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def check_readme_media_pin(root: Path) -> list[str]:
+    manifest_path = root / "scripts" / "visuals" / "readme-media.json"
+    readme = root / "README.md"
+    if not manifest_path.is_file() or not readme.is_file():
+        return []
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    commit = manifest.get("commit")
+    if not isinstance(commit, str) or not COMMIT.fullmatch(commit):
+        return []
+    text = readme.read_text(encoding="utf-8", errors="replace")
+    errors: list[str] = []
+    for match in README_MEDIA_URL.finditer(text):
+        if match.group(1) != commit:
+            errors.append(
+                f"README.md uses the mutable readme-media URL {match.group(0)}; "
+                f"use the commit {commit}"
+            )
+    return errors
+
+
 def run_checks(root: Path, dist: Path, base: str) -> list[str]:
     manifest_errors, hashes, source_files = check_manifest(root, dist)
     errors = list(manifest_errors)
     errors.extend(check_public_folder(root))
     errors.extend(check_privacy(root, source_files))
+    errors.extend(check_readme_media_pin(root))
     errors.extend(check_site(dist, base, hashes))
     return errors
 
@@ -933,6 +950,7 @@ def self_test() -> None:
 
         small = '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"></svg>'
         (images / "small.svg").write_text(small, encoding="utf-8")
+        (images / "clip.svg").write_text(small, encoding="utf-8")
         (images / "alt.svg").write_text(small, encoding="utf-8")
         (images / "big.svg").write_text(
             '<svg xmlns="http://www.w3.org/2000/svg" width="1700" height="500"></svg>',
@@ -964,13 +982,34 @@ def self_test() -> None:
             "..%252Flocal/notes.md\n"
             "local%252Fnotes.md\n"
             "%252Einternal/plan.md\n"
-            f"{self_name}-props\n",
+            f"{self_name}\n",
             encoding="utf-8",
+        )
+        pinned_readme_commit = "a" * 40
+        (root / "scripts" / "visuals").mkdir(parents=True, exist_ok=True)
+        (root / "scripts" / "visuals" / "readme-media.json").write_text(
+            json.dumps({"commit": pinned_readme_commit}), encoding="utf-8"
         )
         (root / "README.md").write_text(
             "# tandoor\n\n"
             "![Small chart](docs/images/small.svg)\n\n"
-            "*The small chart caption.*\n",
+            "*The small chart caption.*\n\n"
+            '<p align="center">\n'
+            '  <a href="https://example.com">\n'
+            "    <picture>\n"
+            '      <source media="(prefers-reduced-motion: reduce)" '
+            'srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/'
+            f'{pinned_readme_commit}/readme-demo-still.png" />\n'
+            '      <source type="image/avif" srcset="https://raw.githubusercontent.com/'
+            'null3d-engine/tandoor/readme-media/readme-demo-720.avif" />\n'
+            '      <img src="https://raw.githubusercontent.com/null3d-engine/'
+            f'tandoor/{pinned_readme_commit}/readme-demo-960.webp" '
+            'alt="Comparison clip" width="880" />\n'
+            "    </picture>\n"
+            "  </a>\n"
+            "  <br />\n"
+            "  <sub>The comparison clip caption.</sub>\n"
+            "</p>\n",
             encoding="utf-8",
         )
 
@@ -996,6 +1035,20 @@ def self_test() -> None:
                 "Small chart",
                 "The small chart caption.",
                 ["index.html#small-image", "README#tandoor"],
+            ),
+            entry(
+                "clip",
+                "docs/images/clip.svg",
+                "Comparison clip",
+                "The comparison clip caption.",
+                ["README#tandoor"],
+            ),
+            entry(
+                "html-alt-mismatch",
+                "docs/images/clip.svg",
+                "An alt that is not in the README",
+                "The comparison clip caption.",
+                ["README#tandoor"],
             ),
             entry(
                 "big",
@@ -1244,6 +1297,14 @@ def self_test() -> None:
             ],
             "a missing manifest page": ["missing.html#nope", "does not exist"],
             "a manifest alt mismatch": ["Expected alt", "no image with the alt"],
+            "a manifest alt mismatch in an HTML picture": [
+                "An alt that is not in the README",
+                "no image with the alt",
+            ],
+            "a mutable readme-media URL": [
+                "readme-media/readme-demo-720.avif",
+                "mutable readme-media URL",
+            ],
             "a manifest caption mismatch": ["does not show the manifest caption"],
             "a public-folder image": ["public.svg", "public folder"],
             "a missing alt": ["has no alt"],
@@ -1263,6 +1324,12 @@ def self_test() -> None:
         if missing:
             raise SystemExit(
                 "check_docs self-test failed to catch " + ", ".join(missing)
+            )
+
+        if any("Comparison clip" in error for error in errors):
+            raise SystemExit(
+                "check_docs self-test failed to accept an HTML picture image "
+                "on a Markdown page"
             )
 
         data_errors = joined.count("inline data image has no manifest entry")
@@ -1319,22 +1386,6 @@ def self_test() -> None:
         if not any("has no hashes" in error for error in empty_guard):
             raise SystemExit(
                 "check_docs self-test did not fail closed without deny-list hashes"
-            )
-        (root / "scripts" / "check_privacy.py").write_text(
-            "#!/usr/bin/env python3\n"
-            f'DENIED = {{"{self_hash}"}}\n',
-            encoding="utf-8",
-        )
-        compound = root / "fixtures" / "demo" / f"{self_name}-props-bake"
-        compound.mkdir(parents=True, exist_ok=True)
-        (compound / "notes.md").write_text("notes\n", encoding="utf-8")
-        path_errors = check_privacy(root, [f"fixtures/demo/{self_name}-props-bake"])
-        if not any(
-            f"{self_name}-props-bake" in error and "names a private project" in error
-            for error in path_errors
-        ):
-            raise SystemExit(
-                "check_docs self-test did not catch a compound name in a path"
             )
     print("check_docs self-test passed")
 

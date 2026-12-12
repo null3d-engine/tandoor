@@ -1,12 +1,12 @@
 ---
 id: getting-started/install
 title: Install
-summary: "Build the tandoor command from source while Phase 0 is in progress."
+summary: "Build the tandoor command from source."
 ---
 
 # Install
 
-tandoor is in Phase 0. Build it from source with stable Rust:
+Build tandoor from source with stable Rust:
 
 ```sh
 git clone https://github.com/null3d-engine/tandoor
@@ -14,8 +14,8 @@ cd tandoor
 cargo build --release
 ```
 
-The binary is `target/release/tandoor`. The npm packages and the GitHub release
-archives land in Phase 2.
+The binary is `target/release/tandoor`. The npm packages and release archives are
+not published yet.
 
 ## Check the GPU
 
@@ -41,7 +41,7 @@ backend and the barycentrics. A miss is an error.
 
 - Any GPU with Vulkan, DirectX 12 or Metal for the software path, which needs no
   ray-query feature.
-- macOS 15 or newer on Apple silicon for hardware ray queries.
+- macOS 15 or newer on an Apple M3-class GPU or newer for hardware ray queries.
 - Vulkan or DirectX 12 with ray queries on Linux and Windows for the hardware
   path.
 - No GPU is needed for the schema and rasteriser tests.

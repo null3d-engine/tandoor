@@ -1,7 +1,7 @@
 ---
 id: getting-started/first-bake
 title: Your first bake
-summary: "The input pair and the commands. The bake command lands in Phase 1."
+summary: "The input pair and the commands."
 ---
 
 # Your first bake
@@ -18,7 +18,7 @@ A bake reads two inputs:
 The repository's demo scene is a complete pair:
 
 ```sh
-tandoor validate fixtures/demo/demo-room.bake.json
+./target/release/tandoor validate fixtures/demo/demo-room.bake.json
 ```
 
 It prints the page, light and group counts.
@@ -26,18 +26,18 @@ It prints the page, light and group counts.
 ## The commands
 
 ```sh
-tandoor bake fixtures/demo/demo-room.glb fixtures/demo/demo-room.bake.json -o out/
+./target/release/tandoor bake fixtures/demo/demo-room.glb fixtures/demo/demo-room.bake.json --out out/
 ```
 
-`bake` lands in Phase 1. It writes one linear EXR for the page, a direction EXR
-when the page asks for one, and a manifest. Validity masks are not written. The
-EXR and the manifest are the interface; a consumer reads them directly or
-through its encoder.
+The bake writes one linear EXR for the page, a direction EXR when the page asks
+for one, and a manifest. Validity masks are not written. The EXR and the
+manifest are the interface; a consumer reads them directly or through its
+encoder.
 
 One consumer's encoder, Null3D's, turns them into its light-map file:
 
 ```sh
-bunx @null3d/cli assets lightmap encode out/demo.exr out/demo.json \
+bunx @null3d/cli@0.2.10 assets lightmap encode out/demo.exr out/demo.json \
   --gltf fixtures/demo/demo-room.glb
 ```
 

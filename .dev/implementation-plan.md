@@ -6,7 +6,7 @@ the public deliverables.
 
 ## Goal
 
-The baker must replace the game's Blender Cycles light-map bake with no change to
+The baker must replace a production Blender Cycles light-map bake with no change to
 the scene, lights, bake settings, map meaning or shader. Byte equality is not
 the target; no systematic bias is. The acceptance bars are below.
 
@@ -16,7 +16,7 @@ the target; no systematic bias is. The acceptance bars are below.
   importance-sampled physical value, with its geometry, uncertainty and
   independent cross-checks stated. A Blender reference is a diagnostic: its
   glossy filter, its diffuse-pass specular deficit and its glossy depth limit are
-  recorded, never imitated, fitted or used to scale our model.
+  recorded, never imitated, fitted or used to scale the model.
 - **No fitted scales, tables or partitions.** A factor that makes a test fit is
   not a model.
 - **One domain per comparison.** The physical settings: no glossy filter, both
@@ -57,42 +57,42 @@ the target; no systematic bias is. The acceptance bars are below.
 | Texture seam | With the per-tap wrap, a UV seam reads the correct roughness where the old sampler folded to zero; the texture suite passes. |
 | Metal texels | A fully metal surface's diffuse-indirect is zero in the reference; the map stores zero there and `E / pi` at a partial metal. The public GPU metal test is pending (item 10). |
 | Pass content | A synthetic dielectric probe's diffuse-indirect share is identical at one and eight glossy bounces, and a synthetic metal mirror pair shows the same: the pass contains the one-glossy incident specular. |
-| Depth profile | Our continuation and the reference both saturate by glossy depth 2; their growth from depth 1 to 8 is consistent, within the measurement spread. |
-| One-glossy level | On a synthetic probe, our same-renderer value is within 1.2 per cent of the analytic single scatter; a synthetic grazing probe matches Cycles within about 6 per cent. |
+| Depth profile | The baker's continuation and the reference both saturate by glossy depth 2; their growth from depth 1 to 8 is consistent, within the measurement spread. |
+| One-glossy level | On a synthetic probe, the baker's same-renderer value is within 1.2 per cent of the analytic single scatter; a synthetic grazing probe matches Cycles within about 6 per cent. |
 | Partition | The old split's box match was a diffuse inflation, not a physical weight; retired. |
-| Glossy filter | The glossy filter was on in the references used earlier this cycle; the unfiltered references change the result and are now the domain. The source values are in `local/`. |
-| Reference deficit | The reference's diffuse-indirect pass under-reports the specular-origin path, measured on a synthetic dielectric probe and recorded as a diagnostic. Its scope per scene is still to measure; the numbers are in `local/`. |
+| Glossy filter | The glossy filter was on in the references used earlier this cycle; the unfiltered references change the result and are now the domain. The source values are kept with the private references. |
+| Reference deficit | The reference's diffuse-indirect pass under-reports the specular-origin path, measured on a synthetic dielectric probe and recorded as a diagnostic. Its scope per scene is still to measure; the numbers are kept with the private references. |
 
 ## Remaining work, in order
 
-1. **Production depth.** Replace the diagnostic depth constant with a settable
+1. **Default depth.** Replace the diagnostic depth constant with a settable
    continuation depth in the bake description, stamp it in the manifest, and use
-   the production depth (glossy 8) for production runs.
+   the default depth (glossy 8) for release runs.
 2. **Box physical level.** Compute the box's physical specular content
    independently — the reference beauty image's diffuse part or an independent
-   Monte Carlo — and compare it with our continuation. Add the Kulla-Conty bound
+   Monte Carlo — and compare it with the baker's continuation. Add the Kulla-Conty bound
    at the box angles and keep the single and multiple-scatter components
    consistent.
 3. **One-glossy target.** Converge the physical value to a standard error of at
    most one per cent of its converged value, using the uniform or a
    receiver-stratified sampler, with an independent cross-check agreeing within
-   the error. The current numbers are in `local/`.
+   the error. The current numbers are kept with the private references.
 4. **Beauty proof.** Reconcile the four render passes against the beauty image
    with a camera render, since the combined bake pass is unavailable. This
    classifies the reference deficit before any factor is recorded.
 5. **Pass-factor table.** Measure the reference's diffuse-pass factor per test
-   scene — probe, box, and later the game room and props — with the reference's
+   scene — probe, box, and later the room and prop scenes — with the reference's
    own error. The measurement is independent of the beauty proof. Record the
-   factors as diagnostics; do not apply them to our model.
-6. **Errors.** Report independent-seed errors for the references and our bake's
+   factors as diagnostics; do not apply them to the model.
+6. **Errors.** Report independent-seed errors for the references and the bake's
    own standard error.
-7. **Acceptance run.** The box at the full physical depth and at the production
+7. **Acceptance run.** The box at the full physical depth and at the default
    depth, both stamped and labelled; the closed boxes; the dielectric and metal
-   probes; the mirror pair; our continuation depth sweep; the lobe-probability
+   probes; the mirror pair; the continuation depth sweep; the lobe-probability
    invariance; the metal and diffuse-only regressions. The box total within 1.5
    per cent and 0.5 per cent per face of the physical level, with the target's
    error at most half the bar.
-8. **Room and props tables.** On the unfiltered physical references, at the
+8. **Room and prop tables.** On the unfiltered physical references, at the
    converged and depth-matched setting, with the measured-error rule and the
    pass factor recorded.
 9. **Engine check.** Re-derive the engine's weight on the new map content, render
@@ -106,17 +106,17 @@ the target; no systematic bias is. The acceptance bars are below.
     any pending verification as pending, and is pushed only after the review
     closes.
 
-## The game-side queue
+## The production queue
 
-1. The physical-settings props reference.
-2. A glossy-depth check on representative room and props crops (8 against 16 and
-   32) with the tail report; the shipped depth follows the saturation evidence.
+1. The physical-settings prop reference.
+2. A glossy-depth check on representative room and prop crops (8 against 16 and
+   32) with the tail report; the chosen depth follows the saturation evidence.
 3. The room sample ladder (1024, 2048, 4096, and 8192 only if needed) with the
    measured error at or below 0.25 per cent.
-4. The props reference at the proven rung.
-5. The production re-bakes at the converged depth, after a fresh page freeze.
-6. The look review; the current maps remain for rollback; the shipped map
-   switches to the certified physical bake when the look review passes.
+4. The prop reference at the proven rung.
+5. The re-bakes at the converged depth, after a fresh page freeze.
+6. The look review; the current maps remain for rollback; the map switches to
+   the accepted physical bake when the look review passes.
 
 ## Acceptance bars
 
@@ -141,16 +141,17 @@ the target; no systematic bias is. The acceptance bars are below.
   includes the term but its numerical verification is open.
 - The camera-render beauty proof is pending; the combined bake pass is
   unavailable.
-- The pass factor's scope for the game's room and props is unmeasured.
-- The production glossy depth for the room and props waits on the depth check.
+- The pass factor's scope for the room and prop scenes is unmeasured.
+- The default glossy depth for the room and prop scenes waits on the depth check.
 - The one-glossy standard error has not yet reached the one per cent bar; the
   receiver-stratified sampler is required.
-- The physical maps change the shipped look at reflections; the judged-frame
+- The physical maps change the look at reflections; the judged-frame
   review is the acceptance gate, and the old maps remain for rollback.
 
 ## Where the detail lives
 
-- Private gate notes and measurements from the game's scenes: `local/`, which
-  git ignores. No game asset, path, log or measurement enters this repository.
+- Private gate notes and measurements stay outside this repository, in a folder
+  git ignores. No third-party asset, path, log or measurement enters this
+  repository.
 - Decision records: `docs/decisions/`.
 - Commands, conventions and the other guides: this folder.

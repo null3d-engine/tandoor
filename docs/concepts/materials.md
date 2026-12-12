@@ -55,8 +55,8 @@ its diffuse colour times that remaining weight and a directional GGX specular
 lobe. The lobe keeps its Fresnel rise toward grazing; it is sampled into the
 path and its reflection continues to the next surface, so specular
 interreflection is traced. The continuation depth is `glossyBounces` in the bake
-description; the map's specular content saturates by depth two, and the
-production depth has headroom. A metal reflects its base colour on the single
+description; the map's specular content saturates by depth two, and the default
+depth has headroom. A metal reflects its base colour on the single
 scatter and its base colour squared on the multiple scatter, because the
 multiple lobe reflects at least twice. A rough coloured metal is therefore
 darker than its base, and the two terms restore the white lobe's unit energy.

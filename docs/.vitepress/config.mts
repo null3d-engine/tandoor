@@ -19,6 +19,7 @@ const decisions = [
   ["0016-alpha-transport", "D-0016: Alpha transport and texture limits"],
   ["0017-direction-contract", "D-0017: Direction contract"],
   ["0018-sub-texel-shares", "D-0018: Allow one mesh's sub-texel texel shares"],
+  ["0019-footprint-padding-ring", "D-0019: The footprint padding ring"],
 ].map(([id, text]) => ({ text, link: `/decisions/${id}` }));
 
 export default defineConfig({
@@ -30,7 +31,10 @@ export default defineConfig({
   cleanUrls: false,
   lastUpdated: false,
   themeConfig: {
+    // VitePress does not add the base to logoLink, so it carries the full path.
+    logoLink: "/tandoor/overview.html",
     nav: [
+      { text: "Live demo", link: "/index.html", target: "_blank" },
       { text: "Guide", link: "/getting-started/install" },
       { text: "Concepts", link: "/concepts/light-maps" },
       { text: "Reference", link: "/reference/bake-description" },
@@ -40,7 +44,7 @@ export default defineConfig({
       {
         text: "Guide",
         items: [
-          { text: "Overview", link: "/" },
+          { text: "Overview", link: "/overview" },
           { text: "Install", link: "/getting-started/install" },
           { text: "Your first bake", link: "/getting-started/first-bake" },
         ],
