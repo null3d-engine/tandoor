@@ -357,7 +357,7 @@ pub struct ProbeRay {
     pub direction: [f32; 4],
 }
 
-/// The nearest triangle that one probe ray met.
+/// The nearest triangle that one probe ray met, with its material sample.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
 pub struct ProbeHit {
@@ -367,6 +367,16 @@ pub struct ProbeHit {
     pub front_face: u32,
     /// The barycentric weights of the second and third vertices.
     pub bary: [f32; 2],
+    /// The material coordinate at the hit.
+    pub uv: [f32; 2],
+    /// The owning material index.
+    pub material: u32,
+    /// Alignment padding.
+    pub pad: u32,
+    /// The sampled base colour with alpha in the fourth channel.
+    pub base: [f32; 4],
+    /// Roughness, metalness, the specular share scale and alpha.
+    pub factors: [f32; 4],
 }
 
 /// The page, scene and bake description that one trace reads.

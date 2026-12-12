@@ -822,12 +822,14 @@ fn the_hit_comparison_enforces_its_bounds() {
         triangle: 0,
         front_face: 1,
         bary: [0.25, 0.25],
+        ..Default::default()
     };
     // A barycentric shift inside the bound keeps the point within 1e-4 m.
     let inside = ProbeHit {
         triangle: 0,
         front_face: 1,
         bary: [0.25 + bound * 0.5, 0.25],
+        ..Default::default()
     };
     assert!(compare_hits(0xff, &rays, &triangles, &[base], &[inside]).is_ok());
 
@@ -837,6 +839,7 @@ fn the_hit_comparison_enforces_its_bounds() {
         triangle: 0,
         front_face: 1,
         bary: [0.25 + bound * 2.0, 0.25],
+        ..Default::default()
     };
     let error = compare_hits(0xff, &rays, &triangles, &[base], &[outside])
         .expect_err("a barycentric shift above the bound");
@@ -847,6 +850,7 @@ fn the_hit_comparison_enforces_its_bounds() {
         triangle: 0,
         front_face: 1,
         bary: [0.25 + 2e-4, 0.25],
+        ..Default::default()
     };
     let error = compare_hits(0xff, &rays, &triangles, &[base], &[far_bary])
         .expect_err("a barycentric shift that moves the point past the epsilon");
@@ -859,6 +863,7 @@ fn the_hit_comparison_enforces_its_bounds() {
         triangle: 1,
         front_face: 1,
         bary: [0.25, 0.25],
+        ..Default::default()
     };
     let ties = compare_hits(0xff, &rays, &near, &[base], &[other]).expect("a tie at 0.9e-4 m");
     assert_eq!(ties.len(), 1);
@@ -896,11 +901,13 @@ fn the_hit_comparison_refuses_a_different_point() {
         triangle: 0,
         front_face: 1,
         bary: [0.25, 0.25],
+        ..Default::default()
     }];
     let other_triangle = vec![ProbeHit {
         triangle: 1,
         front_face: 1,
         bary: [0.25, 0.25],
+        ..Default::default()
     }];
     let error = compare_hits(0xff, &rays, &triangles, &hardware, &other_triangle)
         .expect_err("a hit one metre away is not a tie");
@@ -911,6 +918,7 @@ fn the_hit_comparison_refuses_a_different_point() {
         triangle: 0,
         front_face: 1,
         bary: [0.5, 0.25],
+        ..Default::default()
     }];
     assert!(
         compare_hits(0xff, &rays, &triangles, &hardware, &shifted).is_err(),
@@ -922,6 +930,7 @@ fn the_hit_comparison_refuses_a_different_point() {
         triangle: u32::MAX,
         front_face: 0,
         bary: [0.0, 0.0],
+        ..Default::default()
     }];
     assert!(compare_hits(0xff, &rays, &triangles, &hardware, &missed).is_err());
 }

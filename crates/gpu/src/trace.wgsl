@@ -146,6 +146,14 @@ struct ProbeHit {
     triangle: u32,
     front_face: u32,
     bary: vec2f,
+    // The material coordinate at the hit and its owning material.
+    uv: vec2f,
+    material: u32,
+    pad: u32,
+    // The sampled base colour with alpha in w.
+    base: vec4f,
+    // Roughness, metalness, the specular share scale, alpha.
+    factors: vec4f,
 };
 
 @group(0) @binding(0) var<storage, read> texels: array<Texel>;
@@ -1991,8 +1999,34 @@ fn probe(@builtin(global_invocation_id) id: vec3u) {
     let ray = probe_rays[id.x];
     let hit = trace(ray.origin.xyz, ray.direction.xyz, ray.origin.w, uniforms.cull_mask);
     if hit.hit == 0u {
-        probe_hits[id.x] = ProbeHit(0xFFFFFFFFu, 0u, vec2f(0.0));
+        probe_hits[id.x] = ProbeHit(
+            0xFFFFFFFFu,
+            0u,
+            vec2f(0.0),
+            vec2f(0.0),
+            0u,
+            0u,
+            vec4f(0.0),
+            vec4f(0.0),
+        );
     } else {
-        probe_hits[id.x] = ProbeHit(hit.triangle, hit.front_face, hit.bary);
+        let triangle = triangles[hit.triangle];
+        let h1 = hit.bary.x;
+        let h2 = hit.bary.y;
+        let h0 = 1.0 - h1 - h2;
+        let uv = triangle.uv0.zw * h0 + triangle.uv1.zw * h1 + triangle.uv2.zw * h2;
+        let material = materials[triangle.info.x];
+        let sample = material_surface(material, uv);
+        let alpha = material_alpha(material, uv);
+        probe_hits[id.x] = ProbeHit(
+            hit.triangle,
+            hit.front_face,
+            hit.bary,
+            uv,
+            triangle.info.x,
+            0u,
+            vec4f(sample.base, alpha),
+            vec4f(sample.roughness, sample.metallic, material.alpha.w, alpha),
+        );
     }
 }
