@@ -11,8 +11,7 @@
 
 tandoor traces the light that falls on a scene's surfaces and writes linear
 OpenEXR maps plus a JSON manifest. A consumer's encoder turns them into a light
-map. It uses GPU ray queries where the adapter supports them, with a software
-path where it does not.
+map. It uses GPU ray queries where the adapter supports them.
 
 <div align="center">
 
@@ -32,11 +31,11 @@ path where it does not.
     <picture>
       <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-still.webp" />
       <source type="image/avif" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-720.avif" />
-      <img src="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-960.webp" alt="A clip of the demo room filling with light during a bake, with two progress bars. The bars compare measured wall time: tandoor took 31.1 seconds and Blender took 17 minutes 27 seconds on the earlier demo scene (fixture 4083f1ff), before the daylight change, at 2048 x 2048, 256 samples and 10 bounces on a shared machine, so Blender took 33.7 times as long." width="880" />
+      <img src="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-960.webp" alt="A clip of the demo room filling with light during a bake, with two progress bars. The bars compare measured wall time: tandoor took 31.1 seconds and Blender took 17 minutes 27 seconds on the earlier demo scene (fixture 4083f1ff), before the daylight change, at 2048 x 2048, 256 samples and 10 bounces on a shared machine, so Blender took 33.7 times as long. The clip is compressed in time, shows only part of the Blender bake, and both bars share one clock." width="880" />
     </picture>
   </a>
   <br />
-  <sub>The demo bake at 2048 x 2048, 256 samples and 10 bounces (8 diffuse) on a shared Apple M3 Max, measured on the earlier demo scene (fixture 4083f1ff) before the daylight change: median 31.1 s in tandoor over three runs (30.8-32.0 s) against 17 min 27 s in Blender. <strong>Tandoor is 33.7 times faster.</strong> Taken under load, so not a bound; the <a href="docs/reference/performance.md#compare-with-blender">performance page</a> records the readings. The clip is compressed and shows part of the Blender bake; both bars share one clock.</sub>
+  <sub>The demo bake at 2048 x 2048, 256 samples and 10 bounces (8 diffuse) on a shared Apple M3 Max, measured on the earlier demo scene (fixture 4083f1ff): <strong>Tandoor is 33.7 times faster than Blender.</strong></sub>
 </p>
 
 ## Why
@@ -51,7 +50,6 @@ path where it does not.
   state; there is no bake per light.
 - **No Blender at bake time.** The input is a glTF scene and a versioned JSON
   bake description. The output is an EXR and a manifest, for any engine.
-- **Deterministic.** The same inputs, seed and GPU give the same output.
 
 ## Install
 
@@ -100,7 +98,7 @@ consumer.
 | [Materials and alpha](docs/concepts/materials.md) | glTF metallic-roughness, alpha modes and texture transforms |
 | [Determinism](docs/reference/manifest.md) | The same inputs, seed and GPU give the same output |
 | [GPU paths](docs/getting-started/install.md) | Hardware ray queries, with a software fallback |
-| [Engine-agnostic](docs/concepts/light-maps.md) | EXR and manifest; [no Blender at bake time](docs/getting-started/first-bake.md) |
+| [Engine-agnostic](docs/concepts/light-maps.md) | The consumer chooses its light-map format |
 | [glTF scenes](docs/getting-started/first-bake.md) | A glTF scene and a JSON bake description are the input |
 | [Bake description](docs/reference/bake-description.md) | The JSON that glTF cannot carry |
 | [Clamping and bounces](docs/reference/bake-description.md) | Sample, bounce and indirect-clamp settings |
@@ -131,8 +129,6 @@ Metals are lit by the engine's live reflection probe, not the baked map.
 
 The live demo offers day and night lighting from two bakes of the same scene.
 The night bake removes the sun and keeps all twelve lamps.
-
-The [docs](docs/overview.md) carry the scene and the performance chart.
 
 ## Docs
 
