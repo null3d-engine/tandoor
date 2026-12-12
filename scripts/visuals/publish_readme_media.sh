@@ -38,13 +38,14 @@ done
 git -C "$temporary" add $files
 git -C "$temporary" -c user.name="Ramesh Nair" \
 	-c user.email=ram@hiddentao.com commit -q \
-	-m "docs: add the WebP README still"
+	-m "docs: refresh the README comparison animation"
 git -C "$temporary" push -q origin HEAD:readme-media
 
 commit=$(git -C "$temporary" rev-parse HEAD)
 python3 - "$root" "$commit" <<'PY'
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -73,6 +74,9 @@ record = {"branch": branch, "commit": commit, "files": files}
 (root / "out" / "visuals" / "readme-media" / "publish.json").write_text(
     json.dumps(record, indent="\t") + "\n", encoding="utf-8"
 )
+if os.environ.get("README_MEDIA_NO_MANIFEST") == "1":
+    print("pushed readme-media " + commit + " (manifest update skipped)")
+    raise SystemExit(0)
 manifest_path = root / "scripts" / "visuals" / "readme-media.json"
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 measurement_path = root / "scripts" / "visuals" / "tandoor-vs-cycles.measurements.json"

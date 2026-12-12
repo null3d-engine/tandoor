@@ -55,7 +55,7 @@ audit uses the 2048 page, not 256.
 The demo's committed bake description uses 256 samples and eight diffuse
 bounces. This page reports the public 64-sample run.
 
-## Compare with Blender Cycles
+## Compare with Blender
 
 The same demo fixture (SHA-256
 `4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5`)
@@ -67,7 +67,7 @@ macOS 26.2. The tandoor binary was SHA-256
 `7aa7e4929f03d745841742215a7cd173b42a11aa0e5dc031f6eb770d0624b9d7`,
 built from the tree at commit `5b9791609321d89f709ce82fc6cd4eb36638bc92`,
 which was dirty; the demo scene and bake description were unmodified. Tandoor
-used the hardware ray-query path; Blender Cycles 5.3.0 used the CPU.
+used the hardware ray-query path; Blender 5.3.0 used the CPU.
 
 Tandoor ran once as a warm-up and three timed runs. The measured wall time is
 the whole bake command. The machine was shared:
@@ -86,13 +86,13 @@ the end reading did not. The times are therefore labelled as taken under load,
 not as gated times, and they are not a bound; a later run on a quieter or busier
 machine can fall outside.
 
-Blender Cycles ran once, because its bake takes minutes. Its process wall time
+Blender ran once, because its bake takes minutes. Its process wall time
 was 1,047.0 s, which includes Blender's import and export. The two bake passes
 sum to 1,038.853 s: 521.657 s indirect and 517.196 s direct. The passes match the
-description's light groups. The Cycles script rebuilds every light from the
-description, because glTF cannot carry an area light. Cycles' indirect clamp is
-one third of the description's L1 limit, because Cycles stores three times the
-UI value. Cycles took 33.7 times the median tandoor wall time
+description's light groups. The Blender script rebuilds every light from the
+description, because glTF cannot carry an area light. Blender's indirect clamp is
+one third of the description's L1 limit, because Blender stores three times the
+UI value. Blender took 33.7 times the median tandoor wall time
 (1,047.0 / 31.058).
 
 Every timed run checked 7,019,399,323 rays and 2,640,884 valid texels; the chart

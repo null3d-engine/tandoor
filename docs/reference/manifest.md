@@ -206,6 +206,9 @@ When a bake writes a direction map, `direction` holds:
 | `deterministic` | True: the pass has no random samples. |
 | `placement` | The page's placement matrix, row-major with the translation in the last column, or `null` when the page had none. It rotated the direction vectors from the GLB frame to the consumer's world; it never touched radiance. |
 
+The `deterministic` flag records a pass with no random samples. The same inputs,
+seed and adapter give the same output.
+
 The `placement` value is the raw affine matrix from the description. The bake
 applies its normalised rotation: translation never moves a direction, and a
 uniform scale cancels. A consumer that applies the raw matrix to a direction

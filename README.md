@@ -7,55 +7,67 @@ OpenEXR maps plus a JSON manifest. A consumer's encoder turns them into a light
 map. It uses GPU ray queries where the adapter supports them, with a software
 path where it does not.
 
+<div align="center">
+
 [![CI](https://github.com/null3d-engine/tandoor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/null3d-engine/tandoor/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-read-blue.svg)](docs/overview.md)
 [![Live demo](https://img.shields.io/badge/demo-live-e8a15c.svg)](https://null3d-engine.github.io/tandoor/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#licence)
 
+</div>
+
+<p align="center">
+  <a href="https://null3d-engine.github.io/tandoor/">Website</a> · <a href="https://null3d-engine.github.io/tandoor/">Live demo</a> · <a href="https://null3d-engine.github.io/tandoor/overview.html">Docs</a> · <a href="#quickstart">Quickstart</a>
+</p>
+
 <p align="center">
   <a href="https://null3d-engine.github.io/tandoor/">
     <picture>
-      <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/847b722caaeac1e1ae34b9684fecdbcf4fcff26d/readme-demo-still.webp" />
-      <source type="image/avif" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/847b722caaeac1e1ae34b9684fecdbcf4fcff26d/readme-demo-720.avif" />
-      <img src="https://raw.githubusercontent.com/null3d-engine/tandoor/847b722caaeac1e1ae34b9684fecdbcf4fcff26d/readme-demo-960.webp" alt="A clip of the demo room filling with light during a bake, with two progress bars. The bars compare measured wall time: tandoor took 31.1 seconds and Blender Cycles took 17 minutes 27 seconds for the same demo scene at 2048 x 2048, 256 samples and 10 bounces on a shared machine, so Cycles took 33.7 times as long." width="880" />
+      <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-still.webp" />
+      <source type="image/avif" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-720.avif" />
+      <img src="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-960.webp" alt="A clip of the demo room filling with light during a bake, with two progress bars. The bars compare measured wall time: tandoor took 31.1 seconds and Blender took 17 minutes 27 seconds for the same demo scene at 2048 x 2048, 256 samples and 10 bounces on a shared machine, so Blender took 33.7 times as long." width="880" />
     </picture>
   </a>
   <br />
-  <sub>The demo scene at 2048 x 2048, 256 samples and 10 bounces (8 diffuse) on a shared Apple M3 Max: the median wall time was 31.1 s in tandoor over three timed runs (30.8-32.0 s) and 17 min 27 s in Blender Cycles, so Cycles took 33.7 times as long. The machine was under load, so the times are not a bound; the <a href="docs/reference/performance.md#compare-with-blender-cycles">performance page</a> records the readings. The clip is compressed in time and shows part of the Cycles bake; both bars share one clock.</sub>
+  <sub>The demo bake at 2048 x 2048, 256 samples and 10 bounces (8 diffuse) on a shared Apple M3 Max: median 31.1 s in tandoor over three runs (30.8-32.0 s) against 17 min 27 s in Blender. <strong>Tandoor is 33.7 times faster.</strong> Taken under load, so not a bound; the <a href="docs/reference/performance.md#compare-with-blender">performance page</a> records the readings. The clip is compressed and shows part of the Blender bake; both bars share one clock.</sub>
 </p>
-
-<details>
-<summary>Transcript</summary>
-
-The animation shows the demo room. It starts dark and lights up as the tandoor
-progress bar fills. The tandoor bar finishes at 31.1 seconds. The Cycles bar
-continues to the end of the animation and reaches 20 per cent of its bake. The
-measured wall time is 31.1 seconds for tandoor on the GPU and 17 minutes 27
-seconds for Blender Cycles on the CPU. The measured ratio is 33.7 to 1. Both
-tools baked the committed 2048 page at 256 samples and 8 diffuse bounces on an
-Apple M3 Max. The machine was shared, so the times are labelled as taken under
-load and are not a bound; the performance page records the load averages.
-Progress is drawn at a constant rate from the measured wall time.
-
-</details>
 
 ## Why
 
+- **33.7 times faster than Blender.** The same demo bake took 17 min 27 s in
+  Blender and 31.1 s in tandoor on a shared Apple M3 Max. The [performance
+  page](docs/reference/performance.md#compare-with-blender) records the settings,
+  runs and load readings.
 - **One upload, not one bake per light.** The direct light, the diffuse bounces
   and the direction map are built in one run; there is no bake per light.
-- **No Blender.** The input is a glTF scene and a versioned JSON bake
-  description. The output is an EXR and a manifest, for any engine.
+- **No Blender at bake time.** The input is a glTF scene and a versioned JSON
+  bake description. The output is an EXR and a manifest, for any engine.
 - **Deterministic.** The same inputs, seed and GPU give the same output.
 
-## Quickstart
+## Install
 
-Build the command from source:
+tandoor builds with stable Rust. The npm packages and release archives are not
+published yet.
 
 ```sh
 git clone https://github.com/null3d-engine/tandoor
 cd tandoor
 cargo build --release
 ```
+
+Requirements:
+
+- Any GPU with Vulkan, DirectX 12 or Metal for the software path, which needs no
+  ray-query feature.
+- Hardware ray queries: Metal on macOS 15 or newer with an Apple M3-class GPU or
+  newer; Vulkan on Linux and Windows; DirectX 12 on Windows.
+- No GPU is needed for the schema and rasteriser tests.
+
+See [Install](docs/getting-started/install.md) for the device and smoke checks.
+
+## Quickstart
+
+Build the command once, as the [Install](#install) section describes.
 
 Validate and bake the demo scene:
 
@@ -73,13 +85,18 @@ consumer.
 
 | Feature | What it does |
 | --- | --- |
-| Light maps | 32-bit linear EXR radiance and a JSON manifest |
-| Direction maps | One aggregate direction per texel, in the same pass |
-| Light groups | Select the lights a page bakes; direct and indirect passes |
-| Materials and alpha | glTF metallic-roughness, alpha modes and texture transforms |
-| Determinism | The same inputs, seed and GPU give the same output |
-| GPU paths | Hardware ray queries, with a software fallback |
-| Engine-agnostic | EXR and manifest; no Blender at bake time |
+| [Light maps](docs/concepts/light-maps.md) | 32-bit linear EXR radiance and a [JSON manifest](docs/reference/manifest.md) |
+| [Direction maps](docs/concepts/direction-maps.md) | One aggregate direction per texel, in the same pass |
+| [Light groups](docs/concepts/light-groups.md) | Select the lights a page bakes; [direct and indirect passes](docs/concepts/light-groups.md) |
+| [Materials and alpha](docs/concepts/materials.md) | glTF metallic-roughness, alpha modes and texture transforms |
+| [Determinism](docs/reference/manifest.md) | The same inputs, seed and GPU give the same output |
+| [GPU paths](docs/getting-started/install.md) | Hardware ray queries, with a software fallback |
+| [Engine-agnostic](docs/concepts/light-maps.md) | EXR and manifest; [no Blender at bake time](docs/getting-started/first-bake.md) |
+| [glTF scenes](docs/getting-started/first-bake.md) | A glTF scene and a JSON bake description are the input |
+| [Bake description](docs/reference/bake-description.md) | The JSON that glTF cannot carry |
+| [Clamping and bounces](docs/reference/bake-description.md) | Sample, bounce and indirect-clamp settings |
+| [Fidelity limits](docs/concepts/fidelity-limits.md) | What the format cannot carry, the cost bounds and planned work |
+| [Command line](docs/cli.md) | Devices, validate, bake and probe from the terminal |
 
 ## Measured performance
 
@@ -96,37 +113,15 @@ the fixture, build and measurement conditions.
 
 ![A warm-lit interior with a wooden table on a green rug, a wall shelf, crates, a glass pane, a brass candlestick, a ceramic vase, a steel toolbox, and iron and copper pots, with a blue window.](docs/images/index/hero.webp)
 
-*A Cycles reference render of the demo scene, lit by its own lamps and the sun
+*A Blender reference render of the demo scene, lit by its own lamps and the sun
 through its window. The scene is generated by a script in this repository.*
 
 Metals are lit by the engine's live reflection probe, not the baked map.
 
 The [docs](docs/overview.md) carry the scene and the performance chart.
 
-## Install
-
-tandoor builds with stable Rust. The npm packages and release archives are not
-published yet.
-
-```sh
-git clone https://github.com/null3d-engine/tandoor
-cd tandoor
-cargo build --release
-```
-
-Requirements:
-
-- a GPU with Vulkan, DirectX 12 or Metal for the software path;
-- macOS 15 or newer on an Apple M3-class GPU or newer for hardware ray queries;
-- Vulkan or DirectX 12 with ray queries on Linux and Windows for the hardware
-  path.
-
-See [Install](docs/getting-started/install.md) for the device and smoke checks.
-
 ## Docs
 
-- [Live demo](https://null3d-engine.github.io/tandoor/)
-- [Documentation](docs/overview.md)
 - [Install](docs/getting-started/install.md)
 - [Your first bake](docs/getting-started/first-bake.md)
 - [Performance](docs/reference/performance.md)

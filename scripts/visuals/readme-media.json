@@ -4,32 +4,32 @@
 	"generatedBy": "scripts/visuals/compose_video.py",
 	"repository": "null3d-engine/tandoor",
 	"branch": "readme-media",
-	"baseUrl": "https://raw.githubusercontent.com/null3d-engine/tandoor/847b722caaeac1e1ae34b9684fecdbcf4fcff26d/",
+	"baseUrl": "https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/",
 	"publishCommand": "scripts/visuals/publish_readme_media.sh",
 	"files": [
 		{
 			"path": "out/visuals/readme-media/readme-demo-still.png",
 			"bytes": 600503,
 			"sha256": "abac90565852d815e1f83b7b35dd459b6f028dc7630e8f0ddc8a84ecb97047d4",
-			"url": "https://raw.githubusercontent.com/null3d-engine/tandoor/847b722caaeac1e1ae34b9684fecdbcf4fcff26d/readme-demo-still.png"
+			"url": "https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-still.png"
 		},
 		{
 			"path": "out/visuals/readme-media/readme-demo-still.webp",
-			"bytes": 33784,
-			"sha256": "fdbf8c834b85d4c00725eed88c09e2d81522f9ca9c768396da1eede61ae1fbcd",
-			"url": "https://raw.githubusercontent.com/null3d-engine/tandoor/847b722caaeac1e1ae34b9684fecdbcf4fcff26d/readme-demo-still.webp"
+			"bytes": 33948,
+			"sha256": "88692ff28b0ecd19c36e675bcad15d0f97e5a821a942196593b0746b325feccc",
+			"url": "https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-still.webp"
 		},
 		{
 			"path": "out/visuals/readme-media/readme-demo-720.avif",
-			"bytes": 165143,
-			"sha256": "0303bb2064c1ebabedbc1aae1e4678a2801eb9e3737e6dd6fe693ec20bbb8c24",
-			"url": "https://raw.githubusercontent.com/null3d-engine/tandoor/847b722caaeac1e1ae34b9684fecdbcf4fcff26d/readme-demo-720.avif"
+			"bytes": 167997,
+			"sha256": "411c29895c91832956bc4f2cd4266cddaf6081dcd395e814a51f6299d266b2f8",
+			"url": "https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-720.avif"
 		},
 		{
 			"path": "out/visuals/readme-media/readme-demo-960.webp",
-			"bytes": 704760,
-			"sha256": "3c99d86858c18a1f20d74dc30f767f64ec68bc8de514c8243bb5c263792110f6",
-			"url": "https://raw.githubusercontent.com/null3d-engine/tandoor/847b722caaeac1e1ae34b9684fecdbcf4fcff26d/readme-demo-960.webp"
+			"bytes": 709350,
+			"sha256": "08659a8f3847c3c1b424fc3898cf669e84b16c7107c3059d077146700d35e137",
+			"url": "https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-960.webp"
 		}
 	],
 	"measurements": "scripts/visuals/tandoor-vs-cycles.measurements.json",
@@ -83,7 +83,7 @@
 		"shownCyclesShare": 0.2,
 		"shownAtTimesRealTime": 13.088
 	},
-	"commit": "847b722caaeac1e1ae34b9684fecdbcf4fcff26d",
+	"commit": "a250c0139034d8dcab9567dd9496ac58ed4ff7e7",
 	"inputs": {
 		"scene": "fixtures/demo/demo-room.glb",
 		"sceneSha256": "4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5",

@@ -131,7 +131,7 @@ def static_overlay(measurements: dict, sim_end: float):
     machine = measurements["machine"]["name"]
     draw.text((left, 52), "DEMO BAKE", font=tiny, fill=MUTED)
     draw.text((left, 70), "Bake time", font=title, fill=TEXT)
-    draw.text((left, 114), "tandoor and Cycles", font=subtitle, fill=TEXT)
+    draw.text((left, 114), "tandoor and Blender", font=subtitle, fill=TEXT)
     draw.text(
         (left, 148),
         f"{page[0]} x {page[1]} page",
@@ -154,7 +154,7 @@ def static_overlay(measurements: dict, sim_end: float):
     draw.rounded_rectangle(
         [left, 262, right, 278], radius=8, fill=TRACK
     )
-    draw.text((left, 326), "Cycles (CPU)", font=label, fill=TEXT)
+    draw.text((left, 326), "Blender (CPU)", font=label, fill=TEXT)
     right_text(draw, right, 327, format_seconds(cycles), label, AMBER)
     draw.rounded_rectangle(
         [left, 356, right, 372], radius=8, fill=TRACK
@@ -174,7 +174,7 @@ def static_overlay(measurements: dict, sim_end: float):
     )
     draw.text(
         (left, 554),
-        "tandoor uses the GPU; Cycles uses the CPU.",
+        "tandoor uses the GPU; Blender uses the CPU.",
         font=small,
         fill=MUTED,
     )
@@ -397,6 +397,18 @@ def main():
     parser.add_argument("--lit", type=Path, required=True)
     parser.add_argument("--measurements", type=Path, default=ROOT / "scripts/visuals/tandoor-vs-cycles.measurements.json")
     parser.add_argument("--out", type=Path, default=ROOT / "out/visuals/video")
+    parser.add_argument(
+        "--docs-still",
+        type=Path,
+        default=ROOT / "docs" / "images" / "index" / "readme-demo-still.webp",
+        help="the registered still copy for the shots manifest",
+    )
+    parser.add_argument(
+        "--readme-manifest",
+        type=Path,
+        default=ROOT / "scripts" / "visuals" / "readme-media.json",
+        help="the readme-media record to write",
+    )
     parser.add_argument("--seconds", type=float, default=SECONDS)
     parser.add_argument("--fps", type=int, default=FPS)
     args = parser.parse_args()
@@ -462,7 +474,7 @@ def main():
     encode_webp_animation(frames, webp_960, (960, 541), commands)
     encode_avif_animation(frames, avif_720, (720, 406))
 
-    docs_still = ROOT / "docs" / "images" / "index" / "readme-demo-still.webp"
+    docs_still = args.docs_still.resolve()
     docs_still.parent.mkdir(parents=True, exist_ok=True)
     still.save(docs_still, "WEBP", quality=82, method=6)
 
@@ -509,7 +521,8 @@ def main():
             "shownAtTimesRealTime": round(sim_end / args.seconds, 3),
         },
     }
-    readme_manifest = ROOT / "scripts" / "visuals" / "readme-media.json"
+    readme_manifest = args.readme_manifest.resolve()
+    readme_manifest.parent.mkdir(parents=True, exist_ok=True)
     readme_manifest.write_text(
         json.dumps(readme_media, indent="\t") + "\n", encoding="utf-8"
     )

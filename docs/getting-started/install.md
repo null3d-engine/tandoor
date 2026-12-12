@@ -24,8 +24,8 @@ tandoor devices
 ```
 
 The line for the adapter says whether it supports ray queries, and prints the
-buffer and acceleration-structure limits. On an Apple M3 Max it reports
-`ray query: true`.
+buffer and acceleration-structure limits. On an adapter with ray queries it
+reports `ray query: true`.
 
 ## Check the hardware path
 
@@ -41,7 +41,6 @@ backend and the barycentrics. A miss is an error.
 
 - Any GPU with Vulkan, DirectX 12 or Metal for the software path, which needs no
   ray-query feature.
-- macOS 15 or newer on an Apple M3-class GPU or newer for hardware ray queries.
-- Vulkan or DirectX 12 with ray queries on Linux and Windows for the hardware
-  path.
+- Hardware ray queries: Metal on macOS 15 or newer with an Apple M3-class GPU or
+  newer; Vulkan on Linux and Windows; DirectX 12 on Windows.
 - No GPU is needed for the schema and rasteriser tests.

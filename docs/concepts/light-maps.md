@@ -40,7 +40,7 @@ The consumer's formula is:
 
     L_out = diffuse colour × (1 / pi) × map × scale × lightMapIntensity
 
-A Cycles `DIFFUSE` bake holds the light that leaves a white surface, which is the
+A Blender `DIFFUSE` bake holds the light that leaves a white surface, which is the
 irradiance divided by pi. A map that holds `E / pi` takes `lightMapIntensity =
 pi` times any look factor. `scale` is the encoder's atlas scale, and the loader
 applies it.
