@@ -499,6 +499,18 @@ def privacy_hashes(root: Path) -> tuple[set[str] | None, str | None]:
     return hashes, None
 
 
+def denied_token(text: str, hashes: set[str]) -> bool:
+    """True when a token, or a [-_] part of one, hashes to a denied value."""
+    for token in PRIVACY_TOKEN.findall(text.lower()):
+        for candidate in (token, *re.split(r"[-_]", token)):
+            if (
+                candidate
+                and hashlib.sha256(candidate.encode("utf-8")).hexdigest() in hashes
+            ):
+                return True
+    return False
+
+
 def check_privacy(root: Path, source_files: list[str]) -> list[str]:
     errors: list[str] = []
     hashes, problem = privacy_hashes(root)
@@ -536,14 +548,16 @@ def check_privacy(root: Path, source_files: list[str]) -> list[str]:
     for path in sorted(text_files):
         if not path.is_file():
             continue
+        if hashes is not None and denied_token(
+            path.relative_to(root).as_posix(), hashes
+        ):
+            errors.append(f"{path.relative_to(root)} names a private project")
+            continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for line_number, line in enumerate(text.splitlines(), start=1):
             normalized = decode_repeatedly(line)
             snippet = line.strip()[:120]
-            if hashes is not None and any(
-                hashlib.sha256(token.encode("utf-8")).hexdigest() in hashes
-                for token in PRIVACY_TOKEN.findall(normalized.lower())
-            ):
+            if hashes is not None and denied_token(normalized, hashes):
                 errors.append(
                     f"{path.relative_to(root)}:{line_number} names a private project"
                 )
@@ -563,12 +577,14 @@ def check_privacy(root: Path, source_files: list[str]) -> list[str]:
                 )
 
     for path in sorted(binary_files):
+        if hashes is not None and denied_token(
+            path.relative_to(root).as_posix(), hashes
+        ):
+            errors.append(f"{path.relative_to(root)} names a private project")
+            continue
         raw = path.read_bytes()
         normalized = decode_repeatedly(raw.decode("latin-1", errors="replace"))
-        if hashes is not None and any(
-            hashlib.sha256(token.encode("utf-8")).hexdigest() in hashes
-            for token in PRIVACY_TOKEN.findall(normalized.lower())
-        ):
+        if hashes is not None and denied_token(normalized, hashes):
             errors.append(
                 f"{path.relative_to(root)}: binary data names a private project"
             )
@@ -948,7 +964,7 @@ def self_test() -> None:
             "..%252Flocal/notes.md\n"
             "local%252Fnotes.md\n"
             "%252Einternal/plan.md\n"
-            f"{self_name}\n",
+            f"{self_name}-props\n",
             encoding="utf-8",
         )
         (root / "README.md").write_text(
@@ -1303,6 +1319,22 @@ def self_test() -> None:
         if not any("has no hashes" in error for error in empty_guard):
             raise SystemExit(
                 "check_docs self-test did not fail closed without deny-list hashes"
+            )
+        (root / "scripts" / "check_privacy.py").write_text(
+            "#!/usr/bin/env python3\n"
+            f'DENIED = {{"{self_hash}"}}\n',
+            encoding="utf-8",
+        )
+        compound = root / "fixtures" / "demo" / f"{self_name}-props-bake"
+        compound.mkdir(parents=True, exist_ok=True)
+        (compound / "notes.md").write_text("notes\n", encoding="utf-8")
+        path_errors = check_privacy(root, [f"fixtures/demo/{self_name}-props-bake"])
+        if not any(
+            f"{self_name}-props-bake" in error and "names a private project" in error
+            for error in path_errors
+        ):
+            raise SystemExit(
+                "check_docs self-test did not catch a compound name in a path"
             )
     print("check_docs self-test passed")
 

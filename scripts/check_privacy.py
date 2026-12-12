@@ -24,14 +24,20 @@ DENIED = {
     "1f789f5c883f82cd8b3154606d0de18a5b2281379320fd80f544fdf4a8d525b5",
     "67345b7d76c156df5cf1202d42a8f75689a7eccfa95902801b8f867fe0f288d8",
     "837e2c4dee58b61b86f3bd2c1713067862319e7acdb6751543dd3597bf04d639",
+    "cab7e7dd095cc8418ae4a85ddc3853c15495e5b49f34a1a2b8a14557d585a9f7",
+    "143b67c0563a649e1db0d3d1bb372d048c856f49ba0f4435319301aea6396fed",
 }
 
 
 def has_denied_token(text: str) -> bool:
-    """True when any token in the text hashes to a denied value."""
+    """True when a token, or a [-_] part of one, hashes to a denied value."""
     for token in TOKEN.findall(text.lower()):
-        if hashlib.sha256(token.encode("utf-8")).hexdigest() in DENIED:
-            return True
+        for candidate in (token, *re.split(r"[-_]", token)):
+            if (
+                candidate
+                and hashlib.sha256(candidate.encode("utf-8")).hexdigest() in DENIED
+            ):
+                return True
     return False
 
 
