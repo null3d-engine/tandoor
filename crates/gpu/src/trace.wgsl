@@ -80,6 +80,8 @@ struct Uniforms {
     page_end: u32,
     light_count: u32,
     bounces: u32,
+    // The depth a path may follow the diffuse lobe.
+    diffuse_bounces: u32,
     // The depth a path may follow the specular lobe.
     glossy_bounces: u32,
     cull_mask: u32,
@@ -104,6 +106,9 @@ struct Uniforms {
     debug_texel_count: u32,
     debug_path_limit: u32,
     debug_record_limit: u32,
+    padding0: u32,
+    padding1: u32,
+    padding2: u32,
 };
 
 /// The per-texel sample-batch accumulators, one set for each of four kinds.
@@ -1443,6 +1448,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
         var direction = cosine_hemisphere(shading_normal, random(&path_state), random(&path_state));
         var ended = false;
         var specular_depth = 0u;
+        var diffuse_depth = 0u;
         for (var bounce = 0u; bounce < uniforms.bounces; bounce = bounce + 1u) {
             var ray_origin = origin + shading_normal * 1e-4;
             var transparent_hits = 0u;
@@ -1707,7 +1713,8 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                     }
                 } else {
                     let diffuse_pick = 1.0 - specular_pick;
-                    if diffuse_pick > 0.0 {
+                    if diffuse_pick > 0.0 && diffuse_depth < uniforms.diffuse_bounces {
+                        diffuse_depth = diffuse_depth + 1u;
                         throughput = path_throughput * diffuse_albedo / diffuse_pick;
                         direction = cosine_hemisphere(
                             hit_normal,

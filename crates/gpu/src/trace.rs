@@ -309,6 +309,8 @@ struct Uniforms {
     page_end: u32,
     light_count: u32,
     bounces: u32,
+    /// The depth a path may follow the diffuse lobe.
+    diffuse_bounces: u32,
     /// The depth a path may follow the specular lobe.
     glossy_bounces: u32,
     cull_mask: u32,
@@ -336,6 +338,9 @@ struct Uniforms {
     debug_path_limit: u32,
     /// The record cap for the diagnostic.
     debug_record_limit: u32,
+    padding0: u32,
+    padding1: u32,
+    padding2: u32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -758,9 +763,15 @@ fn trace_page_batched(
     }
 
     let trace = GpuTrace::new_with_debug(device, queue, inputs, software, debug)?;
-    // Diffuse paths stop at the smaller limit. Zero keeps the direct-only fast
-    // path that the fixture comparison uses.
-    let bounces = inputs
+    // The loop runs the total depth; each lobe stops at its own limit. Zero
+    // diffuse bounces keeps the direct-only fast path that the fixture
+    // comparison uses.
+    let bounces = if inputs.bake.settings.diffuse_bounces == 0 {
+        0
+    } else {
+        inputs.bake.settings.bounces
+    };
+    let diffuse_bounces = inputs
         .bake
         .settings
         .diffuse_bounces
@@ -960,6 +971,7 @@ fn trace_page_batched(
                     page_end: chunk_end as u32,
                     light_count: trace.light_count,
                     bounces,
+                    diffuse_bounces,
                     glossy_bounces,
                     cull_mask: 0,
                     direct_count: trace.direct_count,
@@ -976,6 +988,9 @@ fn trace_page_batched(
                     debug_texel_count: trace.debug_texel_count,
                     debug_path_limit: trace.debug_path_limit,
                     debug_record_limit: trace.debug_record_limit,
+                    padding0: 0,
+                    padding1: 0,
+                    padding2: 0,
                 };
 
                 gpu_scope(device, "a trace dispatch", || {
@@ -1365,6 +1380,7 @@ fn trace_direction(
                 page_end: chunk_end as u32,
                 light_count: 0,
                 bounces: 0,
+                diffuse_bounces: 0,
                 glossy_bounces: 0,
                 cull_mask: 0,
                 direct_count: 0,
@@ -1381,6 +1397,9 @@ fn trace_direction(
                 debug_texel_count: 0,
                 debug_path_limit: 0,
                 debug_record_limit: 0,
+                padding0: 0,
+                padding1: 0,
+                padding2: 0,
             };
             expected += (chunk_end - chunk_start) as u64;
 
