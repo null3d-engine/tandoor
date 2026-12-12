@@ -653,6 +653,70 @@ fn rasterise_inner(
         }
     }
 
+    // A target triangle collapsed in world space shades no visible surface,
+    // but its light-map coordinates still define a chart. Cover the texels
+    // whose centres fall inside that UV triangle so the chart mask contains
+    // the island: a chart's texels must not decode as zeros, because they lie
+    // inside the chart rather than in the padded gutter. The triangle keeps no
+    // island identity and takes no part in the overlap or margin audits, so
+    // this pass claims only uncovered texels and records their shading point.
+    for (id, triangle) in triangles.iter().enumerate() {
+        if usable[id] {
+            continue;
+        }
+        let mesh = &scene.meshes[triangle.mesh as usize];
+        if !mesh.target {
+            continue;
+        }
+        let [a_uv, b_uv, c_uv] = triangle.uvs;
+        let area =
+            (b_uv[0] - a_uv[0]) * (c_uv[1] - a_uv[1]) - (c_uv[0] - a_uv[0]) * (b_uv[1] - a_uv[1]);
+        if area.abs() < UV_EPSILON {
+            continue;
+        }
+        let id = id as u32;
+        let min_u = a_uv[0].min(b_uv[0]).min(c_uv[0]);
+        let max_u = a_uv[0].max(b_uv[0]).max(c_uv[0]);
+        let min_v = a_uv[1].min(b_uv[1]).min(c_uv[1]);
+        let max_v = a_uv[1].max(b_uv[1]).max(c_uv[1]);
+        let x0 = ((min_u * width as f32).floor() as i64).max(0);
+        let y0 = ((min_v * height as f32).floor() as i64).max(0);
+        let x1 = ((max_u * width as f32).ceil() as i64).min(width as i64 - 1);
+        let y1 = ((max_v * height as f32).ceil() as i64).min(height as i64 - 1);
+        if x0 > x1 || y0 > y1 {
+            continue;
+        }
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let page_index = y as u32 * width + x as u32;
+                let byte = page_index as usize / 8;
+                let bit = 1_u8 << (page_index % 8);
+                if covered[byte] & bit != 0 {
+                    continue;
+                }
+                let centre = Vec2::new(
+                    (x as f32 + 0.5) / width as f32,
+                    (y as f32 + 0.5) / height as f32,
+                );
+                let Some([_, l1, l2]) = barycentric(centre, a_uv, b_uv, c_uv) else {
+                    continue;
+                };
+                covered[byte] |= bit;
+                owners[page_index as usize] = id;
+                centroid_owners[page_index as usize] = false;
+                shade_texel(
+                    &mut shading,
+                    &mut shading_index,
+                    &mut shading_priority,
+                    page_index,
+                    3,
+                    id,
+                    packed_bary(l1, l2),
+                );
+            }
+        }
+    }
+
     let mut texels: Vec<Texel> = shading_index
         .iter()
         .filter(|&&index| index != u32::MAX)
@@ -2552,6 +2616,30 @@ mod tests {
         let audit = audit_page_at(&scene, &raster, 8);
         assert!(audit.zero_area.is_empty());
         assert_eq!(raster.degenerate_triangles, 1);
+    }
+
+    #[test]
+    fn a_collapsed_target_still_covers_its_light_map_island() {
+        let mut panel = mesh("panel", 0.0, true, vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+        panel.positions = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        let scene = Scene {
+            meshes: vec![panel],
+            materials: Vec::new(),
+            images: Vec::new(),
+            triangle_count: 1,
+        };
+        let page = small_page(8, 8, &["panel"]);
+
+        let raster = rasterise(&scene, &page).expect("raster");
+        assert_eq!(raster.degenerate_triangles, 1);
+        assert_eq!(raster.texels.len(), 36);
+        assert!(raster.texels.iter().all(|texel| texel.triangle == 0));
+        assert_eq!(raster.islands[0], u32::MAX);
+        for texel in &raster.texels {
+            let index = texel.page as usize;
+            assert_ne!(raster.covered[index / 8] & (1 << (index % 8)), 0);
+            assert_eq!(raster.owners[index], 0);
+        }
     }
 
     /// A raster with two 2 x 2 chart blocks whose owners name triangles 0 and 1.
