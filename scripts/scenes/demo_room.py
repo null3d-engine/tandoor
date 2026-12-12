@@ -52,6 +52,9 @@ PACK_GAP_TEXELS = 2.5
 # different ones. Every object that rests on another is lifted clear by this
 # gap, which is invisible at the scene's scale.
 CONTACT_GAP = 0.001
+# The daylight sources. They join a direct pass, so their light enters the map
+# rather than only the bounces; the night description removes every one of them.
+DAYLIGHT_LIGHTS = ("sun", "window_sky")
 
 
 def parse_args():
@@ -892,7 +895,19 @@ def build_lights():
     lights.append(
         add_area("area_panel", (-1.5, 0.8, 2.65), (0.0, 0.0, 0.0), 1.2, 0.6, 200.0, (0.75, 0.85, 1.0))
     )
-    lights.append(add_sun("sun", (0.20, -1.0, -0.45), 4.0, (1.0, 0.92, 0.78)))
+    lights.append(add_sun("sun", (0.20, -1.0, -0.45), 12.0, (1.0, 0.92, 0.78)))
+    # The sky outside the opening, facing into the room through the window.
+    lights.append(
+        add_area(
+            "window_sky",
+            (0.0, 2.6, 1.5),
+            (-math.pi / 2.0, 0.0, 0.0),
+            2.5,
+            2.0,
+            50.0,
+            (0.55, 0.70, 1.0),
+        )
+    )
     # A bake-only spill spot: direct and indirect light, no shadow.
     lights.append(
         add_light("spill", "SPOT", (0.0, 0.0, 2.65), 80.0, (1.0, 0.88, 0.70), radius=0.0, target=(0.5, 0.0, 0.0), cone=130.0, blend=0.9, shadow=False)
@@ -906,7 +921,13 @@ def light_record(obj):
     record = {
         "name": obj.name,
         "kind": kind,
-        "group": "spill" if obj.name == "spill" else "room",
+        "group": (
+            "spill"
+            if obj.name == "spill"
+            else "daylight"
+            if obj.name in DAYLIGHT_LIGHTS
+            else "room"
+        ),
         "color": [round(value, 6) for value in data.color],
         "watts": round(float(data.energy), 6),
         "radius": round(float(getattr(data, "shadow_soft_size", 0.0)), 6),
@@ -950,6 +971,7 @@ def description(scene_file, size, targets, blockers, lights):
         "groups": [
             {"name": "room", "mode": "indirect"},
             {"name": "spill", "mode": "direct-indirect"},
+            {"name": "daylight", "mode": "direct-indirect"},
         ],
         "settings": {
             "samples": 256,
@@ -959,6 +981,11 @@ def description(scene_file, size, targets, blockers, lights):
             "seed": 1,
             "gain": 1.0,
             "denoise": False,
+            "maxOutsideChartShare": 0.01,
+            "footprintRingTexels": 8,
+            "footprintLoadedSize": 2048,
+            "footprintEpsilon": 0.0,
+            "footprintTargetEpsilon": 0.001,
         },
         "sources": {},
     }

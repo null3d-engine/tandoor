@@ -841,6 +841,23 @@ def check_derived_description(
                 f"{SITE_MANIFEST} {key} removes a light the base bake does not "
                 f"hold: {name!r}"
             )
+    removed_groups = derived.get("removedGroups", [])
+    if removed_groups is None:
+        removed_groups = []
+    if not isinstance(removed_groups, list) or not all(
+        isinstance(name, str) and name for name in removed_groups
+    ):
+        errors.append(f"{SITE_MANIFEST} {key} has invalid removed groups")
+        removed_groups = []
+    elif require_removal and not removed_groups:
+        errors.append(f"{SITE_MANIFEST} {key} removes no group")
+    base_groups = [group.get("name") for group in description.get("groups", [])]
+    for name in removed_groups:
+        if name not in base_groups:
+            errors.append(
+                f"{SITE_MANIFEST} {key} removes a group the base bake does not "
+                f"hold: {name!r}"
+            )
     path = derived.get("path")
     chapter = root / path if isinstance(path, str) else None
     if chapter is None or not chapter.is_file():
@@ -863,6 +880,11 @@ def check_derived_description(
                 for light in expected.get("lights", [])
                 if light.get("name") not in removed
             ]
+            expected["groups"] = [
+                group
+                for group in expected.get("groups", [])
+                if group.get("name") not in removed_groups
+            ]
             if note:
                 expected["nightPageNote"] = note
         except (KeyError, IndexError, TypeError):
@@ -871,7 +893,7 @@ def check_derived_description(
             if applied != expected:
                 errors.append(
                     f"{path} is not the base description with the site page side, "
-                    "scene name and removed lights"
+                    "scene name, removed lights and groups"
                 )
     return errors
 
@@ -1865,6 +1887,7 @@ def self_test() -> None:
             "scene": {"file": "../demo-room.glb"},
             "pages": [{"name": "demo", "width": 2048, "height": 2048}],
             "lights": [{"name": "sun"}, {"name": "key"}],
+            "groups": [{"name": "daylight"}, {"name": "room"}],
             "settings": {"samples": 1},
         }
         base_file = root / "fixtures" / "demo" / "site-base.bake.json"
@@ -1881,6 +1904,9 @@ def self_test() -> None:
         night["pages"][0]["height"] = 1
         night["lights"] = [
             light for light in night["lights"] if light["name"] != "sun"
+        ]
+        night["groups"] = [
+            group for group in night["groups"] if group["name"] != "daylight"
         ]
         night_note = "The night page clears the self-test chart margin."
         night["nightPageNote"] = night_note
@@ -1998,6 +2024,7 @@ def self_test() -> None:
                 "sha256": hashlib.sha256(night_text.encode()).hexdigest(),
                 "pageSide": 1,
                 "removedLights": ["sun"],
+                "removedGroups": ["daylight"],
             },
             "pageSide": 2,
             "nightPageSide": 1,
@@ -2034,6 +2061,9 @@ def self_test() -> None:
         kept["scene"]["file"] = "demo-room.glb"
         kept["pages"][0]["width"] = 1
         kept["pages"][0]["height"] = 1
+        kept["groups"] = [
+            group for group in kept["groups"] if group["name"] != "daylight"
+        ]
         kept["nightPageNote"] = night_note
         kept_text = json.dumps(kept, indent="\t") + "\n"
         (site_demo / "site-night.bake.json").write_text(

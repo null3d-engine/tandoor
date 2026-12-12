@@ -38,6 +38,7 @@ interface BakedMap {
 
 interface SketchData {
 	base: string;
+	probe?: boolean;
 }
 
 /** How long the exposure dip lasts around a map swap, in seconds. */
@@ -57,7 +58,7 @@ function switchOff(node: unknown): void {
 
 export default defineSketch(async (ctx) => {
 	const { scene, assets, post, data, page, input } = ctx;
-	const { base } = data as SketchData;
+	const { base, probe: cameraProbe } = data as SketchData;
 	const config = (await assets.loadJson(`${base}demo.json`)) as DemoConfig;
 
 	const [prefab, lightMap, environment] = await Promise.all([
@@ -125,14 +126,41 @@ export default defineSketch(async (ctx) => {
 	});
 	scene.setActiveCamera(camera);
 
-	// The control looks; the site moves with the game's keys. Its own movement is
-	// off so a drag only looks and the wheel dolly owns the position.
-	const makeControls = () =>
-		createFirstPersonControls(ctx, camera, {
-			movementSpeed: 0,
-			lookSpeed: 1,
-			pointerSpeed: 1,
-		});
+	// The control looks with the mouse or one finger. When two fingers are down
+	// the sketch pans instead, so the control sees no touches and cannot turn
+	// the view. Its own movement is off; the site moves the camera.
+	const makeControls = () => {
+		const twoFingers = () => input.touches.length >= 2;
+		const lookInput = {
+			get pointer() {
+				// The primary touch also sets the pointer's button, so mask both
+				// while the sketch owns the two-finger gesture.
+				return twoFingers()
+					? {
+							...input.pointer,
+							buttons: 0,
+							dragDx: 0,
+							dragDy: 0,
+							dx: 0,
+							dy: 0,
+						}
+					: input.pointer;
+			},
+			get touches() {
+				return twoFingers() ? [] : input.touches;
+			},
+			isDown: input.isDown.bind(input),
+		};
+		return createFirstPersonControls(
+			{ input: lookInput } as unknown as typeof ctx,
+			camera,
+			{
+				movementSpeed: 0,
+				lookSpeed: 1,
+				pointerSpeed: 1,
+			},
+		);
+	};
 	let controls = makeControls();
 	const moveSpeed = 1.2;
 	const start = {
@@ -156,6 +184,12 @@ export default defineSketch(async (ctx) => {
 	const zoomTarget = [...start.position];
 	const zoomCurrent = [...start.position];
 	const forward = [0, 0, 0];
+	const PAN_METERS_PER_PIXEL = 0.005;
+	const PINCH_METERS_PER_PIXEL = 0.005;
+	let panMid: [number, number] | null = null;
+	let panDistance: number | null = null;
+	const clampAxis = (value: number, axis: number) =>
+		Math.min(zoomMax[axis], Math.max(zoomMin[axis], value));
 
 	// The day map is drawn first. The night map arrives once the scene is live,
 	// so the first switch does not wait. Neither map carries a direction.
@@ -266,6 +300,56 @@ export default defineSketch(async (ctx) => {
 	return {
 		onUpdate(dt) {
 			controls.update(dt);
+			// Two fingers pan over the floor: their midpoint's sideways motion
+			// moves along the camera's right, and its upward motion moves along
+			// the camera's forward. The camera keeps its height and stays inside
+			// the same room box as the keys and the wheel.
+			const touches = input.touches;
+			if (touches.length >= 2) {
+				const midX = (touches[0].x + touches[1].x) / 2;
+				const midY = (touches[0].y + touches[1].y) / 2;
+				const distance = Math.hypot(
+					touches[0].x - touches[1].x,
+					touches[0].y - touches[1].y,
+				);
+				if (panMid && panDistance !== null) {
+					const dx = midX - panMid[0];
+					const dy = midY - panMid[1];
+					const spread = distance - panDistance;
+					if (dx !== 0 || dy !== 0 || spread !== 0) {
+						controls.getDirection(forward);
+						if (dx !== 0 || dy !== 0) {
+							const length = Math.hypot(forward[0], forward[2]) || 1;
+							const fx = forward[0] / length;
+							const fz = forward[2] / length;
+							const along = -dy * PAN_METERS_PER_PIXEL;
+							const across = dx * PAN_METERS_PER_PIXEL;
+							const moveX = fx * along - fz * across;
+							const moveZ = fz * along + fx * across;
+							zoomTarget[0] = clampAxis(zoomTarget[0] + moveX, 0);
+							zoomTarget[2] = clampAxis(zoomTarget[2] + moveZ, 2);
+							zoomCurrent[0] = clampAxis(zoomCurrent[0] + moveX, 0);
+							zoomCurrent[2] = clampAxis(zoomCurrent[2] + moveZ, 2);
+						}
+						if (spread !== 0) {
+							// A spread of the fingers dollies along the view, as
+							// the wheel does, and takes the same room clamp.
+							const dolly = spread * PINCH_METERS_PER_PIXEL;
+							for (let k = 0; k < 3; k++) {
+								zoomTarget[k] = clampAxis(
+									zoomTarget[k] + forward[k] * dolly,
+									k,
+								);
+							}
+						}
+					}
+				}
+				panMid = [midX, midY];
+				panDistance = distance;
+			} else {
+				panMid = null;
+				panDistance = null;
+			}
 			if (readyFrames > 0) {
 				readyFrames -= 1;
 				if (readyFrames === 0) page.post("night-ready");
@@ -321,6 +405,23 @@ export default defineSketch(async (ctx) => {
 				zoomCurrent[k] += (zoomTarget[k] - zoomCurrent[k]) * share;
 			}
 			camera.setPosition(zoomCurrent[0], zoomCurrent[1], zoomCurrent[2]);
+			if (cameraProbe) {
+				controls.getDirection(forward);
+				page.post("camera", [
+					zoomCurrent[0],
+					zoomCurrent[1],
+					zoomCurrent[2],
+					forward[0],
+					forward[1],
+					forward[2],
+					zoomMin[0],
+					zoomMin[1],
+					zoomMin[2],
+					zoomMax[0],
+					zoomMax[1],
+					zoomMax[2],
+				]);
+			}
 		},
 	};
 });

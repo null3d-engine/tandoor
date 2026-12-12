@@ -43,8 +43,8 @@
     ],
     "source": "scripted",
     "command": "python3 scripts/visuals/compose_video.py --lit out/visuals/frames/lit.png --measurements scripts/visuals/tandoor-vs-cycles.measurements.json",
-    "alt": "A clip of the demo room filling with light during a bake, with two progress bars. The bars compare measured wall time: tandoor took 31.1 seconds and Blender took 17 minutes 27 seconds for the same demo scene at 2048 x 2048, 256 samples and 10 bounces on a shared machine, so Blender took 33.7 times as long.",
-    "caption": "The demo bake at 2048 x 2048, 256 samples and 10 bounces (8 diffuse) on a shared Apple M3 Max: median 31.1 s in tandoor over three runs (30.8-32.0 s) against 17 min 27 s in Blender.",
+    "alt": "A clip of the demo room filling with light during a bake, with two progress bars. The bars compare measured wall time: tandoor took 31.1 seconds and Blender took 17 minutes 27 seconds on the earlier demo scene (fixture 4083f1ff), before the daylight change, at 2048 x 2048, 256 samples and 10 bounces on a shared machine, so Blender took 33.7 times as long.",
+    "caption": "The demo bake at 2048 x 2048, 256 samples and 10 bounces (8 diffuse) on a shared Apple M3 Max, measured on the earlier demo scene (fixture 4083f1ff) before the daylight change: median 31.1 s in tandoor over three runs (30.8-32.0 s) against 17 min 27 s in Blender.",
     "files": [
       "scripts/visuals/compose_video.py",
       "scripts/visuals/tandoor_vs_cycles.py",

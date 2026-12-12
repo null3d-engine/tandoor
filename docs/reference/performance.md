@@ -6,13 +6,20 @@ summary: "The measured time of the demo page at 64 samples and one diffuse bounc
 
 # Performance
 
-The measured run traces the synthetic demo scene's 4096 x 4096 page at 64
+The measured run traces the earlier synthetic demo scene's 4096 x 4096 page at 64
 samples and one diffuse bounce, on an Apple M3 Max with a release build, at
 commit `323e171` with binary SHA-256
 `3ff88f8686795fcda5d1d055f8e2f289452c9d0439cb1ba9084e75a485e335f7`. The counts
 are the stable evidence. The times come from recorded probes in a quiet window,
 so they change with the machine state. Treat them as about 2.2 s of trace time
 and 3.3-3.7 s of wall time, not a bound.
+
+Both measurements on this page were taken on the earlier demo scene, before the
+daylight change (fixture SHA-256
+`4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5`). The
+current demo fixture is SHA-256
+`d056f0604e874d7275e2f4d46c8ae3bc171ff99161a9c5818f03d20ac55be5ad`; these
+figures have not been re-measured on it.
 
 ## The measured run
 
@@ -38,7 +45,7 @@ run can fall outside.*
 The wall time adds the readback and the 4096 EXR write. The manifest's own time
 sum covers the counted stages, not the whole wall time.
 
-The runs used the current demo fixture (SHA-256
+The runs used the earlier demo fixture (SHA-256
 `4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5`)
 on the hardware ray-query path at 4096 x 4096, 64 samples and one diffuse
 bounce. The measurement required no Blender, tandoor, cargo or test process, a
@@ -57,7 +64,7 @@ bounces. This page reports the public 64-sample run.
 
 ## Compare with Blender
 
-The same demo fixture (SHA-256
+The same earlier demo fixture (SHA-256
 `4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5`)
 and its committed description (SHA-256
 `1a7c8a7d0afe207d251c200df1a364b4850d9afccc1ade8f1b332b8e9e26259f`)

@@ -60,6 +60,12 @@
 	height: 14px;
 }
 
+@media (max-width: 720px) {
+	.demo-controls__bar {
+		display: none;
+	}
+}
+
 body.is-failed [data-action="reset"] {
 	display: none;
 }

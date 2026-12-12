@@ -13,39 +13,23 @@
 	<body>
 		<header class="topbar">
 			<div class="topbar__brand">
-				<a class="wordmark" href="./" aria-label="tandoor home"><img class="wordmark__mark" src="./brand/tandoor-mark.svg" alt="" width="24" height="24" />tandoor</a>
+				<a class="wordmark" href="./" aria-label="tandoor home"><img class="wordmark__mark" src="./brand/tandoor-mark.svg" alt="" width="24" height="24" /><span class="wordmark__text">tandoor</span></a>
 				<a class="topbar__link" href="./overview.html">Docs</a>
+			</div>
+			<div class="topbar__end">
 				<button class="mode-cycle" id="mode" type="button" hidden></button>
-				<a class="topbar__link" href="https://github.com/null3d-engine/tandoor">
+				<a class="topbar__icon-link" href="https://github.com/null3d-engine/tandoor" aria-label="GitHub" title="GitHub">
 					<svg class="topbar__icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
 						<path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
 					</svg>
-					GitHub
 				</a>
 			</div>
 		</header>
 
 		<div class="overlay">
-			<div class="overlay__card" id="overlay-text">
+			<div class="overlay__card">
 				<h1>Light, baked once and drawn anywhere.</h1>
 			</div>
-			<button
-				class="overlay__hide"
-				id="hide-text"
-				type="button"
-				aria-controls="overlay-text"
-				aria-expanded="true"
-				aria-label="Hide text"
-				title="Hide text"
-			>
-				<svg class="overlay__icon overlay__icon--hide" viewBox="0 0 16 16" aria-hidden="true">
-					<path d="M5 5l6 6M11 5l-6 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-				</svg>
-				<svg class="overlay__icon overlay__icon--show" viewBox="0 0 16 16" aria-hidden="true">
-					<path d="M1 8s2.5-4.5 7-4.5S15 8 15 8s-2.5 4.5-7 4.5S1 8 1 8Z" fill="none" stroke="currentColor" stroke-width="1.4" />
-					<circle cx="8" cy="8" r="2" fill="currentColor" />
-				</svg>
-			</button>
 		</div>
 
 		<p class="status" id="status" role="status">Loading the room and its light map…</p>
@@ -53,7 +37,7 @@
 		<figure class="stage">
 			<canvas
 				id="scene"
-				aria-label="A live view of the tandoor demo room. Drag with the mouse or one finger to rotate the view."
+				aria-label="A live view of the tandoor demo room. Drag with the mouse or one finger to rotate the view. On a touch screen, drag with two fingers to move through the room and pinch to zoom."
 			></canvas>
 			<img
 				class="still"

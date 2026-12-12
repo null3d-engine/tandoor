@@ -7,11 +7,11 @@ browser without the live scene. This script makes them, and it copies the demo
 scene and the maps into the site's static folder.
 
 The site bakes the committed description's settings without a change. The day
-page side is 1024 and the night page side is 512, rather than the fixture's
+page side is 1024 and the night page side is 896, rather than the fixture's
 2048, so the maps and the scene stay within the demo's delivery budget; every
 other page, light and setting comes from the committed file. The night
-description is the committed description with its daylight removed and every
-interior lamp kept.
+description is the committed description with its daylight group and lights
+removed and every interior lamp kept.
 
 Run ``--bake`` on a machine with a GPU to trace the scene and encode the map.
 The committed outputs then let a machine without a GPU build the site:
@@ -45,8 +45,8 @@ NIGHT_PAGE_NOTE = (
     "The night page clears the bake's 8-texel chart margin; a smaller page "
     "packs the same charts closer than the margin allows."
 )
-# The night bake keeps every interior lamp and removes the scene's only daylight.
-NIGHT_REMOVED_LIGHTS = ("sun",)
+# The night bake keeps every interior lamp and removes the scene's daylight group.
+NIGHT_REMOVED_GROUP = "daylight"
 ENCODING = "rgb8"
 PERCENTILE = 99.9
 TARGET = 0.9
@@ -138,7 +138,7 @@ def derived_description(
     return site_description
 
 
-def derive_description() -> tuple[dict, dict, dict]:
+def derive_description() -> tuple[dict, dict, dict, list[str], list[str]]:
     description = json.loads(DESCRIPTION.read_text(encoding="utf-8"))
     pages = description.get("pages", [])
     if len(pages) != 1:
@@ -151,16 +151,36 @@ def derive_description() -> tuple[dict, dict, dict]:
     night_description = derived_description(
         description, NIGHT_PAGE_SIDE, NIGHT_PAGE_NOTE
     )
-    names = [light.get("name") for light in night_description.get("lights", [])]
-    for name in NIGHT_REMOVED_LIGHTS:
-        if name not in names:
-            raise SystemExit(f"the night bake removes no light named {name!r}")
+    removed = [
+        light["name"]
+        for light in night_description.get("lights", [])
+        if light.get("group") == NIGHT_REMOVED_GROUP
+    ]
+    if not removed:
+        raise SystemExit(
+            f"the night bake removes no light in the {NIGHT_REMOVED_GROUP!r} group"
+        )
     night_description["lights"] = [
         light
         for light in night_description.get("lights", [])
-        if light.get("name") not in NIGHT_REMOVED_LIGHTS
+        if light.get("group") != NIGHT_REMOVED_GROUP
     ]
-    return description, site_description, night_description
+    groups = night_description.get("groups", [])
+    removed_groups = [
+        group["name"]
+        for group in groups
+        if group.get("name") == NIGHT_REMOVED_GROUP
+    ]
+    night_description["groups"] = [
+        group for group in groups if group.get("name") != NIGHT_REMOVED_GROUP
+    ]
+    return (
+        description,
+        site_description,
+        night_description,
+        removed,
+        removed_groups,
+    )
 
 
 def page_config(description: dict, model: dict) -> dict:
@@ -359,6 +379,8 @@ def manifest(
     description: dict,
     site_description: dict,
     night_description: dict,
+    night_removed: list[str],
+    night_removed_groups: list[str],
     config: dict,
     model: dict,
     external: list[str],
@@ -463,7 +485,8 @@ def manifest(
             "path": "site/public/demo/site-night.bake.json",
             "sha256": sha256(PUBLIC / "site-night.bake.json"),
             "pageSide": NIGHT_PAGE_SIDE,
-            "removedLights": list(NIGHT_REMOVED_LIGHTS),
+            "removedLights": night_removed,
+            "removedGroups": night_removed_groups,
         },
         "pageSide": PAGE_SIDE,
         "nightPageSide": NIGHT_PAGE_SIDE,
@@ -488,7 +511,13 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    description, site_description, night_description = derive_description()
+    (
+        description,
+        site_description,
+        night_description,
+        night_removed,
+        night_removed_groups,
+    ) = derive_description()
     model = glb_json(SCENE)
     external = external_textures(model)
     config = page_config(description, model)
@@ -512,6 +541,8 @@ def main() -> None:
         description,
         site_description,
         night_description,
+        night_removed,
+        night_removed_groups,
         config,
         model,
         external,

@@ -29,7 +29,8 @@ Metals are lit by the engine's live reflection probe, not the baked map.
 
 ## Why tandoor
 
-- **33.7 times faster than Blender.** The same demo bake took 17 min 27 s in
+- **33.7 times faster than Blender.** On the earlier demo scene (fixture
+  4083f1ff), before the daylight change, the same bake took 17 min 27 s in
   Blender and 31.1 s in tandoor on a shared Apple M3 Max. The [performance
   page](reference/performance.md#compare-with-blender) records the settings,
   runs and load readings.

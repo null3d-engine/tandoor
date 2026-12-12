@@ -19,8 +19,6 @@ function required<T extends Element>(id: string): T {
 }
 
 const canvas = required<HTMLCanvasElement>("scene");
-const card = required<HTMLElement>("overlay-text");
-const hide = required<HTMLButtonElement>("hide-text");
 const mount = required<HTMLElement>("controls");
 const status = required<HTMLElement>("status");
 const fallback = required<HTMLElement>("fallback");
@@ -34,14 +32,7 @@ const mode = createModeSwitch(modeButton, (target, reduced) => {
 	engine?.postToSketch("mode", { target, reduced });
 });
 
-hide.addEventListener("click", () => {
-	const hidden = !card.hidden;
-	card.hidden = hidden;
-	hide.setAttribute("aria-expanded", String(!hidden));
-	const label = hidden ? "Show text" : "Hide text";
-	hide.setAttribute("aria-label", label);
-	hide.title = label;
-});
+const probe = new URLSearchParams(location.search).has("probe");
 
 canvas.addEventListener(
 	"wheel",
@@ -64,7 +55,7 @@ async function start(): Promise<void> {
 		const runtime = await createEngine({
 			canvas,
 			sketch: new URL("./sketch.ts", import.meta.url),
-			sketchData: { base: `${import.meta.env.BASE_URL}demo/` },
+			sketchData: { base: `${import.meta.env.BASE_URL}demo/`, probe },
 			onProgress: (progressStage) => {
 				if (progressStage === "sketch") {
 					status.textContent = "Starting the scene…";
@@ -76,9 +67,13 @@ async function start(): Promise<void> {
 		const nightReady = new Promise<boolean>((resolve) => {
 			settleNight = resolve;
 		});
-		runtime.onSketchMessage((name) => {
+		runtime.onSketchMessage((name, data) => {
 			if (name === "night-ready") settleNight(true);
 			else if (name === "night-failed") settleNight(false);
+			else if (name === "camera" && Array.isArray(data)) {
+				(window as Window & { __camera?: number[] }).__camera =
+					data as number[];
+			}
 		});
 		await runtime.firstFrame;
 		status.textContent = "Finishing the room…";

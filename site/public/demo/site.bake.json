@@ -292,19 +292,46 @@
 		{
 			"name": "sun",
 			"kind": "sun",
-			"group": "room",
+			"group": "daylight",
 			"color": [
 				1.0,
 				0.92,
 				0.78
 			],
-			"watts": 4.0,
+			"watts": 12.0,
 			"radius": 0.0,
 			"castShadows": true,
 			"direction": [
 				0.179424,
 				-0.403705,
 				0.897123
+			]
+		},
+		{
+			"name": "window_sky",
+			"kind": "area",
+			"group": "daylight",
+			"color": [
+				0.55,
+				0.7,
+				1.0
+			],
+			"watts": 50.0,
+			"radius": 0.0,
+			"castShadows": true,
+			"position": [
+				0.0,
+				1.5,
+				-2.6
+			],
+			"area": [
+				2.5,
+				2.0
+			],
+			"direction": [
+				0.0,
+				0.0,
+				1.0
 			]
 		},
 		{
@@ -340,6 +367,10 @@
 		},
 		{
 			"name": "spill",
+			"mode": "direct-indirect"
+		},
+		{
+			"name": "daylight",
 			"mode": "direct-indirect"
 		}
 	],

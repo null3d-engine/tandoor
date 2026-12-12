@@ -32,16 +32,17 @@ path where it does not.
     <picture>
       <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-still.webp" />
       <source type="image/avif" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-720.avif" />
-      <img src="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-960.webp" alt="A clip of the demo room filling with light during a bake, with two progress bars. The bars compare measured wall time: tandoor took 31.1 seconds and Blender took 17 minutes 27 seconds for the same demo scene at 2048 x 2048, 256 samples and 10 bounces on a shared machine, so Blender took 33.7 times as long." width="880" />
+      <img src="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-960.webp" alt="A clip of the demo room filling with light during a bake, with two progress bars. The bars compare measured wall time: tandoor took 31.1 seconds and Blender took 17 minutes 27 seconds on the earlier demo scene (fixture 4083f1ff), before the daylight change, at 2048 x 2048, 256 samples and 10 bounces on a shared machine, so Blender took 33.7 times as long." width="880" />
     </picture>
   </a>
   <br />
-  <sub>The demo bake at 2048 x 2048, 256 samples and 10 bounces (8 diffuse) on a shared Apple M3 Max: median 31.1 s in tandoor over three runs (30.8-32.0 s) against 17 min 27 s in Blender. <strong>Tandoor is 33.7 times faster.</strong> Taken under load, so not a bound; the <a href="docs/reference/performance.md#compare-with-blender">performance page</a> records the readings. The clip is compressed and shows part of the Blender bake; both bars share one clock.</sub>
+  <sub>The demo bake at 2048 x 2048, 256 samples and 10 bounces (8 diffuse) on a shared Apple M3 Max, measured on the earlier demo scene (fixture 4083f1ff) before the daylight change: median 31.1 s in tandoor over three runs (30.8-32.0 s) against 17 min 27 s in Blender. <strong>Tandoor is 33.7 times faster.</strong> Taken under load, so not a bound; the <a href="docs/reference/performance.md#compare-with-blender">performance page</a> records the readings. The clip is compressed and shows part of the Blender bake; both bars share one clock.</sub>
 </p>
 
 ## Why
 
-- **33.7 times faster than Blender.** The same demo bake took 17 min 27 s in
+- **33.7 times faster than Blender.** On the earlier demo scene (fixture
+  4083f1ff), before the daylight change, the same bake took 17 min 27 s in
   Blender and 31.1 s in tandoor on a shared Apple M3 Max. The [performance
   page](docs/reference/performance.md#compare-with-blender) records the settings,
   runs and load readings.
@@ -110,12 +111,14 @@ consumer.
 
 | Scene | Page | Samples | Bounces | Time |
 | --- | --- | --- | --- | --- |
-| The synthetic demo scene | 4096 x 4096 | 64 | 1 | 2.11-2.46 s trace, 3.32-3.70 s wall |
+| The earlier synthetic demo scene | 4096 x 4096 | 64 | 1 | 2.11-2.46 s trace, 3.32-3.70 s wall |
 
-Measured on an Apple M3 Max. The demo run used a release build and hardware ray
-tracing; it checked 10,574,050 valid texels and 189 charts and traced
-982,898,124 rays. The [performance page](docs/reference/performance.md) records
-the fixture, build and measurement conditions.
+Measured on an Apple M3 Max. The run used the earlier demo fixture (4083f1ff),
+before the daylight change; the current demo fixture is d056f060. The demo run
+used a release build and hardware ray tracing; it checked 10,574,050 valid
+texels and 189 charts and traced 982,898,124 rays. The [performance
+page](docs/reference/performance.md) records the fixture, build and measurement
+conditions.
 
 ## Gallery
 
