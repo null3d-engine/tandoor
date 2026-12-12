@@ -143,3 +143,34 @@ body.is-failed [data-action="reset"] {
 		right: 8px;
 	}
 }
+
+@media (max-width: 420px) and (max-height: 640px) {
+	.demo-controls {
+		left: 12px;
+		right: 12px;
+		align-items: stretch;
+	}
+
+	.demo-controls__camera {
+		display: none;
+	}
+
+	.demo-controls__row {
+		flex-wrap: wrap;
+		justify-content: flex-end;
+	}
+
+	.demo-controls__hint {
+		display: flex;
+		order: -1;
+		width: 100%;
+		height: auto;
+		min-height: 32px;
+		justify-content: center;
+		flex-wrap: wrap;
+		row-gap: 4px;
+		white-space: normal;
+		padding: 6px 10px;
+		box-sizing: border-box;
+	}
+}

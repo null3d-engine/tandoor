@@ -341,6 +341,16 @@ body.is-failed .guide {
 		line-height: 1.4;
 	}
 
+	.overlay .note {
+		margin-top: 6px;
+		font-size: 0.7rem;
+		line-height: 1.4;
+	}
+
+	.overlay .provenance {
+		font-size: 9px;
+	}
+
 	.guide {
 		max-width: min(340px, calc(100vw - 190px));
 		font-size: 11px;
@@ -371,5 +381,17 @@ body.is-failed .guide {
 	.overlay,
 	.topbar {
 		transition: none;
+	}
+}
+
+@media (max-width: 420px) {
+	.topbar__brand a[href^="https://github.com"] {
+		display: none;
+	}
+}
+
+@media (max-width: 420px) and (max-height: 640px) {
+	.guide {
+		display: none;
 	}
 }
