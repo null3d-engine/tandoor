@@ -1971,7 +1971,10 @@ fn the_indirect_estimator_matches_two_lights_of_one_kind() {
         tandoor_gpu::skip_without_adapter("the indirect run: no GPU adapter is available");
         return;
     };
-    let scene = furnace_scene(1000.0);
+    // The pass's diffuse estimator is isolated: the specular lobe is tested
+    // separately, so this fixture carries no specular response.
+    let mut scene = furnace_scene(1000.0);
+    scene.materials[0].specular_factor = 0.0;
     let mut bake = fixture_bake(0.0, 32_768, 1, false);
     bake.lights = vec![
         sun_light("sun_a", [1.0, 0.5, 0.25], 4.0),

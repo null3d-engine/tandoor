@@ -65,21 +65,22 @@ const TOLERANCE: f32 = 0.005;
 /// The diffuse bounce count and the CPU reference's value for each.
 const EXPECTED: [(u32, f32); 4] = [(1, 0.7477), (2, 1.0918), (3, 1.2598), (8, 1.4210)];
 
-/// The same series at the neutral specular factor, where each bounce carries
-/// the physical diffuse and specular sphere albedos.
+/// The same series at the neutral specular factor under the bake pass's own
+/// semantics.
 ///
-/// The diffuse share is the measured diffuse retention at normal incidence
-/// times the base colour. The specular share is the physical lobe's sphere
-/// albedo, integrated over both directions: 0.021554 at roughness one. The
-/// total per-bounce reflectance is 0.5146596, and
-/// `scripts/closed_box_reference.py` at that reflectance gives these
-/// cumulative means.
+/// The DIFFUSE-indirect pass stores the incident light with the bounce
+/// surface's unattenuated diffuse closure: the base colour times one minus
+/// metalness, 0.5 here. The raw specular lobe adds its sphere albedo,
+/// 0.0215537 at roughness one. The total per-bounce reflectance is 0.5215537,
+/// and `scripts/closed_box_reference.py` at that reflectance gives these
+/// cumulative means. The renderer's specular-layer attenuation is a separate
+/// conservation quantity and does not gate this pass.
 ///
-/// This is a transport and parity check of the bounce series at the model's
+/// This is a transport and parity check of the bounce series at the pass's
 /// own per-bounce reflectance. It is not an independent lobe-energy oracle;
 /// the lobe's energy is tested by the core white-metal and coloured-metal
 /// directional-reflectance integrals and their Cycles points.
-const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7696), (2, 1.1342), (3, 1.3174), (8, 1.5029)];
+const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7800), (2, 1.1543), (3, 1.3450), (8, 1.5430)];
 
 /// One inward-facing quad as four positions, four normals and two triangles.
 fn quad(corners: [[f32; 3]; 4], normal: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {

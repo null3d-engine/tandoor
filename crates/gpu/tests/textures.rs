@@ -889,10 +889,13 @@ fn material_sample(material: &Material, uv: [f32; 2], images: &[TextureImage]) -
     }
 }
 
-fn diffuse_weight(material: &Material, roughness: f32) -> f32 {
-    let share = ((1.0 - specular_energy_weight(roughness)) * material.specular_share_scale())
-        .clamp(0.0, 1.0);
-    1.0 - share
+/// The pass's diffuse closure at one bounce surface.
+///
+/// The DIFFUSE-indirect bake pass stores the incident light, so the diffuse
+/// closure is the base albedo times one minus metalness. The renderer's
+/// specular-layer attenuation does not gate this pass.
+fn diffuse_weight(_material: &Material, _roughness: f32) -> f32 {
+    1.0
 }
 
 fn diffuse_albedo(material: &Material, sample: &MaterialSample) -> [f32; 3] {

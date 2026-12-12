@@ -807,17 +807,13 @@ fn material_surface(material: Material, uv: vec2f) -> MaterialSample {
 
 /// The diffuse share of the dielectric lobe at one roughness.
 ///
-/// The table holds the measured normal-incidence diffuse retention at the
-/// neutral glTF specular factor. The material's factor and IOR scale the
-/// normal-incidence specular complement; the diffuse keeps the remainder, so
-/// the two shares add to one at that direction.
+/// The DIFFUSE-indirect bake pass stores the incident light; the diffuse
+/// closure at a bounce surface is its base albedo times one minus metalness.
+/// The specular-layer attenuation that the renderer applies is not part of
+/// the pass. The pass tests therefore use the unattenuated diffuse, and the
+/// renderer's energy conservation is tested separately.
 fn diffuse_weight(material: Material, roughness: f32) -> f32 {
-    let share = clamp(
-        (1.0 - specular_energy_weight(roughness)) * material.alpha.w,
-        0.0,
-        1.0,
-    );
-    return 1.0 - share;
+    return 1.0;
 }
 
 /// The Smith masking term for one direction.
