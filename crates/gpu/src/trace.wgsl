@@ -718,12 +718,13 @@ const WHITE_ALBEDO: array<f32, 357> = array<f32, 357>(
 /// the neutral glTF specular factor (Blender Specular IOR Level 0.5) and the
 /// neutral IOR.
 ///
-/// The game measured the values on uniform CPU panels: base colour one,
-/// metallic zero, those specular settings, no coat, sheen or transmission, at
-/// 0.05 roughness steps. The measurement is the normal-incidence retention;
-/// its complement is the normal-incidence specular share, not the lobe's
-/// sphere average. The share is linear between the measured points; the
-/// material's specular factor scales the complement of this curve.
+/// The values were measured against uniform panel references: base colour
+/// one, metallic zero, those specular settings, no coat, sheen or
+/// transmission, at 0.05 roughness steps. The measurement is the
+/// normal-incidence retention; its complement is the normal-incidence specular
+/// share, not the lobe's sphere average. The share is linear between the
+/// measured points; the material's specular factor scales the complement of
+/// this curve.
 fn specular_energy_weight(roughness: f32) -> f32 {
     let points = array<f32, 21>(
         0.9600000, 0.9600003, 0.9600027, 0.9600134, 0.9600432,

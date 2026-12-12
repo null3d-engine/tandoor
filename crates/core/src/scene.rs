@@ -128,8 +128,8 @@ pub fn dielectric_fresnel(cosine: f32, f0: f32, specular_factor: f32) -> f32 {
 
 /// The Principled diffuse energy share at one roughness.
 ///
-/// The game measured the values on uniform CPU panels: base colour one,
-/// metallic zero, IOR 1.5, Specular IOR Level 0.5, no coat, sheen or
+/// The values were measured against uniform panel references: base colour
+/// one, metallic zero, IOR 1.5, Specular IOR Level 0.5, no coat, sheen or
 /// transmission, at 0.05 roughness steps. The remaining energy goes to the
 /// specular lobe, so a bounce's diffuse albedo is base colour times one minus
 /// metallic times this share. The table is linear between the measured points.
