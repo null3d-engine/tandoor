@@ -1001,7 +1001,11 @@ def self_test() -> None:
             'srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/'
             f'{pinned_readme_commit}/readme-demo-still.png" />\n'
             '      <source type="image/avif" srcset="https://raw.githubusercontent.com/'
-            'null3d-engine/tandoor/readme-media/readme-demo-720.avif" />\n'
+            "null3d-engine/tandoor/readme-media/readme-demo-720.avif\" />\n"
+            '      <source type="image/webp" srcset="https://raw.githubusercontent.com/'
+            "null3d-engine/tandoor/"
+            + "b" * 40
+            + '/readme-demo-wrong.webp" />\n'
             '      <img src="https://raw.githubusercontent.com/null3d-engine/'
             f'tandoor/{pinned_readme_commit}/readme-demo-960.webp" '
             'alt="Comparison clip" width="880" />\n'
@@ -1304,6 +1308,10 @@ def self_test() -> None:
             "a mutable readme-media URL": [
                 "readme-media/readme-demo-720.avif",
                 "mutable readme-media URL",
+            ],
+            "a readme-media URL at the wrong commit": [
+                "readme-demo-wrong.webp",
+                "use the commit",
             ],
             "a manifest caption mismatch": ["does not show the manifest caption"],
             "a public-folder image": ["public.svg", "public folder"],
