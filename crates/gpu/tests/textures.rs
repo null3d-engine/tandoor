@@ -936,19 +936,6 @@ fn specular_energy(material: &Material, sample: &MaterialSample) -> [f32; 3] {
     })
 }
 
-fn white_multiple(normal: [f32; 3], incoming: [f32; 3], outgoing: [f32; 3], roughness: f32) -> f32 {
-    let n_dot_i = dot(normal, incoming);
-    let n_dot_o = dot(normal, outgoing);
-    if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
-        return 0.0;
-    }
-    let limited = roughness.clamp(1e-3, 1.0);
-    let inside = white_albedo(n_dot_i.clamp(0.0, 1.0), limited).clamp(0.0, 1.0);
-    let outside = white_albedo(n_dot_o.clamp(0.0, 1.0), limited).clamp(0.0, 1.0);
-    let average = white_albedo_average(limited).clamp(0.0, 1.0);
-    (1.0 - inside) * (1.0 - outside) / (std::f32::consts::PI * (1.0 - average).max(1e-4))
-}
-
 fn half_vector(incoming: [f32; 3], outgoing: [f32; 3]) -> [f32; 3] {
     let sum = add(incoming, outgoing);
     if dot(sum, sum) < 1e-12 {
@@ -988,10 +975,10 @@ fn dielectric_specular(
         distribution * geometry * fresnel / (4.0e8 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4)) * 1.0e8;
     let average_fresnel = f0 + (f90 - f0) / 21.0;
     let average_energy = white_albedo_average(roughness).clamp(0.0, 1.0);
-    let multiple_fresnel = average_fresnel * average_fresnel * average_energy
+    let energy = white_albedo(n_dot_o.clamp(0.0, 1.0), roughness).clamp(1e-3, 1.0);
+    let multiple_fresnel = average_fresnel * average_energy
         / (1.0 - average_fresnel * (1.0 - average_energy)).max(1e-4);
-    let multiple = multiple_fresnel * white_multiple(normal, incoming, outgoing, roughness);
-    single + multiple
+    single * (1.0 + multiple_fresnel * (1.0 - energy) / energy)
 }
 
 fn white_single(
@@ -1069,10 +1056,13 @@ fn specular_lobe(
         return [dielectric; 3];
     }
     let single = white_single(normal, incoming, outgoing, sample.roughness, half);
-    let multiple = white_multiple(normal, incoming, outgoing, sample.roughness);
+    let n_dot_o = dot(normal, outgoing);
+    let energy = white_albedo(n_dot_o.clamp(0.0, 1.0), sample.roughness).clamp(1e-3, 1.0);
+    let average_energy = white_albedo_average(sample.roughness).clamp(0.0, 1.0);
     std::array::from_fn(|channel| {
-        let metal =
-            sample.base[channel] * single + sample.base[channel] * sample.base[channel] * multiple;
+        let base = sample.base[channel];
+        let fresnel = base * average_energy / (1.0 - base * (1.0 - average_energy)).max(1e-4);
+        let metal = base * single * (1.0 + fresnel * (1.0 - energy) / energy);
         dielectric * (1.0 - sample.metallic) + metal * sample.metallic
     })
 }

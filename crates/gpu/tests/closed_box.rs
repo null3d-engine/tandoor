@@ -70,18 +70,18 @@ const EXPECTED: [(u32, f32); 4] = [(1, 0.7477), (2, 1.0918), (3, 1.2598), (8, 1.
 ///
 /// The DIFFUSE-indirect pass stores the incident light with the bounce
 /// surface's unattenuated diffuse closure: the base colour times one minus
-/// metalness, 0.5 here. The specular lobe adds its sphere albedo, 0.0208878 at
+/// metalness, 0.5 here. The specular lobe adds its sphere albedo, 0.0199739 at
 /// roughness one with the height-correlated masking-shadowing term and the
-/// Turquin multiple-scatter compensation. The total per-bounce reflectance is
-/// 0.5208878, and `scripts/closed_box_reference.py` at that reflectance gives
-/// these cumulative means. The renderer's specular-layer attenuation is a
+/// reciprocal-energy multiple-scatter scaling. The total per-bounce
+/// reflectance is 0.5199739, and `scripts/closed_box_reference.py` at that
+/// reflectance gives these cumulative means. The renderer's specular-layer attenuation is a
 /// separate conservation quantity and does not gate this pass.
 ///
 /// This is a transport and parity check of the bounce series at the pass's
 /// own per-bounce reflectance. It is not an independent lobe-energy oracle;
 /// the lobe's energy is tested by the core white-metal and coloured-metal
 /// directional-reflectance integrals and their Cycles points.
-const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7790), (2, 1.1524), (3, 1.3424), (8, 1.5391)];
+const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7776), (2, 1.1497), (3, 1.3387), (8, 1.5337)];
 
 /// One inward-facing quad as four positions, four normals and two triangles.
 fn quad(corners: [[f32; 3]; 4], normal: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
@@ -306,7 +306,7 @@ fn the_closed_box_follows_the_truncated_bounce_series() {
 fn the_specular_closed_box_follows_the_total_reflectance_series() {
     // The scalar reference carries the lobe's sphere albedo as a Lambertian
     // reflectance. The directional lobe spreads the reflected light a little,
-    // so the deep terms sit up to about 1.3 per cent below the scalar series.
+    // so the deep terms sit up to about 1.4 per cent below the scalar series.
     // The acceptance bar for the box level is 1.5 per cent.
     const TOLERANCE: f32 = 0.015;
     let scene = box_scene_with(1.0);

@@ -666,10 +666,10 @@ fn sample_metallic(bucket: u32, uv: vec2f, packed_wrap: u32, rect: vec4f, layer:
 
 /// The cosine-weighted average of WHITE_ALBEDO over the view hemisphere.
 const WHITE_ALBEDO_AVERAGE: array<f32, 21> = array<f32, 21>(
-    0.99869794, 0.99867296, 0.9982772, 0.996613, 0.99279314, 0.9859657,
-    0.9752206, 0.9598098, 0.93916565, 0.91296047, 0.8811298, 0.84390765,
-    0.8018127, 0.755633, 0.70636714, 0.6551544, 0.6031778, 0.5515757,
-    0.50135726, 0.4533509, 0.40817523,
+    1.0, 0.99997383, 0.9995591, 0.99783474, 0.9939623, 0.9871228,
+    0.97638774, 0.960991, 0.94035757, 0.9141585, 0.88232917, 0.8451044,
+    0.80300343, 0.75681484, 0.70753783, 0.65631187, 0.60432035, 0.552702,
+    0.5024662, 0.4544415, 0.40924674,
 );
 
 /// The directional-hemispherical reflectance of a white single-scatter GGX at
@@ -877,11 +877,15 @@ fn white_albedo_average(roughness: f32) -> f32 {
 }
 
 /// The white lobe's directional reflectance at one view cosine and roughness.
+///
+/// The lowest sampled cosine bounds a grazing view. The table's zero-cosine
+/// cell is a boundary convention, and the energy compensation cannot divide by
+/// it, so the lookup saturates at the first measured cell instead.
 fn white_albedo(cosine: f32, roughness: f32) -> f32 {
     let step = roughness_step(roughness);
     let row = u32(step.x);
     let next_row = min(row + 1u, 20u);
-    let scaled = clamp(cosine, 0.0, 1.0) * 16.0;
+    let scaled = clamp(cosine, 1.0 / 16.0, 1.0) * 16.0;
     let column = min(u32(scaled), 16u);
     let next_column = min(column + 1u, 16u);
     let fraction = scaled - f32(column);
@@ -898,30 +902,6 @@ fn white_albedo(cosine: f32, roughness: f32) -> f32 {
     return mix(low, high, step.y);
 }
 
-/// The white multiple-scatter lobe's value, shared by the dielectric and the
-/// metal energy terms.
-fn white_multiple(
-    normal: vec3f,
-    incoming: vec3f,
-    outgoing: vec3f,
-    roughness: f32,
-) -> f32 {
-    let n_dot_i = dot(normal, incoming);
-    let n_dot_o = dot(normal, outgoing);
-    if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
-        return 0.0;
-    }
-    let limited = clamp(roughness, 1e-3, 1.0);
-    // A reflectance cannot exceed one. The table's interpolation can round a
-    // value just above it, and the resulting factor (1 - E) would make the
-    // multiple-scatter term slightly negative; the physical range keeps the
-    // estimator non-negative by construction.
-    let inside = clamp(white_albedo(clamp(n_dot_i, 0.0, 1.0), limited), 0.0, 1.0);
-    let outside = clamp(white_albedo(clamp(n_dot_o, 0.0, 1.0), limited), 0.0, 1.0);
-    let average = clamp(white_albedo_average(limited), 0.0, 1.0);
-    return (1.0 - inside) * (1.0 - outside) / (PI * max(1.0 - average, 1e-4));
-}
-
 /// The mirror half vector of two directions, or zero when they cancel.
 fn half_vector(incoming: vec3f, outgoing: vec3f) -> vec3f {
     let sum = incoming + outgoing;
@@ -935,8 +915,9 @@ fn half_vector(incoming: vec3f, outgoing: vec3f) -> vec3f {
 ///
 /// F0 comes from the material's specular factor and IOR ratio, and F90 from
 /// the specular factor alone. The single scatter keeps its angular Fresnel
-/// profile; the Kulla-Conty multiple-scatter term restores the energy it
-/// loses, weighted by the average Fresnel squared.
+/// profile; the energy compensation scales it by the reciprocal white
+/// directional energy and adds the multiple-scatter share through the
+/// average-Fresnel darkening.
 ///
 /// The half vector is passed in rather than rebuilt from the directions: at a
 /// very fine roughness the distribution is so narrow that a rounding-level
@@ -984,19 +965,18 @@ fn dielectric_specular(
     let single = distribution * geometry * fresnel
         / (4.0e8 * max(n_dot_i, 1e-4) * max(n_dot_o, 1e-4))
         * 1.0e8;
-    // The Turquin multiple-scatter compensation restores the energy single
-    // scattering loses. Its Fresnel share is the average Fresnel squared times
-    // the average energy over the one-minus-average complement, which is the
-    // form the reference's Principled surface uses.
+    // The energy compensation scales the single scatter by the reciprocal of
+    // the white directional energy and adds the multiple-scatter share through
+    // the average-Fresnel darkening, the form the reference's Principled
+    // surface uses. The view direction carries the energy, so the scale is
+    // constant across the sampled lobe.
     let average_fresnel = f0 + (f90 - f0) / 21.0;
     let average_energy = clamp(white_albedo_average(roughness), 0.0, 1.0);
-    let multiple_fresnel = average_fresnel
-        * average_fresnel
-        * average_energy
-        / max(1.0 - average_fresnel * (1.0 - average_energy), 1e-4);
-    let multiple = multiple_fresnel
-        * white_multiple(normal, incoming, outgoing, roughness);
-    return vec3f(single + multiple);
+    let energy = clamp(white_albedo(n_dot_o, roughness), 1.0e-3, 1.0);
+    let multiple_fresnel = average_fresnel * average_energy
+        / max(1.0 - average_fresnel * (1.0 - average_energy), 1.0e-4);
+    let compensated = single * (1.0 + multiple_fresnel * (1.0 - energy) / energy);
+    return vec3f(compensated);
 }
 
 /// The white GGX single-scatter lobe.
@@ -1055,19 +1035,26 @@ fn specular_lobe(
         return dielectric;
     }
     let single = white_single(normal, incoming, outgoing, surface.roughness, half);
-    let multiple = white_multiple(normal, incoming, outgoing, surface.roughness);
-    let metal = surface.base * single + surface.base * surface.base * multiple;
+    // The metal's multiple-scatter Fresnel is its base colour. The base enters
+    // once on the single scatter and once through the multiple-scatter share,
+    // so a white metal conserves the energy.
+    let n_dot_o = dot(normal, outgoing);
+    let energy = clamp(white_albedo(n_dot_o, surface.roughness), 1.0e-3, 1.0);
+    let average_energy = clamp(white_albedo_average(surface.roughness), 0.0, 1.0);
+    let metal_fresnel = surface.base * average_energy
+        / max(vec3f(1.0) - surface.base * (1.0 - average_energy), vec3f(1.0e-4));
+    let metal = surface.base * single
+        * (1.0 + metal_fresnel * (1.0 - energy) / energy);
     return mix(dielectric, metal, surface.metallic);
 }
 
-/// The share of specular-continuation draws that sample the multiple-scatter
-/// lobe by a cosine density; the rest sample the single scatter's GGX.
+/// The share of specular-continuation draws that sample by a cosine density;
+/// the rest sample the single scatter's GGX visible normals.
 ///
-/// The multiple lobe is a smooth term whose density is not the GGX's. A
-/// cosine component covers it with a density proportional to the outgoing
-/// cosine, so the weight of the multiple term is bounded by pi times its value
-/// over the mix share; the single scatter's weight is bounded by its GGX
-/// density.
+/// The compensated lobe follows the single scatter's shape, so the GGX arm
+/// carries most of the weight. The cosine arm remains a smooth fallback whose
+/// weight is bounded by pi times the lobe over the mix share; the mixture
+/// keeps the estimator unbiased and bounds each arm.
 const MULTIPLE_SAMPLE_MIX: f32 = 0.5;
 
 /// The GGX draw keeps its parameter inside this closed interval and the density

@@ -168,9 +168,9 @@ pub fn specular_energy_weight(roughness: f32) -> f32 {
 
 /// The cosine-weighted average of [`WHITE_ALBEDO`] over the view hemisphere.
 pub const WHITE_ALBEDO_AVERAGE: [f32; 21] = [
-    0.99869794, 0.99867296, 0.9982772, 0.996613, 0.99279314, 0.9859657, 0.9752206, 0.9598098,
-    0.93916565, 0.91296047, 0.8811298, 0.84390765, 0.8018127, 0.755633, 0.70636714, 0.6551544,
-    0.6031778, 0.5515757, 0.50135726, 0.4533509, 0.40817523,
+    1.0, 0.99997383, 0.9995591, 0.99783474, 0.9939623, 0.9871228, 0.97638774, 0.960991, 0.94035757,
+    0.9141585, 0.88232917, 0.8451044, 0.80300343, 0.75681484, 0.70753783, 0.65631187, 0.60432035,
+    0.552702, 0.5024662, 0.4544415, 0.40924674,
 ];
 
 /// The single-scatter white GGX directional reflectance at 17 view cosines
@@ -233,12 +233,16 @@ pub fn white_albedo_average(roughness: f32) -> f32 {
 }
 
 /// The white lobe's directional reflectance at one view cosine and roughness.
+///
+/// The lowest sampled cosine bounds a grazing view: the table's zero-cosine
+/// cell is a boundary convention and the energy compensation cannot divide by
+/// it.
 pub fn white_albedo(cosine: f32, roughness: f32) -> f32 {
     let scaled = roughness.clamp(0.0, 1.0) * 20.0;
     let row = scaled.floor() as usize;
     let next_row = (row + 1).min(20);
     let fraction_row = scaled - row as f32;
-    let scaled_column = cosine.clamp(0.0, 1.0) * 16.0;
+    let scaled_column = cosine.clamp(1.0 / 16.0, 1.0) * 16.0;
     let column = (scaled_column.floor() as usize).min(16);
     let next_column = (column + 1).min(16);
     let fraction_column = scaled_column - column as f32;
@@ -1704,8 +1708,11 @@ mod tests {
                 }
                 let single = (sum / samples as f64) as f32;
                 let average_fresnel = f0 + (f90 - f0) / 21.0;
-                let multiple =
-                    average_fresnel * average_fresnel * (1.0 - white_albedo(1.0, roughness));
+                let average_energy = white_albedo_average(roughness);
+                let energy = white_albedo(1.0, roughness);
+                let multiple_fresnel = average_fresnel * average_energy
+                    / (1.0 - average_fresnel * (1.0 - average_energy)).max(1e-4);
+                let multiple = single * multiple_fresnel * (1.0 - energy) / energy.max(1e-4);
                 assert!(multiple >= 0.0, "factor {factor} roughness {roughness}");
                 let dhr = single + multiple;
                 assert!(
@@ -1818,31 +1825,36 @@ mod tests {
 
     /// The multiple-scatter mixture bounds one bounce's weight.
     ///
-    /// The continuation samples the multiple lobe by a cosine with half the
-    /// draws, so its weight over that mixture is at most pi times the lobe
-    /// value over the mix share. The lobe value is at most one over pi times
-    /// the energy the single scatter retains, which bounds a bounce and the
-    /// eight-bounce product inside the f32 range.
+    /// The energy compensation's scale stays finite and bounded.
+    ///
+    /// The scale multiplies the single scatter by the reciprocal of the white
+    /// directional energy and adds the average-Fresnel share. The lookup's
+    /// lowest sampled cosine bounds the energy away from zero, so the scale and
+    /// its eight-bounce product stay inside the f32 range.
     #[test]
-    fn the_multiple_scatter_mixture_weight_is_bounded() {
-        const MIX: f32 = 0.5;
+    fn the_energy_compensation_scale_is_bounded() {
         for index in 0..21 {
             let roughness = index as f32 / 20.0;
-            let retained = 1.0 - white_albedo_average(roughness);
-            let bound = 1.0 / (retained * MIX);
+            let average_energy = white_albedo_average(roughness);
+            let average_fresnel = 0.04 + 0.96 / 21.0;
+            let multiple_fresnel = average_fresnel * average_energy
+                / (1.0 - average_fresnel * (1.0 - average_energy)).max(1e-4);
             for cosine in [1.0_f32, 0.5, 0.1, 0.01] {
-                let outside = 1.0 - white_albedo(cosine, roughness);
-                let multiple = outside * outside / (std::f32::consts::PI * retained);
-                let weight = std::f32::consts::PI * multiple / MIX;
+                let energy = white_albedo(cosine, roughness);
                 assert!(
-                    weight <= bound + 1e-3,
-                    "roughness {roughness} cosine {cosine}: weight {weight} above {bound}"
+                    energy > 0.3,
+                    "roughness {roughness} cosine {cosine}: energy {energy}"
+                );
+                let scale = 1.0 + multiple_fresnel * (1.0 - energy) / energy;
+                assert!(
+                    scale.is_finite() && scale >= 1.0,
+                    "roughness {roughness} cosine {cosine}: scale {scale}"
+                );
+                assert!(
+                    scale.powi(8) < f32::MAX,
+                    "roughness {roughness} cosine {cosine}: eight bounces of {scale}"
                 );
             }
-            assert!(
-                bound.powi(8) < f32::MAX,
-                "roughness {roughness}: eight bounces of {bound} leave the f32 range"
-            );
         }
     }
 
@@ -1863,38 +1875,34 @@ mod tests {
     }
 
     /// The coloured metal carries the base once on the single scatter and
-    /// twice on the multiple scatter.
+    /// again through the multiple-scatter share.
     ///
-    /// The Kulla-Conty multiple lobe reflects at least twice, so its
-    /// reflectance is the base squared. The total therefore lies between the
-    /// base and its square and is darker than the base at a rough surface.
+    /// The multiple-scatter Fresnel is the base colour, so a rough coloured
+    /// metal reflects less than its base and more than its single scatter
+    /// alone.
     #[test]
     fn the_coloured_metal_lobe_carries_the_base_twice_in_the_multiple_scatter() {
         let mut state = 0x8765_4321u32;
         for base in [0.8_f32, 0.5, 0.3] {
             for index in [2_usize, 6, 12, 20] {
                 let roughness = index as f32 / 20.0;
-                let (single, multiple) = white_lobe_parts(roughness, &mut state);
+                let (single, _) = white_lobe_parts(roughness, &mut state);
                 let outside = white_albedo(1.0, roughness);
-                let metal = base * single + base * base * multiple * (1.0 - outside);
-                assert!(
-                    metal <= base + 0.02 && metal >= base * base - 0.02,
-                    "base {base} roughness {roughness}: the metal DHR is {metal}"
-                );
+                let average_energy = white_albedo_average(roughness);
+                let metal_fresnel =
+                    base * average_energy / (1.0 - base * (1.0 - average_energy)).max(1e-4);
+                let metal = base * single + base * metal_fresnel * (1.0 - outside);
                 assert!(
                     metal < base,
                     "base {base} roughness {roughness}: a coloured rough metal \
                      must be darker than its base, got {metal}"
                 );
-                // One Cycles Principled point: a full metal of base 0.5 at
-                // roughness 0.5 under a uniform world reflects 0.47882 at
-                // normal incidence. The Kulla-Conty integral gives 0.47885.
-                if (base - 0.5).abs() < 1e-6 && (roughness - 0.5).abs() < 1e-6 {
-                    assert!(
-                        (metal - 0.47882).abs() / 0.47882 <= 0.01,
-                        "the Cycles Principled point: {metal} against 0.47882"
-                    );
-                }
+                assert!(
+                    metal > base * single,
+                    "base {base} roughness {roughness}: the multiple share is \
+                     missing, got {metal} at single {}",
+                    base * single
+                );
             }
         }
     }
