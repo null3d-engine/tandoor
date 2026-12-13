@@ -1,14 +1,14 @@
 {
 	"schemaVersion": 0,
 	"scene": {
-		"file": "demo-room.glb",
+		"file": "home-room.glb",
 		"unitScale": 1.0
 	},
 	"pages": [
 		{
 			"name": "demo",
-			"width": 1024,
-			"height": 1024,
+			"width": 960,
+			"height": 960,
 			"uvSet": 1,
 			"targets": [
 				"bench_back",
@@ -52,7 +52,11 @@
 				"column",
 				"emissive_panel",
 				"glass_pane",
-				"varnish_box"
+				"varnish_box",
+				"window_bar_left_1",
+				"window_bar_left_2",
+				"window_bar_left_3",
+				"window_bar_rail"
 			],
 			"noShadowCast": [
 				"rug"
@@ -61,15 +65,60 @@
 	],
 	"lights": [
 		{
+			"name": "sun",
+			"kind": "sun",
+			"group": "daylight",
+			"color": [
+				1.0,
+				0.95,
+				0.86
+			],
+			"watts": 300.0,
+			"radius": 0.0,
+			"castShadows": true,
+			"direction": [
+				0.227564,
+				-0.345898,
+				0.910258
+			]
+		},
+		{
+			"name": "window_sky",
+			"kind": "area",
+			"group": "daylight",
+			"color": [
+				0.45,
+				0.62,
+				0.95
+			],
+			"watts": 2000.0,
+			"radius": 0.0,
+			"castShadows": true,
+			"position": [
+				0.0,
+				1.4,
+				-2.3
+			],
+			"area": [
+				3.6,
+				2.1
+			],
+			"direction": [
+				0.0,
+				0.0,
+				1.0
+			]
+		},
+		{
 			"name": "key",
 			"kind": "point",
 			"group": "room",
 			"color": [
 				1.0,
-				0.82,
-				0.62
+				0.68,
+				0.38
 			],
-			"watts": 800.0,
+			"watts": 60.0,
 			"radius": 0.06,
 			"castShadows": true,
 			"position": [
@@ -83,11 +132,11 @@
 			"kind": "point",
 			"group": "room",
 			"color": [
-				0.72,
-				0.84,
+				0.62,
+				0.76,
 				1.0
 			],
-			"watts": 500.0,
+			"watts": 25.0,
 			"radius": 0.2,
 			"castShadows": true,
 			"position": [
@@ -102,10 +151,10 @@
 			"group": "room",
 			"color": [
 				1.0,
-				0.9,
-				0.75
+				0.82,
+				0.6
 			],
-			"watts": 300.0,
+			"watts": 45.0,
 			"radius": 0.03,
 			"castShadows": true,
 			"position": [
@@ -130,7 +179,7 @@
 				0.9,
 				1.0
 			],
-			"watts": 250.0,
+			"watts": 30.0,
 			"radius": 0.03,
 			"castShadows": true,
 			"position": [
@@ -155,7 +204,7 @@
 				0.35,
 				0.75
 			],
-			"watts": 120.0,
+			"watts": 25.0,
 			"radius": 0.02,
 			"castShadows": true,
 			"position": [
@@ -177,10 +226,10 @@
 			"group": "room",
 			"color": [
 				1.0,
-				0.6,
+				0.55,
 				0.2
 			],
-			"watts": 60.0,
+			"watts": 15.0,
 			"radius": 0.03,
 			"castShadows": true,
 			"position": [
@@ -196,10 +245,10 @@
 			"group": "room",
 			"color": [
 				1.0,
-				0.7,
-				0.35
+				0.62,
+				0.32
 			],
-			"watts": 140.0,
+			"watts": 20.0,
 			"radius": 0.04,
 			"castShadows": true,
 			"position": [
@@ -213,11 +262,11 @@
 			"kind": "point",
 			"group": "room",
 			"color": [
-				0.5,
-				0.95,
-				0.9
+				0.45,
+				0.75,
+				1.0
 			],
-			"watts": 140.0,
+			"watts": 20.0,
 			"radius": 0.04,
 			"castShadows": true,
 			"position": [
@@ -231,11 +280,11 @@
 			"kind": "point",
 			"group": "room",
 			"color": [
-				0.7,
+				0.6,
 				1.0,
-				0.6
+				0.55
 			],
-			"watts": 140.0,
+			"watts": 20.0,
 			"radius": 0.04,
 			"castShadows": true,
 			"position": [
@@ -249,11 +298,11 @@
 			"kind": "point",
 			"group": "room",
 			"color": [
-				0.8,
-				0.7,
+				0.85,
+				0.6,
 				1.0
 			],
-			"watts": 140.0,
+			"watts": 20.0,
 			"radius": 0.04,
 			"castShadows": true,
 			"position": [
@@ -271,7 +320,7 @@
 				0.85,
 				1.0
 			],
-			"watts": 200.0,
+			"watts": 40.0,
 			"radius": 0.0,
 			"castShadows": true,
 			"position": [
@@ -290,60 +339,15 @@
 			]
 		},
 		{
-			"name": "sun",
-			"kind": "sun",
-			"group": "daylight",
-			"color": [
-				1.0,
-				0.92,
-				0.78
-			],
-			"watts": 12.0,
-			"radius": 0.0,
-			"castShadows": true,
-			"direction": [
-				0.179424,
-				-0.403705,
-				0.897123
-			]
-		},
-		{
-			"name": "window_sky",
-			"kind": "area",
-			"group": "daylight",
-			"color": [
-				0.55,
-				0.7,
-				1.0
-			],
-			"watts": 50.0,
-			"radius": 0.0,
-			"castShadows": true,
-			"position": [
-				0.0,
-				1.5,
-				-2.6
-			],
-			"area": [
-				2.5,
-				2.0
-			],
-			"direction": [
-				0.0,
-				0.0,
-				1.0
-			]
-		},
-		{
 			"name": "spill",
 			"kind": "spot",
 			"group": "spill",
 			"color": [
 				1.0,
-				0.88,
-				0.7
+				0.85,
+				0.65
 			],
-			"watts": 80.0,
+			"watts": 10.0,
 			"radius": 0.0,
 			"castShadows": false,
 			"position": [
@@ -363,7 +367,7 @@
 	"groups": [
 		{
 			"name": "room",
-			"mode": "indirect"
+			"mode": "direct-indirect"
 		},
 		{
 			"name": "spill",

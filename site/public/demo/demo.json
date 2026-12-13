@@ -1,5 +1,5 @@
 {
-	"scene": "demo-room.glb",
+	"scene": "home-room.glb",
 	"lightMap": "light-map.json",
 	"nightLightMap": "light-map-night.json",
 	"uvSet": 1,
@@ -12,8 +12,8 @@
 		},
 		"night": {
 			"background": "#0a1220",
-			"environment": 0.3,
-			"exposure": 1.15
+			"environment": 0.12,
+			"exposure": 0.8
 		}
 	},
 	"litMaterials": [

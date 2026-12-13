@@ -7,6 +7,5 @@
 .DS_Store
 /mutants.out
 /site/node_modules/
-/site/public/demo/demo-room.glb
-/site/public/demo/still.webp
+/site/public/demo/home-room.glb
 /site/public/demo/textures/

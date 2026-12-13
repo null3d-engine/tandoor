@@ -871,8 +871,21 @@ def check_derived_description(
         return errors + [f"{path} is not valid JSON"]
     if description:
         try:
+            scene_names = {
+                Path(entry["url"]).name
+                for entry in data.get("files", [])
+                if isinstance(entry, dict)
+                and isinstance(entry.get("url"), str)
+                and entry["url"].startswith(SITE_URL_PREFIX)
+                and Path(entry["url"]).suffix.lower() == ".glb"
+            }
+            if len(scene_names) != 1:
+                errors.append(
+                    f"{SITE_MANIFEST} must list exactly one scene file"
+                )
+                return errors
             expected = json.loads(json.dumps(description))
-            expected["scene"]["file"] = "demo-room.glb"
+            expected["scene"]["file"] = scene_names.pop()
             expected["pages"][0]["width"] = page_side
             expected["pages"][0]["height"] = page_side
             expected["lights"] = [
@@ -1360,8 +1373,31 @@ def check_readme_media_pin(root: Path) -> list[str]:
     return errors
 
 
+def site_asset_image_hashes(root: Path) -> dict[str, str]:
+    """The hashes of the images that the site manifest registers."""
+    try:
+        data = json.loads((root / SITE_MANIFEST).read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+    files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(files, list):
+        return {}
+    known: dict[str, str] = {}
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        url = entry.get("url")
+        digest = entry.get("sha256")
+        if not isinstance(url, str) or not isinstance(digest, str):
+            continue
+        if Path(url).suffix.lower() in IMAGE_SUFFIXES:
+            known[digest] = f"{SITE_MANIFEST} {url}"
+    return known
+
+
 def run_checks(root: Path, dist: Path, base: str) -> list[str]:
     manifest_errors, hashes, source_files = check_manifest(root, dist)
+    hashes.update(site_asset_image_hashes(root))
     errors = list(manifest_errors)
     errors.extend(check_public_folder(root))
     errors.extend(check_site_assets(root, dist))
@@ -2043,6 +2079,22 @@ def self_test() -> None:
             raise SystemExit(
                 "check_docs self-test rejected the valid site assets: "
                 + "; ".join(site_errors)
+            )
+
+        (dist / "site.html").write_text(
+            '<img src="/tandoor/demo/still.webp" alt="site still">'
+            '<img src="/tandoor/demo/stray.webp" alt="stray site image">',
+            encoding="utf-8",
+        )
+        (dist / "demo" / "stray.webp").write_bytes(b"stray site image")
+        site_page_errors = "\n".join(run_checks(root, dist, base))
+        if "demo/still.webp has no manifest entry" in site_page_errors:
+            raise SystemExit(
+                "check_docs self-test rejected an image its site manifest registers"
+            )
+        if "demo/stray.webp has no manifest entry" not in site_page_errors:
+            raise SystemExit(
+                "check_docs self-test did not catch an unregistered site image"
             )
 
         (site_demo / "site.bake.json").write_text(

@@ -1,25 +1,26 @@
 {
 	"source": "scripted",
 	"script": "scripts/site_assets.py",
+	"stillCommand": "blender --background --python scripts/visuals/render_home.py -- fixtures/home/home-room.glb <scratch>/still.png && cwebp -q 88 <scratch>/still.png -o site/public/demo/still.webp",
 	"buildCommand": "cargo build --release -p tandoor-cli",
-	"bakeCommand": "target/release/tandoor bake <scratch>/demo-room.glb <scratch>/site.bake.json --out <scratch>/bake --force",
-	"nightBakeCommand": "target/release/tandoor bake <scratch>/demo-room.glb <scratch>/site-night.bake.json --out <scratch>/bake-night --force",
-	"encodeCommand": "npx --yes @null3d/cli@0.2.11 assets lightmap encode bake/demo.exr out/light-map.json --gltf demo-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --radiance-file light-map-radiance.bin",
-	"nightEncodeCommand": "npx --yes @null3d/cli@0.2.11 assets lightmap encode bake-night/demo.exr out/light-map-night.json --gltf demo-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --radiance-file light-map-night-radiance.bin",
-	"tandoorCommit": "b19dfdf",
-	"tandoorBinarySha256": "5fd373f3f07c782092f06159a32925ac5517812a0d68f317070295834796cb6e",
+	"bakeCommand": "target/release/tandoor bake <scratch>/home-room.glb <scratch>/site.bake.json --out <scratch>/bake --force --software",
+	"nightBakeCommand": "target/release/tandoor bake <scratch>/home-room.glb <scratch>/site-night.bake.json --out <scratch>/bake-night --force --software",
+	"encodeCommand": "npx --yes @null3d/cli@0.2.11 assets lightmap encode bake/demo.exr out/light-map.json --gltf home-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --scale 8 --radiance-file light-map-radiance.bin",
+	"nightEncodeCommand": "npx --yes @null3d/cli@0.2.11 assets lightmap encode bake-night/demo.exr out/light-map-night.json --gltf home-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --scale 4 --radiance-file light-map-night-radiance.bin",
+	"tandoorCommit": "4e2037e",
+	"tandoorBinarySha256": "c9ff5473cc65a5332b11d7de81080299775b789e3683cfe1cbe04b241f87f09c",
 	"cliVersion": "0.2.11",
 	"engineVersion": "0.2.11",
-	"baseBakeDescription": "fixtures/demo/demo-room.bake.json",
-	"baseBakeDescriptionSha256": "ac686de7ea110bcec579c70cea4d520772b1dd90466cc3af49b1a3254b8fa19c",
+	"baseBakeDescription": "fixtures/home/home-room.bake.json",
+	"baseBakeDescriptionSha256": "a7b75e65861410100bc7425bc4c40df69e9ffc42d00a9fd81eaf55fe72703c17",
 	"derivedBakeDescription": {
 		"path": "site/public/demo/site.bake.json",
-		"sha256": "5812a4bc9590e42939a217db427220cb1d1a2c419d50997f54cdbe270aee32d0",
-		"pageSide": 1024
+		"sha256": "1e714fed52b21eb8daac978758e5a03247f34cad61d0f3f424c9a1619f47bb7c",
+		"pageSide": 960
 	},
 	"nightDerivedBakeDescription": {
 		"path": "site/public/demo/site-night.bake.json",
-		"sha256": "365fc6f89d180af6e9268eab42b7b075ef869f451937fb958efd8b29e8566246",
+		"sha256": "d41595455c1d6f8b78ed0e99132eee40333975d75bea213e88c032c5454182a9",
 		"pageSide": 896,
 		"removedLights": [
 			"sun",
@@ -29,7 +30,7 @@
 			"daylight"
 		]
 	},
-	"pageSide": 1024,
+	"pageSide": 960,
 	"nightPageSide": 896,
 	"nightPageNote": "The night page clears the bake's 8-texel chart margin; a smaller page packs the same charts closer than the margin allows.",
 	"settings": {
@@ -47,41 +48,43 @@
 		"footprintTargetEpsilon": 0.001
 	},
 	"encoding": "rgb8",
+	"dayScale": 8.0,
+	"nightScale": 4.0,
 	"uvSet": 1,
 	"texturesInsideScene": true,
 	"textures": [
 		{
-			"path": "fixtures/demo/textures/cloth.png",
+			"path": "fixtures/home/textures/cloth.png",
 			"bytes": 110283,
 			"sha256": "507c588e9d40d63a89a111e6abcfad034c8c4d759f258ee8a38db4ab961ad812"
 		},
 		{
-			"path": "fixtures/demo/textures/cloth_normal.png",
+			"path": "fixtures/home/textures/cloth_normal.png",
 			"bytes": 123155,
 			"sha256": "4e3e69dae1374d0dc7b7ca0146f35718015841c6311ba014d907fe24e436b0cc"
 		},
 		{
-			"path": "fixtures/demo/textures/label.png",
+			"path": "fixtures/home/textures/label.png",
 			"bytes": 3727,
 			"sha256": "2f3d6b595e1574e317388e444ed94522cc4625bd7200e571b0353eba736a7889"
 		},
 		{
-			"path": "fixtures/demo/textures/marble.png",
+			"path": "fixtures/home/textures/marble.png",
 			"bytes": 63227,
 			"sha256": "f6e12b336656cfcc537167a3399271d2eb1f33ca4a45ca1ad76e4906ec792459"
 		},
 		{
-			"path": "fixtures/demo/textures/metal_orm.png",
+			"path": "fixtures/home/textures/metal_orm.png",
 			"bytes": 30233,
 			"sha256": "5ba1d3817cf4fee50f02798b64cf8897d36ebb8a171d79518c96a715be32de91"
 		},
 		{
-			"path": "fixtures/demo/textures/wood.png",
+			"path": "fixtures/home/textures/wood.png",
 			"bytes": 58621,
 			"sha256": "4ff9328493001f0deffe71d3e3838b1aa4f71d7a4b7699dfae15ca82440c695c"
 		},
 		{
-			"path": "fixtures/demo/textures/wood_normal.png",
+			"path": "fixtures/home/textures/wood_normal.png",
 			"bytes": 55479,
 			"sha256": "939bf1a50b84454f8d064ce14408ce4bc1fdb70965422e85a7a30be7f200049d"
 		}
@@ -92,58 +95,58 @@
 	},
 	"files": [
 		{
-			"path": "fixtures/demo/demo-room.glb",
-			"url": "demo/demo-room.glb",
-			"bytes": 4862012,
-			"sha256": "d056f0604e874d7275e2f4d46c8ae3bc171ff99161a9c5818f03d20ac55be5ad"
+			"path": "fixtures/home/home-room.glb",
+			"url": "demo/home-room.glb",
+			"bytes": 4900440,
+			"sha256": "e6a0df8348cf02be8b30b26e547daa1131b270daed928171f3dfdaaca5d0b7cd"
 		},
 		{
 			"path": "site/public/demo/light-map.json",
 			"url": "demo/light-map.json",
-			"bytes": 592,
-			"sha256": "b785577a1b19a36673998760b5c8950414c13b4fc5ef8b3760b8923e0d4f5659"
+			"bytes": 574,
+			"sha256": "36f8fd2e505b17c77398fa46638dc5b65ea0129f0fcb2b54ce5afc06ff37e263"
 		},
 		{
 			"path": "site/public/demo/light-map-radiance.bin",
 			"url": "demo/light-map-radiance.bin",
-			"bytes": 3145728,
-			"sha256": "58c7b8adc7c5bae0630a40a62e6a5917b13796daced301afbe9e4ae7459f5d94"
+			"bytes": 2764800,
+			"sha256": "6dd09801c8e4c80e9259b086a39b04a7843d54b5d5740e924934afc1d1a1a82f"
 		},
 		{
 			"path": "site/public/demo/light-map-night.json",
 			"url": "demo/light-map-night.json",
-			"bytes": 603,
-			"sha256": "14f660ed674b68b483e5d2e9c3ff4eb7803b3c3c6a6e576dc0cfb1a179e838e5"
+			"bytes": 586,
+			"sha256": "d810858272f1e31d10be5bc6423b56c3c5723b03a44899b1283dfe7c9d26a7bc"
 		},
 		{
 			"path": "site/public/demo/light-map-night-radiance.bin",
 			"url": "demo/light-map-night-radiance.bin",
 			"bytes": 2408448,
-			"sha256": "3fa736ee8cbb7369913207096094967ccaf9d09eb725863e4d30ec1303906a00"
+			"sha256": "ad1ba594705838b79d304a5b98c2cb0a1140626601ad4826cb7092186a28520d"
 		},
 		{
 			"path": "site/public/demo/demo.json",
 			"url": "demo/demo.json",
 			"bytes": 814,
-			"sha256": "9a6c05b05cb8e703097e91cb8a82da03425bb7d7a3f6d83e4a828122b9cb813d"
+			"sha256": "80bdf1368ac37c6f566867c209754e052485a10a5b9e49d88a55dcb6fdb909f5"
 		},
 		{
 			"path": "site/public/demo/site.bake.json",
 			"url": "demo/site.bake.json",
-			"bytes": 5344,
-			"sha256": "5812a4bc9590e42939a217db427220cb1d1a2c419d50997f54cdbe270aee32d0"
+			"bytes": 5448,
+			"sha256": "1e714fed52b21eb8daac978758e5a03247f34cad61d0f3f424c9a1619f47bb7c"
 		},
 		{
 			"path": "site/public/demo/site-night.bake.json",
 			"url": "demo/site-night.bake.json",
-			"bytes": 4864,
-			"sha256": "365fc6f89d180af6e9268eab42b7b075ef869f451937fb958efd8b29e8566246"
+			"bytes": 4965,
+			"sha256": "d41595455c1d6f8b78ed0e99132eee40333975d75bea213e88c032c5454182a9"
 		},
 		{
 			"path": "site/public/demo/still.webp",
 			"url": "demo/still.webp",
-			"bytes": 32744,
-			"sha256": "b8d45f0a148c1e6f5f6c3d92faad49979ce4b31272ee791407e731af2e4155b7"
+			"bytes": 53586,
+			"sha256": "dff6e5c1b65179ac5ca77cff79ec5712ea5ec093a69008023bfdcfbcdd05bbe5"
 		},
 		{
 			"path": "site/public/brand/tandoor-mark.svg",
@@ -158,5 +161,5 @@
 			"sha256": "5f21899dea8c7a2b51861590036a6a65628519d748adc51b9df0f79fe3e65597"
 		}
 	],
-	"totalBytes": 10464918
+	"totalBytes": 10143430
 }

@@ -1,0 +1,342 @@
+"""Builds the homepage demo room that the site's live page shows.
+
+Run it with Blender 5.3 or newer, headless:
+
+    blender --background --python scripts/scenes/home_room.py -- fixtures/home
+
+It writes `home-room.glb`, `home-room.bake.json`, the textures the materials
+use, and a short README. The room takes the package demo's shell and props from
+`demo_room.py`, replaces the north wall with a large glazed opening of mullions,
+and lights it from outside: a low sun and a sky panel beyond the opening are the
+day's primary light, while a set of modest warm practicals carry the night.
+Nothing here comes from a game project; every surface, material, texture, light
+and the description are made by this script.
+"""
+
+import json
+import math
+import os
+import sys
+
+import bpy
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import demo_room as demo
+
+PAGE_SIZE = 2048
+# The north wall's glazed opening, in metres from the room's centre line.
+WINDOW_HALF_WIDTH = 1.8
+WINDOW_SILL = 0.35
+WINDOW_HEAD = 2.45
+# The mullion grid: three vertical bars and one rail across the opening.
+MULLION_X = (-1.2, 0.0, 1.2)
+MULLION_Z = 1.4
+
+
+def build_room(mats):
+    """The demo room with a large glazed north opening and its mullions."""
+    targets, blockers = demo.build_room(mats)
+    for name in (
+        "wall_north_left",
+        "wall_north_right",
+        "wall_north_below",
+        "wall_north_above",
+    ):
+        for obj in list(targets):
+            if obj.name == name:
+                targets.remove(obj)
+                bpy.data.objects.remove(obj, do_unlink=True)
+    plaster = mats["plaster"]
+    width = 3.0 - WINDOW_HALF_WIDTH
+    side_x = (3.0 + WINDOW_HALF_WIDTH) / 2.0
+    cuts = demo.ROOM_CUTS
+    targets.append(
+        demo.plane(
+            "wall_north_left",
+            (width, 2.8),
+            (-side_x, 2.0, 1.4),
+            (math.pi / 2.0, 0.0, 0.0),
+            cuts,
+            plaster,
+        )
+    )
+    targets.append(
+        demo.plane(
+            "wall_north_right",
+            (width, 2.8),
+            (side_x, 2.0, 1.4),
+            (math.pi / 2.0, 0.0, 0.0),
+            cuts,
+            plaster,
+        )
+    )
+    targets.append(
+        demo.plane(
+            "wall_north_below",
+            (2.0 * WINDOW_HALF_WIDTH, WINDOW_SILL),
+            (0.0, 2.0, WINDOW_SILL / 2.0),
+            (math.pi / 2.0, 0.0, 0.0),
+            cuts,
+            plaster,
+        )
+    )
+    targets.append(
+        demo.plane(
+            "wall_north_above",
+            (2.0 * WINDOW_HALF_WIDTH, 2.8 - WINDOW_HEAD),
+            (0.0, 2.0, (2.8 + WINDOW_HEAD) / 2.0),
+            (math.pi / 2.0, 0.0, 0.0),
+            cuts,
+            plaster,
+        )
+    )
+
+    frame = mats["window_frame"]
+    opening_height = WINDOW_HEAD - WINDOW_SILL
+    opening_middle = (WINDOW_SILL + WINDOW_HEAD) / 2.0
+    for index, x in enumerate(MULLION_X, 1):
+        blockers.append(
+            demo.box(
+                f"window_bar_left_{index}",
+                (0.05, 0.06, opening_height),
+                (x, 2.0, opening_middle),
+                4,
+                frame,
+            )
+        )
+    blockers.append(
+        demo.box(
+            "window_bar_rail",
+            (2.0 * WINDOW_HALF_WIDTH, 0.06, 0.05),
+            (0.0, 2.0, MULLION_Z),
+            4,
+            frame,
+        )
+    )
+    return targets, blockers
+
+
+def build_lights():
+    lights = []
+    # The day: a low sun and the sky panel beyond the glazed wall. The sun's
+    # strength is its irradiance in watts per square metre; the sky's is the
+    # panel's radiant power in watts.
+    lights.append(
+        demo.add_sun("sun", (0.25, -1.0, -0.38), 300.0, (1.0, 0.95, 0.86))
+    )
+    lights.append(
+        demo.add_area(
+            "window_sky",
+            (0.0, 2.3, 1.4),
+            (-math.pi / 2.0, 0.0, 0.0),
+            3.6,
+            2.1,
+            2000.0,
+            (0.45, 0.62, 0.95),
+        )
+    )
+    # The night: warm practicals at real domestic powers. Their direct light
+    # carries the night map, so each one casts its own pool and shadow.
+    lights.append(
+        demo.add_light("key", "POINT", (1.2, 0.6, 2.4), 60.0, (1.0, 0.68, 0.38), radius=0.06)
+    )
+    lights.append(
+        demo.add_light("fill", "POINT", (-1.2, -0.6, 2.4), 25.0, (0.62, 0.76, 1.0), radius=0.20)
+    )
+    lights.append(
+        demo.add_light(
+            "spot_north",
+            "SPOT",
+            (0.0, 1.8, 2.5),
+            45.0,
+            (1.0, 0.82, 0.60),
+            radius=0.03,
+            target=(0.5, 0.0, 0.75),
+            cone=50.0,
+            blend=0.5,
+        )
+    )
+    lights.append(
+        demo.add_light(
+            "spot_east",
+            "SPOT",
+            (2.2, -1.4, 2.3),
+            30.0,
+            (0.80, 0.90, 1.0),
+            radius=0.03,
+            target=(0.5, 0.0, 0.75),
+            cone=55.0,
+            blend=0.45,
+        )
+    )
+    lights.append(
+        demo.add_light(
+            "accent_spot",
+            "SPOT",
+            (-2.4, -1.7, 2.5),
+            25.0,
+            (1.0, 0.35, 0.75),
+            radius=0.02,
+            target=(-2.0, 1.8, 1.4),
+            cone=30.0,
+            blend=0.2,
+        )
+    )
+    lights.append(
+        demo.add_light(
+            "range_lamp",
+            "POINT",
+            (-2.0, -1.3, 1.1),
+            15.0,
+            (1.0, 0.55, 0.20),
+            radius=0.03,
+            light_range=1.2,
+        )
+    )
+    for index, (x, y, color) in enumerate(
+        (
+            (-2.6, 0.0, (1.0, 0.62, 0.32)),
+            (2.6, 0.0, (0.45, 0.75, 1.0)),
+            (0.0, -1.6, (0.60, 1.0, 0.55)),
+            (0.0, 1.6, (0.85, 0.60, 1.0)),
+        ),
+        1,
+    ):
+        lights.append(
+            demo.add_light(f"wash_{index}", "POINT", (x, y, 1.9), 20.0, color, radius=0.04)
+        )
+    lights.append(
+        demo.add_area(
+            "area_panel",
+            (-1.5, 0.8, 2.65),
+            (0.0, 0.0, 0.0),
+            1.2,
+            0.6,
+            40.0,
+            (0.75, 0.85, 1.0),
+        )
+    )
+    # A bake-only spill spot: direct and indirect light, no shadow.
+    lights.append(
+        demo.add_light(
+            "spill",
+            "SPOT",
+            (0.0, 0.0, 2.65),
+            10.0,
+            (1.0, 0.85, 0.65),
+            radius=0.0,
+            target=(0.5, 0.0, 0.0),
+            cone=130.0,
+            blend=0.9,
+            shadow=False,
+        )
+    )
+    return lights
+
+
+def description(scene_file, size, targets, blockers, lights):
+    return {
+        "schemaVersion": 0,
+        "scene": {"file": scene_file, "unitScale": 1.0},
+        "pages": [
+            {
+                "name": "demo",
+                "width": size,
+                "height": size,
+                "uvSet": 1,
+                "targets": targets,
+                "blockers": blockers,
+                "noShadowCast": ["rug"],
+            }
+        ],
+        "lights": [demo.light_record(obj) for obj in lights],
+        "groups": [
+            {"name": "room", "mode": "direct-indirect"},
+            {"name": "spill", "mode": "direct-indirect"},
+            {"name": "daylight", "mode": "direct-indirect"},
+        ],
+        "settings": {
+            "samples": 256,
+            "bounces": 10,
+            "diffuseBounces": 8,
+            "indirectClamp": 1.0,
+            "seed": 1,
+            "gain": 1.0,
+            "denoise": False,
+            "maxOutsideChartShare": 0.01,
+            "footprintRingTexels": 8,
+            "footprintLoadedSize": 2048,
+            "footprintEpsilon": 0.0,
+            "footprintTargetEpsilon": 0.001,
+        },
+        "sources": {},
+    }
+
+
+def main():
+    output = demo.parse_args()
+    os.makedirs(output, exist_ok=True)
+    demo.clear_scene()
+    mats = demo.build_materials(os.path.join(output, demo.TEXTURE_DIR))
+    mats["window_frame"] = demo.material("window_frame", (0.10, 0.08, 0.07), 0.6)
+    targets, blockers = build_room(mats)
+    demo.pack_atlas(targets)
+    lights = build_lights()
+
+    scene_file = "home-room.glb"
+    bpy.ops.export_scene.gltf(
+        filepath=os.path.join(output, scene_file),
+        export_format="GLB",
+        use_selection=False,
+        export_apply=True,
+        export_texcoords=True,
+        export_normals=True,
+        export_cameras=False,
+        export_lights=True,
+        export_materials="EXPORT",
+        export_yup=True,
+    )
+
+    target_names = sorted(obj.name for obj in targets)
+    blocker_names = sorted(obj.name for obj in blockers)
+    for size, name in ((PAGE_SIZE, "home-room.bake.json"),):
+        document = description(scene_file, size, target_names, blocker_names, lights)
+        with open(os.path.join(output, name), "w", encoding="utf-8") as handle:
+            json.dump(document, handle, indent="\t")
+            handle.write("\n")
+
+    triangles = 0
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH":
+            continue
+        obj.data.calc_loop_triangles()
+        triangles += len(obj.data.loop_triangles)
+
+    with open(os.path.join(output, "README.md"), "w", encoding="utf-8") as handle:
+        handle.write(
+            "# Home room\n\n"
+            "The homepage's live demo: the package demo's props in a room whose "
+            "north wall opens to a large glazed window, lit primarily by a low "
+            "sun and a sky panel outside it, with warm practicals for the night. "
+            "It carries a second UV set for the light map and a bake description "
+            "beside it. No game asset is part of it.\n\n"
+            f"- Geometry: {len(targets)} targets and {len(blockers)} blockers, {triangles} triangles.\n"
+            f"- Window: {2.0 * WINDOW_HALF_WIDTH:.1f} m wide and "
+            f"{WINDOW_HEAD - WINDOW_SILL:.2f} m tall, with mullions.\n"
+            f"- Page: {PAGE_SIZE} texels a side.\n\n"
+            "Regenerate it with:\n\n"
+            "```sh\n"
+            "blender --background --python scripts/scenes/home_room.py -- fixtures/home\n"
+            "```\n"
+        )
+
+    print(
+        f"HOME_SCENE {json.dumps({'targets': len(targets), 'blockers': len(blockers), 'triangles': triangles, 'output': output})}"
+    )
+
+
+if __name__ == "__main__":
+    main()

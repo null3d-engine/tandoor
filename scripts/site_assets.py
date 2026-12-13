@@ -3,11 +3,11 @@
 
 The live page needs files that the repository does not author by hand: a day
 light map, a night light map, a page configuration, and a still picture for a
-browser without the live scene. This script makes them, and it copies the demo
+browser without the live scene. This script makes them, and it copies the home
 scene and the maps into the site's static folder.
 
 The site bakes the committed description's settings without a change. The day
-page side is 1024 and the night page side is 896, rather than the fixture's
+page side is 960 and the night page side is 896, rather than the fixture's
 2048, so the maps and the scene stay within the demo's delivery budget; every
 other page, light and setting comes from the committed file. The night
 description is the committed description with its daylight group and lights
@@ -18,6 +18,9 @@ The committed outputs then let a machine without a GPU build the site:
 
     python3 scripts/site_assets.py --bake   # bakes, encodes and copies
     python3 scripts/site_assets.py          # copies the committed outputs
+
+The still picture comes from scripts/visuals/render_home.py; this script
+checks that it is present and records it in the manifest.
 
 The encoded map is made only through the pinned Null3D encoder. No engine code
 or game asset is part of this repository.
@@ -37,7 +40,9 @@ from pathlib import Path
 
 CLI_VERSION = "0.2.11"
 ENGINE_VERSION = "0.2.11"
-PAGE_SIDE = 1024
+# The day page holds the scene, both maps and the still within the delivery
+# budget.
+PAGE_SIDE = 960
 # A smaller night page packs the same charts closer than the bake's required
 # margin, so this side is the least that clears its audit and fits the budget.
 NIGHT_PAGE_SIDE = 896
@@ -50,6 +55,11 @@ NIGHT_REMOVED_GROUP = "daylight"
 ENCODING = "rgb8"
 PERCENTILE = 99.9
 TARGET = 0.9
+# The explicit radiance span of each map. The day map clips its brightest sun
+# patch so the interior keeps the byte range; the night map's peak is low, so a
+# percentile choice would give the interior only a handful of codes.
+DAY_SCALE = 8.0
+NIGHT_SCALE = 4.0
 UV_SET = 1
 # The demo's radiance holds irradiance divided by pi, as D-0015 states. The
 # engine multiplies by 1/pi, so the material carries the missing pi.
@@ -61,15 +71,21 @@ CAMERA = {
     "target": [0.0, 0.9, -0.55],
     "fov": 62,
 }
-STILL_SOURCE = "docs/images/index/hero.webp"
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = ROOT / "fixtures" / "demo"
-DESCRIPTION = FIXTURE / "demo-room.bake.json"
-SCENE = FIXTURE / "demo-room.glb"
+FIXTURE = ROOT / "fixtures" / "home"
+DESCRIPTION = FIXTURE / "home-room.bake.json"
+SCENE = FIXTURE / "home-room.glb"
+SCENE_NAME = "home-room.glb"
 PUBLIC = ROOT / "site" / "public" / "demo"
+STILL = PUBLIC / "still.webp"
 BRAND = ROOT / "site" / "public" / "brand"
 MANIFEST = ROOT / "site" / "assets.json"
+STILL_COMMAND = (
+    "blender --background --python scripts/visuals/render_home.py -- "
+    "fixtures/home/home-room.glb <scratch>/still.png && "
+    "cwebp -q 88 <scratch>/still.png -o site/public/demo/still.webp"
+)
 
 
 def sha256(path: Path) -> str:
@@ -128,7 +144,7 @@ def derived_description(
 ) -> dict:
     """Copy the committed description with the delivery page side and scene name."""
     site_description = json.loads(json.dumps(description))
-    site_description["scene"]["file"] = "demo-room.glb"
+    site_description["scene"]["file"] = SCENE_NAME
     site_description["pages"][0]["width"] = page_side
     site_description["pages"][0]["height"] = page_side
     if note:
@@ -195,14 +211,14 @@ def page_config(description: dict, model: dict) -> dict:
             "one material draws both a target and a blocker: " + ", ".join(sorted(shared))
         )
     return {
-        "scene": "demo-room.glb",
+        "scene": SCENE_NAME,
         "lightMap": "light-map.json",
         "nightLightMap": "light-map-night.json",
         "uvSet": UV_SET,
         "lightMapIntensity": LIGHT_MAP_INTENSITY,
         "look": {
             "day": {"background": "#8ec5f0", "environment": 1, "exposure": 1.05},
-            "night": {"background": "#0a1220", "environment": 0.3, "exposure": 1.15},
+            "night": {"background": "#0a1220", "environment": 0.12, "exposure": 0.8},
         },
         "litMaterials": sorted(target_materials),
         "lightNames": sorted(light["name"] for light in description.get("lights", [])),
@@ -224,7 +240,12 @@ def run(command: list[str], cwd: Path | None = None) -> None:
 
 
 def encode_map(
-    scratch: Path, radiance: str, output: str, payload_name: str, side: int
+    scratch: Path,
+    radiance: str,
+    output: str,
+    payload_name: str,
+    side: int,
+    scale: float,
 ) -> tuple[Path, Path]:
     """Encode one baked radiance file and check the metadata it writes."""
     encoded = scratch / "out" / output
@@ -240,7 +261,7 @@ def encode_map(
             radiance,
             f"out/{output}",
             "--gltf",
-            "demo-room.glb",
+            SCENE_NAME,
             "--uv",
             str(UV_SET),
             "--encoding",
@@ -249,6 +270,8 @@ def encode_map(
             str(PERCENTILE),
             "--target",
             str(TARGET),
+            "--scale",
+            f"{scale:g}",
             "--radiance-file",
             payload_name,
         ],
@@ -263,6 +286,10 @@ def encode_map(
         )
     if metadata.get("width") != side or metadata.get("height") != side:
         raise SystemExit(f"the encoded map {output} has the wrong size")
+    if float(metadata.get("scale", 0)) != scale:
+        raise SystemExit(
+            f"the encoded map {output} has scale {metadata.get('scale')!r}, not {scale:g}"
+        )
     payload = encoded.with_name(metadata["radianceFile"])
     if not payload.is_file():
         raise SystemExit(f"the encoder wrote no payload at {payload}")
@@ -270,16 +297,17 @@ def encode_map(
 
 
 def bake_and_encode(
-    site_description: dict, night_description: dict
+    site_description: dict, night_description: dict, software: bool
 ) -> None:
     binary = ROOT / "target" / "release" / "tandoor"
     run(["cargo", "build", "--release", "-p", "tandoor-cli"], cwd=ROOT)
     if not binary.is_file():
         raise SystemExit(f"the bake binary is missing: {binary}")
 
+    flags = ["--software"] if software else []
     with tempfile.TemporaryDirectory(prefix="tandoor-site-") as temporary:
         scratch = Path(temporary)
-        shutil.copy2(SCENE, scratch / "demo-room.glb")
+        shutil.copy2(SCENE, scratch / SCENE_NAME)
         write_json(scratch / "site.bake.json", site_description)
         write_json(scratch / "site-night.bake.json", night_description)
 
@@ -287,11 +315,12 @@ def bake_and_encode(
             [
                 str(binary),
                 "bake",
-                "demo-room.glb",
+                SCENE_NAME,
                 "site.bake.json",
                 "--out",
                 "bake",
                 "--force",
+                *flags,
             ],
             cwd=scratch,
         )
@@ -299,11 +328,12 @@ def bake_and_encode(
             [
                 str(binary),
                 "bake",
-                "demo-room.glb",
+                SCENE_NAME,
                 "site-night.bake.json",
                 "--out",
                 "bake-night",
                 "--force",
+                *flags,
             ],
             cwd=scratch,
         )
@@ -315,7 +345,12 @@ def bake_and_encode(
                 raise SystemExit(f"the bake wrote no radiance file at {radiance}")
 
         day_metadata, day_payload = encode_map(
-            scratch, "bake/demo.exr", "light-map.json", "light-map-radiance.bin", PAGE_SIDE
+            scratch,
+            "bake/demo.exr",
+            "light-map.json",
+            "light-map-radiance.bin",
+            PAGE_SIDE,
+            DAY_SCALE,
         )
         night_metadata, night_payload = encode_map(
             scratch,
@@ -323,6 +358,7 @@ def bake_and_encode(
             "light-map-night.json",
             "light-map-night-radiance.bin",
             NIGHT_PAGE_SIDE,
+            NIGHT_SCALE,
         )
 
         PUBLIC.mkdir(parents=True, exist_ok=True)
@@ -349,30 +385,16 @@ def copy_assets(
     external: list[str],
 ) -> None:
     PUBLIC.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(SCENE, PUBLIC / "demo-room.glb")
+    shutil.copy2(SCENE, PUBLIC / SCENE_NAME)
     write_json(PUBLIC / "site.bake.json", site_description)
     write_json(PUBLIC / "site-night.bake.json", night_description)
     copy_textures(external)
-    still = ROOT / STILL_SOURCE
-    if not still.is_file():
-        raise SystemExit(f"the still picture is missing: {STILL_SOURCE}")
-    shutil.copy2(still, PUBLIC / "still.webp")
+    if not STILL.is_file():
+        raise SystemExit(
+            f"the still picture is missing: {STILL.relative_to(ROOT)}; "
+            "run scripts/visuals/render_home.py"
+        )
     write_json(PUBLIC / "demo.json", config)
-
-
-def refresh_still() -> None:
-    """Record the still's bytes and hash after the copy, without a new bake."""
-    data = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    still = PUBLIC / "still.webp"
-    for entry in data["files"]:
-        if entry["url"].endswith("/still.webp"):
-            entry["bytes"] = still.stat().st_size
-            entry["sha256"] = sha256(still)
-            break
-    else:
-        raise SystemExit("site/assets.json names no still picture")
-    data["totalBytes"] = sum(entry["bytes"] for entry in data["files"])
-    write_json(MANIFEST, data)
 
 
 def manifest(
@@ -384,6 +406,7 @@ def manifest(
     config: dict,
     model: dict,
     external: list[str],
+    software: bool,
 ) -> dict:
     maps: list[tuple[Path, Path]] = []
     for name in ("light-map.json", "light-map-night.json"):
@@ -407,7 +430,7 @@ def manifest(
     ]
     (day_metadata, day_payload), (night_metadata, night_payload) = maps
     file_pairs = [
-        (SCENE, "demo/demo-room.glb"),
+        (SCENE, f"demo/{SCENE_NAME}"),
         (day_metadata, "demo/light-map.json"),
         (day_payload, "demo/light-map-radiance.bin"),
         (night_metadata, "demo/light-map-night.json"),
@@ -415,7 +438,7 @@ def manifest(
         (PUBLIC / "demo.json", "demo/demo.json"),
         (PUBLIC / "site.bake.json", "demo/site.bake.json"),
         (PUBLIC / "site-night.bake.json", "demo/site-night.bake.json"),
-        (PUBLIC / "still.webp", "demo/still.webp"),
+        (STILL, "demo/still.webp"),
         (BRAND / "tandoor-mark.svg", "brand/tandoor-mark.svg"),
         (BRAND / "tandoor-favicon.svg", "brand/tandoor-favicon.svg"),
     ]
@@ -443,26 +466,31 @@ def manifest(
     return {
         "source": "scripted",
         "script": "scripts/site_assets.py",
+        "stillCommand": STILL_COMMAND,
         "buildCommand": "cargo build --release -p tandoor-cli",
         "bakeCommand": (
-            "target/release/tandoor bake <scratch>/demo-room.glb "
+            f"target/release/tandoor bake <scratch>/{SCENE_NAME} "
             "<scratch>/site.bake.json --out <scratch>/bake --force"
+            + (" --software" if software else "")
         ),
         "nightBakeCommand": (
-            "target/release/tandoor bake <scratch>/demo-room.glb "
+            f"target/release/tandoor bake <scratch>/{SCENE_NAME} "
             "<scratch>/site-night.bake.json --out <scratch>/bake-night --force"
+            + (" --software" if software else "")
         ),
         "encodeCommand": (
             f"npx --yes @null3d/cli@{CLI_VERSION} assets lightmap encode "
-            "bake/demo.exr out/light-map.json --gltf demo-room.glb "
+            f"bake/demo.exr out/light-map.json --gltf {SCENE_NAME} "
             f"--uv {UV_SET} --encoding {ENCODING} --percentile {PERCENTILE} "
-            f"--target {TARGET} --radiance-file light-map-radiance.bin"
+            f"--target {TARGET} --scale {DAY_SCALE:g} "
+            "--radiance-file light-map-radiance.bin"
         ),
         "nightEncodeCommand": (
             f"npx --yes @null3d/cli@{CLI_VERSION} assets lightmap encode "
-            "bake-night/demo.exr out/light-map-night.json --gltf demo-room.glb "
+            f"bake-night/demo.exr out/light-map-night.json --gltf {SCENE_NAME} "
             f"--uv {UV_SET} --encoding {ENCODING} --percentile {PERCENTILE} "
-            f"--target {TARGET} --radiance-file light-map-night-radiance.bin"
+            f"--target {TARGET} --scale {NIGHT_SCALE:g} "
+            "--radiance-file light-map-night-radiance.bin"
         ),
         "tandoorCommit": subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
@@ -493,6 +521,8 @@ def manifest(
         "nightPageNote": NIGHT_PAGE_NOTE,
         "settings": description["settings"],
         "encoding": ENCODING,
+        "dayScale": DAY_SCALE,
+        "nightScale": NIGHT_SCALE,
         "uvSet": UV_SET,
         "texturesInsideScene": not external_textures(model),
         "textures": textures,
@@ -508,6 +538,11 @@ def main() -> None:
         "--bake",
         action="store_true",
         help="trace the scene, encode the map, and then copy the assets",
+    )
+    parser.add_argument(
+        "--software",
+        action="store_true",
+        help="trace on the CPU instead of the GPU",
     )
     args = parser.parse_args()
 
@@ -526,7 +561,6 @@ def main() -> None:
         copy_assets(config, site_description, night_description, external)
         if not MANIFEST.is_file():
             raise SystemExit("site/assets.json is missing; run --bake")
-        refresh_still()
         data = json.loads(MANIFEST.read_text(encoding="utf-8"))
         print(
             f"copied {len(data['files'])} site files, {data['totalBytes']:,} bytes "
@@ -535,7 +569,7 @@ def main() -> None:
         return
 
     write_json(PUBLIC / "demo.json", config)
-    bake_and_encode(site_description, night_description)
+    bake_and_encode(site_description, night_description, args.software)
     copy_assets(config, site_description, night_description, external)
     data = manifest(
         description,
@@ -546,6 +580,7 @@ def main() -> None:
         config,
         model,
         external,
+        args.software,
     )
     write_json(MANIFEST, data)
     print(
