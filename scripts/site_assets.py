@@ -194,7 +194,7 @@ def page_config(description: dict, model: dict) -> dict:
         "lightMapIntensity": LIGHT_MAP_INTENSITY,
         "look": {
             "day": {"background": "#8ec5f0", "environment": 1, "exposure": 1.05},
-            "night": {"background": "#e07a4f", "environment": 0.10, "exposure": 0.78},
+            "night": {"background": "#e07a4f", "environment": 0.10, "exposure": 0.72},
         },
         "litMaterials": sorted(target_materials),
         "lightNames": sorted(light["name"] for light in description.get("lights", [])),
