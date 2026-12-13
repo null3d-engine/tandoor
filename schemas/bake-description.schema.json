@@ -208,7 +208,7 @@
 					"type": "number",
 					"minimum": 0,
 					"default": 1,
-					"description": "The value Blender's scene stores for the indirect clamp, the sidecar value, which is three times the UI value. The effective L1 limit is three times this stored value; zero disables the clamp."
+					"description": "The Blender scene value for the indirect clamp. The effective L1 limit is three times this value; zero disables the clamp."
 				},
 				"seed": { "type": "integer", "minimum": 0, "default": 0 },
 				"gain": { "type": "number", "minimum": 0, "default": 1 },

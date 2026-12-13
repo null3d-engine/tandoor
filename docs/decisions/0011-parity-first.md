@@ -29,10 +29,10 @@ different quantities, so their difference is not a bias reading. The fixtures
 and the site bakes set the full-look depth explicitly, so their descriptions
 stay self-describing.
 
-The reference's indirect clamp is the value Blender's scene stores, three times
-the UI value. Cycles multiplies that stored value by three again, so the
-effective L1 limit is three times the description's value; the baker carries
-the stored value and applies the same factor, and zero disables the clamp.
+The reference's indirect clamp is the Blender scene value. Cycles applies one
+times-three conversion to it, so the effective L1 limit is three times the
+description's value; the baker carries the scene value and applies the same
+conversion, and zero disables the clamp.
 
 *Added 2026-12-13: the shipped-page comparison showed that the full look made
 every page brighter than the diffuse-only reference, and the component bakes

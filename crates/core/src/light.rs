@@ -437,10 +437,10 @@ pub fn clamp_indirect(value: [f32; 3], limit: f32) -> [f32; 3] {
 
 /// The effective indirect-clamp limit for a bake description's value.
 ///
-/// A description carries the value Blender's scene stores for the clamp, the
-/// sidecar value, which is three times the UI value. Cycles multiplies the
-/// stored value by three before it clamps, so the effective L1 limit is three
-/// times the description's value. Zero stays zero and disables the clamp.
+/// A description carries the Blender scene's clamp value. Cycles applies one
+/// times-three conversion to it before it clamps, so the effective L1 limit is
+/// three times the description's value. Zero stays zero and disables the
+/// clamp.
 pub fn effective_clamp(clamp: f32) -> f32 {
     clamp * 3.0
 }
