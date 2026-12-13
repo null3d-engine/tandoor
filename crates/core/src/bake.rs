@@ -379,12 +379,22 @@ pub struct Settings {
     pub diffuse_bounces: u32,
     /// Glossy continuation bounces.
     ///
-    /// The depth a path may follow the specular lobe. One continuation traces
-    /// the specular interreflection that the reference's diffuse pass carries;
-    /// the level saturates by depth two, and the production depth is eight so a
-    /// converged value leaves headroom.
+    /// The depth a path may follow the specular lobe. The direct light at each
+    /// hit carries one specular reflection whatever this depth; the value caps
+    /// only the continuation beyond it. The level saturates by depth two, and
+    /// the production depth is eight so a converged value leaves headroom.
     #[serde(default = "default_glossy_bounces")]
     pub glossy_bounces: u32,
+    /// True to carry the specular transport.
+    ///
+    /// A specular reflection joins the direct light at every hit and the
+    /// specular lobe joins the continuation. False traces diffuse transport
+    /// only: no specular reflection enters the direct term and no path
+    /// continues through the specular lobe. The default is false, the Cycles
+    /// DIFFUSE quantity that a diffuse-indirect reference map holds; true is
+    /// the opt-in full transport.
+    #[serde(default)]
+    pub specular_transport: bool,
     /// The indirect clamp. Zero means no clamp.
     #[serde(default = "default_clamp")]
     pub indirect_clamp: f32,
@@ -445,6 +455,7 @@ impl Default for Settings {
             bounces: default_bounces(),
             diffuse_bounces: default_diffuse_bounces(),
             glossy_bounces: default_glossy_bounces(),
+            specular_transport: false,
             indirect_clamp: default_clamp(),
             seed: default_seed(),
             gain: one(),

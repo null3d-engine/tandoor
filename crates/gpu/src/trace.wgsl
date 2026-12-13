@@ -106,9 +106,10 @@ struct Uniforms {
     debug_texel_count: u32,
     debug_path_limit: u32,
     debug_record_limit: u32,
+    // One when a path may carry specular transport.
+    specular_transport: u32,
     padding0: u32,
     padding1: u32,
-    padding2: u32,
 };
 
 /// The per-texel sample-batch accumulators, one set for each of four kinds.
@@ -1522,7 +1523,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                 // The specular energy a full dielectric or metal part carries:
                 // the measured complement for the dielectric, the base colour
                 // for the metal. It splits the continuation between the lobes.
-                let specular_energy = mix(
+                var specular_energy = mix(
                     vec3f(
                         (1.0 - specular_energy_weight(hit_surface.roughness))
                             * material.alpha.w,
@@ -1530,6 +1531,12 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                     hit_surface.base,
                     hit_surface.metallic,
                 );
+                // Without specular transport the lobe takes no direct light
+                // and no continuation, so its energy and its pick share are
+                // both zero.
+                if uniforms.specular_transport == 0u {
+                    specular_energy = vec3f(0.0);
+                }
                 let view = -direction;
                 let path_throughput = throughput;
                 let diffuse_luma = dot(diffuse_albedo, LIGHT_LUMA);
@@ -1556,7 +1563,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                         * choice.inverse;
                     var value = path_throughput * (diffuse_albedo * contribution);
                     var specular_value = vec3f(0.0);
-                    if any(contribution > vec3f(0.0)) {
+                    if any(contribution > vec3f(0.0)) && uniforms.specular_transport != 0u {
                         // The specular reflection of this light travels back
                         // toward the previous vertex, opposite the traced ray.
                         let incoming = light_toward(choice.index, hit_point, emitter);

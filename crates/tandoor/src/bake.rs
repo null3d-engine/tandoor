@@ -1051,6 +1051,7 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         "samples": inputs.samples,
         "diffuseBounces": inputs.traced.bounces,
         "glossyBounces": inputs.description.settings.glossy_bounces,
+        "specularTransport": inputs.description.settings.specular_transport,
         "seed": inputs.description.settings.seed,
         "indirectClamp": inputs.description.settings.indirect_clamp,
         "gain": inputs.description.settings.gain,
@@ -2769,6 +2770,10 @@ mod report_tests {
         assert_eq!(value.settings["samples"], 3);
         assert_eq!(value.settings["diffuseBounces"], 2);
         assert_eq!(value.settings["glossyBounces"], 8);
+        assert_eq!(
+            value.settings["specularTransport"],
+            description.settings.specular_transport
+        );
         assert_eq!(value.settings["denoise"], false);
 
         let rig = value

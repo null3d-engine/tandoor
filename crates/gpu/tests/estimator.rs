@@ -344,6 +344,7 @@ fn fixture_bake(radius: f32, samples: u32, bounces: u32, cast_shadows: bool) -> 
             bounces,
             diffuse_bounces: bounces,
             glossy_bounces: bounces,
+            specular_transport: true,
             indirect_clamp: 0.0,
             seed: 0,
             gain: 1.0,

@@ -338,9 +338,10 @@ struct Uniforms {
     debug_path_limit: u32,
     /// The record cap for the diagnostic.
     debug_record_limit: u32,
+    /// One when a path may carry specular transport.
+    specular_transport: u32,
     padding0: u32,
     padding1: u32,
-    padding2: u32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -988,9 +989,9 @@ fn trace_page_batched(
                     debug_texel_count: trace.debug_texel_count,
                     debug_path_limit: trace.debug_path_limit,
                     debug_record_limit: trace.debug_record_limit,
+                    specular_transport: u32::from(inputs.bake.settings.specular_transport),
                     padding0: 0,
                     padding1: 0,
-                    padding2: 0,
                 };
 
                 gpu_scope(device, "a trace dispatch", || {
@@ -1397,9 +1398,9 @@ fn trace_direction(
                 debug_texel_count: 0,
                 debug_path_limit: 0,
                 debug_record_limit: 0,
+                specular_transport: 0,
                 padding0: 0,
                 padding1: 0,
-                padding2: 0,
             };
             expected += (chunk_end - chunk_start) as u64;
 

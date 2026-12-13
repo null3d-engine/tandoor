@@ -197,7 +197,12 @@
 					"type": "integer",
 					"minimum": 0,
 					"default": 8,
-					"description": "The depth a path may follow the specular lobe. The map's specular content saturates by depth two; the production depth is eight."
+					"description": "The depth a path may follow the specular lobe. The direct light at each hit carries one specular reflection whatever this depth; the value caps only the continuation. The level saturates by depth two, and the production depth is eight."
+				},
+				"specularTransport": {
+					"type": "boolean",
+					"default": false,
+					"description": "True to carry the specular transport: a specular reflection joins the direct light at every hit and the specular lobe joins the continuation. False, the default, traces the Cycles DIFFUSE quantity that a diffuse-indirect reference map holds."
 				},
 				"indirectClamp": { "type": "number", "minimum": 0, "default": 1 },
 				"seed": { "type": "integer", "minimum": 0, "default": 0 },

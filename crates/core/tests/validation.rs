@@ -548,6 +548,26 @@ fn the_glossy_bounce_count_round_trips() {
 }
 
 #[test]
+fn the_specular_transport_switch_round_trips() {
+    let settings: Settings =
+        serde_json::from_value(serde_json::json!({})).expect("the omitted setting defaults");
+    assert!(
+        !settings.specular_transport,
+        "the diffuse-indirect default matches the reference map"
+    );
+
+    let settings: Settings =
+        serde_json::from_value(serde_json::json!({ "specularTransport": true }))
+            .expect("the camel-case setting");
+    assert!(settings.specular_transport);
+
+    let text = serde_json::to_string(&settings).expect("the settings serialize");
+    assert!(text.contains("\"specularTransport\":true"), "{text}");
+    let back: Settings = serde_json::from_str(&text).expect("the settings parse again");
+    assert!(back.specular_transport);
+}
+
+#[test]
 fn an_unknown_setting_is_refused() {
     let document = serde_json::json!({
         "schemaVersion": 0,

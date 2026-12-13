@@ -81,6 +81,62 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// A copy of the demo scene with the specular share removed from every
+/// material, leaving each material's diffuse albedo unchanged.
+///
+/// A dielectric reflects through its specular share, so its
+/// `KHR_materials_specular.specularFactor` is zero. A metal reflects through
+/// its base colour and has no diffuse albedo, so its base colour is black.
+fn specular_free_demo_scene(tag: &str) -> PathBuf {
+    let bytes = std::fs::read(demo_dir().join("demo-room.glb")).expect("the demo glb");
+    assert_eq!(&bytes[0..4], b"glTF", "a binary glTF");
+    let json_length =
+        u32::from_le_bytes(bytes[12..16].try_into().expect("json length")) as usize;
+    assert_eq!(&bytes[16..20], b"JSON");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&bytes[20..20 + json_length]).expect("the glb json");
+    let used = value["extensionsUsed"]
+        .as_array_mut()
+        .expect("extensionsUsed");
+    if !used.iter().any(|name| name == "KHR_materials_specular") {
+        used.push(serde_json::json!("KHR_materials_specular"));
+    }
+    for material in value["materials"].as_array_mut().expect("materials") {
+        let object = material.as_object_mut().expect("a material");
+        let metallic = object
+            .get("pbrMetallicRoughness")
+            .and_then(|parameters| parameters.get("metallicFactor"))
+            .and_then(|factor| factor.as_f64())
+            .unwrap_or(1.0);
+        if metallic >= 0.5 {
+            let parameters = object
+                .entry("pbrMetallicRoughness")
+                .or_insert_with(|| serde_json::json!({}));
+            parameters["baseColorFactor"] = serde_json::json!([0.0, 0.0, 0.0, 1.0]);
+        }
+        let extensions = object
+            .entry("extensions")
+            .or_insert_with(|| serde_json::json!({}));
+        extensions["KHR_materials_specular"] = serde_json::json!({ "specularFactor": 0.0 });
+    }
+    let mut json = serde_json::to_vec(&value).expect("the glb json");
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    let bin = &bytes[20 + json_length..];
+    let mut out = Vec::with_capacity(20 + json.len() + bin.len());
+    out.extend_from_slice(&bytes[0..12]);
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json);
+    out.extend_from_slice(bin);
+    let total = out.len() as u32;
+    out[8..12].copy_from_slice(&total.to_le_bytes());
+    let path = temp_dir(tag).join("demo-room-specular-free.glb");
+    std::fs::write(&path, out).expect("write the glb");
+    path
+}
+
 /// A copy of the analytic glTF whose only node is scaled. The unit scale
 /// multiplies the mesh again, so a half-size copy at unit scale 2 bakes the
 /// same world as the untouched copy at unit scale 1.
@@ -493,6 +549,76 @@ fn a_gpu_bake_reports_the_traced_settings() {
 
     let _ = std::fs::remove_dir_all(&output);
     let _ = std::fs::remove_file(&description);
+}
+
+/// The off-mode proof at the bake level.
+///
+/// A diffuse-only bake of the demo scene must equal a full-transport bake of
+/// the same scene with the specular share physically removed from every
+/// material: then the specular component is exactly zero. The same diffuse-only
+/// input baked twice must give byte-identical radiance.
+#[test]
+fn a_diffuse_only_bake_equals_a_specular_free_scene_and_repeats() {
+    if !ray_query_available() {
+        tandoor_gpu::skip_without_ray_query_device(
+            "the diffuse-only bake proof: no adapter with experimental ray queries is available",
+        );
+        return;
+    }
+
+    let scene = demo_dir().join("demo-room.glb");
+    let specular_free = specular_free_demo_scene("diffuse-only-proof");
+    let mut description = BakeDescription::load(description_path()).expect("bake");
+    description.pages[0].width = 512;
+    description.pages[0].height = 512;
+    description.scene.file = scene.display().to_string();
+    description.settings.samples = 2;
+    description.settings.bounces = 2;
+    description.settings.diffuse_bounces = 2;
+    description.settings.glossy_bounces = 2;
+    description.settings.indirect_clamp = 0.0;
+    description.settings.specular_transport = false;
+    let diffuse_path = write_description(&description, "diffuse-only-proof");
+
+    let mut options = options();
+    options.bake = diffuse_path;
+    options.scene = scene;
+    options.samples = Some(2);
+    options.software = false;
+
+    let first_folder = temp_dir("diffuse-only-first");
+    options.output = Some(OutputTarget::Folder(first_folder.clone()));
+    let first = bake(&options, &CancellationToken::new(), |_| {}).expect("first diffuse-only bake");
+    let second_folder = temp_dir("diffuse-only-second");
+    options.output = Some(OutputTarget::Folder(second_folder.clone()));
+    let second = bake(&options, &CancellationToken::new(), |_| {}).expect("second diffuse-only bake");
+    let first_bytes = std::fs::read(&first.output.expect("first output").radiance)
+        .expect("the first radiance");
+    let second_bytes = std::fs::read(&second.output.expect("second output").radiance)
+        .expect("the second radiance");
+    assert_eq!(
+        first_bytes, second_bytes,
+        "two diffuse-only runs must repeat byte for byte"
+    );
+
+    description.scene.file = specular_free.display().to_string();
+    description.settings.specular_transport = true;
+    let full_path = write_description(&description, "specular-free-proof");
+    options.bake = full_path;
+    options.scene = specular_free;
+    let free_folder = temp_dir("specular-free");
+    options.output = Some(OutputTarget::Folder(free_folder.clone()));
+    let free = bake(&options, &CancellationToken::new(), |_| {}).expect("the specular-free bake");
+    let free_bytes = std::fs::read(&free.output.expect("free output").radiance)
+        .expect("the specular-free radiance");
+    assert_eq!(
+        first_bytes, free_bytes,
+        "the diffuse-only output must equal a specular-free scene, so the specular component is zero"
+    );
+
+    let _ = std::fs::remove_dir_all(&first_folder);
+    let _ = std::fs::remove_dir_all(&second_folder);
+    let _ = std::fs::remove_dir_all(&free_folder);
 }
 
 #[test]

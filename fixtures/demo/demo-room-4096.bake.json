@@ -378,6 +378,7 @@
 		"samples": 256,
 		"bounces": 10,
 		"diffuseBounces": 8,
+		"specularTransport": true,
 		"indirectClamp": 1.0,
 		"seed": 1,
 		"gain": 1.0,

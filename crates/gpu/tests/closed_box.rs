@@ -247,6 +247,7 @@ fn box_bake(bounces: u32) -> BakeDescription {
             bounces,
             diffuse_bounces: bounces,
             glossy_bounces: bounces,
+            specular_transport: true,
             indirect_clamp: 0.0,
             seed: 0,
             gain: 1.0,
@@ -344,6 +345,74 @@ fn the_specular_closed_box_follows_the_total_reflectance_series() {
             eprintln!("skipping the hardware half of the specular closed-box series: {error}");
         }
     }
+}
+
+/// The CPU reference's cumulative means at 1, 2, 3 and 8 diffuse bounces,
+/// quoted to six figures. The switch test compares against these directly.
+const DIFFUSE_REFERENCE: [(u32, f32); 4] = [
+    (1, 0.747_723),
+    (2, 1.091_774),
+    (3, 1.259_815),
+    (8, 1.421_037),
+];
+
+/// The diffuse-only switch removes the specular lobe completely.
+///
+/// The surface carries the neutral specular factor, so its full-transport
+/// series is [`SPECULAR_EXPECTED`]. With the switch off, neither the direct
+/// light's specular reflection nor the specular continuation may enter, so
+/// the stored value must match the diffuse reference to six figures. The same
+/// input traced twice must give the same value bit for bit.
+#[test]
+fn the_diffuse_only_switch_returns_the_diffuse_series() {
+    let scene = box_scene_with(1.0);
+    let mut bake = box_bake(1);
+    bake.settings.specular_transport = false;
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        skip_without_adapter("no GPU adapter for the diffuse-only closed box");
+        return;
+    };
+
+    let mut first_value = None;
+    for &(bounces, expected) in &DIFFUSE_REFERENCE {
+        bake.settings.bounces = bounces;
+        bake.settings.diffuse_bounces = bounces;
+        bake.settings.glossy_bounces = bounces;
+        let lights = bake
+            .lights_for_page(&bake.pages[0])
+            .expect("the page's lights");
+        let inputs = TraceInputs {
+            uploaded: None,
+            scene: &scene,
+            raster: &raster,
+            bake: &bake,
+            page_name: "box",
+            lights: &lights,
+            direction: None,
+            footprint_distance: false,
+        };
+        let report =
+            trace_page(&device, &queue, &inputs, SAMPLES, true, |_, _| true).expect("trace");
+        let value = report.radiance[0][0];
+        assert!(value.is_finite(), "bounces {bounces}: {value}");
+        let relative = (value - expected).abs() / expected;
+        assert!(
+            relative <= TOLERANCE,
+            "bounces {bounces} in diffuse-only mode: {value:.6} against {expected:.6} ({:.3}%)",
+            relative * 100.0
+        );
+        if bounces == 1 {
+            let again = trace_page(&device, &queue, &inputs, SAMPLES, true, |_, _| true)
+                .expect("trace again");
+            assert_eq!(
+                report.radiance[0], again.radiance[0],
+                "the same diffuse-only input must repeat bit for bit"
+            );
+            first_value = Some(value);
+        }
+    }
+    assert!(first_value.is_some(), "the one-bounce term ran");
 }
 
 /// Trace the box's floor probe on the software path.

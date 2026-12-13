@@ -34,6 +34,12 @@ specular in a separate payload or compute it live, by its own choice. This is a
 property of the light-map format, not a gap in the baker. The [fidelity
 limits](fidelity-limits.md) page states it in full.
 
+The default bake traces diffuse transport only, the Cycles `DIFFUSE` quantity
+that a diffuse-indirect reference map holds. The `settings.specularTransport`
+switch adds the specular transport for a consumer that wants glossy
+interreflection in the map; a full-transport map measures a different quantity
+from a diffuse-indirect reference, so the two are not compared as parity.
+
 ## Brightness
 
 The consumer's formula is:
