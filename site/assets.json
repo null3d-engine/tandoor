@@ -7,7 +7,7 @@
 	"nightBakeCommand": "target/release/tandoor bake <scratch>/home-room.glb <scratch>/site-night.bake.json --out <scratch>/bake-night --force --software",
 	"encodeCommand": "npx --yes @null3d/cli@0.2.11 assets lightmap encode bake/demo.exr out/light-map.json --gltf home-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --scale 8 --radiance-file light-map-radiance.bin",
 	"nightEncodeCommand": "npx --yes @null3d/cli@0.2.11 assets lightmap encode bake-night/demo.exr out/light-map-night.json --gltf home-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --scale 4 --radiance-file light-map-night-radiance.bin",
-	"tandoorCommit": "c8bedb5",
+	"tandoorCommit": "b64432c",
 	"tandoorBinarySha256": "f4f286a44f7765996fe5b0dbe368462ae6f68ffc25489e7cefaf9059f41ad822",
 	"cliVersion": "0.2.11",
 	"engineVersion": "0.2.11",
@@ -100,31 +100,31 @@
 			"path": "fixtures/home/home-room.glb",
 			"url": "demo/home-room.glb",
 			"bytes": 4900440,
-			"sha256": "e6a0df8348cf02be8b30b26e547daa1131b270daed928171f3dfdaaca5d0b7cd"
+			"sha256": "dc6b7fdc1fbeedb17ef8a12c24200f4bb1d034221e3652f179a719a372629cda"
 		},
 		{
 			"path": "site/public/demo/light-map.json",
 			"url": "demo/light-map.json",
 			"bytes": 574,
-			"sha256": "39a84fa557f65e0d54be70aa9c84178ee0e9da7126028a316630c7e8ce623c39"
+			"sha256": "b0f91706e1ad75107c4e959224107973c961e66c40dd7451f956807618a7cba7"
 		},
 		{
 			"path": "site/public/demo/light-map-radiance.bin",
 			"url": "demo/light-map-radiance.bin",
 			"bytes": 2764800,
-			"sha256": "8cbd15b534c85fd556bb39d5b1bebee2ab73ff38c1236ba1c4cfde5f051757cf"
+			"sha256": "aec39a128b30e1596dc887a4e2490266726a91ce4e92a143e135dad57bd1fa0b"
 		},
 		{
 			"path": "site/public/demo/light-map-night.json",
 			"url": "demo/light-map-night.json",
 			"bytes": 586,
-			"sha256": "c94696accab9424cc6b0342221fd1137de44aa4b1dbb15b7684d65b8533ba920"
+			"sha256": "9c54de74071944a6735dd4126938c856042e8256f85d17e195b7f258a8c9750b"
 		},
 		{
 			"path": "site/public/demo/light-map-night-radiance.bin",
 			"url": "demo/light-map-night-radiance.bin",
 			"bytes": 2408448,
-			"sha256": "e4d396a5403279903b487525f752a21093c0208ac0d828ca5fee8e361b2520fb"
+			"sha256": "e8d4a65c62b62a7a28ab8c23bb5fcafb457037a2a8f240f92228f3a931c86f34"
 		},
 		{
 			"path": "site/public/demo/demo.json",
@@ -147,8 +147,8 @@
 		{
 			"path": "site/public/demo/still.webp",
 			"url": "demo/still.webp",
-			"bytes": 53586,
-			"sha256": "dff6e5c1b65179ac5ca77cff79ec5712ea5ec093a69008023bfdcfbcdd05bbe5"
+			"bytes": 53578,
+			"sha256": "599d18a098d050debd75093176fce4fb9687c3ac791b473f1b3053c5356d2897"
 		},
 		{
 			"path": "site/public/brand/tandoor-mark.svg",
@@ -163,5 +163,5 @@
 			"sha256": "5f21899dea8c7a2b51861590036a6a65628519d748adc51b9df0f79fe3e65597"
 		}
 	],
-	"totalBytes": 10143532
+	"totalBytes": 10143524
 }

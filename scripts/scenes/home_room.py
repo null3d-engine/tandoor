@@ -19,6 +19,8 @@ import os
 import sys
 
 import bpy
+import numpy as np
+from mathutils import Vector
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -34,6 +36,12 @@ WINDOW_HEAD = 2.45
 # The mullion grid: three vertical bars and one rail across the opening.
 MULLION_X = (-1.2, 0.0, 1.2)
 MULLION_Z = 1.4
+# The site bakes this scene at a 960-texel page. Every chart is sized by its
+# world area at one texel density, and a planar surface keeps its own aspect
+# with square texels. The fill below is the share of the page the charts may
+# claim; the pack places them in the rest.
+SITE_PAGE = 960
+CHART_FILL = 0.55
 
 
 def build_room(mats):
@@ -117,6 +125,40 @@ def build_room(mats):
         )
     )
     return targets, blockers
+
+
+def fair_atlas(targets):
+    """Sizes every chart by its world area and repacks the shared atlas."""
+    areas = [demo.uv_figures(obj) for obj in targets]
+    density = CHART_FILL * SITE_PAGE**2 / sum(world for _, world in areas)
+    for obj, (uv_area, world_area) in zip(targets, areas):
+        factor = np.sqrt(world_area * density / (uv_area * SITE_PAGE**2))
+        values = demo.light_uv_values(obj)
+        corners = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
+        dims = sorted(
+            max(corner[axis] for corner in corners)
+            - min(corner[axis] for corner in corners)
+            for axis in range(3)
+        )
+        planar = dims[0] <= 1e-4
+        for island in demo.light_islands(obj, values):
+            centre = island["lo"] + np.array([island["w"], island["h"]]) * 0.5
+            values[island["loops"]] = (
+                values[island["loops"]] - centre
+            ) * factor + centre
+            if not planar or island["w"] <= 0.0 or island["h"] <= 0.0:
+                continue
+            aspect = (
+                dims[2] / dims[1]
+                if island["w"] >= island["h"]
+                else dims[1] / dims[2]
+            )
+            adjust = np.sqrt(aspect / (island["w"] / island["h"]))
+            values[island["loops"]] = (
+                values[island["loops"]] - centre
+            ) * np.array([adjust, 1.0 / adjust]) + centre
+        demo.set_light_uv_values(obj, values)
+    demo.pack_charts(targets)
 
 
 def build_lights():
@@ -262,6 +304,8 @@ def description(scene_file, size, targets, blockers, lights):
             "samples": 256,
             "bounces": 10,
             "diffuseBounces": 8,
+            "specularTransport": True,
+            "glossyBounces": 8,
             "indirectClamp": 1.0,
             "seed": 1,
             "gain": 1.0,
@@ -284,6 +328,7 @@ def main():
     mats["window_frame"] = demo.material("window_frame", (0.10, 0.08, 0.07), 0.6)
     targets, blockers = build_room(mats)
     demo.pack_atlas(targets)
+    fair_atlas(targets)
     lights = build_lights()
 
     scene_file = "home-room.glb"

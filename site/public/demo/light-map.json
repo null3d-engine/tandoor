@@ -13,11 +13,11 @@
 		"sources": {
 			"radiance": {
 				"file": "bake/demo.exr",
-				"sha256": "a0cbd2814857d043b14153311c04e58e1bd9c8da4e0e5fbeee0a2e6f41d7ee98"
+				"sha256": "440d1adca44902ef867a9c02847eb4f1f847f67336ba17c2be7b2651e137b0d0"
 			},
 			"gltf": {
 				"file": "home-room.glb",
-				"sha256": "e6a0df8348cf02be8b30b26e547daa1131b270daed928171f3dfdaaca5d0b7cd"
+				"sha256": "dc6b7fdc1fbeedb17ef8a12c24200f4bb1d034221e3652f179a719a372629cda"
 			}
 		}
 	}
