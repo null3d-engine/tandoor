@@ -116,16 +116,6 @@ pub struct Material {
     pub metallic_roughness_texture: Option<MaterialTextureRef>,
 }
 
-/// The Schlick Fresnel between the two ends of the curve at one cosine.
-///
-/// The glTF specular factor scales both ends: F0 is the factor times the
-/// IOR's reflectance, and F90 is the factor itself. A factor of zero therefore
-/// removes the reflection at every angle.
-pub fn dielectric_fresnel(cosine: f32, f0: f32, specular_factor: f32) -> f32 {
-    let f90 = specular_factor.clamp(0.0, 1.0);
-    f0 + (f90 - f0) * (1.0 - cosine.clamp(0.0, 1.0)).powi(5)
-}
-
 /// The Principled diffuse energy share at one roughness.
 ///
 /// The values were measured against uniform panel references: base colour
@@ -1794,33 +1784,6 @@ mod tests {
             (single / samples as f64) as f32,
             (multiple / samples as f64) as f32,
         )
-    }
-
-    /// The specular factor scales both Fresnel ends.
-    ///
-    /// `KHR_materials_specular` sets the grazing end to the factor itself, so
-    /// F90 is 1, 0.5 and 0 at those factors; F0 is the factor times the IOR's
-    /// normal-incidence reflectance. The Kulla-Conty average Fresnel follows,
-    /// and a zero factor has no reflection at any angle.
-    #[test]
-    fn the_specular_factor_scales_both_fresnel_ends() {
-        for (factor, f0, expected_average) in [
-            (1.0_f32, 0.04_f32, 0.085714_f32),
-            (0.5, 0.02, 0.042857),
-            (0.25, 0.01, 0.021429),
-            (0.0, 0.0, 0.0),
-        ] {
-            assert_eq!(dielectric_fresnel(0.0, f0, factor), factor);
-            assert_eq!(dielectric_fresnel(1.0, f0, factor), f0);
-            let average = f0 + (factor - f0) / 21.0;
-            assert!(
-                (average - expected_average).abs() <= 1e-5,
-                "factor {factor}: the Kulla-Conty average is {average}"
-            );
-        }
-        assert_eq!(dielectric_fresnel(0.0, 0.0, 0.0), 0.0);
-        assert_eq!(dielectric_fresnel(0.5, 0.0, 0.0), 0.0);
-        assert_eq!(dielectric_fresnel(1.0, 0.0, 0.0), 0.0);
     }
 
     /// The multiple-scatter mixture bounds one bounce's weight.

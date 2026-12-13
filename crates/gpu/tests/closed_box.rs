@@ -321,7 +321,7 @@ fn the_closed_box_follows_the_truncated_bounce_series() {
 fn the_specular_closed_box_follows_the_total_reflectance_series() {
     // The scalar reference carries the lobe's sphere albedo as a Lambertian
     // reflectance. The directional lobe spreads the reflected light a little,
-    // so the deep terms sit up to about 1.4 per cent below the scalar series.
+    // so the deep terms sit up to about 1.2 per cent above the scalar series.
     // The acceptance bar for the box level is 1.5 per cent.
     const TOLERANCE: f32 = 0.015;
     let scene = box_scene_with(1.0);
