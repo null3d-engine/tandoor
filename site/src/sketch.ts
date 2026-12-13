@@ -47,6 +47,12 @@ const SWAP_SECONDS = 0.3;
 const DIP_SHARE = 0.3;
 
 /**
+ * The tone curve of each look. The day curve keeps the clipped sun pool's
+ * colour and grain; the night's approved grade was set on AgX.
+ */
+const TONE: Record<Mode, "neutral" | "agx"> = { day: "neutral", night: "agx" };
+
+/**
  * A node of a loaded model that can take a light intensity, such as a glTF
  * punctual light. The model's own lights are switched off because its baked
  * map already holds their light.
@@ -124,7 +130,7 @@ export default defineSketch(async (ctx) => {
 
 	scene.setEnvironment(environment, { intensity: config.look.day.environment });
 	scene.setBackground(config.look.day.background);
-	post.set({ toneMapping: "neutral", exposure: config.look.day.exposure });
+	post.set({ toneMapping: TONE.day, exposure: config.look.day.exposure });
 
 	const camera = scene.createPerspectiveCamera({
 		fov: config.camera.fov,
@@ -223,7 +229,7 @@ export default defineSketch(async (ctx) => {
 		paint(mode === "day" ? dayMap : nightMap!);
 		scene.setEnvironment(environment, { intensity: look.environment });
 		scene.setBackground(look.background);
-		post.set({ exposure: look.exposure });
+		post.set({ toneMapping: TONE[mode], exposure: look.exposure });
 		probe.capture();
 		current = mode;
 	}
