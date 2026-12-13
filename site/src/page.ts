@@ -34,6 +34,54 @@ const mode = createModeSwitch(modeButton, (target, reduced) => {
 
 const probe = new URLSearchParams(location.search).has("probe");
 
+interface MapMetadata {
+	width?: unknown;
+	height?: unknown;
+	encoding?: unknown;
+}
+
+function atlasLabel(meta: MapMetadata): string | null {
+	const { width, height } = meta;
+	if (typeof width !== "number" || typeof height !== "number" || width < 1 || height < 1) {
+		return null;
+	}
+	return width === height ? `${width}²` : `${width}×${height}`;
+}
+
+async function loadFooterSizes(): Promise<void> {
+	const base = `${import.meta.env.BASE_URL}demo/`;
+	try {
+		const config = (await (await fetch(`${base}demo.json`)).json()) as {
+			lightMap?: unknown;
+			nightLightMap?: unknown;
+		};
+		const read = async (name: unknown): Promise<MapMetadata | null> => {
+			if (typeof name !== "string" || !name) return null;
+			const response = await fetch(`${base}${name}`);
+			if (!response.ok) return null;
+			return (await response.json()) as MapMetadata;
+		};
+		const [day, night] = await Promise.all([
+			read(config.lightMap),
+			read(config.nightLightMap),
+		]);
+		const dayLine = document.querySelector<HTMLElement>('[data-meta="day"]');
+		const nightLine = document.querySelector<HTMLElement>('[data-meta="night"]');
+		const dayLabel = day ? atlasLabel(day) : null;
+		const nightLabel = night ? atlasLabel(night) : null;
+		if (dayLine && dayLabel) dayLine.textContent = `${dayLabel} day`;
+		if (nightLine && nightLabel) {
+			const encoding =
+				night && typeof night.encoding === "string" ? night.encoding : "rgb8";
+			nightLine.textContent = `${nightLabel} night ${encoding} light maps`;
+		}
+	} catch {
+		// The static values stand in when the manifests cannot be read.
+	}
+}
+
+void loadFooterSizes();
+
 canvas.addEventListener(
 	"wheel",
 	(event) => {
