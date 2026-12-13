@@ -19,15 +19,19 @@
 //! - Later terms apply the same diffuse transport operator. The public CPU
 //!   reference `scripts/closed_box_reference.py` (cosine-weighted paths,
 //!   1,000,000 paths, seed 12345, 9 bounces) gives the cumulative means
-//!   0.747723, 1.091774, 1.259815 and 1.421037 at 1, 2, 3 and 8 bounces.
-//!   `EXPECTED` holds those values rounded to four decimals.
+//!   0.737413, 1.072041, 1.233226 and 1.383994 at 1, 2, 3 and 8 bounces at
+//!   the attenuated diffuse closure 0.4931056. `DIFFUSE_REFERENCE` holds
+//!   those values.
 //! - The neutral-specular box applies the layered per-bounce reflectance: the
-//!   attenuated diffuse closure, the measured retention 0.9862112 at roughness
-//!   one times base colour 0.5, plus the specular lobe's sphere albedo
-//!   0.0199739, so 0.5130795. The same script at that reflectance gives the
-//!   first-bounce quadrature 0.767592 and the cumulative means 0.767283,
-//!   1.129569, 1.311145 and 1.493887 at 1, 2, 3 and 8 bounces.
-//!   `SPECULAR_EXPECTED` holds those values rounded to four decimals.
+//!   attenuated diffuse closure 0.4931056 plus the specular lobe's sphere
+//!   albedo 0.0139003 with the exact dielectric Fresnel, the height-correlated
+//!   masking-shadowing term and the reciprocal-energy multiple-scatter
+//!   scaling, so 0.5070059. The same script at that reflectance gives the
+//!   first-bounce quadrature 0.758506 and the cumulative means 0.758200,
+//!   1.111960, 1.287164 and 1.459629 at 1, 2, 3 and 8 bounces.
+//!   `SPECULAR_EXPECTED` holds those values rounded to four decimals. The
+//!   directional lobe spreads the reflected light, so the measured deep terms
+//!   sit up to about 1.2 per cent above the scalar series.
 //!
 //! The estimator's standard error is about 0.2 per cent at 65,536 samples
 //! (one sigma), so the tolerance is 0.5 per cent: about 2.5 sigma, which
@@ -80,17 +84,18 @@ const EXPECTED: [(u32, f32); 4] = [(1, 0.7477), (2, 1.0918), (3, 1.2598), (8, 1.
 /// The DIFFUSE-indirect pass stores the incident light with the bounce
 /// surface's attenuated diffuse closure: the measured retention 0.9862112 at
 /// roughness one times base colour 0.5, 0.4931056 here. The specular lobe adds
-/// its sphere albedo, 0.0199739 with the height-correlated masking-shadowing
-/// term and the reciprocal-energy multiple-scatter scaling. The layered
-/// per-bounce reflectance is 0.5130795, and `scripts/closed_box_reference.py`
-/// at that reflectance gives these cumulative means. The unattenuated series
-/// remains the tracer's product-contract check.
+/// its sphere albedo, 0.0139003 with the exact dielectric Fresnel, the
+/// height-correlated masking-shadowing term and the reciprocal-energy
+/// multiple-scatter scaling. The layered per-bounce reflectance is 0.5070059,
+/// and `scripts/closed_box_reference.py` at that reflectance gives these
+/// cumulative means. The unattenuated series remains the tracer's
+/// product-contract check.
 ///
 /// This is a transport and parity check of the bounce series at the pass's
 /// own per-bounce reflectance. It is not an independent lobe-energy oracle;
 /// the lobe's energy is tested by the core white-metal and coloured-metal
 /// directional-reflectance integrals and their Cycles points.
-const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7673), (2, 1.1296), (3, 1.3111), (8, 1.4939)];
+const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7582), (2, 1.1120), (3, 1.2872), (8, 1.4596)];
 
 /// One inward-facing quad as four positions, four normals and two triangles.
 fn quad(corners: [[f32; 3]; 4], normal: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
@@ -427,15 +432,15 @@ fn the_diffuse_only_switch_returns_the_diffuse_series() {
 }
 
 /// The one-specular series at the neutral specular factor: one reflection at
-/// each hit and no continuation, measured on the software path. The specular
-/// part is mode-independent, so each value is the diffuse-only series plus
-/// the specular term 0.020648, 0.030695, 0.036016 and 0.041128 at 1, 2, 3
-/// and 8 bounces.
+/// each hit and no continuation, measured on the software path with the exact
+/// dielectric Fresnel. The specular part is mode-independent, so each value
+/// is the diffuse-only series plus the specular term 0.020787, 0.031231,
+/// 0.036733 and 0.041913 at 1, 2, 3 and 8 bounces.
 const ONE_SPECULAR_EXPECTED: [(u32, f32); 4] = [
-    (1, 0.758_061),
-    (2, 1.102_736),
-    (3, 1.269_242),
-    (8, 1.425_122),
+    (1, 0.758_200),
+    (2, 1.103_272),
+    (3, 1.269_959),
+    (8, 1.425_907),
 ];
 
 #[test]

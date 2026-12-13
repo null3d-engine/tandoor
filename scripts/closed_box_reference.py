@@ -3,10 +3,10 @@
 A 2 m interior cube (x, y, z from -1 to 1 m), base colour 0.5 on every face,
 and a 100 W point lamp at the centre. The floor centre is the probe. The
 DIFFUSE-indirect pass stores the incident light with the bounce surface's
-unattenuated diffuse closure, 0.5, plus the specular lobe's sphere albedo,
-0.0199739 at roughness one with the height-correlated masking-shadowing term
-and the reciprocal-energy multiple-scatter scaling. The total per-bounce
-reflectance is 0.5199739.
+attenuated diffuse closure, 0.4931056, plus the specular lobe's sphere albedo,
+0.0139003 at roughness one with the exact dielectric Fresnel, the
+height-correlated masking-shadowing term and the reciprocal-energy
+multiple-scatter scaling. The total per-bounce reflectance is 0.5070059.
 
 Two independent computations:
 
@@ -29,7 +29,7 @@ import random
 HALF = 1.0
 DIFFUSE_RETENTION = 0.9862112
 BASE_COLOUR = 0.5
-SPECULAR_ALBEDO = 0.0199739
+SPECULAR_ALBEDO = 0.0139003
 DIFFUSE_ONLY = DIFFUSE_RETENTION * BASE_COLOUR
 TOTAL = DIFFUSE_ONLY + SPECULAR_ALBEDO
 WATTS = 100.0

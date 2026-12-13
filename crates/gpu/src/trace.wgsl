@@ -924,6 +924,32 @@ fn smith_g2(n_dot_i: f32, n_dot_o: f32, alpha_sq: f32) -> f32 {
 /// The dielectric F0 at the neutral glTF specular factor and IOR.
 const NEUTRAL_DIELECTRIC_F0: f32 = 0.04;
 
+/// The exact unpolarised dielectric Fresnel at one cosine.
+///
+/// The glTF specular factor scales the whole curve, so F0 is the factor times
+/// the IOR's normal-incidence reflectance and F90 is the factor. The IOR is
+/// recovered from that ratio. The curve is the average of the two
+/// polarisations from the Fresnel equations, and it meets F0 at normal
+/// incidence and F90 at grazing. Schlick's polynomial underestimates it
+/// through the mid angles.
+fn dielectric_fresnel(cosine: f32, f0: f32, f90: f32) -> f32 {
+    let factor = clamp(f90, 0.0, 1.0);
+    if factor <= 0.0 {
+        return 0.0;
+    }
+    let normal = clamp(f0 / factor, 0.0, 0.999999);
+    let root = sqrt(normal);
+    let ior = (1.0 + root) / (1.0 - root);
+    let view = clamp(cosine, 0.0, 1.0);
+    let sin_i = sqrt(max(1.0 - view * view, 0.0));
+    let sin_t = sin_i / ior;
+    let cos_t = sqrt(max(1.0 - sin_t * sin_t, 0.0));
+    let parallel = (ior * view - cos_t) / max(ior * view + cos_t, 1.0e-8);
+    let perpendicular = (view - ior * cos_t) / max(view + ior * cos_t, 1.0e-8);
+    let exact = 0.5 * (parallel * parallel + perpendicular * perpendicular);
+    return factor * clamp(exact, 0.0, 1.0);
+}
+
 /// The luminance weights the light choice and lobe split read.
 const LIGHT_LUMA: vec3f = vec3f(0.2126, 0.7152, 0.0722);
 
@@ -1032,10 +1058,9 @@ fn dielectric_specular(
     // factor of zero removes the reflection at every angle.
     let f90 = clamp(bitcast<f32>(material.buckets.z), 0.0, 1.0);
     // The half-vector and view dot can round just above one when the light
-    // sits on the mirror direction; the Schlick polynomial then takes a
-    // negative base and pow returns NaN. Clamp the cosine to its interval.
+    // sits on the mirror direction; clamp the cosine to its interval.
     let fresnel_cosine = clamp(dot(half, outgoing), 0.0, 1.0);
-    let fresnel = f0 + (f90 - f0) * pow(1.0 - fresnel_cosine, 5.0);
+    let fresnel = dielectric_fresnel(fresnel_cosine, f0, f90);
     // Two grazing cosines multiply to a value below the smallest subnormal, and
     // a GPU that flushes that intermediate to zero turns the quotient into an
     // infinity. Scaling the denominator by 1e8 keeps it near four instead of

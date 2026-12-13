@@ -892,11 +892,11 @@ fn material_sample(material: &Material, uv: [f32; 2], images: &[TextureImage]) -
 
 /// The pass's diffuse closure at one bounce surface.
 ///
-/// The DIFFUSE-indirect bake pass stores the incident light, so the diffuse
-/// closure is the base albedo times one minus metalness. The renderer's
-/// specular-layer attenuation does not gate this pass.
-fn diffuse_weight(_material: &Material, _roughness: f32) -> f32 {
-    1.0
+/// The layered response keeps the measured diffuse retention and scales its
+/// complement by the material's specular share. The unattenuated share counts
+/// the diffuse and the specular lobe twice.
+fn diffuse_weight(material: &Material, roughness: f32) -> f32 {
+    1.0 - (1.0 - specular_energy_weight(roughness)) * material.specular_share_scale()
 }
 
 fn diffuse_albedo(material: &Material, sample: &MaterialSample) -> [f32; 3] {
@@ -945,6 +945,29 @@ fn half_vector(incoming: [f32; 3], outgoing: [f32; 3]) -> [f32; 3] {
     normalize(sum)
 }
 
+/// The exact unpolarised dielectric Fresnel at one cosine.
+///
+/// The specular factor scales the whole curve; the IOR is recovered from the
+/// ratio of F0 to that factor. The curve averages the two polarisations and
+/// meets F0 at normal incidence and the factor at grazing.
+fn dielectric_fresnel(cosine: f32, f0: f32, f90: f32) -> f32 {
+    let factor = f90.clamp(0.0, 1.0);
+    if factor <= 0.0 {
+        return 0.0;
+    }
+    let normal = (f0 / factor).clamp(0.0, 0.999_999);
+    let root = normal.sqrt();
+    let ior = (1.0 + root) / (1.0 - root);
+    let cosine = cosine.clamp(0.0, 1.0);
+    let sin_i = (1.0 - cosine * cosine).max(0.0).sqrt();
+    let sin_t = sin_i / ior;
+    let cos_t = (1.0 - sin_t * sin_t).max(0.0).sqrt();
+    let parallel = (ior * cosine - cos_t) / (ior * cosine + cos_t).max(1.0e-8);
+    let perpendicular = (cosine - ior * cos_t) / (cosine + ior * cos_t).max(1.0e-8);
+    let exact = 0.5 * (parallel * parallel + perpendicular * perpendicular);
+    factor * exact.clamp(0.0, 1.0)
+}
+
 fn dielectric_specular(
     material: &Material,
     sample: &MaterialSample,
@@ -970,7 +993,7 @@ fn dielectric_specular(
     let f0 = (0.04 * material.specular_share_scale()).clamp(0.0, 1.0);
     let f90 = material.specular_factor.clamp(0.0, 1.0);
     let fresnel_cosine = dot(half, outgoing).clamp(0.0, 1.0);
-    let fresnel = f0 + (f90 - f0) * (1.0 - fresnel_cosine).powi(5);
+    let fresnel = dielectric_fresnel(fresnel_cosine, f0, f90);
     // The scaled denominator mirrors the shader's flush-safe form.
     let single =
         distribution * geometry * fresnel / (4.0e8 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4)) * 1.0e8;
