@@ -103,6 +103,12 @@ async function start(): Promise<void> {
 		const runtime = await createEngine({
 			canvas,
 			sketch: new URL("./sketch.ts", import.meta.url),
+			// The room is small and static, so it takes the engine's best
+			// picture: four-sample MSAA, the full screen ratio up to two, and
+			// the densest preset the GPU path allows.
+			preset: "ultra",
+			antialias: "msaa",
+			maxPixelRatio: 2,
 			sketchData: { base: `${import.meta.env.BASE_URL}demo/`, probe },
 			onProgress: (progressStage) => {
 				if (progressStage === "sketch") {

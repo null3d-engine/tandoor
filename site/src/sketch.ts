@@ -57,7 +57,7 @@ function switchOff(node: unknown): void {
 }
 
 export default defineSketch(async (ctx) => {
-	const { scene, assets, post, data, page, input } = ctx;
+	const { scene, assets, post, data, page, input, quality } = ctx;
 	const { base, probe: cameraProbe } = data as SketchData;
 	const config = (await assets.loadJson(`${base}demo.json`)) as DemoConfig;
 
@@ -94,6 +94,9 @@ export default defineSketch(async (ctx) => {
 			material.set({
 				lightMapIntensity: config.lightMapIntensity,
 				lightMapMinRadiance: dayMap.floor,
+				// The map holds the room's diffuse light. The environment's
+				// diffuse would add a second, flat share of it.
+				environmentDiffuse: false,
 				probeReflections: metal,
 				envIntensity: metal ? 1 : 0,
 			});
@@ -115,9 +118,13 @@ export default defineSketch(async (ctx) => {
 		intensity: 1,
 	});
 
+	// The scene draws at the canvas's full resolution: the frame governor may
+	// lower its settings, but it never upscales a smaller buffer.
+	quality.set({ minRenderScale: 1, maxRenderScale: 1, maxAnisotropy: 16 });
+
 	scene.setEnvironment(environment, { intensity: config.look.day.environment });
 	scene.setBackground(config.look.day.background);
-	post.set({ toneMapping: "agx", exposure: config.look.day.exposure });
+	post.set({ toneMapping: "neutral", exposure: config.look.day.exposure });
 
 	const camera = scene.createPerspectiveCamera({
 		fov: config.camera.fov,
