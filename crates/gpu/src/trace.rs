@@ -2407,6 +2407,88 @@ fn offset3(end: [f32; 3], start: [f32; 3]) -> [f32; 3] {
     [end[0] - start[0], end[1] - start[1], end[2] - start[2]]
 }
 
+/// True when a segment meets a triangle, its boundary included.
+fn segment_meets_triangle(start: [f32; 3], end: [f32; 3], triangle: [[f32; 3]; 3]) -> bool {
+    let direction = offset3(end, start);
+    let edge_a = offset3(triangle[1], triangle[0]);
+    let edge_b = offset3(triangle[2], triangle[0]);
+    let normal = cross3(direction, edge_b);
+    let determinant = dot3(edge_a, normal);
+    if determinant.abs() < 1e-12 {
+        return false;
+    }
+    let inverse = 1.0 / determinant;
+    let from_corner = offset3(start, triangle[0]);
+    let second = inverse * dot3(from_corner, normal);
+    if second < -1e-6 || second > 1.0 + 1e-6 {
+        return false;
+    }
+    let across = cross3(from_corner, edge_a);
+    let third = inverse * dot3(direction, across);
+    if third < -1e-6 || second + third > 1.0 + 1e-6 {
+        return false;
+    }
+    let along = inverse * dot3(edge_b, across);
+    (-1e-6..=1.0 + 1e-6).contains(&along)
+}
+
+/// True when two triangles cross or touch.
+///
+/// A ray that meets the line where the surfaces intersect can take the same
+/// distance to either triangle, so both are treated as ties.
+fn triangles_intersect(first: [[f32; 3]; 3], second: [[f32; 3]; 3]) -> bool {
+    for edge in 0..3 {
+        if segment_meets_triangle(first[edge], first[(edge + 1) % 3], second)
+            || segment_meets_triangle(second[edge], second[(edge + 1) % 3], first)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when a point lies strictly inside a triangle by `tolerance`.
+///
+/// A shared corner of two adjacent triangles lies on the boundary, so the
+/// strict test keeps a same-mesh pair from marking the whole mesh.
+fn point_inside_triangle(
+    point: [f32; 3],
+    triangle: [[f32; 3]; 3],
+    normal: [f32; 3],
+    tolerance: f32,
+) -> bool {
+    if plane_distance(normal, triangle[0], point) > tolerance {
+        return false;
+    }
+    for edge in 0..3 {
+        let start = triangle[edge];
+        let end = triangle[(edge + 1) % 3];
+        let along = offset3(end, start);
+        let length = dot3(along, along).sqrt();
+        if length == 0.0 {
+            return false;
+        }
+        let to_point = offset3(point, start);
+        let across = dot3(cross3(along, to_point), normal) / length;
+        if across < tolerance {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when one of a triangle's corners lies strictly inside another's face.
+fn corner_inside_surface(
+    corners: [[f32; 3]; 3],
+    surface: [[f32; 3]; 3],
+    normal: [f32; 3],
+    tolerance: f32,
+) -> bool {
+    corners
+        .iter()
+        .any(|&point| point_inside_triangle(point, surface, normal, tolerance))
+}
+
 /// True when a point lies on a triangle's face within `tolerance`.
 fn point_meets_triangle(
     point: [f32; 3],
@@ -2558,34 +2640,68 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
         let alignment =
             normal[0] * other_normal[0] + normal[1] * other_normal[1] + normal[2] * other_normal[2];
         if alignment.abs() < 0.999 {
-            // A T-junction ends one surface on the other: a corner of one
-            // triangle lies on the other's face. A ray through that contact
-            // can take either surface at the same distance. Only a cross-mesh
-            // contact qualifies; every pair of adjacent triangles inside one
-            // mesh shares such a corner, so a same-mesh test would mark the
-            // whole mesh.
-            if triangles[other].mesh == triangles[index].mesh {
-                return;
-            }
             let touching = other_min[0] <= max[0]
                 && min[0] <= other_max[0]
                 && other_min[1] <= max[1]
                 && min[1] <= other_max[1]
                 && other_min[2] <= max[2]
                 && min[2] <= other_max[2];
-            if touching
-                && (corner_meets_surface(
-                    triangles[index].positions,
-                    triangles[other].positions,
-                    other_normal,
-                    tolerance,
-                ) || corner_meets_surface(
-                    triangles[other].positions,
-                    triangles[index].positions,
-                    normal,
-                    tolerance,
-                ))
-            {
+            if touching {
+                let same_mesh = triangles[other].mesh == triangles[index].mesh;
+                // Two triangles inside one mesh that share a corner are the
+                // ordinary vertex fan, not a T-junction; the exact vertex bits
+                // tell them apart from a true crossing.
+                let shared_corner = same_mesh
+                    && triangles[index].positions.iter().any(|corner| {
+                        triangles[other].positions.iter().any(|other_corner| {
+                            corner.map(f32::to_bits) == other_corner.map(f32::to_bits)
+                        })
+                    });
+                // Surfaces that cross or touch meet on a line where a ray can
+                // take the same distance to either one.
+                if !shared_corner
+                    && triangles_intersect(triangles[index].positions, triangles[other].positions)
+                {
+                    flagged[index] = true;
+                    flagged[other] = true;
+                    return;
+                }
+                // A corner of one triangle that lies strictly inside another
+                // of the same mesh is a T-junction. The boundary case is the
+                // ordinary adjacency of two triangles that share a corner, so
+                // only a strict interior contact qualifies.
+                if same_mesh
+                    && (corner_inside_surface(
+                        triangles[index].positions,
+                        triangles[other].positions,
+                        other_normal,
+                        tolerance,
+                    ) || corner_inside_surface(
+                        triangles[other].positions,
+                        triangles[index].positions,
+                        normal,
+                        tolerance,
+                    ))
+                {
+                    flagged[index] = true;
+                    flagged[other] = true;
+                }
+                return;
+            }
+            if triangles[other].mesh == triangles[index].mesh {
+                return;
+            }
+            if corner_meets_surface(
+                triangles[index].positions,
+                triangles[other].positions,
+                other_normal,
+                tolerance,
+            ) || corner_meets_surface(
+                triangles[other].positions,
+                triangles[index].positions,
+                normal,
+                tolerance,
+            ) {
                 flagged[index] = true;
                 flagged[other] = true;
             }
@@ -4367,6 +4483,24 @@ mod tests {
         let flagged = ambiguous_set(vec![
             raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
             raster_triangle(1, [[0.5, 0.5, 0.0], [0.5, 0.5, 2.0], [1.5, 0.5, 2.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn crossing_surfaces_are_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(1, [[0.5, 0.5, -1.0], [0.5, 0.5, 1.0], [1.5, 0.5, 0.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_same_mesh_corner_inside_another_face_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(0, [[0.5, 0.5, 0.0], [0.5, 0.5, 2.0], [1.5, 0.5, 2.0]]),
         ]);
         assert_eq!(flagged, vec![true, true]);
     }
