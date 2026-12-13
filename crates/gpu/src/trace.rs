@@ -2678,89 +2678,10 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
         let other_normal = bounds[other].2;
         let alignment =
             normal[0] * other_normal[0] + normal[1] * other_normal[1] + normal[2] * other_normal[2];
-        if alignment.abs() < 0.999 {
-            let touching = other_min[0] <= max[0]
-                && min[0] <= other_max[0]
-                && other_min[1] <= max[1]
-                && min[1] <= other_max[1]
-                && other_min[2] <= max[2]
-                && min[2] <= other_max[2];
-            if touching {
-                let same_mesh = triangles[other].mesh == triangles[index].mesh;
-                // Two triangles inside one mesh that share a corner are the
-                // ordinary vertex fan. The comparison uses the face tolerance,
-                // so a watertight fan whose duplicate corner differs by a
-                // last-bit rounding still counts as shared. Contact within the
-                // same tolerance of the corner is adjacency, not a crossing.
-                let mut shared = [[0.0_f32; 3]; 3];
-                let mut shared_count = 0;
-                if same_mesh {
-                    for corner in triangles[index].positions {
-                        if triangles[other].positions.iter().any(|&other_corner| {
-                            distance_squared(corner, other_corner) <= tolerance * tolerance
-                        }) {
-                            shared[shared_count] = corner;
-                            shared_count += 1;
-                        }
-                    }
-                }
-                let shared = &shared[..shared_count];
-                // Surfaces that cross or touch meet on a line where a ray can
-                // take the same distance to either one. The test runs for every
-                // pair, because a shared corner does not stop a crossing
-                // elsewhere along the surface.
-                if triangles_intersect(
-                    triangles[index].positions,
-                    triangles[other].positions,
-                    shared,
-                    tolerance,
-                ) {
-                    flagged[index] = true;
-                    flagged[other] = true;
-                    return;
-                }
-                // A corner of one triangle that lies strictly inside another
-                // of the same mesh, with no shared corner, is a T-junction. The
-                // boundary case is the ordinary adjacency of two triangles that
-                // share a corner, so that pair is left to the crossing test.
-                if same_mesh
-                    && shared.is_empty()
-                    && (corner_inside_surface(
-                        triangles[index].positions,
-                        triangles[other].positions,
-                        other_normal,
-                        tolerance,
-                    ) || corner_inside_surface(
-                        triangles[other].positions,
-                        triangles[index].positions,
-                        normal,
-                        tolerance,
-                    ))
-                {
-                    flagged[index] = true;
-                    flagged[other] = true;
-                }
-                return;
-            }
-            if triangles[other].mesh == triangles[index].mesh {
-                return;
-            }
-            if corner_meets_surface(
-                triangles[index].positions,
-                triangles[other].positions,
-                other_normal,
-                tolerance,
-            ) || corner_meets_surface(
-                triangles[other].positions,
-                triangles[index].positions,
-                normal,
-                tolerance,
-            ) {
-                flagged[index] = true;
-                flagged[other] = true;
-            }
-            return;
-        }
+        // Two triangles whose planes agree within the face tolerance never
+        // cross each other's plane, so their tie comes from an overlap in
+        // area. Every other pair may cross, whatever the angle between the
+        // normals.
         let second_plane = triangle_coplanar(
             triangles[other].positions,
             triangles[index].positions[0],
@@ -2773,17 +2694,103 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
             other_normal,
             tolerance,
         );
+        let coplanar = second_plane && first_plane;
+        if !coplanar {
+            let same_mesh = triangles[other].mesh == triangles[index].mesh;
+            // Two triangles inside one mesh that share a corner are the
+            // ordinary vertex fan. The comparison uses the face tolerance, so
+            // a watertight fan whose duplicate corner differs by a last-bit
+            // rounding still counts as shared. Contact within the same
+            // tolerance of the corner is adjacency, not a crossing.
+            let mut shared = [[0.0_f32; 3]; 3];
+            let mut shared_count = 0;
+            if same_mesh {
+                for corner in triangles[index].positions {
+                    if triangles[other].positions.iter().any(|&other_corner| {
+                        distance_squared(corner, other_corner) <= tolerance * tolerance
+                    }) {
+                        shared[shared_count] = corner;
+                        shared_count += 1;
+                    }
+                }
+            }
+            let shared = &shared[..shared_count];
+            // Surfaces that cross or touch meet on a line where a ray can take
+            // the same distance to either one. The test runs for every
+            // non-coplanar pair, so a shallow crossing cannot fall between it
+            // and the coplanar test.
+            if triangles_intersect(
+                triangles[index].positions,
+                triangles[other].positions,
+                shared,
+                tolerance,
+            ) {
+                flagged[index] = true;
+                flagged[other] = true;
+                return;
+            }
+            if alignment.abs() < 0.999 {
+                let touching = other_min[0] <= max[0]
+                    && min[0] <= other_max[0]
+                    && other_min[1] <= max[1]
+                    && min[1] <= other_max[1]
+                    && other_min[2] <= max[2]
+                    && min[2] <= other_max[2];
+                if touching {
+                    // A corner of one triangle that lies strictly inside
+                    // another of the same mesh, with no shared corner, is a
+                    // T-junction. The boundary case is the ordinary adjacency
+                    // of two triangles that share a corner, so that pair is
+                    // left to the crossing test.
+                    if same_mesh
+                        && shared.is_empty()
+                        && (corner_inside_surface(
+                            triangles[index].positions,
+                            triangles[other].positions,
+                            other_normal,
+                            tolerance,
+                        ) || corner_inside_surface(
+                            triangles[other].positions,
+                            triangles[index].positions,
+                            normal,
+                            tolerance,
+                        ))
+                    {
+                        flagged[index] = true;
+                        flagged[other] = true;
+                    }
+                    return;
+                }
+                if same_mesh {
+                    return;
+                }
+                if corner_meets_surface(
+                    triangles[index].positions,
+                    triangles[other].positions,
+                    other_normal,
+                    tolerance,
+                ) || corner_meets_surface(
+                    triangles[other].positions,
+                    triangles[index].positions,
+                    normal,
+                    tolerance,
+                ) {
+                    flagged[index] = true;
+                    flagged[other] = true;
+                }
+                return;
+            }
+            return;
+        }
         // Coplanar surfaces that overlap in area return the same distance to a
         // ray through the shared patch. Surfaces that only meet at an edge or
         // a corner share no area, and the edge check in the shader covers a
         // ray that lands there.
-        if second_plane
-            && first_plane
-            && coplanar_overlap_area(
-                normal,
-                triangles[index].positions,
-                triangles[other].positions,
-            ) > 1e-10
+        if coplanar_overlap_area(
+            normal,
+            triangles[index].positions,
+            triangles[other].positions,
+        ) > 1e-10
         {
             flagged[index] = true;
             flagged[other] = true;
@@ -4641,6 +4648,51 @@ mod tests {
         let flagged = ambiguous_set(vec![
             raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
             raster_triangle(0, [[next, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 1.0]]),
+        ]);
+        assert_eq!(flagged, vec![false, false]);
+    }
+
+    #[test]
+    fn a_watertight_fan_inside_the_face_tolerance_is_not_ambiguous() {
+        // The corner offset is larger than the absolute floor but smaller
+        // than the face tolerance of this extent, so only the face tolerance
+        // treats the pair as a fan.
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [0.0, 100.0, 0.0]]),
+            raster_triangle(
+                0,
+                [[100.0, 5e-5, 0.0], [100.0, 100.0, 0.0], [100.0, 0.0, 100.0]],
+            ),
+        ]);
+        assert_eq!(flagged, vec![false, false]);
+    }
+
+    #[test]
+    fn a_shallow_crossing_with_a_shared_corner_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]]),
+            raster_triangle(0, [[0.0, 0.0, 0.0], [10.0, 0.0, 0.2], [0.0, 10.0, -0.1]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn an_edge_on_edge_touch_without_penetration_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(0, [[1.0, -1.0, -1.0], [1.0, 1.0, 1.0], [2.0, -2.0, 0.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_short_crossing_within_the_face_tolerance_of_a_corner_is_not_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            raster_triangle(
+                0,
+                [[0.0, 0.0, 0.0], [5e-5, -5e-5, 2e-4], [5e-5, 5e-5, -2e-4]],
+            ),
         ]);
         assert_eq!(flagged, vec![false, false]);
     }
