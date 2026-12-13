@@ -935,6 +935,26 @@ fn two_software_runs_write_the_same_exr() {
 }
 
 #[test]
+fn a_light_range_does_not_cut_the_radiance() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the light range: no GPU adapter is available");
+        return;
+    };
+    let bake = fixture_bake(0.0, 1, 0, false);
+    let scene = fixture_scene();
+    let raster = raster(&bake, &scene);
+    let plain = trace(&device, &queue, &bake, &scene, &raster, 1, true, None);
+
+    let mut ranged = bake.clone();
+    ranged.lights[0].range = Some(0.5);
+    let cut = trace(&device, &queue, &ranged, &scene, &raster, 1, true, None);
+    assert_eq!(
+        cut.radiance, plain.radiance,
+        "a custom light distance cut the radiance; the reference treats the light as unbounded"
+    );
+}
+
+#[test]
 fn two_hardware_uploads_write_the_same_page() {
     let Ok((_adapter, device, queue)) = open_device(true) else {
         tandoor_gpu::skip_without_ray_query_device(

@@ -220,7 +220,8 @@ struct GpuLight {
     direction: [f32; 4],
     /// The kind, the outer cone cosine, the spot blend width and the power.
     params: [f32; 4],
-    /// The shadow flag, the range, and the area's width and height.
+    /// The shadow flag, a spare word (the range is not applied), and the
+    /// area's width and height.
     params2: [f32; 4],
     /// The selection weight, a spare word, the emitter extent and a spare
     /// word. The direct/indirect split lives in the direct table and the kind
@@ -2531,7 +2532,9 @@ fn light_records(selection: &PageLights<'_>, gain: f32, reference: [f32; 3]) -> 
             ],
             params2: [
                 if light.cast_shadows { 1.0 } else { 0.0 },
-                light.range,
+                // The reference renderer treats every light as unbounded, so
+                // the custom distance is not applied to the radiance.
+                0.0,
                 light.area[0],
                 light.area[1],
             ],
