@@ -7,8 +7,8 @@
 	"nightBakeCommand": "target/release/tandoor bake <scratch>/home-room.glb <scratch>/site-night.bake.json --out <scratch>/bake-night --force --software",
 	"encodeCommand": "npx --yes @null3d/cli@0.2.11 assets lightmap encode bake/demo.exr out/light-map.json --gltf home-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --scale 8 --radiance-file light-map-radiance.bin",
 	"nightEncodeCommand": "npx --yes @null3d/cli@0.2.11 assets lightmap encode bake-night/demo.exr out/light-map-night.json --gltf home-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --scale 4 --radiance-file light-map-night-radiance.bin",
-	"tandoorCommit": "4e2037e",
-	"tandoorBinarySha256": "c9ff5473cc65a5332b11d7de81080299775b789e3683cfe1cbe04b241f87f09c",
+	"tandoorCommit": "c8bedb5",
+	"tandoorBinarySha256": "f4f286a44f7765996fe5b0dbe368462ae6f68ffc25489e7cefaf9059f41ad822",
 	"cliVersion": "0.2.11",
 	"engineVersion": "0.2.11",
 	"baseBakeDescription": "fixtures/home/home-room.bake.json",
@@ -106,25 +106,25 @@
 			"path": "site/public/demo/light-map.json",
 			"url": "demo/light-map.json",
 			"bytes": 574,
-			"sha256": "36f8fd2e505b17c77398fa46638dc5b65ea0129f0fcb2b54ce5afc06ff37e263"
+			"sha256": "39a84fa557f65e0d54be70aa9c84178ee0e9da7126028a316630c7e8ce623c39"
 		},
 		{
 			"path": "site/public/demo/light-map-radiance.bin",
 			"url": "demo/light-map-radiance.bin",
 			"bytes": 2764800,
-			"sha256": "6dd09801c8e4c80e9259b086a39b04a7843d54b5d5740e924934afc1d1a1a82f"
+			"sha256": "8cbd15b534c85fd556bb39d5b1bebee2ab73ff38c1236ba1c4cfde5f051757cf"
 		},
 		{
 			"path": "site/public/demo/light-map-night.json",
 			"url": "demo/light-map-night.json",
 			"bytes": 586,
-			"sha256": "d810858272f1e31d10be5bc6423b56c3c5723b03a44899b1283dfe7c9d26a7bc"
+			"sha256": "c94696accab9424cc6b0342221fd1137de44aa4b1dbb15b7684d65b8533ba920"
 		},
 		{
 			"path": "site/public/demo/light-map-night-radiance.bin",
 			"url": "demo/light-map-night-radiance.bin",
 			"bytes": 2408448,
-			"sha256": "ad1ba594705838b79d304a5b98c2cb0a1140626601ad4826cb7092186a28520d"
+			"sha256": "e4d396a5403279903b487525f752a21093c0208ac0d828ca5fee8e361b2520fb"
 		},
 		{
 			"path": "site/public/demo/demo.json",
