@@ -888,13 +888,12 @@ fn material_surface(material: Material, uv: vec2f) -> MaterialSample {
 
 /// The diffuse share of the dielectric lobe at one roughness.
 ///
-/// The DIFFUSE-indirect bake pass stores the incident light; the diffuse
-/// closure at a bounce surface is its base albedo times one minus metalness.
-/// The specular-layer attenuation that the renderer applies is not part of
-/// the pass. The pass tests therefore use the unattenuated diffuse, and the
-/// renderer's energy conservation is tested separately.
+/// The layered response keeps the measured diffuse retention and scales its
+/// complement by the material's specular share. The unattenuated 1.0 counts
+/// the diffuse and the specular share twice, so the two together exceed the
+/// incoming light. A zero specular factor leaves the diffuse at 1.
 fn diffuse_weight(material: Material, roughness: f32) -> f32 {
-    return 1.0;
+    return 1.0 - (1.0 - specular_energy_weight(roughness)) * material.alpha.w;
 }
 
 /// The Smith masking term for one direction.

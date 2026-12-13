@@ -21,11 +21,12 @@
 //!   1,000,000 paths, seed 12345, 9 bounces) gives the cumulative means
 //!   0.747723, 1.091774, 1.259815 and 1.421037 at 1, 2, 3 and 8 bounces.
 //!   `EXPECTED` holds those values rounded to four decimals.
-//! - The neutral-specular box applies the pass's per-bounce reflectance: the
-//!   unattenuated diffuse closure 0.5 plus the specular lobe's sphere albedo
-//!   0.0199739, so 0.5199739. The same script at that reflectance gives the
-//!   first-bounce quadrature 0.777906 and the cumulative means 0.777593,
-//!   1.149681, 1.338675 and 1.533705 at 1, 2, 3 and 8 bounces.
+//! - The neutral-specular box applies the layered per-bounce reflectance: the
+//!   attenuated diffuse closure, the measured retention 0.9862112 at roughness
+//!   one times base colour 0.5, plus the specular lobe's sphere albedo
+//!   0.0199739, so 0.5130795. The same script at that reflectance gives the
+//!   first-bounce quadrature 0.767592 and the cumulative means 0.767283,
+//!   1.129569, 1.311145 and 1.493887 at 1, 2, 3 and 8 bounces.
 //!   `SPECULAR_EXPECTED` holds those values rounded to four decimals.
 //!
 //! The estimator's standard error is about 0.2 per cent at 65,536 samples
@@ -77,19 +78,19 @@ const EXPECTED: [(u32, f32); 4] = [(1, 0.7477), (2, 1.0918), (3, 1.2598), (8, 1.
 /// semantics.
 ///
 /// The DIFFUSE-indirect pass stores the incident light with the bounce
-/// surface's unattenuated diffuse closure: the base colour times one minus
-/// metalness, 0.5 here. The specular lobe adds its sphere albedo, 0.0199739 at
-/// roughness one with the height-correlated masking-shadowing term and the
-/// reciprocal-energy multiple-scatter scaling. The total per-bounce
-/// reflectance is 0.5199739, and `scripts/closed_box_reference.py` at that
-/// reflectance gives these cumulative means. The renderer's specular-layer attenuation is a
-/// separate conservation quantity and does not gate this pass.
+/// surface's attenuated diffuse closure: the measured retention 0.9862112 at
+/// roughness one times base colour 0.5, 0.4931056 here. The specular lobe adds
+/// its sphere albedo, 0.0199739 with the height-correlated masking-shadowing
+/// term and the reciprocal-energy multiple-scatter scaling. The layered
+/// per-bounce reflectance is 0.5130795, and `scripts/closed_box_reference.py`
+/// at that reflectance gives these cumulative means. The unattenuated series
+/// remains the tracer's product-contract check.
 ///
 /// This is a transport and parity check of the bounce series at the pass's
 /// own per-bounce reflectance. It is not an independent lobe-energy oracle;
 /// the lobe's energy is tested by the core white-metal and coloured-metal
 /// directional-reflectance integrals and their Cycles points.
-const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7776), (2, 1.1497), (3, 1.3387), (8, 1.5337)];
+const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7673), (2, 1.1296), (3, 1.3111), (8, 1.4939)];
 
 /// One inward-facing quad as four positions, four normals and two triangles.
 fn quad(corners: [[f32; 3]; 4], normal: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
@@ -358,19 +359,21 @@ fn the_specular_closed_box_follows_the_total_reflectance_series() {
 /// The CPU reference's cumulative means at 1, 2, 3 and 8 diffuse bounces,
 /// quoted to six figures. The switch test compares against these directly.
 const DIFFUSE_REFERENCE: [(u32, f32); 4] = [
-    (1, 0.747_723),
-    (2, 1.091_774),
-    (3, 1.259_815),
-    (8, 1.421_037),
+    (1, 0.737_413),
+    (2, 1.072_041),
+    (3, 1.233_226),
+    (8, 1.383_994),
 ];
 
 /// The diffuse-only switch removes the specular lobe completely.
 ///
-/// The surface carries the neutral specular factor, so its full-transport
-/// series is [`SPECULAR_EXPECTED`]. With the switch off, neither the direct
-/// light's specular reflection nor the specular continuation may enter, so
-/// the stored value must match the diffuse reference to six figures. The same
-/// input traced twice must give the same value bit for bit.
+/// The surface keeps the layered diffuse retention, so its per-bounce
+/// reflectance is 0.9862112 * 0.5 = 0.4931056. With the switch off, neither
+/// the direct light's specular reflection nor the specular continuation may
+/// enter, so the stored value must match the diffuse-only series that
+/// `scripts/closed_box_reference.py` gives at that reflectance (quadrature
+/// 0.737710). The same input traced twice must give the same value bit for
+/// bit.
 #[test]
 fn the_diffuse_only_switch_returns_the_diffuse_series() {
     let scene = box_scene_with(1.0);
@@ -424,14 +427,15 @@ fn the_diffuse_only_switch_returns_the_diffuse_series() {
 }
 
 /// The one-specular series at the neutral specular factor: one reflection at
-/// each hit and no continuation, measured on the software path. The values
-/// sit between the diffuse series and the full series, the expected order for
-/// the caustics-on term without specular interreflection.
+/// each hit and no continuation, measured on the software path. The specular
+/// part is mode-independent, so each value is the diffuse-only series plus
+/// the specular term 0.020648, 0.030695, 0.036016 and 0.041128 at 1, 2, 3
+/// and 8 bounces.
 const ONE_SPECULAR_EXPECTED: [(u32, f32); 4] = [
-    (1, 0.768_371),
-    (2, 1.122_469),
-    (3, 1.295_831),
-    (8, 1.462_165),
+    (1, 0.758_061),
+    (2, 1.102_736),
+    (3, 1.269_242),
+    (8, 1.425_122),
 ];
 
 #[test]

@@ -27,9 +27,11 @@ import math
 import random
 
 HALF = 1.0
-DIFFUSE_ALBEDO = 0.5
+DIFFUSE_RETENTION = 0.9862112
+BASE_COLOUR = 0.5
 SPECULAR_ALBEDO = 0.0199739
-ALBEDO = DIFFUSE_ALBEDO + SPECULAR_ALBEDO
+DIFFUSE_ONLY = DIFFUSE_RETENTION * BASE_COLOUR
+TOTAL = DIFFUSE_ONLY + SPECULAR_ALBEDO
 WATTS = 100.0
 PI = math.pi
 PROBE = (0.0, -HALF, 0.0)
@@ -75,7 +77,7 @@ def first_bounce_analytic() -> float:
                 v = -HALF + (j + 0.5) * step
                 subtotal += integrand(point(u, v), normal)
         total += subtotal * area
-    return ALBEDO / PI * total
+    return TOTAL / PI * total
 
 
 def intersect(origin, direction):
@@ -141,7 +143,7 @@ def lamp_irradiance_over_pi(point, normal):
     return WATTS * cosine / (4.0 * PI * PI * distance * distance)
 
 
-def path_series():
+def path_series(albedo):
     rng = random.Random(SEED)
     totals = [0.0] * (BOUNCES + 1)
     for _ in range(PATHS):
@@ -158,7 +160,7 @@ def path_series():
             hit = [ray_origin[i] + direction[i] * distance for i in range(3)]
             if sum(hit_normal[i] * direction[i] for i in range(3)) > 0.0:
                 hit_normal = tuple(-c for c in hit_normal)
-            throughput *= ALBEDO
+            throughput *= albedo
             path_sum += throughput * lamp_irradiance_over_pi(hit, hit_normal)
             totals[bounce] += path_sum
             origin = tuple(hit)
@@ -167,21 +169,26 @@ def path_series():
 
 
 def main():
-    print(f"first-bounce analytic quadrature: {first_bounce_analytic():.6f}")
-    values = path_series()
-    print(f"path tracer: {PATHS} paths, seed {SEED}, albedo {ALBEDO}")
-    previous_value = 0.0
-    previous_term = None
-    for bounce in range(1, BOUNCES + 1):
-        term = values[bounce] - previous_value
-        factor = term / previous_term if previous_term else math.nan
-        print(
-            f"  bounces={bounce}: {values[bounce]:.6f}"
-            f"  term={term:.6f}"
-            + (f"  factor={factor:.5f}" if previous_term else "")
-        )
-        previous_value = values[bounce]
-        previous_term = term
+    analytic = first_bounce_analytic()
+    print(f"first-bounce analytic quadrature at the total reflectance: {analytic:.6f}")
+    for name, albedo in (
+        ("diffuse-only", DIFFUSE_ONLY),
+        ("neutral-specular", TOTAL),
+    ):
+        print(f"{name}: albedo {albedo:.7f}, quadrature {analytic * albedo / TOTAL:.6f}")
+        values = path_series(albedo)
+        previous_value = 0.0
+        previous_term = None
+        for bounce in range(1, BOUNCES + 1):
+            term = values[bounce] - previous_value
+            factor = term / previous_term if previous_term else math.nan
+            print(
+                f"  bounces={bounce}: {values[bounce]:.6f}"
+                f"  term={term:.6f}"
+                + (f"  factor={factor:.5f}" if previous_term else "")
+            )
+            previous_value = values[bounce]
+            previous_term = term
 
 
 if __name__ == "__main__":
