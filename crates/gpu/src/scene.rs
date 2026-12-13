@@ -51,11 +51,18 @@ pub struct UploadedScene {
 /// The same three points in a different order make the same key, so a mesh and
 /// its LOD duplicate collapse to one structure triangle.
 fn canonical_triangle(positions: &[[f32; 3]], indices: [u32; 3]) -> [u32; 9] {
-    let mut vertices = [
+    canonical_vertices([
         positions[indices[0] as usize],
         positions[indices[1] as usize],
         positions[indices[2] as usize],
-    ];
+    ])
+}
+
+/// The sorted vertex bits of one triangle.
+///
+/// The same three points in a different order make the same key.
+pub(crate) fn canonical_vertices(positions: [[f32; 3]; 3]) -> [u32; 9] {
+    let mut vertices = positions;
     vertices.sort_by_key(|vertex| vertex.map(f32::to_bits));
     [
         vertices[0][0].to_bits(),

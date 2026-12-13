@@ -1217,7 +1217,9 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
     manifest
         .timings
         .insert("trace".to_owned(), inputs.traced.seconds);
-    if inputs.traced.bvh_seconds > 0.0 {
+    // The hardware path now also builds a hierarchy, but the recorded timing
+    // names the software path's structure, which the report labels.
+    if matches!(inputs.mode, TraceMode::Software) && inputs.traced.bvh_seconds > 0.0 {
         manifest
             .timings
             .insert("bvh".to_owned(), inputs.traced.bvh_seconds);

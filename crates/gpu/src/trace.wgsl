@@ -399,6 +399,100 @@ fn intersect_triangle(origin: vec3f, direction: vec3f, triangle: Triangle) -> Tr
 }
 
 
+/// The deterministic hierarchy over the flat triangle list.
+///
+/// The upload stores one word with the node count, then each node as eight
+/// words, then the leaf triangle order. A ray that meets an ambiguous
+/// triangle is traced here, so every process picks the same surface.
+@group(0) @binding(7) var<storage, read> bvh: array<u32>;
+
+const LEAF_FLAG: u32 = 0x80000000u;
+const STACK_SIZE: u32 = 64u;
+/// The high bit of a triangle's mask marks a surface that can tie with
+/// another surface at the same hit distance.
+const AMBIGUOUS_FLAG: u32 = 0x80000000u;
+
+struct BvhNode {
+    min: vec3f,
+    left: u32,
+    max: vec3f,
+    right: u32,
+};
+
+fn bvh_node(index: u32) -> BvhNode {
+    let at = 1u + index * 8u;
+    return BvhNode(
+        vec3f(
+            bitcast<f32>(bvh[at]),
+            bitcast<f32>(bvh[at + 1u]),
+            bitcast<f32>(bvh[at + 2u]),
+        ),
+        bvh[at + 3u],
+        vec3f(
+            bitcast<f32>(bvh[at + 4u]),
+            bitcast<f32>(bvh[at + 5u]),
+            bitcast<f32>(bvh[at + 6u]),
+        ),
+        bvh[at + 7u],
+    );
+}
+
+fn box_hit(node: BvhNode, origin: vec3f, inverse: vec3f, t_max: f32) -> bool {
+    let first = (node.min - origin) * inverse;
+    let second = (node.max - origin) * inverse;
+    let low = min(first, second);
+    let high = max(first, second);
+    let near = max(max(low.x, low.y), max(low.z, T_MIN));
+    let far = min(min(high.x, high.y), min(high.z, t_max));
+    return near <= far;
+}
+
+fn software_trace_ray(origin: vec3f, direction: vec3f, t_max: f32, cull_mask: u32) -> Hit {
+    if bvh[0] == 0u {
+        return miss();
+    }
+    let inverse = 1.0 / direction;
+    let order_base = 1u + bvh[0] * 8u;
+    var best = miss();
+    var best_t = t_max;
+    var stack: array<u32, STACK_SIZE>;
+    var top = 0u;
+    stack[0] = 0u;
+    top = 1u;
+    loop {
+        if top == 0u {
+            break;
+        }
+        top = top - 1u;
+        let node = bvh_node(stack[top]);
+        if !box_hit(node, origin, inverse, best_t) {
+            continue;
+        }
+        if (node.left & LEAF_FLAG) != 0u {
+            let first = node.left & ~LEAF_FLAG;
+            let count = node.right;
+            for (var index = 0u; index < count; index = index + 1u) {
+                let triangle_id = bvh[order_base + first + index];
+                let triangle = triangles[triangle_id];
+                if (triangle.info.z & cull_mask) == 0u {
+                    continue;
+                }
+                let result = intersect_triangle(origin, direction, triangle);
+                if result.hit != 0u && result.t < best_t {
+                    best_t = result.t;
+                    best = Hit(1u, triangle_id, result.bary, result.front);
+                }
+            }
+        } else {
+            stack[top] = node.left;
+            top = top + 1u;
+            stack[top] = node.right;
+            top = top + 1u;
+        }
+    }
+    return best;
+}
+
 // INSERT: trace_ray
 
 fn trace(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
