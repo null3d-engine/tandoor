@@ -1,8 +1,12 @@
 """The closed-box reference values that the GPU analytic test compares against.
 
-A 2 m interior cube (x, y, z from -1 to 1 m), Lambertian albedo 0.5 on every
-face, and a 100 W point lamp
-at the centre. The floor centre is the probe.
+A 2 m interior cube (x, y, z from -1 to 1 m), base colour 0.5 on every face,
+and a 100 W point lamp at the centre. The floor centre is the probe. The
+DIFFUSE-indirect pass stores the incident light with the bounce surface's
+unattenuated diffuse closure, 0.5, plus the specular lobe's sphere albedo,
+0.0199739 at roughness one with the height-correlated masking-shadowing term
+and the reciprocal-energy multiple-scatter scaling. The total per-bounce
+reflectance is 0.5199739.
 
 Two independent computations:
 
@@ -23,7 +27,9 @@ import math
 import random
 
 HALF = 1.0
-ALBEDO = 0.5
+DIFFUSE_ALBEDO = 0.5
+SPECULAR_ALBEDO = 0.0199739
+ALBEDO = DIFFUSE_ALBEDO + SPECULAR_ALBEDO
 WATTS = 100.0
 PI = math.pi
 PROBE = (0.0, -HALF, 0.0)

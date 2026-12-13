@@ -935,6 +935,49 @@ fn two_software_runs_write_the_same_exr() {
 }
 
 #[test]
+fn two_hardware_uploads_write_the_same_page() {
+    let Ok((_adapter, device, queue)) = open_device(true) else {
+        tandoor_gpu::skip_without_ray_query_device(
+            "the hardware determinism run: no adapter with ray queries is available",
+        );
+        return;
+    };
+    let bake = fixture_bake(0.02, 16, 1, true);
+    let scene = fixture_scene();
+    let raster = raster(&bake, &scene);
+    assert!(!raster.texels.is_empty());
+
+    // Two separate structures model the two runs' acceleration structures.
+    let first_upload = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("first upload");
+    let first = trace(
+        &device,
+        &queue,
+        &bake,
+        &scene,
+        &raster,
+        16,
+        false,
+        Some(&first_upload),
+    );
+    drop(first_upload);
+    let second_upload = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("second upload");
+    let second = trace(
+        &device,
+        &queue,
+        &bake,
+        &scene,
+        &raster,
+        16,
+        false,
+        Some(&second_upload),
+    );
+    assert_eq!(
+        first.radiance, second.radiance,
+        "the hardware path shaded the page differently after a new structure build"
+    );
+}
+
+#[test]
 fn the_two_paths_shade_the_same_page_alike() {
     let Ok((_adapter, device, queue)) = open_device(true) else {
         tandoor_gpu::skip_without_ray_query_device(

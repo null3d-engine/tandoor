@@ -10,7 +10,9 @@
 //!
 //! Derivation of the expected values:
 //!
-//! - The first term is the exact transport integral over the five hit faces:
+//! - The pure-diffuse box (specular factor zero) is the truncated diffuse
+//!   transport series. Its first term is the exact transport integral over the
+//!   five hit faces:
 //!   `E1 = (rho / pi) * integral L_d(Q) * cos_probe * cos_hit / r_QP^2 dA`,
 //!   with `L_d(Q) = P cos_lamp(Q) / (4 pi^2 r_Q^2)`. A 1200 x 1200 midpoint
 //!   quadrature on each face gives 0.748024.
@@ -18,7 +20,13 @@
 //!   reference `scripts/closed_box_reference.py` (cosine-weighted paths,
 //!   1,000,000 paths, seed 12345, 9 bounces) gives the cumulative means
 //!   0.747723, 1.091774, 1.259815 and 1.421037 at 1, 2, 3 and 8 bounces.
-//!   The expected constants are those values rounded to four decimals.
+//!   `EXPECTED` holds those values rounded to four decimals.
+//! - The neutral-specular box applies the pass's per-bounce reflectance: the
+//!   unattenuated diffuse closure 0.5 plus the specular lobe's sphere albedo
+//!   0.0199739, so 0.5199739. The same script at that reflectance gives the
+//!   first-bounce quadrature 0.777906 and the cumulative means 0.777593,
+//!   1.149681, 1.338675 and 1.533705 at 1, 2, 3 and 8 bounces.
+//!   `SPECULAR_EXPECTED` holds those values rounded to four decimals.
 //!
 //! The estimator's standard error is about 0.2 per cent at 65,536 samples
 //! (one sigma), so the tolerance is 0.5 per cent: about 2.5 sigma, which

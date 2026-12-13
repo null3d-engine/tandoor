@@ -60,8 +60,15 @@ fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
     if intersection.kind == RAY_QUERY_INTERSECTION_NONE {
         return miss();
     }
+    // The hardware's barycentrics are not stable between acceleration-structure
+    // builds, so recompute them from the committed triangle with the same
+    // watertight test the software path uses.
     let triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
-    return Hit(1u, triangle, intersection.barycentrics, select(0u, 1u, intersection.front_face));
+    let recomputed = intersect_triangle(origin, direction, triangles[triangle]);
+    if recomputed.hit == 0u {
+        return miss();
+    }
+    return Hit(1u, triangle, recomputed.bary, recomputed.front);
 }
 "#;
 
@@ -88,83 +95,6 @@ fn box_hit(node: BvhNode, origin: vec3f, inverse: vec3f, t_max: f32) -> bool {
     let near = max(max(low.x, low.y), max(low.z, T_MIN));
     let far = min(min(high.x, high.y), min(high.z, t_max));
     return near <= far;
-}
-
-struct TriangleHit {
-    hit: u32,
-    t: f32,
-    bary: vec2f,
-    front: u32,
-};
-
-fn empty_triangle_hit() -> TriangleHit {
-    return TriangleHit(0u, 0.0, vec2f(0.0), 0u);
-}
-
-fn intersect_triangle(origin: vec3f, direction: vec3f, triangle: Triangle) -> TriangleHit {
-    let absolute = abs(direction);
-    var kz = 0u;
-    if absolute.y > absolute.x {
-        kz = 1u;
-    }
-    if absolute.z > absolute[kz] {
-        kz = 2u;
-    }
-    var kx = kz + 1u;
-    if kx == 3u {
-        kx = 0u;
-    }
-    var ky = kx + 1u;
-    if ky == 3u {
-        ky = 0u;
-    }
-    if direction[kz] < 0.0 {
-        let swap_axis = kx;
-        kx = ky;
-        ky = swap_axis;
-    }
-    let shear_x = direction[kx] / direction[kz];
-    let shear_y = direction[ky] / direction[kz];
-    let scale_z = 1.0 / direction[kz];
-
-    let a = triangle.p0.xyz - origin;
-    let b = triangle.p1.xyz - origin;
-    let c = triangle.p2.xyz - origin;
-    let ax = a[kx] - shear_x * a[kz];
-    let ay = a[ky] - shear_y * a[kz];
-    let bx = b[kx] - shear_x * b[kz];
-    let by = b[ky] - shear_y * b[kz];
-    let cx = c[kx] - shear_x * c[kz];
-    let cy = c[ky] - shear_y * c[kz];
-
-    let u = cx * by - cy * bx;
-    let v = ax * cy - ay * cx;
-    let w = bx * ay - by * ax;
-    let determinant = u + v + w;
-    if determinant == 0.0 {
-        return empty_triangle_hit();
-    }
-    let t = (u * (scale_z * a[kz]) + v * (scale_z * b[kz]) + w * (scale_z * c[kz])) / determinant;
-    if t < T_MIN {
-        return empty_triangle_hit();
-    }
-
-    var weights = vec3f(u, v, w);
-    var scale = determinant;
-    if scale < 0.0 {
-        weights = -weights;
-        scale = -scale;
-    }
-    // A shared edge may evaluate a weight a few float32 steps below zero, as
-    // the core hierarchy allows; accept that much so the ray still hits.
-    let tolerance = 1e-6 * scale;
-    if weights.x < -tolerance || weights.y < -tolerance || weights.z < -tolerance {
-        return empty_triangle_hit();
-    }
-
-    let geometric = cross(triangle.p1.xyz - triangle.p0.xyz, triangle.p2.xyz - triangle.p0.xyz);
-    let front = select(0u, 1u, dot(geometric, direction) < 0.0);
-    return TriangleHit(1u, t, vec2f(weights.y / scale, weights.z / scale), front);
 }
 
 fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, cull_mask: u32) -> Hit {

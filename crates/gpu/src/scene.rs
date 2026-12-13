@@ -46,18 +46,55 @@ pub struct UploadedScene {
     pub build_time: Duration,
 }
 
+/// A triangle's three vertices as sorted float bit patterns.
+///
+/// The same three points in a different order make the same key, so a mesh and
+/// its LOD duplicate collapse to one structure triangle.
+fn canonical_triangle(positions: &[[f32; 3]], indices: [u32; 3]) -> [u32; 9] {
+    let mut vertices = [
+        positions[indices[0] as usize],
+        positions[indices[1] as usize],
+        positions[indices[2] as usize],
+    ];
+    vertices.sort_by_key(|vertex| vertex.map(f32::to_bits));
+    [
+        vertices[0][0].to_bits(),
+        vertices[0][1].to_bits(),
+        vertices[0][2].to_bits(),
+        vertices[1][0].to_bits(),
+        vertices[1][1].to_bits(),
+        vertices[1][2].to_bits(),
+        vertices[2][0].to_bits(),
+        vertices[2][1].to_bits(),
+        vertices[2][2].to_bits(),
+    ]
+}
+
 /// Upload every mesh and build the bottom-level and top-level structures.
 pub fn upload_scene(device: &Device, queue: &Queue, scene: &Scene) -> Result<UploadedScene> {
     let mut meshes = Vec::with_capacity(scene.meshes.len());
     let mut blas = Vec::with_capacity(scene.meshes.len());
     let mut sizes = Vec::with_capacity(scene.meshes.len());
     let mut input_bytes = 0_u64;
+    // An exported scene can hold the same surface twice, such as a mesh and its
+    // LOD. Two exactly coincident triangles tie at the same distance, and the
+    // hardware's committed choice between them can differ between structure
+    // builds. Keep the first triangle in scene order and collapse a later
+    // duplicate, so every ray has one deterministic surface to hit.
+    let mut seen: std::collections::HashSet<[u32; 9]> = std::collections::HashSet::new();
 
     let started = Instant::now();
 
     for (scene_mesh, mesh) in scene.meshes.iter().enumerate() {
         if mesh.indices.len() < 3 {
             continue;
+        }
+        let mut indices = mesh.indices.clone();
+        for triangle in indices.chunks_exact_mut(3) {
+            let key = canonical_triangle(&mesh.positions, [triangle[0], triangle[1], triangle[2]]);
+            if !seen.insert(key) {
+                triangle.fill(0);
+            }
         }
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{} vertices", mesh.name)),
@@ -66,7 +103,7 @@ pub fn upload_scene(device: &Device, queue: &Queue, scene: &Scene) -> Result<Upl
         });
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{} indices", mesh.name)),
-            contents: bytemuck::cast_slice(&mesh.indices),
+            contents: bytemuck::cast_slice(&indices),
             usage: BufferUsages::BLAS_INPUT,
         });
         input_bytes += (mesh.positions.len() * 12 + mesh.indices.len() * 4) as u64;
