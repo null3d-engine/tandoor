@@ -978,7 +978,9 @@ fn trace_page_batched(
                     direct_count: trace.direct_count,
                     direction_count: trace.direction_count,
                     footprint_distance: u32::from(inputs.footprint_distance),
-                    clamp: inputs.bake.settings.indirect_clamp,
+                    clamp: tandoor_core::light::effective_clamp(
+                        inputs.bake.settings.indirect_clamp,
+                    ),
                     direction_offset: trace.direction_offset,
                     band_squared,
                     sample_start: batch_start,

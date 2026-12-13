@@ -520,7 +520,8 @@ fn omitted_fields_take_their_defaults() {
     assert_eq!(value.settings.samples, 1024);
     assert_eq!(value.settings.bounces, 10);
     assert_eq!(value.settings.diffuse_bounces, 8);
-    assert_eq!(value.settings.glossy_bounces, 8);
+    assert_eq!(value.settings.glossy_bounces, 0, "the one-specular mode");
+    assert!(value.settings.specular_transport, "the caustics-on default");
     assert_eq!(value.settings.indirect_clamp, 1.0);
     assert_eq!(value.settings.seed, 0);
     assert_eq!(value.settings.gain, 1.0);
@@ -535,7 +536,10 @@ fn omitted_fields_take_their_defaults() {
 fn the_glossy_bounce_count_round_trips() {
     let settings: Settings =
         serde_json::from_value(serde_json::json!({})).expect("the omitted setting defaults");
-    assert_eq!(settings.glossy_bounces, 8, "the production depth");
+    assert_eq!(
+        settings.glossy_bounces, 0,
+        "the default is the one-specular mode"
+    );
 
     let settings: Settings = serde_json::from_value(serde_json::json!({ "glossyBounces": 3 }))
         .expect("the camel-case setting");
@@ -552,19 +556,19 @@ fn the_specular_transport_switch_round_trips() {
     let settings: Settings =
         serde_json::from_value(serde_json::json!({})).expect("the omitted setting defaults");
     assert!(
-        !settings.specular_transport,
-        "the diffuse-indirect default matches the reference map"
+        settings.specular_transport,
+        "the default carries the caustics-on reflection"
     );
 
     let settings: Settings =
-        serde_json::from_value(serde_json::json!({ "specularTransport": true }))
+        serde_json::from_value(serde_json::json!({ "specularTransport": false }))
             .expect("the camel-case setting");
-    assert!(settings.specular_transport);
+    assert!(!settings.specular_transport);
 
     let text = serde_json::to_string(&settings).expect("the settings serialize");
-    assert!(text.contains("\"specularTransport\":true"), "{text}");
+    assert!(text.contains("\"specularTransport\":false"), "{text}");
     let back: Settings = serde_json::from_str(&text).expect("the settings parse again");
-    assert!(back.specular_transport);
+    assert!(!back.specular_transport);
 }
 
 #[test]

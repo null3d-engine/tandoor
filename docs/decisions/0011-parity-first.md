@@ -19,13 +19,22 @@ without the denoiser, because denoising changes values and would hide a bias.
 ## The reference quantity
 
 Parity is measured against the reference map's quantity: Blender's `DIFFUSE`
-pass with the `INDIRECT` filter, which holds no glossy transport. The baker's
-default traces that quantity. Full transport is a named opt-in
-(`settings.specularTransport`), not the parity target; a full-transport map and
-a diffuse-indirect reference measure different quantities, so their difference
-is not a bias reading. The fixtures and the site bakes set the opt-in
-explicitly, so their descriptions stay self-describing.
+pass with the `INDIRECT` filter and caustics on. The baker's default carries
+the one specular reflection at each hit and no specular continuation, the
+caustics-on component. Diffuse transport only is the caustics-off diagnostic
+(`settings.specularTransport` false); the full look is `specularTransport` true
+with an explicit `glossyBounces` depth above zero. The full look is not the
+parity target: a full-look map and a diffuse-indirect reference measure
+different quantities, so their difference is not a bias reading. The fixtures
+and the site bakes set the full-look depth explicitly, so their descriptions
+stay self-describing.
 
-*Added 2026-12-13: the shipped-page comparison showed that an unconditional
-specular term made every page brighter than the diffuse-only reference. The
-default now names the reference's quantity, and the richer mode is opt-in.*
+The reference's indirect clamp is the value Blender's scene stores, three times
+the UI value. Cycles multiplies that stored value by three again, so the
+effective L1 limit is three times the description's value; the baker carries
+the stored value and applies the same factor, and zero disables the clamp.
+
+*Added 2026-12-13: the shipped-page comparison showed that the full look made
+every page brighter than the diffuse-only reference, and the component bakes
+showed the reference's caustics are the one-reflection term. The default now
+names the reference's quantity; the full look remains an explicit opt-in.*

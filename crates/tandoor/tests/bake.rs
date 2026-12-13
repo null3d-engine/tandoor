@@ -90,8 +90,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn specular_free_demo_scene(tag: &str) -> PathBuf {
     let bytes = std::fs::read(demo_dir().join("demo-room.glb")).expect("the demo glb");
     assert_eq!(&bytes[0..4], b"glTF", "a binary glTF");
-    let json_length =
-        u32::from_le_bytes(bytes[12..16].try_into().expect("json length")) as usize;
+    let json_length = u32::from_le_bytes(bytes[12..16].try_into().expect("json length")) as usize;
     assert_eq!(&bytes[16..20], b"JSON");
     let mut value: serde_json::Value =
         serde_json::from_slice(&bytes[20..20 + json_length]).expect("the glb json");
@@ -120,7 +119,7 @@ fn specular_free_demo_scene(tag: &str) -> PathBuf {
         extensions["KHR_materials_specular"] = serde_json::json!({ "specularFactor": 0.0 });
     }
     let mut json = serde_json::to_vec(&value).expect("the glb json");
-    while json.len() % 4 != 0 {
+    while !json.len().is_multiple_of(4) {
         json.push(b' ');
     }
     let bin = &bytes[20 + json_length..];
@@ -591,9 +590,10 @@ fn a_diffuse_only_bake_equals_a_specular_free_scene_and_repeats() {
     let first = bake(&options, &CancellationToken::new(), |_| {}).expect("first diffuse-only bake");
     let second_folder = temp_dir("diffuse-only-second");
     options.output = Some(OutputTarget::Folder(second_folder.clone()));
-    let second = bake(&options, &CancellationToken::new(), |_| {}).expect("second diffuse-only bake");
-    let first_bytes = std::fs::read(&first.output.expect("first output").radiance)
-        .expect("the first radiance");
+    let second =
+        bake(&options, &CancellationToken::new(), |_| {}).expect("second diffuse-only bake");
+    let first_bytes =
+        std::fs::read(&first.output.expect("first output").radiance).expect("the first radiance");
     let second_bytes = std::fs::read(&second.output.expect("second output").radiance)
         .expect("the second radiance");
     assert_eq!(

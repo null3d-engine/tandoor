@@ -415,6 +415,65 @@ fn the_diffuse_only_switch_returns_the_diffuse_series() {
     assert!(first_value.is_some(), "the one-bounce term ran");
 }
 
+/// The one-specular series at the neutral specular factor: one reflection at
+/// each hit and no continuation, measured on the software path. The values
+/// sit between the diffuse series and the full series, the expected order for
+/// the caustics-on term without specular interreflection.
+const ONE_SPECULAR_EXPECTED: [(u32, f32); 4] = [
+    (1, 0.768_371),
+    (2, 1.122_469),
+    (3, 1.295_831),
+    (8, 1.462_165),
+];
+
+#[test]
+fn the_one_specular_default_follows_its_series() {
+    let scene = box_scene_with(1.0);
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        skip_without_adapter("no GPU adapter for the one-specular closed box");
+        return;
+    };
+    for &(bounces, expected) in &ONE_SPECULAR_EXPECTED {
+        let mut bake = box_bake(bounces);
+        bake.settings.glossy_bounces = 0;
+        assert!(
+            bake.settings.specular_transport,
+            "the default carries the one reflection"
+        );
+        let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+        let lights = bake
+            .lights_for_page(&bake.pages[0])
+            .expect("the page's lights");
+        let inputs = TraceInputs {
+            uploaded: None,
+            scene: &scene,
+            raster: &raster,
+            bake: &bake,
+            page_name: "box",
+            lights: &lights,
+            direction: None,
+            footprint_distance: false,
+        };
+        let report =
+            trace_page(&device, &queue, &inputs, SAMPLES, true, |_, _| true).expect("trace");
+        let value = report.radiance[0][0];
+        let relative = (value - expected).abs() / expected;
+        assert!(
+            relative <= TOLERANCE,
+            "bounces {bounces} in one-specular mode: {value:.6} against {expected:.6} ({:.3}%)",
+            relative * 100.0
+        );
+        if bounces == 1 {
+            let again = trace_page(&device, &queue, &inputs, SAMPLES, true, |_, _| true)
+                .expect("trace again");
+            assert_eq!(
+                report.radiance[0], again.radiance[0],
+                "the same one-specular input must repeat bit for bit"
+            );
+        }
+    }
+}
+
 /// Trace the box's floor probe on the software path.
 fn trace_box_value(
     device: &wgpu::Device,

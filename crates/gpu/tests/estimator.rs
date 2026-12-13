@@ -10,7 +10,7 @@ use tandoor_core::bake::{
     BakeDescription, Light, LightGroup, LightKind, LightMode, Page, PageLights, SceneRef, Settings,
 };
 use tandoor_core::bvh::{Bvh, Ray};
-use tandoor_core::light::{LightRecord, LightSet, Random, clamp_indirect};
+use tandoor_core::light::{LightRecord, LightSet, Random, clamp_indirect, effective_clamp};
 use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_gpu::{TraceInputs, open_device, trace_page, trace_page_with_batch};
@@ -2035,7 +2035,7 @@ fn the_indirect_estimator_matches_two_lights_of_one_kind() {
                     albedo[1] * contribution[1] * kind_total / weight,
                     albedo[2] * contribution[2] * kind_total / weight,
                 ];
-                let clamped = clamp_indirect(scaled, limit);
+                let clamped = clamp_indirect(scaled, effective_clamp(limit));
                 let probability = weight / kind_total;
                 for (expected, &value) in expected.iter_mut().zip(clamped.iter()) {
                     *expected += probability * value;

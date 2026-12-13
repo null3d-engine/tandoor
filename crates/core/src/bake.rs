@@ -381,19 +381,19 @@ pub struct Settings {
     ///
     /// The depth a path may follow the specular lobe. The direct light at each
     /// hit carries one specular reflection whatever this depth; the value caps
-    /// only the continuation beyond it. The level saturates by depth two, and
-    /// the production depth is eight so a converged value leaves headroom.
+    /// only the continuation beyond it. The default 0 is the one-specular
+    /// mode: one reflection at each hit and no continuation, the caustics-on
+    /// component a diffuse-indirect reference carries. A full-look bake sets
+    /// an explicit depth.
     #[serde(default = "default_glossy_bounces")]
     pub glossy_bounces: u32,
-    /// True to carry the specular transport.
+    /// True to carry the specular reflection at each hit.
     ///
-    /// A specular reflection joins the direct light at every hit and the
-    /// specular lobe joins the continuation. False traces diffuse transport
-    /// only: no specular reflection enters the direct term and no path
-    /// continues through the specular lobe. The default is false, the Cycles
-    /// DIFFUSE quantity that a diffuse-indirect reference map holds; true is
-    /// the opt-in full transport.
-    #[serde(default)]
+    /// The reflection is the caustics-on component of a diffuse-indirect
+    /// reference. False removes the reflection and the continuation, tracing
+    /// diffuse transport only as a diagnostic. True with an explicit glossy
+    /// depth above zero is the full-look mode. The default is true.
+    #[serde(default = "truth")]
     pub specular_transport: bool,
     /// The indirect clamp. Zero means no clamp.
     #[serde(default = "default_clamp")]
@@ -455,7 +455,7 @@ impl Default for Settings {
             bounces: default_bounces(),
             diffuse_bounces: default_diffuse_bounces(),
             glossy_bounces: default_glossy_bounces(),
-            specular_transport: false,
+            specular_transport: truth(),
             indirect_clamp: default_clamp(),
             seed: default_seed(),
             gain: one(),
@@ -959,7 +959,7 @@ fn default_diffuse_bounces() -> u32 {
 }
 
 fn default_glossy_bounces() -> u32 {
-    8
+    0
 }
 
 fn default_clamp() -> f32 {

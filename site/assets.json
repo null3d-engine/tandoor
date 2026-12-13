@@ -12,15 +12,15 @@
 	"cliVersion": "0.2.11",
 	"engineVersion": "0.2.11",
 	"baseBakeDescription": "fixtures/home/home-room.bake.json",
-	"baseBakeDescriptionSha256": "3de692f7c0d4eedc626bf1f38716cf70e56be018296bb98af044c594c7fd1f9e",
+	"baseBakeDescriptionSha256": "1293989ad4a0cbf0e7190fea55eed7e0f1cc566242e097be4902aaeea58f7d9d",
 	"derivedBakeDescription": {
 		"path": "site/public/demo/site.bake.json",
-		"sha256": "3782ae79e8638fa2931e8cd89d6f5f7b083fcc756cefbf1882b5966d7a55f4c1",
+		"sha256": "857faf85c7639c25930363f910e4911acdbf5ad010c3fe5329f225c71a3ef886",
 		"pageSide": 960
 	},
 	"nightDerivedBakeDescription": {
 		"path": "site/public/demo/site-night.bake.json",
-		"sha256": "fe3b9a8dd9e97f1a4335544f23ec21201c833fad149bca9af00cb5e2f89d002e",
+		"sha256": "aae92fdf18c2bdad01ccda596252c6ad3665fe25d9a4200bd49cfcb789f42e79",
 		"pageSide": 896,
 		"removedLights": [
 			"sun",
@@ -38,6 +38,7 @@
 		"bounces": 10,
 		"diffuseBounces": 8,
 		"specularTransport": true,
+		"glossyBounces": 8,
 		"indirectClamp": 1.0,
 		"seed": 1,
 		"gain": 1.0,
@@ -134,14 +135,14 @@
 		{
 			"path": "site/public/demo/site.bake.json",
 			"url": "demo/site.bake.json",
-			"bytes": 5477,
-			"sha256": "3782ae79e8638fa2931e8cd89d6f5f7b083fcc756cefbf1882b5966d7a55f4c1"
+			"bytes": 5499,
+			"sha256": "857faf85c7639c25930363f910e4911acdbf5ad010c3fe5329f225c71a3ef886"
 		},
 		{
 			"path": "site/public/demo/site-night.bake.json",
 			"url": "demo/site-night.bake.json",
-			"bytes": 4994,
-			"sha256": "fe3b9a8dd9e97f1a4335544f23ec21201c833fad149bca9af00cb5e2f89d002e"
+			"bytes": 5016,
+			"sha256": "aae92fdf18c2bdad01ccda596252c6ad3665fe25d9a4200bd49cfcb789f42e79"
 		},
 		{
 			"path": "site/public/demo/still.webp",
@@ -162,5 +163,5 @@
 			"sha256": "5f21899dea8c7a2b51861590036a6a65628519d748adc51b9df0f79fe3e65597"
 		}
 	],
-	"totalBytes": 10143488
+	"totalBytes": 10143532
 }

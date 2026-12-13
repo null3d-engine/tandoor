@@ -12,7 +12,9 @@ use proptest::prelude::*;
 use tandoor_core::bake::{BakeDescription, Light, LightKind, Page, SceneRef, Settings};
 use tandoor_core::bvh::{Bvh, Ray};
 use tandoor_core::exr::write_radiance;
-use tandoor_core::light::{LightSet, area_axes, clamp_indirect, range_window, spot_attenuation};
+use tandoor_core::light::{
+    LightSet, area_axes, clamp_indirect, effective_clamp, range_window, spot_attenuation,
+};
 use tandoor_core::raster::{contains_uv, rasterise};
 use tandoor_core::scene::{Mesh, Scene};
 
@@ -136,6 +138,28 @@ proptest! {
             );
         }
     }
+}
+
+#[test]
+fn the_effective_clamp_is_three_times_the_description_value() {
+    assert_eq!(effective_clamp(0.0), 0.0, "zero disables the clamp");
+    assert_eq!(effective_clamp(1.0), 3.0, "the internal Cycles scale");
+
+    let limit = effective_clamp(1.0);
+    let scaled = clamp_indirect([2.0, 1.0, 0.5], limit);
+    let factor = 3.0 / 3.5;
+    for (value, expected) in scaled
+        .iter()
+        .zip([2.0 * factor, 1.0 * factor, 0.5 * factor])
+    {
+        assert!(
+            (value - expected).abs() <= 1e-6,
+            "{value} against {expected}"
+        );
+    }
+    assert_eq!(clamp_indirect([4.0, 1.0, 1.0], limit), [2.0, 0.5, 0.5]);
+    assert_eq!(clamp_indirect([2.0, 2.0, 0.0], limit), [1.5, 1.5, 0.0]);
+    assert_eq!(clamp_indirect([1.0, 1.0, 1.0], limit), [1.0, 1.0, 1.0]);
 }
 
 fn uv_triangle() -> impl Strategy<Value = [[f32; 2]; 3]> {
