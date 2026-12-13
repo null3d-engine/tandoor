@@ -2774,6 +2774,11 @@ mod report_tests {
             value.settings["specularTransport"],
             description.settings.specular_transport
         );
+        assert_eq!(
+            value.settings["indirectClamp"], description.settings.indirect_clamp,
+            "the manifest keeps the stored description value, not the effective limit"
+        );
+        assert_eq!(value.settings["indirectClamp"].as_f64(), Some(1.0));
         assert_eq!(value.settings["denoise"], false);
 
         let rig = value
