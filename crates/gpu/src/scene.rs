@@ -90,7 +90,7 @@ pub fn upload_scene(device: &Device, queue: &Queue, scene: &Scene) -> Result<Upl
             continue;
         }
         let mut indices = mesh.indices.clone();
-        for triangle in indices.chunks_exact_mut(3) {
+        for triangle in indices.as_chunks_mut::<3>().0 {
             let key = canonical_triangle(&mesh.positions, [triangle[0], triangle[1], triangle[2]]);
             if !seen.insert(key) {
                 triangle.fill(0);
