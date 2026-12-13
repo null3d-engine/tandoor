@@ -2407,41 +2407,80 @@ fn offset3(end: [f32; 3], start: [f32; 3]) -> [f32; 3] {
     [end[0] - start[0], end[1] - start[1], end[2] - start[2]]
 }
 
-/// True when a segment meets a triangle, its boundary included.
-fn segment_meets_triangle(start: [f32; 3], end: [f32; 3], triangle: [[f32; 3]; 3]) -> bool {
+/// The squared distance between two points.
+fn distance_squared(first: [f32; 3], second: [f32; 3]) -> f32 {
+    let delta = offset3(first, second);
+    dot3(delta, delta)
+}
+
+/// The point where a segment meets a triangle, its boundary included.
+///
+/// The point lets a caller tell contact at a known corner from a meeting
+/// anywhere else along the segment.
+fn segment_triangle_contact(
+    start: [f32; 3],
+    end: [f32; 3],
+    triangle: [[f32; 3]; 3],
+) -> Option<[f32; 3]> {
     let direction = offset3(end, start);
     let edge_a = offset3(triangle[1], triangle[0]);
     let edge_b = offset3(triangle[2], triangle[0]);
     let normal = cross3(direction, edge_b);
     let determinant = dot3(edge_a, normal);
     if determinant.abs() < 1e-12 {
-        return false;
+        return None;
     }
     let inverse = 1.0 / determinant;
     let from_corner = offset3(start, triangle[0]);
     let second = inverse * dot3(from_corner, normal);
     if second < -1e-6 || second > 1.0 + 1e-6 {
-        return false;
+        return None;
     }
     let across = cross3(from_corner, edge_a);
     let third = inverse * dot3(direction, across);
     if third < -1e-6 || second + third > 1.0 + 1e-6 {
-        return false;
+        return None;
     }
     let along = inverse * dot3(edge_b, across);
-    (-1e-6..=1.0 + 1e-6).contains(&along)
+    if !(-1e-6..=1.0 + 1e-6).contains(&along) {
+        return None;
+    }
+    Some([
+        start[0] + along * direction[0],
+        start[1] + along * direction[1],
+        start[2] + along * direction[2],
+    ])
 }
 
-/// True when two triangles cross or touch.
+/// True when a point lies within `tolerance` of one of `corners`.
+fn near_corner(point: [f32; 3], corners: &[[f32; 3]], tolerance: f32) -> bool {
+    corners
+        .iter()
+        .any(|&corner| distance_squared(point, corner) <= tolerance * tolerance)
+}
+
+/// True when two triangles cross or touch away from the corners they share.
 ///
 /// A ray that meets the line where the surfaces intersect can take the same
-/// distance to either triangle, so both are treated as ties.
-fn triangles_intersect(first: [[f32; 3]; 3], second: [[f32; 3]; 3]) -> bool {
+/// distance to either triangle, so both are treated as ties. Two triangles of
+/// one mesh meet at a shared corner by ordinary adjacency, so contact there
+/// does not count; a meeting anywhere else is a crossing.
+fn triangles_intersect(
+    first: [[f32; 3]; 3],
+    second: [[f32; 3]; 3],
+    shared: &[[f32; 3]],
+    tolerance: f32,
+) -> bool {
     for edge in 0..3 {
-        if segment_meets_triangle(first[edge], first[(edge + 1) % 3], second)
-            || segment_meets_triangle(second[edge], second[(edge + 1) % 3], first)
-        {
-            return true;
+        for (start, end, triangle) in [
+            (first[edge], first[(edge + 1) % 3], second),
+            (second[edge], second[(edge + 1) % 3], first),
+        ] {
+            if let Some(contact) = segment_triangle_contact(start, end, triangle) {
+                if !near_corner(contact, shared, tolerance) {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -2649,28 +2688,43 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
             if touching {
                 let same_mesh = triangles[other].mesh == triangles[index].mesh;
                 // Two triangles inside one mesh that share a corner are the
-                // ordinary vertex fan, not a T-junction; the exact vertex bits
-                // tell them apart from a true crossing.
-                let shared_corner = same_mesh
-                    && triangles[index].positions.iter().any(|corner| {
-                        triangles[other].positions.iter().any(|other_corner| {
-                            corner.map(f32::to_bits) == other_corner.map(f32::to_bits)
-                        })
-                    });
+                // ordinary vertex fan. The comparison uses the face tolerance,
+                // so a watertight fan whose duplicate corner differs by a
+                // last-bit rounding still counts as shared. Contact within the
+                // same tolerance of the corner is adjacency, not a crossing.
+                let mut shared = [[0.0_f32; 3]; 3];
+                let mut shared_count = 0;
+                if same_mesh {
+                    for corner in triangles[index].positions {
+                        if triangles[other].positions.iter().any(|&other_corner| {
+                            distance_squared(corner, other_corner) <= tolerance * tolerance
+                        }) {
+                            shared[shared_count] = corner;
+                            shared_count += 1;
+                        }
+                    }
+                }
+                let shared = &shared[..shared_count];
                 // Surfaces that cross or touch meet on a line where a ray can
-                // take the same distance to either one.
-                if !shared_corner
-                    && triangles_intersect(triangles[index].positions, triangles[other].positions)
-                {
+                // take the same distance to either one. The test runs for every
+                // pair, because a shared corner does not stop a crossing
+                // elsewhere along the surface.
+                if triangles_intersect(
+                    triangles[index].positions,
+                    triangles[other].positions,
+                    shared,
+                    tolerance,
+                ) {
                     flagged[index] = true;
                     flagged[other] = true;
                     return;
                 }
                 // A corner of one triangle that lies strictly inside another
-                // of the same mesh is a T-junction. The boundary case is the
-                // ordinary adjacency of two triangles that share a corner, so
-                // only a strict interior contact qualifies.
+                // of the same mesh, with no shared corner, is a T-junction. The
+                // boundary case is the ordinary adjacency of two triangles that
+                // share a corner, so that pair is left to the crossing test.
                 if same_mesh
+                    && shared.is_empty()
                     && (corner_inside_surface(
                         triangles[index].positions,
                         triangles[other].positions,
@@ -4541,6 +4595,52 @@ mod tests {
         let flagged = ambiguous_set(vec![
             raster_triangle(0, positions),
             raster_triangle(1, positions),
+        ]);
+        assert_eq!(flagged, vec![false, false]);
+    }
+
+    #[test]
+    fn a_crossing_inside_one_mesh_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(0, [[0.5, 0.5, -1.0], [0.5, 0.5, 1.0], [1.5, 0.5, 0.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_shared_corner_does_not_hide_a_crossing_inside_one_mesh() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(0, [[0.0, 0.0, 0.0], [0.5, -0.5, 1.0], [0.5, 1.5, -1.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn an_edge_on_edge_touch_inside_one_mesh_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(0, [[1.0, 0.0, 1.0], [1.0, 0.0, -1.0], [1.0, 1.0, 0.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_corner_exactly_on_an_edge_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(0, [[1.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_watertight_fan_with_a_last_bit_seam_is_not_ambiguous() {
+        let next = f32::from_bits(1.0_f32.to_bits() + 1);
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            raster_triangle(0, [[next, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 1.0]]),
         ]);
         assert_eq!(flagged, vec![false, false]);
     }
