@@ -5,7 +5,7 @@
 	"width": 896,
 	"height": 896,
 	"encoding": "rgb8",
-	"scale": 4,
+	"scale": 10,
 	"minRadiance": 0.002428215928375721,
 	"radianceFile": "light-map-night-radiance.bin",
 	"generator": "null3D asset tool 0.2.11 lightmap encode",
@@ -13,11 +13,11 @@
 		"sources": {
 			"radiance": {
 				"file": "bake-night/demo.exr",
-				"sha256": "bb731b121237e6f7f9642edac2bd9be2384472d078c9da021effbf50bff9febc"
+				"sha256": "5fc24c57f628684a7b61a0b13ee1b49cbdf0866e9fff93ffc07986577af8d4d8"
 			},
 			"gltf": {
 				"file": "home-room.glb",
-				"sha256": "dc6b7fdc1fbeedb17ef8a12c24200f4bb1d034221e3652f179a719a372629cda"
+				"sha256": "66b2fca917dfe2b6cfa371ebc2ea149aece3416383a6247020a212d2a66c2fca"
 			}
 		}
 	}

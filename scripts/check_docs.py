@@ -1071,14 +1071,31 @@ def check_site_assets(root: Path, dist: Path) -> list[str]:
             False,
         )
     )
+    night_path = data.get("nightBakeDescription")
+    night_base = description
+    require_removal = True
+    if isinstance(night_path, str) and (root / night_path).is_file():
+        night_file = root / night_path
+        if hashlib.sha256(night_file.read_bytes()).hexdigest() != data.get(
+            "nightBakeDescriptionSha256"
+        ):
+            errors.append(f"{night_path} does not match its recorded sha256")
+        try:
+            night_base = json.loads(night_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            errors.append(f"{night_path} is not valid JSON")
+        else:
+            if night_base.get("settings") != data.get("settings"):
+                errors.append(f"the night settings differ from {night_path}")
+            require_removal = False
     errors.extend(
         check_derived_description(
             root,
             data,
-            description,
+            night_base,
             "nightDerivedBakeDescription",
             night_side,
-            True,
+            require_removal,
             data.get("nightPageNote"),
         )
     )
@@ -2170,6 +2187,67 @@ def self_test() -> None:
         if not any("sha256 does not match" in error for error in site_errors):
             raise SystemExit(
                 "check_docs self-test did not catch a site asset hash"
+            )
+
+        # The night may be its own committed description instead of the day
+        # description with its daylight group removed.
+        payload_entry["sha256"] = hashlib.sha256(
+            (site_demo / "light-map-radiance.bin").read_bytes()
+        ).hexdigest()
+        night_source = json.loads(json.dumps(base_description))
+        night_source["lights"] = [
+            light for light in night_source["lights"] if light.get("name") != "sun"
+        ]
+        night_source["groups"] = [
+            group for group in night_source["groups"] if group.get("name") != "daylight"
+        ]
+        night_source.pop("nightPageNote", None)
+        night_source_path = root / "fixtures" / "demo" / "site-night-source.bake.json"
+        night_source_path.write_text(json.dumps(night_source), encoding="utf-8")
+        night_applied = json.loads(json.dumps(night_source))
+        night_applied["scene"]["file"] = "demo-room.glb"
+        night_applied["pages"][0]["width"] = 1
+        night_applied["pages"][0]["height"] = 1
+        night_applied["nightPageNote"] = night_note
+        night_applied_text = json.dumps(night_applied, indent="\t") + "\n"
+        (site_demo / "site-night.bake.json").write_text(
+            night_applied_text, encoding="utf-8"
+        )
+        (dist / "demo" / "site-night.bake.json").write_text(
+            night_applied_text, encoding="utf-8"
+        )
+        night_entry["bytes"] = len(night_applied_text.encode())
+        night_entry["sha256"] = hashlib.sha256(night_applied_text.encode()).hexdigest()
+        site_manifest["nightBakeDescription"] = (
+            "fixtures/demo/site-night-source.bake.json"
+        )
+        site_manifest["nightBakeDescriptionSha256"] = hashlib.sha256(
+            night_source_path.read_bytes()
+        ).hexdigest()
+        site_manifest["nightDerivedBakeDescription"] = {
+            "path": "site/public/demo/site-night.bake.json",
+            "sha256": hashlib.sha256(night_applied_text.encode()).hexdigest(),
+            "pageSide": 1,
+        }
+        site_manifest["totalBytes"] = sum(
+            entry["bytes"] for entry in site_manifest["files"]
+        )
+        manifest_file.write_text(json.dumps(site_manifest), encoding="utf-8")
+        site_errors = check_site_assets(root, dist)
+        if site_errors:
+            raise SystemExit(
+                "check_docs self-test rejected a committed night description: "
+                + "; ".join(site_errors)
+            )
+        site_manifest["nightBakeDescriptionSha256"] = "0" * 64
+        manifest_file.write_text(json.dumps(site_manifest), encoding="utf-8")
+        site_errors = check_site_assets(root, dist)
+        if not any(
+            "site-night-source.bake.json does not match its recorded sha256" in error
+            for error in site_errors
+        ):
+            raise SystemExit(
+                "check_docs self-test did not catch a night description hash"
             )
 
     print("check_docs self-test passed")

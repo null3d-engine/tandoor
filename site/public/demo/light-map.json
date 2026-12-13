@@ -5,7 +5,7 @@
 	"width": 960,
 	"height": 960,
 	"encoding": "rgb8",
-	"scale": 8,
+	"scale": 128,
 	"minRadiance": 0.002428215928375721,
 	"radianceFile": "light-map-radiance.bin",
 	"generator": "null3D asset tool 0.2.11 lightmap encode",
@@ -13,11 +13,11 @@
 		"sources": {
 			"radiance": {
 				"file": "bake/demo.exr",
-				"sha256": "440d1adca44902ef867a9c02847eb4f1f847f67336ba17c2be7b2651e137b0d0"
+				"sha256": "bbeb3b6e52f314e4976bceb29c8c583444e46f8516eae6b8029cd58308e97041"
 			},
 			"gltf": {
 				"file": "home-room.glb",
-				"sha256": "dc6b7fdc1fbeedb17ef8a12c24200f4bb1d034221e3652f179a719a372629cda"
+				"sha256": "66b2fca917dfe2b6cfa371ebc2ea149aece3416383a6247020a212d2a66c2fca"
 			}
 		}
 	}

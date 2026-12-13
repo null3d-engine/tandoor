@@ -73,7 +73,7 @@
 				0.68,
 				0.38
 			],
-			"watts": 60.0,
+			"watts": 21.0,
 			"radius": 0.06,
 			"castShadows": true,
 			"position": [
@@ -91,7 +91,7 @@
 				0.76,
 				1.0
 			],
-			"watts": 25.0,
+			"watts": 8.75,
 			"radius": 0.2,
 			"castShadows": true,
 			"position": [
@@ -109,7 +109,7 @@
 				0.82,
 				0.6
 			],
-			"watts": 45.0,
+			"watts": 15.75,
 			"radius": 0.03,
 			"castShadows": true,
 			"position": [
@@ -134,7 +134,7 @@
 				0.9,
 				1.0
 			],
-			"watts": 30.0,
+			"watts": 10.5,
 			"radius": 0.03,
 			"castShadows": true,
 			"position": [
@@ -159,7 +159,7 @@
 				0.35,
 				0.75
 			],
-			"watts": 25.0,
+			"watts": 8.75,
 			"radius": 0.02,
 			"castShadows": true,
 			"position": [
@@ -184,7 +184,7 @@
 				0.55,
 				0.2
 			],
-			"watts": 15.0,
+			"watts": 5.25,
 			"radius": 0.03,
 			"castShadows": true,
 			"position": [
@@ -203,7 +203,7 @@
 				0.62,
 				0.32
 			],
-			"watts": 20.0,
+			"watts": 7.0,
 			"radius": 0.04,
 			"castShadows": true,
 			"position": [
@@ -221,7 +221,7 @@
 				0.75,
 				1.0
 			],
-			"watts": 20.0,
+			"watts": 7.0,
 			"radius": 0.04,
 			"castShadows": true,
 			"position": [
@@ -239,7 +239,7 @@
 				1.0,
 				0.55
 			],
-			"watts": 20.0,
+			"watts": 7.0,
 			"radius": 0.04,
 			"castShadows": true,
 			"position": [
@@ -257,7 +257,7 @@
 				0.6,
 				1.0
 			],
-			"watts": 20.0,
+			"watts": 7.0,
 			"radius": 0.04,
 			"castShadows": true,
 			"position": [
@@ -275,7 +275,7 @@
 				0.85,
 				1.0
 			],
-			"watts": 40.0,
+			"watts": 14.0,
 			"radius": 0.0,
 			"castShadows": true,
 			"position": [
@@ -317,6 +317,51 @@
 			],
 			"spotSizeDeg": 130.000001,
 			"spotBlend": 0.9
+		},
+		{
+			"name": "sunset_sun",
+			"kind": "sun",
+			"group": "sunset",
+			"color": [
+				1.0,
+				0.36,
+				0.14
+			],
+			"watts": 200.0,
+			"radius": 0.0,
+			"castShadows": true,
+			"direction": [
+				0.241616,
+				-0.086982,
+				0.966466
+			]
+		},
+		{
+			"name": "sunset_sky",
+			"kind": "area",
+			"group": "sunset",
+			"color": [
+				1.0,
+				0.4,
+				0.3
+			],
+			"watts": 220.0,
+			"radius": 0.0,
+			"castShadows": true,
+			"position": [
+				0.0,
+				1.4,
+				-2.3
+			],
+			"area": [
+				3.6,
+				2.1
+			],
+			"direction": [
+				0.0,
+				0.0,
+				1.0
+			]
 		}
 	],
 	"groups": [
@@ -326,6 +371,10 @@
 		},
 		{
 			"name": "spill",
+			"mode": "direct-indirect"
+		},
+		{
+			"name": "sunset",
 			"mode": "direct-indirect"
 		}
 	],

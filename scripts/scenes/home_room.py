@@ -42,6 +42,39 @@ MULLION_Z = 1.4
 # claim; the pack places them in the rest.
 SITE_PAGE = 960
 CHART_FILL = 0.55
+# The walls and ceiling carry the room's large soft gradients; they take a
+# denser share of the chart than their area alone would give them.
+SURFACE_BOOST = {
+    name: 1.2
+    for name in (
+        "ceiling",
+        "wall_east",
+        "wall_west",
+        "wall_south",
+        "wall_north_left",
+        "wall_north_right",
+        "wall_north_above",
+        "wall_north_below",
+    )
+}
+# The day: a midday sun about 60 degrees above the horizon, shining through the
+# glazing, with a clear sky panel beyond it. Directions are Blender travel
+# directions: the light comes from the north glazing into the room and down.
+DAY_SUN_DIRECTION = (0.25, -1.0, -1.78)
+DAY_SUN_WATTS = 420.0
+DAY_SUN_COLOR = (1.0, 0.97, 0.92)
+DAY_SKY_COLOR = (0.50, 0.68, 1.0)
+DAY_SKY_WATTS = 1500.0
+# The night is a sunset: a low warm sun just above the horizon and a warm sky
+# panel, with the interior lamps held well down so the sunset dominates.
+SUNSET_SUN_DIRECTION = (0.25, -1.0, -0.09)
+SUNSET_SUN_WATTS = 200.0
+SUNSET_SUN_COLOR = (1.0, 0.36, 0.14)
+SUNSET_SKY_COLOR = (1.0, 0.40, 0.30)
+SUNSET_SKY_WATTS = 220.0
+NIGHT_PRACTICAL_SCALE = 0.35
+DAYLIGHT_NAMES = {"sun", "window_sky"}
+SUNSET_NAMES = {"sunset_sun", "sunset_sky"}
 
 
 def build_room(mats):
@@ -132,7 +165,8 @@ def fair_atlas(targets):
     areas = [demo.uv_figures(obj) for obj in targets]
     density = CHART_FILL * SITE_PAGE**2 / sum(world for _, world in areas)
     for obj, (uv_area, world_area) in zip(targets, areas):
-        factor = np.sqrt(world_area * density / (uv_area * SITE_PAGE**2))
+        boost = SURFACE_BOOST.get(obj.name, 1.0)
+        factor = np.sqrt(world_area * density * boost**2 / (uv_area * SITE_PAGE**2))
         values = demo.light_uv_values(obj)
         corners = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
         dims = sorted(
@@ -161,27 +195,11 @@ def fair_atlas(targets):
     demo.pack_charts(targets)
 
 
-def build_lights():
+def build_practicals():
+    """The interior lamps at real domestic powers, shared by both modes."""
     lights = []
-    # The day: a low sun and the sky panel beyond the glazed wall. The sun's
-    # strength is its irradiance in watts per square metre; the sky's is the
-    # panel's radiant power in watts.
-    lights.append(
-        demo.add_sun("sun", (0.25, -1.0, -0.38), 300.0, (1.0, 0.95, 0.86))
-    )
-    lights.append(
-        demo.add_area(
-            "window_sky",
-            (0.0, 2.3, 1.4),
-            (-math.pi / 2.0, 0.0, 0.0),
-            3.6,
-            2.1,
-            2000.0,
-            (0.45, 0.62, 0.95),
-        )
-    )
-    # The night: warm practicals at real domestic powers. Their direct light
-    # carries the night map, so each one casts its own pool and shadow.
+    # Their direct light carries the night map, so each one casts its own pool
+    # and shadow.
     lights.append(
         demo.add_light("key", "POINT", (1.2, 0.6, 2.4), 60.0, (1.0, 0.68, 0.38), radius=0.06)
     )
@@ -279,7 +297,58 @@ def build_lights():
     return lights
 
 
-def description(scene_file, size, targets, blockers, lights):
+def build_day_lights():
+    """The midday sun and the clear sky panel beyond the glazing."""
+    return [
+        demo.add_sun("sun", DAY_SUN_DIRECTION, DAY_SUN_WATTS, DAY_SUN_COLOR),
+        demo.add_area(
+            "window_sky",
+            (0.0, 2.3, 1.4),
+            (-math.pi / 2.0, 0.0, 0.0),
+            3.6,
+            2.1,
+            DAY_SKY_WATTS,
+            DAY_SKY_COLOR,
+        ),
+    ]
+
+
+def build_sunset_lights():
+    """The low warm sun and the sunset sky panel beyond the glazing."""
+    return [
+        demo.add_sun("sunset_sun", SUNSET_SUN_DIRECTION, SUNSET_SUN_WATTS, SUNSET_SUN_COLOR),
+        demo.add_area(
+            "sunset_sky",
+            (0.0, 2.3, 1.4),
+            (-math.pi / 2.0, 0.0, 0.0),
+            3.6,
+            2.1,
+            SUNSET_SKY_WATTS,
+            SUNSET_SKY_COLOR,
+        ),
+    ]
+
+
+def light_records(lights, practical_scale=1.0):
+    """The description records, with the group and the practical weighting set."""
+    records = [demo.light_record(obj) for obj in lights]
+    for record in records:
+        name = record["name"]
+        record["group"] = (
+            "spill"
+            if name == "spill"
+            else "daylight"
+            if name in DAYLIGHT_NAMES
+            else "sunset"
+            if name in SUNSET_NAMES
+            else "room"
+        )
+        if record["group"] == "room":
+            record["watts"] = round(record["watts"] * practical_scale, 6)
+    return records
+
+
+def description(scene_file, size, targets, blockers, records, groups):
     return {
         "schemaVersion": 0,
         "scene": {"file": scene_file, "unitScale": 1.0},
@@ -294,12 +363,8 @@ def description(scene_file, size, targets, blockers, lights):
                 "noShadowCast": ["rug"],
             }
         ],
-        "lights": [demo.light_record(obj) for obj in lights],
-        "groups": [
-            {"name": "room", "mode": "direct-indirect"},
-            {"name": "spill", "mode": "direct-indirect"},
-            {"name": "daylight", "mode": "direct-indirect"},
-        ],
+        "lights": records,
+        "groups": [{"name": name, "mode": "direct-indirect"} for name in groups],
         "settings": {
             "samples": 256,
             "bounces": 10,
@@ -324,12 +389,18 @@ def main():
     output = demo.parse_args()
     os.makedirs(output, exist_ok=True)
     demo.clear_scene()
-    mats = demo.build_materials(os.path.join(output, demo.TEXTURE_DIR))
+    mats = demo.build_materials(
+        os.path.join(output, demo.TEXTURE_DIR),
+        sizes={"wood": 512, "wood_normal": 512},
+        detail=True,
+        compress=True,
+    )
     mats["window_frame"] = demo.material("window_frame", (0.10, 0.08, 0.07), 0.6)
     targets, blockers = build_room(mats)
     demo.pack_atlas(targets)
     fair_atlas(targets)
-    lights = build_lights()
+    practicals = build_practicals()
+    day_lights = build_day_lights()
 
     scene_file = "home-room.glb"
     bpy.ops.export_scene.gltf(
@@ -345,10 +416,28 @@ def main():
         export_yup=True,
     )
 
+    # The sunset rig exists only in the night description, so the exported scene
+    # keeps the day rig the still picture is rendered from.
+    sunset_lights = build_sunset_lights()
+    bpy.context.view_layer.update()
     target_names = sorted(obj.name for obj in targets)
     blocker_names = sorted(obj.name for obj in blockers)
-    for size, name in ((PAGE_SIZE, "home-room.bake.json"),):
-        document = description(scene_file, size, target_names, blocker_names, lights)
+    descriptions = (
+        (
+            "home-room.bake.json",
+            light_records(practicals + day_lights),
+            ["room", "spill", "daylight"],
+        ),
+        (
+            "home-room-night.bake.json",
+            light_records(practicals + sunset_lights, NIGHT_PRACTICAL_SCALE),
+            ["room", "spill", "sunset"],
+        ),
+    )
+    for name, records, groups in descriptions:
+        document = description(
+            scene_file, PAGE_SIZE, target_names, blocker_names, records, groups
+        )
         with open(os.path.join(output, name), "w", encoding="utf-8") as handle:
             json.dump(document, handle, indent="\t")
             handle.write("\n")
@@ -364,10 +453,12 @@ def main():
         handle.write(
             "# Home room\n\n"
             "The homepage's live demo: the package demo's props in a room whose "
-            "north wall opens to a large glazed window, lit primarily by a low "
-            "sun and a sky panel outside it, with warm practicals for the night. "
-            "It carries a second UV set for the light map and a bake description "
-            "beside it. No game asset is part of it.\n\n"
+            "north wall opens to a large glazed window. The day description "
+            "lights it with a midday sun and a clear sky through the glazing; "
+            "the night description replaces them with a low sunset sun, a warm "
+            "sky and dimmed practicals. It carries a second UV set for the "
+            "light map and two bake descriptions beside it. No game asset is "
+            "part of it.\n\n"
             f"- Geometry: {len(targets)} targets and {len(blockers)} blockers, {triangles} triangles.\n"
             f"- Window: {2.0 * WINDOW_HALF_WIDTH:.1f} m wide and "
             f"{WINDOW_HEAD - WINDOW_SILL:.2f} m tall, with mullions.\n"

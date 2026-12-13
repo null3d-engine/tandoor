@@ -50,16 +50,14 @@ NIGHT_PAGE_NOTE = (
     "The night page clears the bake's 8-texel chart margin; a smaller page "
     "packs the same charts closer than the margin allows."
 )
-# The night bake keeps every interior lamp and removes the scene's daylight group.
-NIGHT_REMOVED_GROUP = "daylight"
 ENCODING = "rgb8"
 PERCENTILE = 99.9
 TARGET = 0.9
-# The explicit radiance span of each map. The day map clips its brightest sun
-# patch so the interior keeps the byte range; the night map's peak is low, so a
-# percentile choice would give the interior only a handful of codes.
-DAY_SCALE = 8.0
-NIGHT_SCALE = 4.0
+# The explicit radiance span of each map. The day scale clears the sun pool's
+# 99.9 percentile, so the pool is not saturated and the interior keeps a usable
+# range; the night map holds the sunset's lower range.
+DAY_SCALE = 128.0
+NIGHT_SCALE = 10.0
 UV_SET = 1
 # The demo's radiance holds irradiance divided by pi, as D-0015 states. The
 # engine multiplies by 1/pi, so the material carries the missing pi.
@@ -75,6 +73,7 @@ CAMERA = {
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "fixtures" / "home"
 DESCRIPTION = FIXTURE / "home-room.bake.json"
+NIGHT_DESCRIPTION = FIXTURE / "home-room-night.bake.json"
 SCENE = FIXTURE / "home-room.glb"
 SCENE_NAME = "home-room.glb"
 PUBLIC = ROOT / "site" / "public" / "demo"
@@ -154,49 +153,26 @@ def derived_description(
     return site_description
 
 
-def derive_description() -> tuple[dict, dict, dict, list[str], list[str]]:
+def derive_description() -> tuple[dict, dict, dict, dict]:
     description = json.loads(DESCRIPTION.read_text(encoding="utf-8"))
-    pages = description.get("pages", [])
-    if len(pages) != 1:
-        raise SystemExit("the demo description must hold one page")
-    page = pages[0]
-    if page.get("name") != "demo":
-        raise SystemExit("the demo description's page must be named demo")
-
+    night_source = json.loads(NIGHT_DESCRIPTION.read_text(encoding="utf-8"))
+    for name, document in (("day", description), ("night", night_source)):
+        pages = document.get("pages", [])
+        if len(pages) != 1 or pages[0].get("name") != "demo":
+            raise SystemExit(f"the {name} description must hold one demo page")
+    day_groups = {group.get("name") for group in description.get("groups", [])}
+    night_groups = {group.get("name") for group in night_source.get("groups", [])}
+    if "daylight" not in day_groups:
+        raise SystemExit("the day description holds no daylight group")
+    if "sunset" not in night_groups or "daylight" in night_groups:
+        raise SystemExit(
+            "the night description must hold the sunset group and no daylight group"
+        )
     site_description = derived_description(description, PAGE_SIDE)
     night_description = derived_description(
-        description, NIGHT_PAGE_SIDE, NIGHT_PAGE_NOTE
+        night_source, NIGHT_PAGE_SIDE, NIGHT_PAGE_NOTE
     )
-    removed = [
-        light["name"]
-        for light in night_description.get("lights", [])
-        if light.get("group") == NIGHT_REMOVED_GROUP
-    ]
-    if not removed:
-        raise SystemExit(
-            f"the night bake removes no light in the {NIGHT_REMOVED_GROUP!r} group"
-        )
-    night_description["lights"] = [
-        light
-        for light in night_description.get("lights", [])
-        if light.get("group") != NIGHT_REMOVED_GROUP
-    ]
-    groups = night_description.get("groups", [])
-    removed_groups = [
-        group["name"]
-        for group in groups
-        if group.get("name") == NIGHT_REMOVED_GROUP
-    ]
-    night_description["groups"] = [
-        group for group in groups if group.get("name") != NIGHT_REMOVED_GROUP
-    ]
-    return (
-        description,
-        site_description,
-        night_description,
-        removed,
-        removed_groups,
-    )
+    return description, site_description, night_source, night_description
 
 
 def page_config(description: dict, model: dict) -> dict:
@@ -218,7 +194,7 @@ def page_config(description: dict, model: dict) -> dict:
         "lightMapIntensity": LIGHT_MAP_INTENSITY,
         "look": {
             "day": {"background": "#8ec5f0", "environment": 1, "exposure": 1.05},
-            "night": {"background": "#0a1220", "environment": 0.12, "exposure": 0.8},
+            "night": {"background": "#e07a4f", "environment": 0.10, "exposure": 0.78},
         },
         "litMaterials": sorted(target_materials),
         "lightNames": sorted(light["name"] for light in description.get("lights", [])),
@@ -401,8 +377,6 @@ def manifest(
     description: dict,
     site_description: dict,
     night_description: dict,
-    night_removed: list[str],
-    night_removed_groups: list[str],
     config: dict,
     model: dict,
     external: list[str],
@@ -504,6 +478,8 @@ def manifest(
         "engineVersion": ENGINE_VERSION,
         "baseBakeDescription": str(DESCRIPTION.relative_to(ROOT)),
         "baseBakeDescriptionSha256": sha256(DESCRIPTION),
+        "nightBakeDescription": str(NIGHT_DESCRIPTION.relative_to(ROOT)),
+        "nightBakeDescriptionSha256": sha256(NIGHT_DESCRIPTION),
         "derivedBakeDescription": {
             "path": "site/public/demo/site.bake.json",
             "sha256": sha256(PUBLIC / "site.bake.json"),
@@ -513,8 +489,6 @@ def manifest(
             "path": "site/public/demo/site-night.bake.json",
             "sha256": sha256(PUBLIC / "site-night.bake.json"),
             "pageSide": NIGHT_PAGE_SIDE,
-            "removedLights": night_removed,
-            "removedGroups": night_removed_groups,
         },
         "pageSide": PAGE_SIDE,
         "nightPageSide": NIGHT_PAGE_SIDE,
@@ -549,9 +523,8 @@ def main() -> None:
     (
         description,
         site_description,
+        night_source,
         night_description,
-        night_removed,
-        night_removed_groups,
     ) = derive_description()
     model = glb_json(SCENE)
     external = external_textures(model)
@@ -575,8 +548,6 @@ def main() -> None:
         description,
         site_description,
         night_description,
-        night_removed,
-        night_removed_groups,
         config,
         model,
         external,

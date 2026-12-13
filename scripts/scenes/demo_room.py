@@ -23,7 +23,9 @@ textures, the lights and the description are made by this script.
 import json
 import math
 import os
+import struct
 import sys
+import zlib
 
 import bpy
 import numpy as np
@@ -165,8 +167,45 @@ def cylinder(name, radius, depth, location, mat, vertices=48, cuts=2):
     return finish_mesh(obj, mat, smart=True)
 
 
-def save_texture(name, pixels, directory, non_color=False):
-    size = TEXTURE_SIZE
+def optimise_png(path):
+    """Rewrite a PNG's deflate stream at the highest zlib level, losslessly."""
+    data = open(path, "rb").read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return
+    offset = 8
+    chunks = []
+    packed = b""
+    while offset < len(data):
+        length, kind = struct.unpack(">I4s", data[offset : offset + 8])
+        payload = data[offset + 8 : offset + 8 + length]
+        offset += 12 + length
+        if kind == b"IDAT":
+            packed += payload
+        chunks.append((kind, payload))
+    if not packed:
+        return
+    image_data = zlib.compress(zlib.decompress(packed), 9)
+    out = bytearray(b"\x89PNG\r\n\x1a\n")
+    written = False
+    for kind, payload in chunks:
+        if kind == b"IDAT":
+            if written:
+                continue
+            payload = image_data
+            written = True
+        out.extend(struct.pack(">I", len(payload)))
+        out.extend(kind)
+        out.extend(payload)
+        out.extend(struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF))
+    if not written:
+        return
+    with open(path, "wb") as handle:
+        handle.write(bytes(out))
+
+
+def save_texture(
+    name, pixels, directory, non_color=False, size=TEXTURE_SIZE, compress=False
+):
     image = bpy.data.images.new(name, width=size, height=size, alpha=True)
     if non_color:
         image.colorspace_settings.name = "Non-Color"
@@ -175,29 +214,56 @@ def save_texture(name, pixels, directory, non_color=False):
     image.filepath_raw = path
     image.file_format = "PNG"
     image.save()
+    if compress:
+        optimise_png(path)
     return image
 
 
-def make_textures(directory):
-    size = TEXTURE_SIZE
+def make_textures(directory, sizes=None, detail=False, compress=False):
+    """Build the procedural textures.
+
+    ``sizes`` gives a side in pixels for any texture that needs a different
+    resolution than the base; the rest keep the base side. A larger side keeps
+    the pattern's scale and adds a fine grain that the base side cannot resolve.
+    """
+    sizes = sizes or {}
     os.makedirs(directory, exist_ok=True)
     textures = {}
 
+    wood_size = sizes.get("wood", TEXTURE_SIZE)
+
     def wood(x, y):
+        gx = x * TEXTURE_SIZE / wood_size
+        gy = y * TEXTURE_SIZE / wood_size
         grain = 0.5 + 0.5 * math.sin(
-            x * 0.14 + 3.0 * math.sin(y * 0.03) + 2.0 * math.sin((x + y) * 0.02)
+            gx * 0.14 + 3.0 * math.sin(gy * 0.03) + 2.0 * math.sin((gx + gy) * 0.02)
         )
-        return (0.28 + 0.14 * grain, 0.16 + 0.09 * grain, 0.08 + 0.05 * grain, 1.0)
+        tone = (0.28 + 0.14 * grain, 0.16 + 0.09 * grain, 0.08 + 0.05 * grain)
+        if detail and wood_size > TEXTURE_SIZE:
+            fine = 0.5 + 0.5 * math.sin(gx * 9.0 + 2.0 * math.sin(gy * 0.9))
+            tone = tuple(value * (0.90 + 0.10 * fine) for value in tone)
+        return (*tone, 1.0)
 
     textures["wood"] = save_texture(
         "wood",
-        [component for y in range(size) for x in range(size) for component in wood(x, y)],
+        [
+            component
+            for y in range(wood_size)
+            for x in range(wood_size)
+            for component in wood(x, y)
+        ],
         directory,
+        size=wood_size,
+        compress=compress,
     )
 
+    cloth_size = sizes.get("cloth", TEXTURE_SIZE)
+
     def cloth(x, y):
-        weave = 0.5 + 0.5 * math.sin(x * 1.7) * math.sin(y * 1.7)
-        fleck = 0.03 * math.sin(x * 0.4 + y * 0.7)
+        gx = x * TEXTURE_SIZE / cloth_size
+        gy = y * TEXTURE_SIZE / cloth_size
+        weave = 0.5 + 0.5 * math.sin(gx * 1.7) * math.sin(gy * 1.7)
+        fleck = 0.03 * math.sin(gx * 0.4 + gy * 0.7)
         return (
             0.09 + 0.06 * weave + fleck,
             0.20 + 0.10 * weave + fleck,
@@ -207,35 +273,73 @@ def make_textures(directory):
 
     textures["cloth"] = save_texture(
         "cloth",
-        [component for y in range(size) for x in range(size) for component in cloth(x, y)],
+        [
+            component
+            for y in range(cloth_size)
+            for x in range(cloth_size)
+            for component in cloth(x, y)
+        ],
         directory,
+        size=cloth_size,
+        compress=compress,
     )
 
+    marble_size = sizes.get("marble", TEXTURE_SIZE)
+
     def marble(x, y):
-        vein = abs(math.sin(x * 0.03 + 4.0 * math.sin(y * 0.05) + 0.4 * math.sin((x - y) * 0.09)))
+        gx = x * TEXTURE_SIZE / marble_size
+        gy = y * TEXTURE_SIZE / marble_size
+        vein = abs(
+            math.sin(gx * 0.03 + 4.0 * math.sin(gy * 0.05) + 0.4 * math.sin((gx - gy) * 0.09))
+        )
         tone = 0.72 + 0.16 * vein
         return (tone, tone * 0.97, tone * 0.92, 1.0)
 
     textures["marble"] = save_texture(
         "marble",
-        [component for y in range(size) for x in range(size) for component in marble(x, y)],
+        [
+            component
+            for y in range(marble_size)
+            for x in range(marble_size)
+            for component in marble(x, y)
+        ],
         directory,
+        size=marble_size,
+        compress=compress,
     )
 
+    metal_size = sizes.get("metal_orm", TEXTURE_SIZE)
+
     def brushed(x, y):
-        line = 0.5 + 0.5 * math.sin(y * 1.9 + 0.6 * math.sin(x * 0.05))
+        gx = x * TEXTURE_SIZE / metal_size
+        gy = y * TEXTURE_SIZE / metal_size
+        line = 0.5 + 0.5 * math.sin(gy * 1.9 + 0.6 * math.sin(gx * 0.05))
         return (1.0, 0.18 + 0.45 * line, 1.0, 1.0)
 
     textures["metal_orm"] = save_texture(
         "metal_orm",
-        [component for y in range(size) for x in range(size) for component in brushed(x, y)],
+        [
+            component
+            for y in range(metal_size)
+            for x in range(metal_size)
+            for component in brushed(x, y)
+        ],
         directory,
         non_color=True,
+        size=metal_size,
+        compress=compress,
     )
 
+    normal_size = sizes.get("wood_normal", TEXTURE_SIZE)
+
     def wood_normal(x, y):
-        slope_x = 0.10 * math.sin(x * 0.14 + 3.0 * math.sin(y * 0.03))
-        slope_y = 0.06 * math.sin(y * 0.2 + x * 0.04)
+        gx = x * TEXTURE_SIZE / normal_size
+        gy = y * TEXTURE_SIZE / normal_size
+        slope_x = 0.10 * math.sin(gx * 0.14 + 3.0 * math.sin(gy * 0.03))
+        slope_y = 0.06 * math.sin(gy * 0.2 + gx * 0.04)
+        if detail and normal_size > TEXTURE_SIZE:
+            slope_x += 0.05 * math.sin(gx * 9.0 + gy * 0.3)
+            slope_y += 0.03 * math.cos(gy * 11.0 + gx * 0.15)
         length = math.sqrt(slope_x * slope_x + slope_y * slope_y + 1.0)
         return (
             0.5 - 0.5 * slope_x / length,
@@ -246,14 +350,25 @@ def make_textures(directory):
 
     textures["wood_normal"] = save_texture(
         "wood_normal",
-        [component for y in range(size) for x in range(size) for component in wood_normal(x, y)],
+        [
+            component
+            for y in range(normal_size)
+            for x in range(normal_size)
+            for component in wood_normal(x, y)
+        ],
         directory,
         non_color=True,
+        size=normal_size,
+        compress=compress,
     )
 
+    cloth_normal_size = sizes.get("cloth_normal", TEXTURE_SIZE)
+
     def cloth_normal(x, y):
-        slope_x = 0.25 * math.cos(x * 1.7) * math.sin(y * 1.7)
-        slope_y = 0.25 * math.sin(x * 1.7) * math.cos(y * 1.7)
+        gx = x * TEXTURE_SIZE / cloth_normal_size
+        gy = y * TEXTURE_SIZE / cloth_normal_size
+        slope_x = 0.25 * math.cos(gx * 1.7) * math.sin(gy * 1.7)
+        slope_y = 0.25 * math.sin(gx * 1.7) * math.cos(gy * 1.7)
         length = math.sqrt(slope_x * slope_x + slope_y * slope_y + 1.0)
         return (
             0.5 - 0.5 * slope_x / length,
@@ -264,14 +379,23 @@ def make_textures(directory):
 
     textures["cloth_normal"] = save_texture(
         "cloth_normal",
-        [component for y in range(size) for x in range(size) for component in cloth_normal(x, y)],
+        [
+            component
+            for y in range(cloth_normal_size)
+            for x in range(cloth_normal_size)
+            for component in cloth_normal(x, y)
+        ],
         directory,
         non_color=True,
+        size=cloth_normal_size,
+        compress=compress,
     )
 
+    label_size = sizes.get("label", TEXTURE_SIZE)
+
     def label(x, y):
-        dx = (x - size / 2.0) / (size * 0.34)
-        dy = (y - size / 2.0) / (size * 0.34)
+        dx = (x - label_size / 2.0) / (label_size * 0.34)
+        dy = (y - label_size / 2.0) / (label_size * 0.34)
         radius = math.sqrt(dx * dx + dy * dy)
         if radius <= 1.0:
             tone = 0.88 if radius < 0.82 else 0.55
@@ -280,8 +404,15 @@ def make_textures(directory):
 
     textures["label"] = save_texture(
         "label",
-        [component for y in range(size) for x in range(size) for component in label(x, y)],
+        [
+            component
+            for y in range(label_size)
+            for x in range(label_size)
+            for component in label(x, y)
+        ],
         directory,
+        size=label_size,
+        compress=compress,
     )
 
     return textures
@@ -366,8 +497,8 @@ def textured_material(
     return value
 
 
-def build_materials(directory):
-    textures = make_textures(directory)
+def build_materials(directory, sizes=None, detail=False, compress=False):
+    textures = make_textures(directory, sizes, detail, compress)
     return {
         "plaster": material("plaster", (0.45, 0.38, 0.30), 0.88),
         "ceiling": material("ceiling", (0.55, 0.52, 0.46), 0.9),

@@ -30,8 +30,8 @@ CAMERA_FOV = 62.0
 # light. Its place, size, colour and power match the bake description.
 SKY_POSITION = (0.0, 2.3, 1.4)
 SKY_SIZE = (3.6, 2.1)
-SKY_POWER = 2000.0
-SKY_COLOR = (0.45, 0.62, 0.95)
+SKY_POWER = 1500.0
+SKY_COLOR = (0.50, 0.68, 1.0)
 # The page's day sky in linear light.
 WORLD_COLOR = (0.27, 0.56, 0.87)
 EXPOSURE = -1.5

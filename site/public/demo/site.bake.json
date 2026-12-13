@@ -65,51 +65,6 @@
 	],
 	"lights": [
 		{
-			"name": "sun",
-			"kind": "sun",
-			"group": "daylight",
-			"color": [
-				1.0,
-				0.95,
-				0.86
-			],
-			"watts": 300.0,
-			"radius": 0.0,
-			"castShadows": true,
-			"direction": [
-				0.227564,
-				-0.345898,
-				0.910258
-			]
-		},
-		{
-			"name": "window_sky",
-			"kind": "area",
-			"group": "daylight",
-			"color": [
-				0.45,
-				0.62,
-				0.95
-			],
-			"watts": 2000.0,
-			"radius": 0.0,
-			"castShadows": true,
-			"position": [
-				0.0,
-				1.4,
-				-2.3
-			],
-			"area": [
-				3.6,
-				2.1
-			],
-			"direction": [
-				0.0,
-				0.0,
-				1.0
-			]
-		},
-		{
 			"name": "key",
 			"kind": "point",
 			"group": "room",
@@ -362,6 +317,51 @@
 			],
 			"spotSizeDeg": 130.000001,
 			"spotBlend": 0.9
+		},
+		{
+			"name": "sun",
+			"kind": "sun",
+			"group": "daylight",
+			"color": [
+				1.0,
+				0.97,
+				0.92
+			],
+			"watts": 420.0,
+			"radius": 0.0,
+			"castShadows": true,
+			"direction": [
+				0.121541,
+				-0.865374,
+				0.486165
+			]
+		},
+		{
+			"name": "window_sky",
+			"kind": "area",
+			"group": "daylight",
+			"color": [
+				0.5,
+				0.68,
+				1.0
+			],
+			"watts": 1500.0,
+			"radius": 0.0,
+			"castShadows": true,
+			"position": [
+				0.0,
+				1.4,
+				-2.3
+			],
+			"area": [
+				3.6,
+				2.1
+			],
+			"direction": [
+				0.0,
+				0.0,
+				1.0
+			]
 		}
 	],
 	"groups": [

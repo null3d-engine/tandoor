@@ -11,9 +11,9 @@
 			"exposure": 1.05
 		},
 		"night": {
-			"background": "#0a1220",
-			"environment": 0.12,
-			"exposure": 0.8
+			"background": "#e07a4f",
+			"environment": 0.1,
+			"exposure": 0.78
 		}
 	},
 	"litMaterials": [
