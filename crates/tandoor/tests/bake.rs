@@ -8,6 +8,7 @@ use tandoor::{
     PageSelection, Progress, TraceMode, bake, devices,
 };
 use tandoor_core::bake::{BakeDescription, LightGroup, LightMode};
+use tandoor_core::scene::specular_energy_weight;
 
 fn demo_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo")
@@ -82,11 +83,12 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 /// A copy of the demo scene with the specular share removed from every
-/// material, leaving each material's diffuse albedo unchanged.
+/// material, keeping the diffuse albedo that the diffuse-only mode sees.
 ///
-/// A dielectric reflects through its specular share, so its
-/// `KHR_materials_specular.specularFactor` is zero. A metal reflects through
-/// its base colour and has no diffuse albedo, so its base colour is black.
+/// Removing a dielectric's specular share also removes the layered diffuse
+/// attenuation, so its base colour carries that attenuation instead. A metal
+/// reflects through its base colour and has no diffuse albedo, so its base
+/// colour is black.
 fn specular_free_demo_scene(tag: &str) -> PathBuf {
     let bytes = std::fs::read(demo_dir().join("demo-room.glb")).expect("the demo glb");
     assert_eq!(&bytes[0..4], b"glTF", "a binary glTF");
@@ -102,16 +104,54 @@ fn specular_free_demo_scene(tag: &str) -> PathBuf {
     }
     for material in value["materials"].as_array_mut().expect("materials") {
         let object = material.as_object_mut().expect("a material");
-        let metallic = object
+        let parameters = object
             .get("pbrMetallicRoughness")
+            .and_then(|parameters| parameters.as_object());
+        let metallic = parameters
             .and_then(|parameters| parameters.get("metallicFactor"))
             .and_then(|factor| factor.as_f64())
             .unwrap_or(1.0);
+        let roughness = parameters
+            .and_then(|parameters| parameters.get("roughnessFactor"))
+            .and_then(|factor| factor.as_f64())
+            .map_or(1.0_f32, |factor| factor as f32);
+        let extensions = object.get("extensions").and_then(|value| value.as_object());
+        let specular_factor = extensions
+            .and_then(|extensions| extensions.get("KHR_materials_specular"))
+            .and_then(|extension| extension.get("specularFactor"))
+            .and_then(|factor| factor.as_f64())
+            .map_or(1.0_f32, |factor| factor as f32);
+        let ior = extensions
+            .and_then(|extensions| extensions.get("KHR_materials_ior"))
+            .and_then(|extension| extension.get("ior"))
+            .and_then(|ior| ior.as_f64())
+            .map_or(1.5_f32, |ior| ior as f32);
+        let f0 = |ior: f32| {
+            let ratio = (ior - 1.0) / (ior + 1.0);
+            ratio * ratio
+        };
+        let share = specular_factor.max(0.0) * (f0(ior) / f0(1.5));
+        let weight = 1.0_f32 - (1.0_f32 - specular_energy_weight(roughness)) * share;
+        let parameters = object
+            .entry("pbrMetallicRoughness")
+            .or_insert_with(|| serde_json::json!({}));
         if metallic >= 0.5 {
-            let parameters = object
-                .entry("pbrMetallicRoughness")
-                .or_insert_with(|| serde_json::json!({}));
             parameters["baseColorFactor"] = serde_json::json!([0.0, 0.0, 0.0, 1.0]);
+        } else {
+            let base = parameters
+                .get("baseColorFactor")
+                .and_then(|factor| factor.as_array());
+            let channel = |index: usize| {
+                base.and_then(|channels| channels.get(index))
+                    .and_then(|value| value.as_f64())
+                    .map_or(1.0_f32, |value| value as f32)
+            };
+            parameters["baseColorFactor"] = serde_json::json!([
+                f64::from(channel(0) * weight),
+                f64::from(channel(1) * weight),
+                f64::from(channel(2) * weight),
+                f64::from(channel(3)),
+            ]);
         }
         let extensions = object
             .entry("extensions")
@@ -553,9 +593,10 @@ fn a_gpu_bake_reports_the_traced_settings() {
 /// The off-mode proof at the bake level.
 ///
 /// A diffuse-only bake of the demo scene must equal a full-transport bake of
-/// the same scene with the specular share physically removed from every
-/// material: then the specular component is exactly zero. The same diffuse-only
-/// input baked twice must give byte-identical radiance.
+/// a scene whose specular share is removed while its layered diffuse
+/// attenuation stays in the base colour: then the specular component is
+/// exactly zero. The same diffuse-only input baked twice must give
+/// byte-identical radiance.
 #[test]
 fn a_diffuse_only_bake_equals_a_specular_free_scene_and_repeats() {
     if !ray_query_available() {
