@@ -8,6 +8,16 @@ attenuated diffuse closure, 0.4931056, plus the specular lobe's sphere albedo,
 height-correlated masking-shadowing term and the reciprocal-energy
 multiple-scatter scaling. The total per-bounce reflectance is 0.5070059.
 
+The neutral-specular series applies the continuation composition: a vertex
+reached after a specular continuation keeps the specular next-event
+reflectance S and drops the diffuse next-event reflectance D. The specular
+pick probability is p = Se / (D + Se), where Se = 1 - DIFFUSE_RETENTION is
+the product's specular_energy at roughness one. With R = D + S, the expected
+weight of bounce k (k = 1 for the first wall hit) is
+    w_k = R^(k - 1) * (R - (1 - (1 - p)^(k - 1)) * D).
+The diffuse-only series has no specular continuation and keeps the per-bounce
+weight D^k.
+
 Two independent computations:
 
 1. The exact first-bounce transport integral over the five hit faces:
@@ -32,6 +42,8 @@ BASE_COLOUR = 0.5
 SPECULAR_ALBEDO = 0.0139003
 DIFFUSE_ONLY = DIFFUSE_RETENTION * BASE_COLOUR
 TOTAL = DIFFUSE_ONLY + SPECULAR_ALBEDO
+SPECULAR_ENERGY = 1.0 - DIFFUSE_RETENTION
+SPECULAR_PICK = SPECULAR_ENERGY / (DIFFUSE_ONLY + SPECULAR_ENERGY)
 WATTS = 100.0
 PI = math.pi
 PROBE = (0.0, -HALF, 0.0)
@@ -143,13 +155,21 @@ def lamp_irradiance_over_pi(point, normal):
     return WATTS * cosine / (4.0 * PI * PI * distance * distance)
 
 
-def path_series(albedo):
+def gate_weights():
+    """The expected per-bounce weight of the neutral-specular gate series."""
+    weights = []
+    for bounce in range(1, BOUNCES + 1):
+        taken = 1.0 - (1.0 - SPECULAR_PICK) ** (bounce - 1)
+        weights.append(TOTAL ** (bounce - 1) * (TOTAL - taken * DIFFUSE_ONLY))
+    return weights
+
+
+def path_series(weights):
     rng = random.Random(SEED)
     totals = [0.0] * (BOUNCES + 1)
     for _ in range(PATHS):
         origin = PROBE
         normal = PROBE_NORMAL
-        throughput = 1.0
         path_sum = 0.0
         for bounce in range(1, BOUNCES + 1):
             direction = cosine_hemisphere(normal, rng.random(), rng.random())
@@ -160,8 +180,7 @@ def path_series(albedo):
             hit = [ray_origin[i] + direction[i] * distance for i in range(3)]
             if sum(hit_normal[i] * direction[i] for i in range(3)) > 0.0:
                 hit_normal = tuple(-c for c in hit_normal)
-            throughput *= albedo
-            path_sum += throughput * lamp_irradiance_over_pi(hit, hit_normal)
+            path_sum += weights[bounce - 1] * lamp_irradiance_over_pi(hit, hit_normal)
             totals[bounce] += path_sum
             origin = tuple(hit)
             normal = hit_normal
@@ -171,12 +190,13 @@ def path_series(albedo):
 def main():
     analytic = first_bounce_analytic()
     print(f"first-bounce analytic quadrature at the total reflectance: {analytic:.6f}")
-    for name, albedo in (
-        ("diffuse-only", DIFFUSE_ONLY),
-        ("neutral-specular", TOTAL),
-    ):
-        print(f"{name}: albedo {albedo:.7f}, quadrature {analytic * albedo / TOTAL:.6f}")
-        values = path_series(albedo)
+    cases = (
+        ("diffuse-only", [DIFFUSE_ONLY**bounce for bounce in range(1, BOUNCES + 1)], DIFFUSE_ONLY),
+        ("neutral-specular", gate_weights(), TOTAL),
+    )
+    for name, weights, first in cases:
+        print(f"{name}: first-bounce reflectance {first:.7f}, quadrature {analytic * first / TOTAL:.6f}")
+        values = path_series(weights)
         previous_value = 0.0
         previous_term = None
         for bounce in range(1, BOUNCES + 1):

@@ -1659,6 +1659,11 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
         var ended = false;
         var specular_depth = 0u;
         var diffuse_depth = 0u;
+        // True once the path has taken a specular continuation. Later vertices
+        // keep their specular next-event light and drop their diffuse
+        // next-event light, so the continuation carries the specular pass
+        // composition.
+        var taken_specular = false;
         for (var bounce = 0u; bounce < uniforms.bounces; bounce = bounce + 1u) {
             var ray_origin = origin + shading_normal * 1e-4;
             var transparent_hits = 0u;
@@ -1760,7 +1765,8 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                         light_contribution(hit_point, hit_normal, choice.index, emitter)
                         * choice.inverse;
                     var value = path_throughput * (diffuse_albedo * contribution);
-                    var specular_value = vec3f(0.0);
+                    var specular_lobe_value = vec3f(0.0);
+                    var specular_radiance = vec3f(0.0);
                     if any(contribution > vec3f(0.0)) && uniforms.specular_transport != 0u {
                         // The specular reflection of this light travels back
                         // toward the previous vertex, opposite the traced ray.
@@ -1773,19 +1779,28 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                             view,
                             half_vector(incoming, view),
                         );
-                        specular_value = specular;
+                        specular_lobe_value = specular;
                         // `contribution` is the incident E/pi, so the lobe's
                         // radiance term is pi times it.
-                        value = value + path_throughput * (contribution * specular) * PI;
+                        specular_radiance = path_throughput * (contribution * specular) * PI;
+                        value = value + specular_radiance;
                     }
                     let value_before_shadow = value;
+                    var transmission = 1.0;
                     if lights[choice.index].params2.x > 0.5 && any(value > vec3f(0.0)) {
-                        value = value * shadow_transmission(
+                        transmission = shadow_transmission(
                             hit_point,
                             hit_normal,
                             choice.index,
                             emitter,
                         );
+                        value = value * transmission;
+                    }
+                    // A vertex reached after a specular continuation keeps its
+                    // specular next-event light and drops its diffuse next-event
+                    // light.
+                    if taken_specular {
+                        value = specular_radiance * transmission;
                     }
                     let sampled = clamp_contribution(value);
                     if uniforms.debug_dump != 0u && path < uniforms.debug_path_limit {
@@ -1812,9 +1827,9 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                                 debug_records[base + 9u] = diffuse_albedo.x;
                                 debug_records[base + 10u] = diffuse_albedo.y;
                                 debug_records[base + 11u] = diffuse_albedo.z;
-                                debug_records[base + 12u] = specular_value.x;
-                                debug_records[base + 13u] = specular_value.y;
-                                debug_records[base + 14u] = specular_value.z;
+                                debug_records[base + 12u] = specular_lobe_value.x;
+                                debug_records[base + 13u] = specular_lobe_value.y;
+                                debug_records[base + 14u] = specular_lobe_value.z;
                                 debug_records[base + 15u] = path_throughput.x;
                                 debug_records[base + 16u] = path_throughput.y;
                                 debug_records[base + 17u] = path_throughput.z;
@@ -1921,6 +1936,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                                     * (next_cosine / (specular_pick * pdf));
                                 direction = normalize(next_direction);
                                 carried = true;
+                                taken_specular = true;
                             }
                         }
                         if !carried {

@@ -26,12 +26,14 @@
 //!   attenuated diffuse closure 0.4931056 plus the specular lobe's sphere
 //!   albedo 0.0139003 with the exact dielectric Fresnel, the height-correlated
 //!   masking-shadowing term and the reciprocal-energy multiple-scatter
-//!   scaling, so 0.5070059. The same script at that reflectance gives the
-//!   first-bounce quadrature 0.758506 and the cumulative means 0.758200,
-//!   1.111960, 1.287164 and 1.459629 at 1, 2, 3 and 8 bounces.
-//!   `SPECULAR_EXPECTED` holds those values rounded to four decimals. The
-//!   directional lobe spreads the reflected light, so the measured deep terms
-//!   sit up to about 1.2 per cent above the scalar series.
+//!   scaling, so 0.5070059. A vertex reached after a specular continuation
+//!   keeps the specular next-event reflectance and drops the diffuse
+//!   next-event reflectance. The same script with that continuation
+//!   composition gives the first-bounce quadrature 0.758506 and the
+//!   cumulative means 0.758200, 1.102601, 1.268660 and 1.424283 at 1, 2, 3
+//!   and 8 bounces. `SPECULAR_EXPECTED` holds those values rounded to four
+//!   decimals. The directional lobe spreads the reflected light, so the box
+//!   level keeps the 1.5 per cent tolerance.
 //!
 //! The estimator's standard error is about 0.2 per cent at 65,536 samples
 //! (one sigma), so the tolerance is 0.5 per cent: about 2.5 sigma, which
@@ -86,16 +88,19 @@ const EXPECTED: [(u32, f32); 4] = [(1, 0.7477), (2, 1.0918), (3, 1.2598), (8, 1.
 /// roughness one times base colour 0.5, 0.4931056 here. The specular lobe adds
 /// its sphere albedo, 0.0139003 with the exact dielectric Fresnel, the
 /// height-correlated masking-shadowing term and the reciprocal-energy
-/// multiple-scatter scaling. The layered per-bounce reflectance is 0.5070059,
-/// and `scripts/closed_box_reference.py` at that reflectance gives these
-/// cumulative means. The unattenuated series remains the tracer's
+/// multiple-scatter scaling. The layered per-bounce reflectance is 0.5070059.
+/// After a specular continuation, later vertices keep the specular next-event
+/// reflectance and drop the diffuse next-event reflectance, so the
+/// continuation reproduces the reference's light-side specular pass
+/// composition. `scripts/closed_box_reference.py` gives these cumulative
+/// means with that composition. The unattenuated series remains the tracer's
 /// product-contract check.
 ///
 /// This is a transport and parity check of the bounce series at the pass's
 /// own per-bounce reflectance. It is not an independent lobe-energy oracle;
 /// the lobe's energy is tested by the core white-metal and coloured-metal
 /// directional-reflectance integrals and their Cycles points.
-const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7582), (2, 1.1120), (3, 1.2872), (8, 1.4596)];
+const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7582), (2, 1.1026), (3, 1.2687), (8, 1.4243)];
 
 /// One inward-facing quad as four positions, four normals and two triangles.
 fn quad(corners: [[f32; 3]; 4], normal: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
@@ -320,9 +325,11 @@ fn the_closed_box_follows_the_truncated_bounce_series() {
 #[test]
 fn the_specular_closed_box_follows_the_total_reflectance_series() {
     // The scalar reference carries the lobe's sphere albedo as a Lambertian
-    // reflectance. The directional lobe spreads the reflected light a little,
-    // so the deep terms sit up to about 1.2 per cent above the scalar series.
-    // The acceptance bar for the box level is 1.5 per cent.
+    // reflectance and applies the continuation composition: a vertex reached
+    // after a specular continuation keeps the specular next-event reflectance
+    // and drops the diffuse next-event reflectance. The directional lobe
+    // spreads the reflected light, so the box level keeps a 1.5 per cent
+    // tolerance.
     const TOLERANCE: f32 = 0.015;
     let scene = box_scene_with(1.0);
     let base = box_bake(1);
