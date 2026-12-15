@@ -1785,22 +1785,20 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                         specular_radiance = path_throughput * (contribution * specular) * PI;
                         value = value + specular_radiance;
                     }
+                    // A vertex reached after a specular continuation keeps its
+                    // specular next-event light and drops its diffuse next-event
+                    // light.
+                    if taken_specular {
+                        value = specular_radiance;
+                    }
                     let value_before_shadow = value;
-                    var transmission = 1.0;
                     if lights[choice.index].params2.x > 0.5 && any(value > vec3f(0.0)) {
-                        transmission = shadow_transmission(
+                        value = value * shadow_transmission(
                             hit_point,
                             hit_normal,
                             choice.index,
                             emitter,
                         );
-                        value = value * transmission;
-                    }
-                    // A vertex reached after a specular continuation keeps its
-                    // specular next-event light and drops its diffuse next-event
-                    // light.
-                    if taken_specular {
-                        value = specular_radiance * transmission;
                     }
                     let sampled = clamp_contribution(value);
                     if uniforms.debug_dump != 0u && path < uniforms.debug_path_limit {
@@ -1845,6 +1843,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                                 debug_records[base + 27u] = hit_normal.x;
                                 debug_records[base + 28u] = hit_normal.y;
                                 debug_records[base + 29u] = hit_normal.z;
+                                debug_records[base + 30u] = select(0.0, 1.0, taken_specular);
                             }
                         }
                     }

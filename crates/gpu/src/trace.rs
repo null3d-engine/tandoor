@@ -296,6 +296,14 @@ pub struct ProbeHit {
 }
 
 /// The floats in one per-path diagnostic record.
+///
+/// The slots are the page, path, bounce, light kind, choice index and choice
+/// inverse (0 to 5), the sampled light contribution RGB (6 to 8), the diffuse
+/// albedo RGB (9 to 11), the specular lobe RGB (12 to 14), the path throughput
+/// RGB (15 to 17), the value entering the shadow and clamp step RGB (18 to 20),
+/// the sampled RGB (21 to 23), the hit point xyz (24 to 26), the hit normal xyz
+/// (27 to 29), one when the path has taken a specular continuation (30) and a
+/// reserved slot (31).
 pub const DEBUG_STRIDE: usize = 32;
 
 /// The selected page texels and caps for the per-path diagnostic.
