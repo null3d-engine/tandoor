@@ -166,8 +166,9 @@ enum Command {
         raster_record: Option<PathBuf>,
         /// Diagnostic row-band probe: trace only the full-width bands that
         /// intersect the page rows START:END (0-based, end-exclusive). The
-        /// radiance file keeps full page dimensions with the remaining rows
-        /// zero, and the audit, footprint and coverage checks are diagnostic.
+        /// radiance file keeps full page dimensions with rows outside the
+        /// traced full-width bands zero, and the audit, footprint and coverage
+        /// checks are diagnostic.
         #[arg(long, value_parser = parse_rows)]
         rows: Option<RowRange>,
     },
@@ -676,9 +677,10 @@ fn print_bake_report(report: &BakeReport) {
         report.trace.rays, report.trace.seconds, report.timings.total
     );
     if let Some(rows) = report.rows {
+        let traced = report.traced_rows.unwrap_or((rows.start, rows.end));
         println!(
-            "rows: {}..{} (diagnostic row-band run; remaining rows are zero)",
-            rows.start, rows.end
+            "rows: requested {}..{}, traced full-width bands {}..{} (diagnostic row-band run; rows outside the traced bands are zero)",
+            rows.start, rows.end, traced.0, traced.1
         );
         println!("audit: diagnostic (not enforced for a row-band run)");
     } else {

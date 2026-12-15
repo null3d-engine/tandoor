@@ -153,10 +153,14 @@ pub struct DiagnosticsRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RowBandRecord {
-    /// The first selected row, zero-based.
+    /// The first requested row, zero-based.
     pub start: u32,
-    /// The row after the last selected row.
+    /// The row after the last requested row.
     pub end: u32,
+    /// The first page row actually traced, at the start of its full-width band.
+    pub traced_start: u32,
+    /// The row after the last page row actually traced.
+    pub traced_end: u32,
     /// Always true: a row-band run is a diagnostic probe, never a gate product.
     pub diagnostic: bool,
 }
@@ -570,6 +574,20 @@ pub struct Calibration {
 }
 
 impl Manifest {
+    /// Why this manifest cannot stand as a gate product, or None when it can.
+    ///
+    /// A diagnostic row-band manifest names only part of the page. A gate or
+    /// parity consumer that accepts manifests must reject it.
+    pub fn gate_product_error(&self) -> Option<String> {
+        let rows = self.rows.as_ref()?;
+        rows.diagnostic.then(|| {
+            format!(
+                "the manifest records a diagnostic row-band trace (requested rows {}..{}, traced rows {}..{}) and is not a gate product",
+                rows.start, rows.end, rows.traced_start, rows.traced_end
+            )
+        })
+    }
+
     /// A manifest for a run that has not yet written outputs.
     pub fn new(version: &str) -> Self {
         Self {
@@ -601,6 +619,23 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_diagnostic_row_band_manifest_is_not_a_gate_product() {
+        let mut manifest = Manifest::new("test");
+        assert_eq!(manifest.gate_product_error(), None);
+        manifest.rows = Some(RowBandRecord {
+            start: 300,
+            end: 400,
+            traced_start: 256,
+            traced_end: 512,
+            diagnostic: true,
+        });
+        let error = manifest.gate_product_error().expect("a band is refused");
+        assert!(error.contains("300..400"), "{error}");
+        assert!(error.contains("256..512"), "{error}");
+        assert!(error.contains("not a gate product"), "{error}");
+    }
 
     #[test]
     fn a_target_fails_only_after_enough_hits_and_a_large_share() {

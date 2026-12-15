@@ -401,6 +401,9 @@ pub struct TraceReport {
     pub rays: u64,
     pub seconds: f64,
     pub bands: Vec<BandTiming>,
+    /// The page rows the trace covered: the full page normally, or the whole
+    /// bands intersecting a diagnostic row range.
+    pub traced_rows: (u32, u32),
     /// The secondary-hit counts that the chart mask produced.
     pub footprint: FootprintCounts,
     /// The checked and outside counts for each target, in target order. Every
@@ -856,7 +859,8 @@ fn trace_page_batched(
             .raster
             .texels
             .partition_point(|texel| (texel.page as usize) < page_end);
-        let fraction = row_end as f32 / last_band_row.max(1) as f32;
+        let traced_span = last_band_row.saturating_sub(first_band_row).max(1);
+        let fraction = row_end.saturating_sub(first_band_row) as f32 / traced_span as f32;
         if start == end {
             // The band holds no valid texels, but its rows still complete the
             // page. Report them so the final event finishes at one.
@@ -1167,6 +1171,7 @@ fn trace_page_batched(
             rays: ray_total,
             seconds,
             bands,
+            traced_rows: (first_band_row, last_band_row),
             footprint: FootprintCounts {
                 checked_hits: checked_total,
                 outside_chart_hits: outside_total,
@@ -2369,6 +2374,10 @@ fn clip_polygon(polygon: &[[f32; 2]], a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]>
     kept
 }
 
+/// The smallest coplanar overlap area, in square metres, treated as a shared
+/// patch rather than float clipping noise.
+const COPLANAR_OVERLAP_FLOOR: f32 = 1e-14;
+
 /// The area that two coplanar triangles share.
 ///
 /// Two triangles that only meet at an edge or a corner share no area, so a
@@ -2737,7 +2746,7 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
             // smaller than the face tolerance, with an absolute floor that
             // keeps a last-bit watertight seam shared. Contact within the seam
             // tolerance of the corner is adjacency, not a crossing.
-            let seam_tolerance = (tolerance * 0.01).max(1e-6);
+            let seam_tolerance = (tolerance * 0.01).max(1e-8);
             let mut shared = [[0.0_f32; 3]; 3];
             let mut shared_count = 0;
             if same_mesh {
@@ -2821,12 +2830,13 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
         // Coplanar surfaces that overlap in area return the same distance to a
         // ray through the shared patch. Surfaces that only meet at an edge or
         // a corner share no area, and the edge check in the shader covers a
-        // ray that lands there.
+        // ray that lands there. Overlap at or below the roundoff floor is
+        // float clipping noise, not a shared patch.
         if coplanar_overlap_area(
             normal,
             triangles[index].positions,
             triangles[other].positions,
-        ) > 0.0
+        ) > COPLANAR_OVERLAP_FLOOR
         {
             flagged[index] = true;
             flagged[other] = true;
@@ -4762,18 +4772,68 @@ mod tests {
     }
 
     #[test]
-    fn a_watertight_fan_inside_the_face_tolerance_is_not_ambiguous() {
-        // The corner offset is larger than the absolute floor but smaller
-        // than the face tolerance of this extent, so only the face tolerance
-        // treats the pair as a fan.
+    fn a_fan_offset_between_the_seam_and_the_face_tolerance_is_ambiguous() {
+        // At a 100 m extent the face tolerance is 10 mm and the seam tolerance
+        // is 100 um. The 0.5 mm corner offset lies between them, so the seam
+        // tolerance rejects the shared fan and the crossing is flagged.
         let flagged = ambiguous_set(vec![
             raster_triangle(0, [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [0.0, 100.0, 0.0]]),
             raster_triangle(
                 0,
-                [[100.0, 5e-5, 0.0], [100.0, 100.0, 0.0], [100.0, 0.0, 100.0]],
+                [[0.0, 0.0, 0.0], [5e-4, -5e-4, 0.001], [5e-4, 5e-4, -0.001]],
             ),
         ]);
-        assert_eq!(flagged, vec![false, false]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_small_extent_keeps_the_seam_tighter_than_the_face_tolerance() {
+        // At a 0.01 m extent the face tolerance hits its 1 um floor, so the
+        // seam tolerance is the much smaller 1e-8 m floor.
+        let crossing = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]]),
+            raster_triangle(
+                0,
+                [[0.0, 0.0, 0.0], [5e-7, -5e-7, 2e-6], [5e-7, 5e-7, -2e-6]],
+            ),
+        ]);
+        assert_eq!(crossing, vec![true, true]);
+        let next = f32::from_bits(0.01_f32.to_bits() + 1);
+        let watertight = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]]),
+            raster_triangle(0, [[next, 0.0, 0.0], [0.01, 0.01, 0.0], [0.01, 0.0, 0.01]]),
+        ]);
+        assert_eq!(watertight, vec![false, false]);
+    }
+
+    #[test]
+    fn rotated_coplanar_neighbours_are_not_ambiguous() {
+        for (angle, translation, size) in [
+            (0.7_f32, [123.456_f32, -67.89, 45.678], 1.0_f32),
+            (0.1, [1e4, -2e4, 3e4], 1.0),
+            (1.3, [1e4, -2e4, 3e4], 100.0),
+            (2.1, [0.0, 0.0, 0.0], 0.01),
+        ] {
+            let rotate = |point: [f32; 3]| -> [f32; 3] {
+                let [x, y, z] = point;
+                let (sin_y, cos_y) = angle.sin_cos();
+                let (sin_x, cos_x) = (angle * 0.7).sin_cos();
+                let x1 = x * cos_y + z * sin_y;
+                let z1 = -x * sin_y + z * cos_y;
+                let y2 = y * cos_x - z1 * sin_x;
+                let z2 = y * sin_x + z1 * cos_x;
+                [
+                    x1 + translation[0],
+                    y2 + translation[1],
+                    z2 + translation[2],
+                ]
+            };
+            let first = [[0.0, 0.0, 0.0], [size, 0.0, 0.0], [size, size, 0.0]].map(rotate);
+            let second = [[0.0, 0.0, 0.0], [size, size, 0.0], [0.0, size, 0.0]].map(rotate);
+            let flagged =
+                ambiguous_set(vec![raster_triangle(0, first), raster_triangle(0, second)]);
+            assert_eq!(flagged, vec![false, false]);
+        }
     }
 
     #[test]
@@ -4823,11 +4883,30 @@ mod tests {
 
     #[test]
     fn a_positive_coplanar_sliver_is_ambiguous() {
-        // The overlap area is 5e-11 square metres, below the old 1e-10 cut.
+        // The overlap area is 5e-11 square metres, below the old 1e-10 cut but
+        // above the clipping-noise floor.
         let flagged = ambiguous_set(vec![
             raster_triangle(0, [[0.0, 0.0, 0.0], [2e-5, 0.0, 0.0], [0.0, 2e-5, 0.0]]),
             raster_triangle(0, [[0.0, 0.0, 0.0], [1e-5, 0.0, 0.0], [0.0, 1e-5, 0.0]]),
         ]);
         assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_coplanar_overlap_below_the_noise_floor_is_not_ambiguous() {
+        let area = coplanar_overlap_area(
+            [0.0, 0.0, 1.0],
+            [[0.0, 0.0, 0.0], [2e-7, 0.0, 0.0], [0.0, 2e-7, 0.0]],
+            [[0.0, 0.0, 0.0], [1e-7, 0.0, 0.0], [0.0, 1e-7, 0.0]],
+        );
+        assert!(
+            area > 0.0 && area <= COPLANAR_OVERLAP_FLOOR,
+            "the sliver must sit in the noise band: {area}"
+        );
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2e-7, 0.0, 0.0], [0.0, 2e-7, 0.0]]),
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1e-7, 0.0, 0.0], [0.0, 1e-7, 0.0]]),
+        ]);
+        assert_eq!(flagged, vec![false, false]);
     }
 }

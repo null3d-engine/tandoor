@@ -2340,32 +2340,45 @@ fn a_row_band_trace_reproduces_the_full_page_values_in_its_band() {
         rows: None,
     };
     let samples = 4;
-    let batch = 2;
-    let full = trace_page_with_batch(&device, &queue, &inputs, samples, true, batch, |_, _| true)
-        .expect("full trace");
+    let full = trace_page_with_batch(&device, &queue, &inputs, samples, true, 2, |_, _| true)
+        .expect("full batched trace");
+    let non_batched_full = trace_page(&device, &queue, &inputs, samples, true, |_, _| true)
+        .expect("full non-batched trace");
     inputs.rows = Some(RowRange {
         start: 300,
         end: 400,
     });
-    let band = trace_page_with_batch(&device, &queue, &inputs, samples, true, batch, |_, _| true)
-        .expect("row-band trace");
+    let band = trace_page_with_batch(&device, &queue, &inputs, samples, true, 2, |_, _| true)
+        .expect("row-band batched trace");
+    let non_batched_band = trace_page(&device, &queue, &inputs, samples, true, |_, _| true)
+        .expect("row-band non-batched trace");
+    for report in [&band, &non_batched_band] {
+        assert_eq!(
+            report
+                .bands
+                .iter()
+                .map(|timing| timing.rows)
+                .collect::<Vec<_>>(),
+            vec![(256, 512)],
+            "only the software band covering the selected rows runs"
+        );
+        assert_eq!(report.traced_rows, (256, 512));
+    }
     assert_eq!(
-        band.bands
-            .iter()
-            .map(|timing| timing.rows)
-            .collect::<Vec<_>>(),
-        vec![(256, 512)],
-        "only the software band covering the selected rows runs"
+        band.radiance, non_batched_band.radiance,
+        "the batched and non-batched row bands must agree"
     );
     let mut lit = 0;
     for row in 0..height {
         for column in 0..width {
             let index = row * width + column;
             if row >= 256 {
-                assert_eq!(
-                    band.radiance[index], full.radiance[index],
-                    "texel ({row}, {column}) differs from the full page"
-                );
+                for report in [&full, &non_batched_full] {
+                    assert_eq!(
+                        band.radiance[index], report.radiance[index],
+                        "texel ({row}, {column}) differs from the full page"
+                    );
+                }
                 if full.radiance[index][0] > 0.0 {
                     lit += 1;
                 }
@@ -2378,4 +2391,120 @@ fn a_row_band_trace_reproduces_the_full_page_values_in_its_band() {
         }
     }
     assert!(lit > 0, "the traced band must hold lit texels");
+}
+
+/// A hardware row-band trace reproduces the full-page values in its 512-row
+/// band and leaves the other rows zero.
+#[test]
+fn a_hardware_row_band_trace_reproduces_the_full_page_values_in_its_band() {
+    let Ok((_adapter, device, queue)) = open_device(true) else {
+        tandoor_gpu::skip_without_ray_query_device(
+            "the hardware row-band trace: no adapter with ray queries is available",
+        );
+        return;
+    };
+    let mut bake = fixture_bake(0.0, 2, 0, false);
+    bake.pages[0].width = 32;
+    bake.pages[0].height = 1024;
+    let scene = fixture_scene();
+    let raster = raster(&bake, &scene);
+    let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("structures");
+    let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
+    let mut inputs = TraceInputs {
+        uploaded: Some(&uploaded),
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        page_name: bake.pages[0].name.as_str(),
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+        rows: None,
+    };
+    let width = bake.pages[0].width as usize;
+    let height = bake.pages[0].height as usize;
+    let full = trace_page(&device, &queue, &inputs, 2, false, |_, _| true).expect("full trace");
+    inputs.rows = Some(RowRange {
+        start: 600,
+        end: 700,
+    });
+    let band = trace_page(&device, &queue, &inputs, 2, false, |_, _| true)
+        .expect("hardware row-band trace");
+    assert_eq!(band.traced_rows, (512, 1024));
+    assert_eq!(
+        band.bands
+            .iter()
+            .map(|timing| timing.rows)
+            .collect::<Vec<_>>(),
+        vec![(512, 1024)]
+    );
+    let mut lit = 0;
+    for row in 0..height {
+        for column in 0..width {
+            let index = row * width + column;
+            if row >= 512 {
+                assert_eq!(
+                    band.radiance[index], full.radiance[index],
+                    "hardware texel ({row}, {column}) differs from the full page"
+                );
+                if full.radiance[index][0] > 0.0 {
+                    lit += 1;
+                }
+            } else {
+                assert_eq!(
+                    band.radiance[index], [0.0; 4],
+                    "hardware texel ({row}, {column}) outside the band must be zero"
+                );
+            }
+        }
+    }
+    assert!(lit > 0, "the hardware traced band must hold lit texels");
+}
+
+/// A selected band with no valid texels succeeds and reports completion at one
+/// of its own traced span, not of the full page.
+#[test]
+fn an_empty_row_band_succeeds_and_scopes_its_progress() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the empty row-band run: no GPU adapter");
+        return;
+    };
+    let mut bake = fixture_bake(0.0, 1, 0, false);
+    bake.pages[0].width = 32;
+    bake.pages[0].height = 1024;
+    let mut scene = fixture_scene();
+    scene.meshes[0].light_uvs = vec![[0.0, 0.25], [1.0, 0.25], [0.0, 0.0], [1.0, 0.0]];
+    let raster = raster(&bake, &scene);
+    let width = bake.pages[0].width as usize;
+    assert!(
+        raster
+            .texels
+            .iter()
+            .all(|texel| (texel.page as usize / width) < 256),
+        "the chart must lie above the selected band"
+    );
+    let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        page_name: bake.pages[0].name.as_str(),
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+        rows: Some(RowRange {
+            start: 300,
+            end: 400,
+        }),
+    };
+    let mut events = Vec::new();
+    let report = trace_page(&device, &queue, &inputs, 1, true, |band, fraction| {
+        events.push((band.rows, band.texels, fraction));
+        true
+    })
+    .expect("an empty selected band still traces");
+    assert_eq!(report.traced_rows, (256, 512));
+    assert!(report.radiance.iter().all(|pixel| *pixel == [0.0; 4]));
+    assert_eq!(events, vec![((256, 512), 0, 1.0)]);
 }

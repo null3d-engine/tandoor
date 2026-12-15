@@ -332,8 +332,17 @@ pub fn bake(
         degenerate_triangles: raster.degenerate_triangles,
         charts: audit.charts(shipped_size),
     };
-    let radiance = radiance_stats(&traced.radiance);
-    ensure_finite_radiance(&page, &traced.radiance, &radiance)?;
+    let full_radiance = radiance_stats(&traced.radiance);
+    ensure_finite_radiance(&page, &traced.radiance, &full_radiance)?;
+    // A row-band run reports radiance statistics over the traced rows only;
+    // the rows outside the traced full-width bands are zero.
+    let radiance = if options.rows.is_some() {
+        let start = traced.traced_rows.0 as usize * page.width as usize;
+        let end = traced.traced_rows.1 as usize * page.width as usize;
+        radiance_stats(&traced.radiance[start..end])
+    } else {
+        full_radiance
+    };
     let footprint = if options.rows.is_some() {
         footprint_summary_mode(
             &page,
@@ -493,6 +502,7 @@ pub fn bake(
         },
         diagnostics,
         rows: options.rows,
+        traced_rows: options.rows.map(|_| traced.traced_rows),
         timings,
         output,
     })
@@ -1233,12 +1243,13 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
             })
             .collect(),
     });
-    let page_texels = u64::from(inputs.raster.width) * u64::from(inputs.raster.height);
+    let traced_texels = u64::from(inputs.raster.width)
+        * u64::from(inputs.traced.traced_rows.1 - inputs.traced.traced_rows.0);
     manifest.calibration = Some(Calibration {
         radiance: "linear E/pi".to_owned(),
         near_black_radiance: NEAR_BLACK_RADIANCE,
         near_black_texels: inputs.radiance.near_black_texels,
-        near_black_share: inputs.radiance.near_black_texels as f64 / page_texels.max(1) as f64,
+        near_black_share: inputs.radiance.near_black_texels as f64 / traced_texels.max(1) as f64,
         intensity_convention: "map scale times material intensity".to_owned(),
         unit_scale: inputs.description.scene.unit_scale,
     });
@@ -1253,6 +1264,8 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
     manifest.rows = inputs.rows.map(|rows| RowBandRecord {
         start: rows.start,
         end: rows.end,
+        traced_start: inputs.traced.traced_rows.0,
+        traced_end: inputs.traced.traced_rows.1,
         diagnostic: true,
     });
     if let Some((file, direction)) = inputs.direction {
@@ -1353,8 +1366,8 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         .push("Phase 0: no denoiser; the back-facing count is not measured".to_owned());
     if let Some(rows) = inputs.rows {
         manifest.warnings.push(format!(
-            "diagnostic row-band trace: rows {}..{} only; the remaining page rows are zero and the audit, footprint and coverage checks are diagnostic",
-            rows.start, rows.end
+            "diagnostic row-band trace: requested rows {}..{}, traced full-width bands cover rows {}..{}; rows outside the traced bands are zero and the audit, footprint and coverage checks are diagnostic",
+            rows.start, rows.end, inputs.traced.traced_rows.0, inputs.traced.traced_rows.1
         ));
     }
     manifest
@@ -1932,6 +1945,7 @@ mod tests {
             rays: 0,
             seconds: 0.0,
             bands: Vec::new(),
+            traced_rows: (0, 8),
             footprint: tandoor_gpu::FootprintCounts {
                 checked_hits: checked,
                 outside_chart_hits: outside,
@@ -2002,6 +2016,32 @@ mod tests {
     /// The six bands for a count whose beyond hits sit in the furthest band.
     fn buckets(outside: u64, beyond: u64) -> [u64; 6] {
         [outside - beyond, 0, 0, 0, 0, beyond]
+    }
+
+    #[test]
+    fn a_diagnostic_row_band_footprint_summary_never_fails() {
+        let page = test_page();
+        let scene = test_scene(&["floor", "vase"]);
+        let raster = covered_raster();
+        let settings = band_settings(0, 8, 0.0, 0.01);
+        let report = split_report(1_000_000, 10, 6, [500_000, 500_000], [5, 5], [4, 2]);
+        assert!(
+            footprint_summary(&page, &scene, &raster, &report, &settings, 1.0).is_err(),
+            "the full-page rule must fail on these beyond hits"
+        );
+        let summary = footprint_summary_mode(&page, &scene, &raster, &report, &settings, 1.0, true)
+            .expect("a diagnostic row band never fails on footprint counts");
+        assert_eq!(summary.status, ReportFootprintStatus::NotChecked);
+        assert_eq!(summary.page_check, FootprintPageCheck::Diagnostic);
+        assert_eq!(summary.flat_status, ReportFootprintStatus::NotChecked);
+        assert_eq!(summary.beyond_band_hits, 6);
+        assert!(
+            summary
+                .targets
+                .iter()
+                .all(|target| target.status == ReportFootprintStatus::NotChecked
+                    && target.flat_status == ReportFootprintStatus::NotChecked)
+        );
     }
 
     #[test]
@@ -2616,6 +2656,7 @@ mod report_tests {
                 texels: 16,
                 seconds: 1.0,
             }],
+            traced_rows: (0, 4),
             footprint: FootprintCounts {
                 checked_hits: 8,
                 outside_chart_hits: 0,
@@ -3053,7 +3094,13 @@ mod report_tests {
         .expect("serialise the manifest");
         assert_eq!(
             value["rows"],
-            serde_json::json!({ "start": 256, "end": 512, "diagnostic": true })
+            serde_json::json!({
+                "start": 256,
+                "end": 512,
+                "tracedStart": 0,
+                "tracedEnd": 4,
+                "diagnostic": true
+            })
         );
         assert!(
             value["warnings"]

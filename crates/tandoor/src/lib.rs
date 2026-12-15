@@ -708,6 +708,9 @@ pub struct BakeReport {
     pub diagnostics: Option<DiagnosticsSummary>,
     /// The diagnostic row range, when this was a row-band run.
     pub rows: Option<RowRange>,
+    /// The page rows actually traced in a row-band run: the full-width bands
+    /// intersecting the requested range.
+    pub traced_rows: Option<(u32, u32)>,
     pub timings: Timings,
     pub output: Option<OutputPaths>,
 }

@@ -1171,6 +1171,26 @@ fn a_one_target_page_relies_on_its_target_band() {
         "{error}"
     );
 
+    // The same description succeeds as a diagnostic row band: the footprint
+    // counts stay in the report, but a band never fails its bake on them.
+    options.rows = Some(RowRange { start: 0, end: 256 });
+    let output = path.with_extension("rows-out");
+    options.output = Some(OutputTarget::Folder(output.clone()));
+    let report = bake(&options, &CancellationToken::new(), |_| {})
+        .expect("the diagnostic row band skips the footprint failure");
+    assert_eq!(report.footprint.status, FootprintStatus::NotChecked);
+    assert_eq!(report.footprint.page_check, PageCheck::Diagnostic);
+    assert!(report.footprint.beyond_band_hits > 0);
+    assert_eq!(report.rows, Some(RowRange { start: 0, end: 256 }));
+    assert_eq!(report.traced_rows, Some((0, 256)));
+    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
+    assert_eq!(value["rows"]["diagnostic"], true);
+    assert_eq!(value["footprint"]["pageCheck"], "diagnostic");
+    let _ = std::fs::remove_dir_all(&output);
+    options.output = None;
+    options.rows = None;
+
     let _ = std::fs::remove_file(path);
 }
 
