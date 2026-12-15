@@ -8,14 +8,13 @@ attenuated diffuse closure, 0.4931056, plus the specular lobe's sphere albedo,
 height-correlated masking-shadowing term and the reciprocal-energy
 multiple-scatter scaling. The total per-bounce reflectance is 0.5070059.
 
-The neutral-specular series applies the continuation composition: a vertex
-reached after a specular continuation keeps the specular next-event
-reflectance S and drops the diffuse next-event reflectance D. The specular
-pick probability is p = Se / (D + Se), where Se = 1 - DIFFUSE_RETENTION is
-the product's specular_energy at roughness one. With R = D + S, the expected
-weight of bounce k (k = 1 for the first wall hit) is
-    w_k = R^(k - 1) * (R - (1 - (1 - p)^(k - 1)) * D).
-The diffuse-only series has no specular continuation and keeps the per-bounce
+The neutral-specular series applies the specular continuation rule: once a
+ray has bounced specularly, every later vertex keeps only the light the lamp
+sends through the specular lobe and drops the diffuse light. With diffuse
+reflectance D, specular lobe reflectance S and total per-bounce reflectance
+R = D + S, the expected weight of bounce k (k = 1 for the first wall hit) is
+    w_k = D^k + S * R^(k - 1).
+The diffuse-only series has no specular bounce and keeps the per-bounce
 weight D^k.
 
 Two independent computations:
@@ -42,8 +41,6 @@ BASE_COLOUR = 0.5
 SPECULAR_ALBEDO = 0.0139003
 DIFFUSE_ONLY = DIFFUSE_RETENTION * BASE_COLOUR
 TOTAL = DIFFUSE_ONLY + SPECULAR_ALBEDO
-SPECULAR_ENERGY = 1.0 - DIFFUSE_RETENTION
-SPECULAR_PICK = SPECULAR_ENERGY / (DIFFUSE_ONLY + SPECULAR_ENERGY)
 WATTS = 100.0
 PI = math.pi
 PROBE = (0.0, -HALF, 0.0)
@@ -157,11 +154,10 @@ def lamp_irradiance_over_pi(point, normal):
 
 def gate_weights():
     """The expected per-bounce weight of the neutral-specular gate series."""
-    weights = []
-    for bounce in range(1, BOUNCES + 1):
-        taken = 1.0 - (1.0 - SPECULAR_PICK) ** (bounce - 1)
-        weights.append(TOTAL ** (bounce - 1) * (TOTAL - taken * DIFFUSE_ONLY))
-    return weights
+    return [
+        DIFFUSE_ONLY**bounce + SPECULAR_ALBEDO * TOTAL ** (bounce - 1)
+        for bounce in range(1, BOUNCES + 1)
+    ]
 
 
 def path_series(weights):
