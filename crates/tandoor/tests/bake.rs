@@ -8,7 +8,7 @@ use tandoor::{
     PageSelection, Progress, TraceMode, bake, devices,
 };
 use tandoor_core::bake::{BakeDescription, LightGroup, LightMode};
-use tandoor_core::scene::specular_energy_weight;
+use tandoor_core::scene::{Scene, specular_energy_weight};
 
 fn demo_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo")
@@ -88,8 +88,14 @@ fn temp_dir(tag: &str) -> PathBuf {
 /// Removing a dielectric's specular share also removes the layered diffuse
 /// attenuation, so its base colour carries that attenuation instead. A metal
 /// reflects through its base colour and has no diffuse albedo, so its base
-/// colour is black.
+/// colour is black. A metallic-roughness texture is allowed only on a fully
+/// metal material, where the black base colour removes both the diffuse share
+/// and the roughness-dependent lobe; a dielectric texture would change its
+/// diffuse weight in a way that the material factors alone do not describe.
 fn specular_free_demo_scene(tag: &str) -> PathBuf {
+    let description = BakeDescription::load(description_path()).expect("bake");
+    let loaded = Scene::load(demo_dir().join("demo-room.glb"), &description.pages[0])
+        .expect("the demo scene");
     let bytes = std::fs::read(demo_dir().join("demo-room.glb")).expect("the demo glb");
     assert_eq!(&bytes[0..4], b"glTF", "a binary glTF");
     let json_length = u32::from_le_bytes(bytes[12..16].try_into().expect("json length")) as usize;
@@ -102,8 +108,17 @@ fn specular_free_demo_scene(tag: &str) -> PathBuf {
     if !used.iter().any(|name| name == "KHR_materials_specular") {
         used.push(serde_json::json!("KHR_materials_specular"));
     }
-    for material in value["materials"].as_array_mut().expect("materials") {
+    for (material_index, material) in value["materials"]
+        .as_array_mut()
+        .expect("materials")
+        .iter_mut()
+        .enumerate()
+    {
         let object = material.as_object_mut().expect("a material");
+        let name = object
+            .get("name")
+            .and_then(|name| name.as_str())
+            .unwrap_or("material");
         let parameters = object
             .get("pbrMetallicRoughness")
             .and_then(|parameters| parameters.as_object());
@@ -111,6 +126,28 @@ fn specular_free_demo_scene(tag: &str) -> PathBuf {
             .and_then(|parameters| parameters.get("metallicFactor"))
             .and_then(|factor| factor.as_f64())
             .unwrap_or(1.0);
+        if parameters
+            .and_then(|parameters| parameters.get("metallicRoughnessTexture"))
+            .is_some()
+        {
+            let texture = loaded.materials[material_index]
+                .metallic_roughness_texture
+                .expect("the loaded metallic-roughness texture");
+            let image = &loaded.images[texture.image as usize];
+            let metallic_texels_one = image
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|texel| texel[2] == u8::MAX);
+            assert!(
+                metallic >= 1.0 && metallic_texels_one,
+                "material `{name}` has a metallic-roughness texture and is not fully metal \
+                 (metallic factor {metallic}, every metallic texel is one: {metallic_texels_one}); \
+                 the specular-free scene reads factors only and needs a textured \
+                 metallic-roughness material to be fully metal so roughness cannot affect it"
+            );
+        }
         let roughness = parameters
             .and_then(|parameters| parameters.get("roughnessFactor"))
             .and_then(|factor| factor.as_f64())
