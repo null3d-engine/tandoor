@@ -2476,10 +2476,10 @@ fn triangles_intersect(
             (first[edge], first[(edge + 1) % 3], second),
             (second[edge], second[(edge + 1) % 3], first),
         ] {
-            if let Some(contact) = segment_triangle_contact(start, end, triangle) {
-                if !near_corner(contact, shared, tolerance) {
-                    return true;
-                }
+            if let Some(contact) = segment_triangle_contact(start, end, triangle)
+                && !near_corner(contact, shared, tolerance)
+            {
+                return true;
             }
         }
     }
