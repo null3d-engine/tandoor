@@ -2471,13 +2471,14 @@ fn near_corner(point: [f32; 3], corners: &[[f32; 3]], tolerance: f32) -> bool {
 ///
 /// A ray that meets the line where the surfaces intersect can take the same
 /// distance to either triangle, so both are treated as ties. Two triangles of
-/// one mesh meet at a shared corner by ordinary adjacency, so contact there
-/// does not count; a meeting anywhere else is a crossing.
+/// one mesh meet at a shared corner by ordinary adjacency, so contact within
+/// the seam tolerance of a shared corner does not count; a meeting anywhere
+/// else is a crossing.
 fn triangles_intersect(
     first: [[f32; 3]; 3],
     second: [[f32; 3]; 3],
     shared: &[[f32; 3]],
-    tolerance: f32,
+    seam_tolerance: f32,
 ) -> bool {
     for edge in 0..3 {
         for (start, end, triangle) in [
@@ -2485,7 +2486,7 @@ fn triangles_intersect(
             (second[edge], second[(edge + 1) % 3], first),
         ] {
             if let Some(contact) = segment_triangle_contact(start, end, triangle)
-                && !near_corner(contact, shared, tolerance)
+                && !near_corner(contact, shared, seam_tolerance)
             {
                 return true;
             }
@@ -2706,16 +2707,17 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
         if !coplanar {
             let same_mesh = triangles[other].mesh == triangles[index].mesh;
             // Two triangles inside one mesh that share a corner are the
-            // ordinary vertex fan. The comparison uses the face tolerance, so
-            // a watertight fan whose duplicate corner differs by a last-bit
-            // rounding still counts as shared. Contact within the same
+            // ordinary vertex fan. The comparison uses a seam tolerance much
+            // smaller than the face tolerance, with an absolute floor that
+            // keeps a last-bit watertight seam shared. Contact within the seam
             // tolerance of the corner is adjacency, not a crossing.
+            let seam_tolerance = (tolerance * 0.01).max(1e-6);
             let mut shared = [[0.0_f32; 3]; 3];
             let mut shared_count = 0;
             if same_mesh {
                 for corner in triangles[index].positions {
                     if triangles[other].positions.iter().any(|&other_corner| {
-                        distance_squared(corner, other_corner) <= tolerance * tolerance
+                        distance_squared(corner, other_corner) <= seam_tolerance * seam_tolerance
                     }) {
                         shared[shared_count] = corner;
                         shared_count += 1;
@@ -2731,7 +2733,7 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
                 triangles[index].positions,
                 triangles[other].positions,
                 shared,
-                tolerance,
+                seam_tolerance,
             ) {
                 flagged[index] = true;
                 flagged[other] = true;
@@ -2798,7 +2800,7 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
             normal,
             triangles[index].positions,
             triangles[other].positions,
-        ) > 1e-10
+        ) > 0.0
         {
             flagged[index] = true;
             flagged[other] = true;
@@ -4694,7 +4696,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_crossing_within_the_face_tolerance_of_a_corner_is_not_ambiguous() {
+    fn a_short_crossing_outside_the_seam_tolerance_of_a_corner_is_ambiguous() {
         let flagged = ambiguous_set(vec![
             raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
             raster_triangle(
@@ -4702,6 +4704,31 @@ mod tests {
                 [[0.0, 0.0, 0.0], [5e-5, -5e-5, 2e-4], [5e-5, 5e-5, -2e-4]],
             ),
         ]);
-        assert_eq!(flagged, vec![false, false]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_gate_room_corner_offset_crossing_is_ambiguous() {
+        // A fourteen-metre room gives a face tolerance of 1.4 mm and a seam
+        // tolerance of 14 um; a 0.3 mm corner offset is not a shared fan, so
+        // its crossing is flagged.
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [14.0, 0.0, 0.0], [0.0, 14.0, 0.0]]),
+            raster_triangle(
+                0,
+                [[0.0, 0.0, 0.0], [3e-4, -3e-4, 0.001], [3e-4, 3e-4, -0.001]],
+            ),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_positive_coplanar_sliver_is_ambiguous() {
+        // The overlap area is 5e-11 square metres, below the old 1e-10 cut.
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2e-5, 0.0, 0.0], [0.0, 2e-5, 0.0]]),
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1e-5, 0.0, 0.0], [0.0, 1e-5, 0.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
     }
 }
