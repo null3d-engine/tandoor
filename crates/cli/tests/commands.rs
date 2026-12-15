@@ -734,6 +734,26 @@ fn bake_rejects_a_signed_page_as_a_name() {
 }
 
 #[test]
+fn bake_rejects_an_invalid_or_out_of_range_row_band() {
+    for rejected in ["5:3", "5:5", "abc", "0:1:2"] {
+        let (status, _stdout, stderr) = output(bake_command().args(["--rows", rejected]));
+        assert_eq!(status.code(), Some(2), "the error is {stderr:?}");
+        assert!(
+            stderr.contains("row range"),
+            "the error for {rejected} is {stderr:?}"
+        );
+    }
+    for rejected in ["0:33", "32:33", "0:4097"] {
+        let (status, _stdout, stderr) = output(bake_command().args(["--rows", rejected]));
+        assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
+        assert!(
+            stderr.contains("outside page"),
+            "the error for {rejected} is {stderr:?}"
+        );
+    }
+}
+
+#[test]
 fn bake_names_a_page_index_out_of_range() {
     let (status, _stdout, stderr) = output(bake_command().args(["--page", "99"]));
     assert_eq!(status.code(), Some(1), "the error is {stderr:?}");

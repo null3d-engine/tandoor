@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
+use tandoor_core::RowRange;
 use tandoor_core::bake::{BakeDescription, LightMode, PageLights};
 use tandoor_core::bvh::{Bvh, LEAF_FLAG};
 use tandoor_core::direction::DirectionLight;
@@ -346,6 +347,10 @@ pub struct TraceInputs<'a> {
     /// sets this so the manifest can state the banded footprint rule; the
     /// facade keeps the per-hit histogram in its report only when asked.
     pub footprint_distance: bool,
+    /// The diagnostic row range, or none for the full page. A row-range trace
+    /// runs only the full-width bands that intersect these rows, so the probe
+    /// can reproduce the page's values there without tracing the rest.
+    pub rows: Option<RowRange>,
 }
 
 /// The direction page and the lights that build it.
@@ -695,6 +700,20 @@ fn trace_page_batched(
         .min(inputs.bake.settings.bounces);
     let width = inputs.raster.width;
     let height = inputs.raster.height;
+    if let Some(rows) = inputs.rows {
+        anyhow::ensure!(
+            rows.start < rows.end,
+            "the row range {}:{} must have START < END",
+            rows.start,
+            rows.end
+        );
+        anyhow::ensure!(
+            rows.end <= height,
+            "the row range {}:{} ends above the page height {height}",
+            rows.start,
+            rows.end
+        );
+    }
     // The loader's ring is a UV distance; the kernel compares it against the
     // squared distance map, which is in this page's texels.
     let band_squared = tandoor_core::footprint::band_squared(
@@ -708,6 +727,7 @@ fn trace_page_batched(
     } else {
         HARDWARE_BAND_ROWS
     };
+    let (first_band_row, last_band_row) = selected_band_rows(inputs.rows, height, band_rows);
     let page_bytes = width as u64 * height as u64 * 16;
     let (
         output,
@@ -824,7 +844,7 @@ fn trace_page_batched(
             &vec![0_u8; trace.distance_bucket_bytes as usize],
         );
     }
-    for row_start in (0..height).step_by(band_rows as usize) {
+    for row_start in (first_band_row..last_band_row).step_by(band_rows as usize) {
         let row_end = (row_start + band_rows).min(height);
         let page_start = row_start as usize * width as usize;
         let page_end = row_end as usize * width as usize;
@@ -836,7 +856,7 @@ fn trace_page_batched(
             .raster
             .texels
             .partition_point(|texel| (texel.page as usize) < page_end);
-        let fraction = row_end as f32 / height as f32;
+        let fraction = row_end as f32 / last_band_row.max(1) as f32;
         if start == end {
             // The band holds no valid texels, but its rows still complete the
             // page. Report them so the final event finishes at one.
@@ -1015,7 +1035,13 @@ fn trace_page_batched(
         read_values::<[f32; 4]>(device, &readback, page_bytes)
     })?;
     if batched {
-        ensure_finalized(page_name, width, inputs.raster, &radiance)?;
+        ensure_finalized(
+            page_name,
+            width,
+            (first_band_row, last_band_row),
+            inputs.raster,
+            &radiance,
+        )?;
     }
     let seconds = started.elapsed().as_secs_f64();
 
@@ -2939,13 +2965,23 @@ const FINALIZE_LIST_LIMIT: usize = 16;
 fn ensure_finalized(
     page: &str,
     width: u32,
+    rows: (u32, u32),
     raster: &Rasterised,
     radiance: &[[f32; 4]],
 ) -> Result<()> {
     let width = width.max(1);
+    let page_start = rows.0 as usize * width as usize;
+    let page_end = rows.1 as usize * width as usize;
+    let start = raster
+        .texels
+        .partition_point(|texel| (texel.page as usize) < page_start);
+    let end = raster
+        .texels
+        .partition_point(|texel| (texel.page as usize) < page_end);
+    let traced = &raster.texels[start..end];
     let mut listed = Vec::new();
     let mut missing = 0u64;
-    for texel in &raster.texels {
+    for texel in traced {
         let index = texel.page;
         if radiance
             .get(index as usize)
@@ -2969,8 +3005,28 @@ fn ensure_finalized(
         .copied();
     anyhow::bail!(
         "{}",
-        finalize_error(page, width, &listed, missing, raster.texels.len(), first)
+        finalize_error(page, width, &listed, missing, traced.len(), first)
     )
+}
+
+/// The row span of the full-width bands that intersect a selected row range.
+///
+/// The band grid starts at row zero and keeps the path's fixed band height.
+/// A selected range runs every band it touches, so the traced rows are the
+/// whole bands covering the range.
+fn selected_band_rows(rows: Option<RowRange>, height: u32, band_rows: u32) -> (u32, u32) {
+    match rows {
+        None => (0, height),
+        Some(rows) => {
+            let first = (rows.start / band_rows) * band_rows;
+            let last = rows
+                .end
+                .div_ceil(band_rows)
+                .saturating_mul(band_rows)
+                .min(height);
+            (first.min(height), last)
+        }
+    }
 }
 
 /// The named error for a final write that left shaded texels unwritten.
@@ -4025,6 +4081,49 @@ mod tests {
         assert!(
             message.contains("a GPU command did not complete"),
             "{message}"
+        );
+    }
+
+    #[test]
+    fn a_row_range_selects_the_bands_that_intersect_it() {
+        assert_eq!(selected_band_rows(None, 4096, 512), (0, 4096));
+        assert_eq!(
+            selected_band_rows(
+                Some(RowRange {
+                    start: 600,
+                    end: 900
+                }),
+                4096,
+                512
+            ),
+            (512, 1024)
+        );
+        assert_eq!(
+            selected_band_rows(Some(RowRange { start: 0, end: 512 }), 4096, 512),
+            (0, 512)
+        );
+        assert_eq!(
+            selected_band_rows(
+                Some(RowRange {
+                    start: 256,
+                    end: 257
+                }),
+                1024,
+                256
+            ),
+            (256, 512)
+        );
+        // A final short band stops at the page height.
+        assert_eq!(
+            selected_band_rows(
+                Some(RowRange {
+                    start: 900,
+                    end: 1000
+                }),
+                1000,
+                512
+            ),
+            (512, 1000)
         );
     }
 

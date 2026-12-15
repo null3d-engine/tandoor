@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use tandoor::{
     BakeError, BakeOptions, CancellationToken, FootprintStatus, OutputTarget, PageCheck,
-    PageSelection, Progress, TraceMode, bake, devices,
+    PageSelection, Progress, RowRange, TraceMode, bake, devices,
 };
 use tandoor_core::bake::{BakeDescription, LightGroup, LightMode};
 use tandoor_core::scene::{Scene, specular_energy_weight};
@@ -33,6 +33,7 @@ fn options() -> BakeOptions {
         direction: tandoor::DirectionOutput::Description,
         footprint_distance: None,
         diagnostics: None,
+        rows: None,
     }
 }
 
@@ -272,6 +273,7 @@ fn scale_options(
         direction: tandoor::DirectionOutput::Description,
         footprint_distance: None,
         diagnostics: None,
+        rows: None,
     }
 }
 
@@ -350,6 +352,32 @@ fn a_zero_size_is_refused() {
             field: "a sampled size"
         })
     ));
+}
+
+#[test]
+fn a_row_range_must_be_non_empty_and_fit_the_page() {
+    let mut options = options();
+    options.rows = Some(RowRange { start: 5, end: 5 });
+    let error = bake(&options, &CancellationToken::new(), |_| {}).expect_err("an empty range");
+    assert!(matches!(error, BakeError::InvalidRows { .. }), "{error}");
+
+    options.rows = Some(RowRange {
+        start: 0,
+        end: 2049,
+    });
+    let error = bake(&options, &CancellationToken::new(), |_| {}).expect_err("past the page");
+    assert!(
+        matches!(
+            error,
+            BakeError::RowsOutOfRange {
+                height: 2048,
+                start: 0,
+                end: 2049,
+                ..
+            }
+        ),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1310,6 +1338,7 @@ fn a_page_sampled_size_reaches_the_manifest() {
         direction: tandoor::DirectionOutput::Description,
         footprint_distance: None,
         diagnostics: None,
+        rows: None,
     };
     let report = bake(&options, &CancellationToken::new(), |_| {}).expect("page sampled sizes");
     let manifest =

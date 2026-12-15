@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use tandoor_core::RowRange;
 use tandoor_core::bake::{
     BakeDescription, Light, LightGroup, LightKind, LightMode, Page, PageLights, SceneRef, Settings,
 };
@@ -381,6 +382,7 @@ fn trace(
         lights: &lights,
         direction: None,
         footprint_distance: false,
+        rows: None,
     };
     let report = trace_page(device, queue, &inputs, samples, software, |_, _| true).expect("trace");
     assert_eq!(
@@ -422,6 +424,7 @@ fn trace_distance(
         lights: &lights,
         direction: None,
         footprint_distance: true,
+        rows: None,
     };
     trace_page(device, queue, &inputs, samples, true, |_, _| true).expect("trace")
 }
@@ -729,6 +732,7 @@ fn an_empty_selection_is_refused_before_tracing() {
         lights: &empty,
         direction: None,
         footprint_distance: false,
+        rows: None,
     };
     let error = trace_page(&device, &queue, &inputs, 1, true, |_, _| true)
         .expect_err("an empty selection must not trace");
@@ -765,6 +769,7 @@ fn the_progress_finishes_the_page_when_the_last_rows_are_empty() {
         lights: &lights,
         direction: None,
         footprint_distance: false,
+        rows: None,
     };
     let mut events = Vec::new();
     let report = trace_page(&device, &queue, &inputs, 1, true, |band, fraction| {
@@ -1624,6 +1629,7 @@ fn measure_the_demo_target_shares() {
         lights: &lights,
         direction: None,
         footprint_distance: false,
+        rows: None,
     };
     let samples = 64_u32;
     let report = trace_page(&device, &queue, &inputs, samples, false, |_, _| true).expect("trace");
@@ -2280,6 +2286,7 @@ fn sample_batches_keep_the_light_kind_turns() {
         lights: &lights,
         direction: None,
         footprint_distance: false,
+        rows: None,
     };
     let run = |samples: u32, batch: u32| {
         trace_page_with_batch(&device, &queue, &inputs, samples, true, batch, |_, _| true)
@@ -2296,4 +2303,79 @@ fn sample_batches_keep_the_light_kind_turns() {
     {
         assert_eq!(one, many, "texel {index} changed across the batch boundary");
     }
+}
+
+/// A diagnostic row-band trace reproduces the full-page values at the traced
+/// band's texels and leaves the other rows zero.
+#[test]
+fn a_row_band_trace_reproduces_the_full_page_values_in_its_band() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the row-band trace: no GPU adapter");
+        return;
+    };
+    let mut bake = fixture_bake(0.0, 4, 0, false);
+    bake.pages[0].width = 32;
+    bake.pages[0].height = 512;
+    let scene = fixture_scene();
+    let raster = raster(&bake, &scene);
+    let width = bake.pages[0].width as usize;
+    let height = bake.pages[0].height as usize;
+    assert!(
+        raster
+            .texels
+            .iter()
+            .any(|texel| (texel.page as usize / width) >= 256),
+        "the fixture must have texels in the second software band"
+    );
+    let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
+    let mut inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        page_name: bake.pages[0].name.as_str(),
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+        rows: None,
+    };
+    let samples = 4;
+    let batch = 2;
+    let full = trace_page_with_batch(&device, &queue, &inputs, samples, true, batch, |_, _| true)
+        .expect("full trace");
+    inputs.rows = Some(RowRange {
+        start: 300,
+        end: 400,
+    });
+    let band = trace_page_with_batch(&device, &queue, &inputs, samples, true, batch, |_, _| true)
+        .expect("row-band trace");
+    assert_eq!(
+        band.bands
+            .iter()
+            .map(|timing| timing.rows)
+            .collect::<Vec<_>>(),
+        vec![(256, 512)],
+        "only the software band covering the selected rows runs"
+    );
+    let mut lit = 0;
+    for row in 0..height {
+        for column in 0..width {
+            let index = row * width + column;
+            if row >= 256 {
+                assert_eq!(
+                    band.radiance[index], full.radiance[index],
+                    "texel ({row}, {column}) differs from the full page"
+                );
+                if full.radiance[index][0] > 0.0 {
+                    lit += 1;
+                }
+            } else {
+                assert_eq!(
+                    band.radiance[index], [0.0; 4],
+                    "texel ({row}, {column}) outside the band must be zero"
+                );
+            }
+        }
+    }
+    assert!(lit > 0, "the traced band must hold lit texels");
 }

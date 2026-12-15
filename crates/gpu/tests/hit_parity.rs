@@ -54,6 +54,7 @@ fn the_software_path_finds_the_same_hits_as_the_hardware_path() {
         lights: &lights,
         direction: None,
         footprint_distance: false,
+        rows: None,
     };
     let software_inputs = TraceInputs {
         uploaded: None,
@@ -64,6 +65,7 @@ fn the_software_path_finds_the_same_hits_as_the_hardware_path() {
         lights: &lights,
         direction: None,
         footprint_distance: false,
+        rows: None,
     };
 
     let rays = sample_rays(&raster);
@@ -708,6 +710,7 @@ fn the_hardware_and_software_paths_agree_on_a_shared_edge() {
         lights: &lights,
         direction: None,
         footprint_distance: false,
+        rows: None,
     };
 
     // The ray from the core counterexample meets the shared edge at t = 1.

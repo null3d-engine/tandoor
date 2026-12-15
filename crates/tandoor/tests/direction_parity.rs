@@ -326,6 +326,7 @@ fn run_configuration(
         direction: DirectionOutput::Description,
         footprint_distance: None,
         diagnostics: None,
+        rows: None,
     };
     let report =
         bake(&options, &CancellationToken::new(), |_| {}).expect("the demo direction bake");

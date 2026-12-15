@@ -56,6 +56,9 @@ pub struct Manifest {
     /// The chart mask and raster record, when the bake wrote them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<DiagnosticsRecord>,
+    /// The row band, when the trace was a diagnostic row-band run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<RowBandRecord>,
     /// The measured times, in seconds.
     #[serde(default)]
     pub timings: BTreeMap<String, f64>,
@@ -144,6 +147,18 @@ pub struct DiagnosticsRecord {
     /// without the record file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raster_record_digest: Option<String>,
+}
+
+/// The page rows a diagnostic row-band trace ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowBandRecord {
+    /// The first selected row, zero-based.
+    pub start: u32,
+    /// The row after the last selected row.
+    pub end: u32,
+    /// Always true: a row-band run is a diagnostic probe, never a gate product.
+    pub diagnostic: bool,
 }
 
 /// The page that a manifest describes.
@@ -291,6 +306,9 @@ pub enum FootprintPageCheck {
     /// The page's checked hits are below `16 / epsilon`. The target bands
     /// decide.
     BelowResolutionFloor,
+    /// The trace covered a diagnostic row band, so the footprint checks are
+    /// reported as diagnostics and do not decide the run.
+    Diagnostic,
 }
 
 /// The footprint result: secondary hits whose light-map coordinate landed
@@ -571,6 +589,7 @@ impl Manifest {
             direction: None,
             outputs: Vec::new(),
             diagnostics: None,
+            rows: None,
             timings: BTreeMap::new(),
             texels: TexelCounts::default(),
             footprint: Footprint::default(),

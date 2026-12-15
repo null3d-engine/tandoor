@@ -6,8 +6,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tandoor::{
     BakeOptions, BakeReport, CancellationToken, DiagnosticOptions, DirectionOutput,
-    FootprintStatus, MaskOptions, MaskReport, OutputTarget, PageSelection, Progress, SmokeReport,
-    TraceMode, ValidationReport, bake, devices, mask, smoke, validate,
+    FootprintStatus, MaskOptions, MaskReport, OutputTarget, PageSelection, Progress, RowRange,
+    SmokeReport, TraceMode, ValidationReport, bake, devices, mask, smoke, validate,
 };
 
 #[derive(Debug, Parser)]
@@ -164,6 +164,12 @@ enum Command {
         /// triangle and its stored barycentrics as little-endian u32 values.
         #[arg(long)]
         raster_record: Option<PathBuf>,
+        /// Diagnostic row-band probe: trace only the full-width bands that
+        /// intersect the page rows START:END (0-based, end-exclusive). The
+        /// radiance file keeps full page dimensions with the remaining rows
+        /// zero, and the audit, footprint and coverage checks are diagnostic.
+        #[arg(long, value_parser = parse_rows)]
+        rows: Option<RowRange>,
     },
 }
 
@@ -210,6 +216,7 @@ fn main() -> Result<()> {
                 direction: direction_option(&direction),
                 footprint_distance: footprint_distance.clone(),
                 diagnostics: diagnostic_options(&mask, &raster_record),
+                rows: None,
             };
             let cancel = install_cancellation()?;
             let mut presenter = ProgressPrinter::new();
@@ -241,6 +248,7 @@ fn main() -> Result<()> {
             direction,
             mask,
             raster_record,
+            rows,
         } => {
             let page = PageSelection::from_selector(&page)?;
             let options = BakeOptions {
@@ -257,6 +265,7 @@ fn main() -> Result<()> {
                 direction: direction_option(&direction),
                 footprint_distance: None,
                 diagnostics: diagnostic_options(&mask, &raster_record),
+                rows,
             };
             let cancel = install_cancellation()?;
             let mut presenter = ProgressPrinter::new();
@@ -339,6 +348,11 @@ fn parse_share(value: &str) -> std::result::Result<f32, String> {
     } else {
         Err(format!("{value} is not from 0 to 1"))
     }
+}
+
+/// Parse a diagnostic row range `START:END`, zero-based with END excluded.
+fn parse_rows(value: &str) -> std::result::Result<RowRange, String> {
+    value.parse()
 }
 
 /// Map `--out` to the facade's output target.
@@ -661,7 +675,15 @@ fn print_bake_report(report: &BakeReport) {
         "trace: {} rays in {:.3} s, wall {:.3} s",
         report.trace.rays, report.trace.seconds, report.timings.total
     );
-    println!("audit: passed");
+    if let Some(rows) = report.rows {
+        println!(
+            "rows: {}..{} (diagnostic row-band run; remaining rows are zero)",
+            rows.start, rows.end
+        );
+        println!("audit: diagnostic (not enforced for a row-band run)");
+    } else {
+        println!("audit: passed");
+    }
     println!("footprint: {}", report.footprint.status.label());
     if let Some(direction) = &report.direction {
         println!(
@@ -779,6 +801,23 @@ mod tests {
             Some(OutputTarget::Folder(PathBuf::from("out")))
         );
         assert_eq!(output_target(&None), None);
+    }
+
+    #[test]
+    fn the_rows_parser_takes_a_half_open_range() {
+        assert_eq!(parse_rows("0:1"), Ok(RowRange { start: 0, end: 1 }));
+        assert_eq!(
+            parse_rows("256:512"),
+            Ok(RowRange {
+                start: 256,
+                end: 512
+            })
+        );
+        for rejected in [
+            "5:5", "5:3", "abc", "0", "0:1:2", "0:", ":1", "-1:2", "0:1.5", "",
+        ] {
+            assert!(parse_rows(rejected).is_err(), "{rejected} must be refused");
+        }
     }
 
     #[test]

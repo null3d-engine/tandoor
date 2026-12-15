@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tandoor_core::manifest::FootprintDistanceBuckets;
 
+pub use tandoor_core::RowRange;
 pub use tandoor_core::manifest::FootprintPageCheck as PageCheck;
 
 mod bake;
@@ -112,6 +113,15 @@ pub enum BakeError {
     },
     #[error("the sample count must be above 0")]
     ZeroSamples,
+    #[error("invalid row range {start}:{end}: START must be less than END")]
+    InvalidRows { start: u32, end: u32 },
+    #[error("row range {start}:{end} is outside page {page}: the page has {height} row(s)")]
+    RowsOutOfRange {
+        page: String,
+        start: u32,
+        end: u32,
+        height: u32,
+    },
     #[error(
         "the bake was asked for a direction map, but the description has no direction light set; add a direction request naming the lights"
     )]
@@ -311,6 +321,9 @@ pub struct BakeOptions {
     /// Write the chart mask and the per-texel raster record. None writes
     /// neither, so a default bake is unchanged.
     pub diagnostics: Option<DiagnosticOptions>,
+    /// Trace only the diagnostic row band covering this half-open row range.
+    /// None traces the full page and leaves the default path unchanged.
+    pub rows: Option<RowRange>,
 }
 
 /// The opt-in diagnostic files a bake writes beside its radiance.
@@ -349,6 +362,7 @@ impl BakeOptions {
             direction: DirectionOutput::Description,
             footprint_distance: None,
             diagnostics: None,
+            rows: None,
         }
     }
 }
@@ -692,6 +706,8 @@ pub struct BakeReport {
     pub footprint_distance: Option<FootprintDistance>,
     /// The chart mask and raster record, when the bake wrote them.
     pub diagnostics: Option<DiagnosticsSummary>,
+    /// The diagnostic row range, when this was a row-band run.
+    pub rows: Option<RowRange>,
     pub timings: Timings,
     pub output: Option<OutputPaths>,
 }

@@ -337,6 +337,7 @@ pub fn mask(options: &MaskOptions) -> Result<MaskReport, BakeError> {
         &options.sampled_sizes,
         shipped_size,
         direction_size,
+        false,
     )?;
     let diagnostics = write_page_diagnostics(&prepared.raster, Some(&requested))?
         .expect("the run asked for a mask");

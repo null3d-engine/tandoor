@@ -67,6 +67,7 @@ fn bake_help_names_every_option() {
         "--direction",
         "--mask",
         "--raster-record",
+        "--rows",
     ] {
         assert!(
             text.contains(option),
@@ -74,6 +75,7 @@ fn bake_help_names_every_option() {
         );
     }
     assert!(text.contains("name, or its zero-based index"), "{text}");
+    assert!(text.contains("START:END"), "{text}");
 }
 
 #[test]

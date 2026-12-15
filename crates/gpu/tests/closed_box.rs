@@ -414,6 +414,7 @@ fn the_diffuse_only_switch_returns_the_diffuse_series() {
             lights: &lights,
             direction: None,
             footprint_distance: false,
+            rows: None,
         };
         let report =
             trace_page(&device, &queue, &inputs, SAMPLES, true, |_, _| true).expect("trace");
@@ -477,6 +478,7 @@ fn the_one_specular_default_follows_its_series() {
             lights: &lights,
             direction: None,
             footprint_distance: false,
+            rows: None,
         };
         let report =
             trace_page(&device, &queue, &inputs, SAMPLES, true, |_, _| true).expect("trace");
@@ -519,6 +521,7 @@ fn trace_box_value(
         lights: &lights,
         direction: None,
         footprint_distance: false,
+        rows: None,
     };
     trace_page(device, queue, &inputs, samples, true, |_, _| true)
         .expect("trace")
@@ -591,6 +594,7 @@ fn a_sample_batch_boundary_leaves_the_estimate_unchanged() {
         lights: &lights,
         direction: None,
         footprint_distance: false,
+        rows: None,
     };
     let trace = |samples: u32, batch: u32| {
         trace_page_with_batch(&device, &queue, &inputs, samples, true, batch, |_, _| true)
@@ -649,6 +653,7 @@ fn a_full_metal_box_at_eight_glossy_bounces_stays_finite() {
         lights: &lights,
         direction: None,
         footprint_distance: false,
+        rows: None,
     };
     let report = trace_page(&device, &queue, &inputs, SAMPLES, true, |_, _| true).expect("trace");
     let value = report.radiance[0];
@@ -689,6 +694,7 @@ fn a_missing_final_write_is_a_named_error() {
         lights: &lights,
         direction: None,
         footprint_distance: false,
+        rows: None,
     };
     let error =
         trace_page_with_batch_unfinalized(&device, &queue, &inputs, 64, true, 16, true, |_, _| {
@@ -768,6 +774,7 @@ fn assert_series(
             lights: &lights,
             direction: None,
             footprint_distance: false,
+            rows: None,
         };
         let report =
             trace_page(device, queue, &inputs, SAMPLES, software, |_, _| true).expect("trace");

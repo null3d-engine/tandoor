@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant;
 
+use tandoor_core::RowRange;
 use tandoor_core::bake::{
     BakeDescription, BakeError as DescriptionError, DirectionSpec, Page, PageLights, Settings,
 };
@@ -12,9 +13,10 @@ use tandoor_core::footprint::{
 };
 use tandoor_core::manifest::{
     Adapter, AuditRecord, Calibration, DirectionRecord, Footprint, FootprintDistanceBuckets,
-    FootprintStatus, LightRigGroup, LightRigLight, LightRigRecord, Manifest, ModelAuditRecord,
-    Output, PageRecord, SizeAuditRecord, SubTexelSharesRecord, TARGET_MAX_OUTSIDE_CHART_SHARE,
-    TARGET_MIN_CHECKED_HITS, TargetFootprintRecord, TraceRecord, target_footprint_fails,
+    FootprintPageCheck, FootprintStatus, LightRigGroup, LightRigLight, LightRigRecord, Manifest,
+    ModelAuditRecord, Output, PageRecord, RowBandRecord, SizeAuditRecord, SubTexelSharesRecord,
+    TARGET_MAX_OUTSIDE_CHART_SHARE, TARGET_MIN_CHECKED_HITS, TargetFootprintRecord, TraceRecord,
+    target_footprint_fails,
 };
 use tandoor_core::raster::{
     MARGIN_TEXELS, PageAudit, Rasterised, SceneIslands, audit_size, rasterise_with_islands,
@@ -46,6 +48,22 @@ pub fn bake(
     let load_started = Instant::now();
     let description = BakeDescription::load(&options.bake).map_err(BakeError::description)?;
     let page = select_page(&description, &options.page)?;
+    if let Some(rows) = options.rows {
+        if rows.start >= rows.end {
+            return Err(BakeError::InvalidRows {
+                start: rows.start,
+                end: rows.end,
+            });
+        }
+        if rows.end > page.height {
+            return Err(BakeError::RowsOutOfRange {
+                page: page.name.clone(),
+                start: rows.start,
+                end: rows.end,
+                height: page.height,
+            });
+        }
+    }
     check_sizes(options.shipped_size, &options.sampled_sizes)?;
     if description.lights.is_empty() {
         return Err(BakeError::NoLights);
@@ -183,6 +201,7 @@ pub fn bake(
         &options.sampled_sizes,
         shipped_size,
         direction_size,
+        options.rows.is_some(),
     )?;
     let islands = prepared.islands;
     let raster = prepared.raster;
@@ -253,6 +272,7 @@ pub fn bake(
         // The ring check needs the distance map on every bake. The option
         // only decides whether the histogram stays in the report.
         footprint_distance: true,
+        rows: options.rows,
     };
     let trace_started = Instant::now();
     let mut traced = match tandoor_gpu::trace_page(
@@ -314,14 +334,26 @@ pub fn bake(
     };
     let radiance = radiance_stats(&traced.radiance);
     ensure_finite_radiance(&page, &traced.radiance, &radiance)?;
-    let footprint = footprint_summary(
-        &page,
-        &scene,
-        &raster,
-        &traced,
-        &traced_description.settings,
-        max_outside_chart_share,
-    )?;
+    let footprint = if options.rows.is_some() {
+        footprint_summary_mode(
+            &page,
+            &scene,
+            &raster,
+            &traced,
+            &traced_description.settings,
+            max_outside_chart_share,
+            true,
+        )?
+    } else {
+        footprint_summary(
+            &page,
+            &scene,
+            &raster,
+            &traced,
+            &traced_description.settings,
+            max_outside_chart_share,
+        )?
+    };
     let trace = TraceSummary {
         rays: traced.rays,
         seconds: traced.seconds,
@@ -392,6 +424,7 @@ pub fn bake(
                 radiance_file: &planned.radiance_name,
                 direction: direction_record,
                 diagnostics: diagnostics.as_ref(),
+                rows: options.rows,
                 target_warnings: &target_warnings,
             })?;
             let direction_data = match (&traced.direction, &planned.direction) {
@@ -459,6 +492,7 @@ pub fn bake(
             None
         },
         diagnostics,
+        rows: options.rows,
         timings,
         output,
     })
@@ -568,6 +602,7 @@ pub(crate) fn rasterise_page(
     sampled_sizes: &[u32],
     shipped_size: u32,
     direction_size: Option<u32>,
+    diagnostic: bool,
 ) -> Result<PageRaster, BakeError> {
     let islands = scene_islands(scene).map_err(BakeError::raster)?;
     let raster_started = Instant::now();
@@ -594,11 +629,13 @@ pub(crate) fn rasterise_page(
         sizes,
         zero_area: raster.zero_area.clone(),
     };
-    ensure_audit_clean(page, &audit)?;
-    // A chart that overlaps another is an audit fault and is reported as one.
-    // Once the atlas is clean, a target with area but no covered texel is a
-    // chart missing from the page, whatever its hit count.
-    ensure_target_charts_are_covered(page, scene, &raster)?;
+    if !diagnostic {
+        ensure_audit_clean(page, &audit)?;
+        // A chart that overlaps another is an audit fault and is reported as
+        // one. Once the atlas is clean, a target with area but no covered texel
+        // is a chart missing from the page, whatever its hit count.
+        ensure_target_charts_are_covered(page, scene, &raster)?;
+    }
     Ok(PageRaster {
         raster,
         islands,
@@ -731,6 +768,23 @@ fn footprint_summary(
     settings: &Settings,
     limit: f32,
 ) -> Result<FootprintSummary, BakeError> {
+    footprint_summary_mode(page, scene, raster, traced, settings, limit, false)
+}
+
+/// The footprint summary for a full page or a diagnostic row band.
+///
+/// A diagnostic row-band trace reports its band's counts but never fails the
+/// run on them, because the rest of the page is zero and the counts cover only
+/// the traced rows.
+fn footprint_summary_mode(
+    page: &Page,
+    scene: &Scene,
+    raster: &Rasterised,
+    traced: &TraceReport,
+    settings: &Settings,
+    limit: f32,
+    diagnostic: bool,
+) -> Result<FootprintSummary, BakeError> {
     let distance = traced
         .footprint_distance
         .as_ref()
@@ -759,8 +813,16 @@ fn footprint_summary(
                 outside_chart_share: target.outside_share(),
                 beyond_band_hits: beyond,
                 beyond_band_share: share_of(target.checked_hits, beyond),
-                status: band_target_status(target.checked_hits, beyond, target_epsilon),
-                flat_status: target_status(target.checked_hits, target.outside_chart_hits),
+                status: if diagnostic {
+                    ReportFootprintStatus::NotChecked
+                } else {
+                    band_target_status(target.checked_hits, beyond, target_epsilon)
+                },
+                flat_status: if diagnostic {
+                    ReportFootprintStatus::NotChecked
+                } else {
+                    target_status(target.checked_hits, target.outside_chart_hits)
+                },
                 distance_buckets: FootprintDistanceBuckets::from_counts(target_distance.buckets),
             }
         })
@@ -770,10 +832,17 @@ fn footprint_summary(
         .iter()
         .filter(|target| target.checked_hits > 0)
         .count();
-    let page_check = page_check_reason(contributing_targets, counts.checked_hits, epsilon);
+    let page_check = if diagnostic {
+        FootprintPageCheck::Diagnostic
+    } else {
+        page_check_reason(contributing_targets, counts.checked_hits, epsilon)
+    };
 
     let beyond = distance.beyond_band_hits;
-    if page_check == PageCheck::Checked && band_share_fails(counts.checked_hits, beyond, epsilon) {
+    if !diagnostic
+        && page_check == PageCheck::Checked
+        && band_share_fails(counts.checked_hits, beyond, epsilon)
+    {
         return Err(BakeError::FootprintBand {
             page: page.name.clone(),
             checked: counts.checked_hits,
@@ -785,15 +854,16 @@ fn footprint_summary(
             epsilon,
         });
     }
-    if let Some(worst) = targets
-        .iter()
-        .filter(|target| target.status == ReportFootprintStatus::Failed)
-        .max_by(|left, right| {
-            left.beyond_band_share
-                .total_cmp(&right.beyond_band_share)
-                .then(left.beyond_band_hits.cmp(&right.beyond_band_hits))
-                .then(right.mesh.cmp(&left.mesh))
-        })
+    if !diagnostic
+        && let Some(worst) = targets
+            .iter()
+            .filter(|target| target.status == ReportFootprintStatus::Failed)
+            .max_by(|left, right| {
+                left.beyond_band_share
+                    .total_cmp(&right.beyond_band_share)
+                    .then(left.beyond_band_hits.cmp(&right.beyond_band_hits))
+                    .then(right.mesh.cmp(&left.mesh))
+            })
     {
         return Err(BakeError::FootprintTargetBand {
             page: page.name.clone(),
@@ -810,7 +880,9 @@ fn footprint_summary(
     let share = counts.outside_share();
     // A page whose check did not run reports that, never a pass. The target
     // checks already decided the bake; the page shares stay as diagnostics.
-    let status = if page_check == PageCheck::Checked {
+    let status = if diagnostic {
+        ReportFootprintStatus::NotChecked
+    } else if page_check == PageCheck::Checked {
         band_page_status(counts.checked_hits, beyond, epsilon)
     } else {
         ReportFootprintStatus::NotChecked
@@ -819,7 +891,7 @@ fn footprint_summary(
         || targets
             .iter()
             .any(|target| target.flat_status == ReportFootprintStatus::Failed);
-    let flat_status = if counts.checked_hits == 0 {
+    let flat_status = if diagnostic || counts.checked_hits == 0 {
         ReportFootprintStatus::NotChecked
     } else if flat_failed {
         ReportFootprintStatus::Failed
@@ -1021,6 +1093,7 @@ struct ManifestInputs<'a> {
     radiance_file: &'a str,
     direction: Option<(&'a str, &'a DirectionSummary)>,
     diagnostics: Option<&'a DiagnosticsSummary>,
+    rows: Option<RowRange>,
     target_warnings: &'a [String],
 }
 
@@ -1177,6 +1250,11 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
     manifest.diagnostics = inputs
         .diagnostics
         .map(crate::diagnostics::manifest_diagnostics);
+    manifest.rows = inputs.rows.map(|rows| RowBandRecord {
+        start: rows.start,
+        end: rows.end,
+        diagnostic: true,
+    });
     if let Some((file, direction)) = inputs.direction {
         manifest.direction = Some(DirectionRecord {
             file: file.to_owned(),
@@ -1273,6 +1351,12 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
     manifest
         .warnings
         .push("Phase 0: no denoiser; the back-facing count is not measured".to_owned());
+    if let Some(rows) = inputs.rows {
+        manifest.warnings.push(format!(
+            "diagnostic row-band trace: rows {}..{} only; the remaining page rows are zero and the audit, footprint and coverage checks are diagnostic",
+            rows.start, rows.end
+        ));
+    }
     manifest
         .warnings
         .extend(inputs.target_warnings.iter().cloned());
@@ -2584,7 +2668,7 @@ mod report_tests {
         structures: Option<&StructureSummary>,
         bvh_seconds: f64,
     ) -> Manifest {
-        manifest_with(description, mode, structures, bvh_seconds, None)
+        manifest_with(description, mode, structures, bvh_seconds, None, None)
     }
 
     fn manifest_with(
@@ -2593,6 +2677,7 @@ mod report_tests {
         structures: Option<&StructureSummary>,
         bvh_seconds: f64,
         diagnostics: Option<&DiagnosticsSummary>,
+        rows: Option<RowRange>,
     ) -> Manifest {
         let page = description.pages[0].clone();
         let lights = description.lights_for_page(&page).expect("the page lights");
@@ -2626,6 +2711,7 @@ mod report_tests {
             radiance_file: "demo.exr",
             direction: None,
             diagnostics,
+            rows,
             target_warnings: &[],
         })
         .expect("the manifest is built")
@@ -2657,6 +2743,7 @@ mod report_tests {
             None,
             0.0,
             Some(&summary),
+            None,
         ))
         .expect("serialise the manifest");
         assert_eq!(value["diagnostics"]["mask"]["file"], "page-mask.bin");
@@ -2951,6 +3038,36 @@ mod report_tests {
     }
 
     #[test]
+    fn a_row_band_manifest_marks_the_run_diagnostic() {
+        let value = serde_json::to_value(manifest_with(
+            &description(),
+            TraceMode::Software,
+            None,
+            0.0,
+            None,
+            Some(RowRange {
+                start: 256,
+                end: 512,
+            }),
+        ))
+        .expect("serialise the manifest");
+        assert_eq!(
+            value["rows"],
+            serde_json::json!({ "start": 256, "end": 512, "diagnostic": true })
+        );
+        assert!(
+            value["warnings"]
+                .as_array()
+                .expect("warnings")
+                .iter()
+                .any(|warning| warning
+                    .as_str()
+                    .is_some_and(|text| text.contains("diagnostic row-band trace"))),
+            "{value}"
+        );
+    }
+
+    #[test]
     fn the_manifest_records_the_pages_resolved_groups() {
         let mut description = description();
         description.pages[0].light_groups = vec!["spill".to_owned()];
@@ -3066,6 +3183,7 @@ mod report_tests {
             radiance_file: "demo.exr",
             direction: None,
             diagnostics: None,
+            rows: None,
             target_warnings: &[],
         })
         .expect("the manifest is built");

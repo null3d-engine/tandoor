@@ -360,6 +360,7 @@ fn trace(
         lights: &lights,
         direction: None,
         footprint_distance: false,
+        rows: None,
     };
     trace_page(device, queue, &inputs, samples, software, |_, _| true).expect("trace")
 }
@@ -1660,6 +1661,7 @@ fn the_specular_continuation_flag_persists_and_the_debug_record_tracks_it() {
         lights: &lights,
         direction: None,
         footprint_distance: false,
+        rows: None,
     };
     let debug = DebugInputs {
         texels: &[page_index],
