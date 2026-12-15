@@ -139,6 +139,19 @@ probe's tracing options. It adds a page name and a file target:
 - `--mask <file>` writes the page's chart mask, and `--raster-record <file>`
   writes the per-texel raster record, as `probe` does. The manifest records their
   names, byte counts, SHA-256 values and the record digest.
+- `--rows START:END` runs a diagnostic row-band probe. `START` and `END` are
+  zero-based page row indices with `END` excluded; the range must be non-empty
+  and fit inside the page. The tracer runs only the fixed full-width bands that
+  intersect the range, 512 rows on the hardware path and 256 rows on the
+  software path, so the traced rows expand to whole bands. The EXR keeps the
+  full page dimensions: rows inside the traced bands hold the same values as a
+  full-page trace, and rows outside the traced bands are zero. The run records
+  `rows` in the manifest with `diagnostic: true` and the requested and traced
+  row spans. In this mode the input audit, target-chart coverage and footprint
+  checks are diagnostic and do not stop the run, and the calibration counts
+  cover the traced rows only. A row-band manifest is a diagnostic probe, never
+  a gate product; gate and parity consumers must reject any manifest that has
+  `rows`.
 - `--out <path>` writes the files. A folder receives the radiance EXR and
   `manifest.json`; the EXR is named after the sanitised page name. A page name
   keeps its ASCII letters, digits, `-` and `_`; each other character becomes
@@ -157,7 +170,9 @@ bake report, so a run without `--out` reports it too.
 
 A direction choice without a description's direction set, a description without
 lights, a zero sample count and an out-of-range index name their own value; the
-audit, footprint and non-finite errors name the page. Ctrl-C cancels the token between bands. The facade checks
+audit, footprint and non-finite errors name the page. The audit and footprint
+errors stop a full-page bake; in row-band diagnostic mode they are diagnostics
+and the bake exits 0. Ctrl-C cancels the token between bands. The facade checks
 the token before it writes, so a cancel before the write writes nothing and
 exits with `the bake was cancelled`; files from an earlier bake stay in place. A
 cancel that arrives while the files are written cannot be undone: the command
