@@ -1048,11 +1048,10 @@ fn a_one_target_page_relies_on_its_target_band() {
     // cross-target aggregate. The target band decides, so the page's diluted
     // share never fails the bake.
     //
-    // The one-target vase page self-shades: eleven of its 5,416 checked hits
-    // (2.03e-3) lie beyond the band, four times the page epsilon and above the
-    // shipped target epsilon. The test raises the target epsilon to 5e-3 so
-    // the residual demonstrates the page/target split; a larger residual then
-    // fails the target.
+    // The one-target vase page self-shades: three of its 2,040 checked hits
+    // (1.47e-3) lie beyond the band, above the shipped target epsilon. The
+    // test raises the target epsilon to 5e-3 so the residual demonstrates the
+    // page/target split; a larger residual then fails the target.
     let base = BakeDescription::load(description_path()).expect("bake");
     let subset = |ring: u32, target_epsilon: f64, tag: &str| {
         let mut description = base.clone();
@@ -1079,7 +1078,8 @@ fn a_one_target_page_relies_on_its_target_band() {
     // residuals.
     //
     // The full page passes: the page check stays below its resolution floor,
-    // and the one beyond hit on the vase is diluted under the target epsilon.
+    // and its one beyond hit, on the plinth, is diluted under the target
+    // epsilon.
     let mut full = base.clone();
     full.scene.file = demo_dir().join("demo-room.glb").display().to_string();
     full.pages[0].width = 256;
@@ -1090,6 +1090,7 @@ fn a_one_target_page_relies_on_its_target_band() {
     full.settings.glossy_bounces = 1;
     full.settings.footprint_epsilon = 2e-6;
     full.settings.footprint_target_epsilon = 1e-3;
+    full.settings.seed = 5;
     let path = write_description(&full, "subset-full");
     options.bake = path.clone();
     let report = bake(&options, &CancellationToken::new(), |_| {}).expect("the full page");

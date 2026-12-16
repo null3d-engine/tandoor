@@ -1648,10 +1648,11 @@ fn surface_from_weights(triangle: Triangle, weights: vec3f) -> Surface {
 ///
 /// The sample is a shifted Halton (2, 3) point in the light-map UV square the
 /// texel covers. The per-texel shift is a Cranley-Patterson rotation drawn from
-/// the page seed and page texel index, so neighbouring texels get independent
-/// patterns and a global sample index is pure across batches and paths.
-fn primary_weights(texel: Texel, triangle: Triangle, sample: u32) -> vec3f {
-    var shift_state = sample_state(uniforms.seed ^ (texel.page * 2654435761u), 0u);
+/// the page seed, page texel index and stream slot, so neighbouring texels and
+/// light-kind streams get independent patterns and a global sample index is
+/// pure across batches and paths.
+fn primary_weights(texel: Texel, triangle: Triangle, sample: u32, stream: u32) -> vec3f {
+    var shift_state = sample_state(uniforms.seed ^ (texel.page * 2654435761u), stream);
     let shift = vec2f(random(&shift_state), random(&shift_state));
     let halton = vec2f(radical_inverse(sample, 2u), radical_inverse(sample, 3u));
     let offset = fract(halton + shift);
@@ -1682,7 +1683,7 @@ fn direct_lighting(texel: Texel, triangle: Triangle, state: ptr<function, u32>) 
         var accumulated = vec3f(0.0);
         var accepted = 0u;
         for (var attempt = 0u; attempt < per_light; attempt = attempt + 1u) {
-            let weights = primary_weights(texel, triangle, attempt);
+            let weights = primary_weights(texel, triangle, attempt, 0u);
             if weights.x < -1e-6 || weights.y < -1e-6 || weights.z < -1e-6 {
                 continue;
             }
@@ -1722,9 +1723,11 @@ fn hit_shading_normal(normal: vec3f, front_face: u32) -> vec3f {
 /// at least once. At each hit, one light of the kind is chosen by its expected
 /// contribution there and weighted by the reciprocal of that density, which
 /// keeps the mean exact before the clamp. Each hit adds one light sample and
-/// clamps it as Cycles clamps indirect light. A primary footprint sample
-/// outside the triangle is rejected before any path draws, so the accepted
-/// paths are averaged over the covered part of the texel.
+/// clamps it as Cycles clamps indirect light. Every kind advances through the
+/// full-footprint sequence, so the estimate covers the whole texel square. A
+/// primary footprint sample outside the triangle is rejected before any path
+/// draws, so the accepted paths are averaged over the covered part of the
+/// texel.
 fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u32) -> vec3f {
     // The kinds that hold any light that can emit. The per-hit choice reads the
     // weights again at the hit; this list only decides which kinds take turns.
@@ -1751,13 +1754,16 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
 
     for (var offset = 0u; offset < uniforms.samples; offset = offset + 1u) {
         // The global sample index keeps the light-kind turns and the random
-        // stream continuous across a batch boundary.
+        // stream continuous across a batch boundary. The footprint index counts
+        // complete turns through the kind slots, so each kind covers the whole
+        // footprint square with its own stream shift.
         let path = uniforms.sample_start + offset;
-        let weights = primary_weights(texel, triangle, path);
+        let slot = path % used_count;
+        let weights = primary_weights(texel, triangle, path / used_count, slot);
         if weights.x < -1e-6 || weights.y < -1e-6 || weights.z < -1e-6 {
             continue;
         }
-        let kind = used[path % used_count];
+        let kind = used[slot];
         var path_state = sample_state(seed, path);
         let primary = surface_from_weights(triangle, normalized_weights(weights));
 

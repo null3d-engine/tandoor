@@ -499,8 +499,12 @@ fn primary_weights(
     page: u32,
     uvs: [[f32; 2]; 3],
     sample: u32,
+    stream: u32,
 ) -> Option<[f32; 3]> {
-    let mut shift_rng = Random::new(sample_state(seed ^ page.wrapping_mul(2_654_435_761), 0));
+    let mut shift_rng = Random::new(sample_state(
+        seed ^ page.wrapping_mul(2_654_435_761),
+        stream,
+    ));
     let shift = [shift_rng.uniform(), shift_rng.uniform()];
     let offset = [
         (radical_inverse(sample, 2) + shift[0]).fract(),
@@ -700,13 +704,15 @@ impl<'a> Mirror<'a> {
         let mut sums = [[0.0_f32; 3]; 4];
         let mut counts = [0_u32; 4];
         for path in 0..samples {
+            let slot = path as usize % used.len();
             let Some(weights) = primary_weights(
                 self.seed,
                 raster.width,
                 raster.height,
                 texel.page,
                 triangle.uvs,
-                path,
+                path / used.len() as u32,
+                slot as u32,
             ) else {
                 continue;
             };
@@ -724,7 +730,7 @@ impl<'a> Mirror<'a> {
             // kernel's sample batches are, so a batch boundary leaves the
             // estimate unchanged.
             let mut rng = Random::new(sample_state(seed, path));
-            let kind = used[path as usize % used.len()];
+            let kind = used[slot];
             let mut origin = point;
             let mut shading_normal = normal;
             let mut throughput = [1.0_f32; 3];
