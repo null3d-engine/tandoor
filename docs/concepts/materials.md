@@ -13,8 +13,9 @@ material's textures and treats alpha as coverage.
 
 A material colours its surface from two glTF images:
 
-- The base-colour image is decoded from sRGB to linear light before it is
-  sampled. Its alpha channel is coverage, not colour.
+- The base-colour image is stored in sRGB. Bilinear filtering blends the four
+  taps in their sRGB encoding, and the blended colour is decoded to linear
+  light. Its alpha channel is coverage, not colour.
 - The metallic-roughness image is linear. The bake reads roughness from the
   green channel and metalness from the blue channel, as glTF packs them.
 
