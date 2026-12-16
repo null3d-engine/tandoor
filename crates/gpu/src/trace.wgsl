@@ -1749,6 +1749,54 @@ fn hit_shading_normal(normal: vec3f, front_face: u32) -> vec3f {
     return select(unit, -unit, front_face == 0u);
 }
 
+/// Rotate a smooth shading normal toward the geometric normal just enough that
+/// its mirror reflection of the view direction stays above the geometric
+/// surface, as Cycles' bump-map correction does.
+///
+/// The shading normal is returned unchanged when its mirror reflection is
+/// already above the threshold. Otherwise the normal rotates within the plane
+/// of the geometric and shading normals until the reflection lands at the
+/// threshold.
+fn ensure_valid_specular_reflection(ng: vec3f, i: vec3f, n: vec3f) -> vec3f {
+    if dot(ng, ng) < 0.5 || dot(n, n) < 0.5 {
+        return n;
+    }
+    let difference = n - ng;
+    if dot(difference, difference) < 1e-10 {
+        return n;
+    }
+    let iz = dot(i, ng);
+    if iz <= 0.0 {
+        return n;
+    }
+    let r = 2.0 * dot(n, i) * n - i;
+    let threshold = min(0.9 * iz, 0.01);
+    if dot(ng, r) >= threshold {
+        return n;
+    }
+    let projected = n - dot(n, ng) * ng;
+    let projected_length = length(projected);
+    let x_axis = select(n, projected / max(projected_length, 1e-20), projected_length > 1e-8);
+    let ix = dot(i, x_axis);
+    let a = ix * ix + iz * iz;
+    if a <= 1e-12 {
+        return n;
+    }
+    let b = 2.0 * (a + iz * threshold);
+    let c = (threshold + iz) * (threshold + iz);
+    let discriminant = sqrt(max(b * b - 4.0 * a * c, 0.0));
+    let nz2 = clamp(
+        select(
+            0.25 * (b - discriminant) / a,
+            0.25 * (b + discriminant) / a,
+            ix < 0.0,
+        ),
+        0.0,
+        1.0,
+    );
+    return normalize(sqrt(1.0 - nz2) * x_axis + sqrt(nz2) * ng);
+}
+
 /// Indirect light from diffuse paths.
 ///
 /// The camera samples take turns over the light kinds, so every kind is sampled
@@ -1830,6 +1878,12 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                     triangle.n0.xyz * h0 + triangle.n1.xyz * h1 + triangle.n2.xyz * h2,
                     hit.front_face,
                 );
+                let geometric_normal = normalize(cross(
+                    triangle.p1.xyz - triangle.p0.xyz,
+                    triangle.p2.xyz - triangle.p0.xyz,
+                ));
+                let face_normal =
+                    select(geometric_normal, -geometric_normal, hit.front_face == 0u);
                 let material = materials[triangle.info.x];
                 let material_uv =
                     triangle.uv0.zw * h0 + triangle.uv1.zw * h1 + triangle.uv2.zw * h2;
@@ -1867,7 +1921,9 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 let hit_surface = material_surface(material, material_uv);
                 let dielectric = 1.0 - hit_surface.metallic;
                 let view = -direction;
-                let view_cosine = clamp(dot(hit_normal, view), 0.0, 1.0);
+                let spec_normal =
+                    ensure_valid_specular_reflection(face_normal, view, hit_normal);
+                let view_cosine_spec = clamp(dot(spec_normal, view), 0.0, 1.0);
                 // Without specular transport there is no specular share to
                 // subtract, so the diffuse lobe keeps its full albedo and the
                 // lobe takes no direct light and no continuation. The branch
@@ -1876,7 +1932,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 var specular_energy = vec3f(0.0);
                 if uniforms.specular_transport != 0u {
                     let specular = (1.0
-                        - specular_energy_weight(hit_surface.roughness, view_cosine))
+                        - specular_energy_weight(hit_surface.roughness, view_cosine_spec))
                         * material.alpha.w;
                     weight = 1.0 - specular;
                     // The specular energy a full dielectric or metal part
@@ -1910,27 +1966,30 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 );
                 if choice.index != NO_LIGHT {
                     let emitter = sample_emitter(choice.index, random(&path_state), random(&path_state));
-                    let contribution =
+                    let diffuse_contribution =
                         light_contribution(hit_point, hit_normal, choice.index, emitter)
                         * choice.inverse;
-                    var value = path_throughput * (diffuse_albedo * contribution);
+                    let spec_contribution =
+                        light_contribution(hit_point, spec_normal, choice.index, emitter)
+                        * choice.inverse;
+                    var value = path_throughput * (diffuse_albedo * diffuse_contribution);
                     var specular_lobe_value = vec3f(0.0);
-                    if any(contribution > vec3f(0.0)) && uniforms.specular_transport != 0u {
+                    if any(spec_contribution > vec3f(0.0)) && uniforms.specular_transport != 0u {
                         // The specular reflection of this light travels back
                         // toward the previous vertex, opposite the traced ray.
                         let incoming = light_toward(choice.index, hit_point, emitter);
                         let specular = specular_lobe(
                             material,
                             hit_surface,
-                            hit_normal,
+                            spec_normal,
                             incoming,
                             view,
                             half_vector(incoming, view),
                         );
                         specular_lobe_value = specular;
-                        // `contribution` is the incident E/pi, so the lobe's
+                        // The contribution is the incident E/pi, so the lobe's
                         // radiance term is pi times it.
-                        value = value + path_throughput * (contribution * specular) * PI;
+                        value = value + path_throughput * (spec_contribution * specular) * PI;
                     }
                     let value_before_shadow = value;
                     if lights[choice.index].params2.x > 0.5 && any(value > vec3f(0.0)) {
@@ -1960,9 +2019,9 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                 debug_records[base + 3u] = f32(kind);
                                 debug_records[base + 4u] = f32(choice.index);
                                 debug_records[base + 5u] = choice.inverse;
-                                debug_records[base + 6u] = contribution.x;
-                                debug_records[base + 7u] = contribution.y;
-                                debug_records[base + 8u] = contribution.z;
+                                debug_records[base + 6u] = diffuse_contribution.x;
+                                debug_records[base + 7u] = diffuse_contribution.y;
+                                debug_records[base + 8u] = diffuse_contribution.z;
                                 debug_records[base + 9u] = diffuse_albedo.x;
                                 debug_records[base + 10u] = diffuse_albedo.y;
                                 debug_records[base + 11u] = diffuse_albedo.z;
@@ -2014,13 +2073,13 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                         var next_direction = vec3f(0.0);
                         if use_cosine {
                             next_direction = cosine_hemisphere(
-                                hit_normal,
+                                spec_normal,
                                 random(&path_state),
                                 random(&path_state),
                             );
                         } else {
                             half = sample_ggx_visible(
-                                hit_normal,
+                                spec_normal,
                                 view,
                                 hit_surface.roughness,
                                 random(&path_state),
@@ -2029,17 +2088,17 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                             let view_dot_half = dot(view, half);
                             next_direction = 2.0 * view_dot_half * half - view;
                         }
-                        let next_cosine = dot(hit_normal, next_direction);
+                        let next_cosine = dot(spec_normal, next_direction);
                         var pdf_ggx = 0.0;
                         var pdf_cos = 0.0;
                         var valid = false;
-                        if next_cosine > 0.0 {
+                        if next_cosine > 0.0 && dot(face_normal, next_direction) >= 0.0 {
                             if use_cosine {
                                 let half_sum = next_direction + view;
                                 if dot(half_sum, half_sum) > 1e-12 {
                                     half = normalize(half_sum);
                                     pdf_ggx = ggx_visible_pdf(
-                                        hit_normal,
+                                        spec_normal,
                                         view,
                                         half,
                                         hit_surface.roughness,
@@ -2049,7 +2108,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                 }
                             } else if dot(view, half) > 0.0 {
                                 pdf_ggx = ggx_visible_pdf(
-                                    hit_normal,
+                                    spec_normal,
                                     view,
                                     half,
                                     hit_surface.roughness,
@@ -2066,7 +2125,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                 let specular = specular_lobe(
                                     material,
                                     hit_surface,
-                                    hit_normal,
+                                    spec_normal,
                                     normalize(next_direction),
                                     view,
                                     half,
@@ -2093,6 +2152,9 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                             random(&path_state),
                             random(&path_state),
                         );
+                        if dot(face_normal, direction) <= 0.0 {
+                            ended = true;
+                        }
                     } else {
                         ended = true;
                     }
