@@ -177,6 +177,36 @@ fn furnace_scene(half: f32) -> Scene {
     }
 }
 
+/// A floor under a huge ceiling just above it. A bounce from the floor lands
+/// almost at its footprint point, so the indirect value follows the ceiling
+/// light field at that point.
+fn thin_ceiling_scene(height: f32) -> Scene {
+    let ceiling = Mesh {
+        name: "ceiling".to_owned(),
+        positions: vec![
+            [-1000.0, height, 1000.0],
+            [1000.0, height, 1000.0],
+            [-1000.0, height, -1000.0],
+            [1000.0, height, -1000.0],
+        ],
+        normals: vec![[0.0, -1.0, 0.0]; 4],
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices: vec![0, 2, 3, 0, 3, 1],
+        material: 0,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    Scene {
+        meshes: vec![fixture_floor(), ceiling],
+        materials: vec![white_material()],
+        images: Vec::new(),
+        triangle_count: 4,
+    }
+}
+
 /// A floor under a small horizontal plate. The plate casts a soft shadow whose
 /// edge widens with the emitter's size.
 fn penumbra_scene() -> Scene {
@@ -537,10 +567,11 @@ fn primary_weights(
     page: u32,
     uvs: [[f32; 2]; 3],
     sample: u32,
+    stream: u32,
 ) -> Option<[f32; 3]> {
     let mut shift_rng = Random::new(sample_state(
         page_seed ^ page.wrapping_mul(2_654_435_761),
-        0,
+        stream,
     ));
     let shift = [shift_rng.uniform(), shift_rng.uniform()];
     let offset = [
@@ -572,6 +603,7 @@ fn primary_surface(
         texel.page,
         triangle.uvs,
         sample,
+        0,
     )?;
     let point = std::array::from_fn(|axis| {
         triangle.positions[0][axis] * weights[0]
@@ -2318,9 +2350,15 @@ impl CpuWorld {
             let mut accumulated = [0.0_f32; 3];
             let mut accepted = 0_u32;
             for attempt in 0..per_light {
-                let Some(weights) =
-                    primary_weights(self.page_seed, self.width, self.height, page, uvs, attempt)
-                else {
+                let Some(weights) = primary_weights(
+                    self.page_seed,
+                    self.width,
+                    self.height,
+                    page,
+                    uvs,
+                    attempt,
+                    0,
+                ) else {
                     continue;
                 };
                 let positions = &self.triangles[triangle as usize];
@@ -2713,6 +2751,126 @@ fn sample_batches_keep_the_light_kind_turns() {
         .enumerate()
     {
         assert_eq!(one, many, "texel {index} changed across the batch boundary");
+    }
+}
+
+/// Two light kinds with opposite footprint gradients each match the mean over
+/// the whole texel square.
+///
+/// The point light sits to one side of the footprint and the spot light aims
+/// from the other, so their fields change steeply in opposite directions
+/// across the texel. Each kind has its own channel, so a footprint subset
+/// cannot cancel between kinds.
+#[test]
+fn the_indirect_pass_averages_every_kind_over_the_full_footprint() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the two-kind footprint run: no GPU adapter");
+        return;
+    };
+    let samples = 65_536_u32;
+    let ceiling_height = 0.005_f32;
+    let scene = thin_ceiling_scene(ceiling_height);
+    let mut bake = fixture_bake(0.0, samples, 1, false);
+    bake.lights = vec![
+        Light {
+            name: "red_point".to_owned(),
+            kind: LightKind::Point,
+            group: Some("bake".to_owned()),
+            mode: None,
+            position: Some([1.5, 0.0025, 0.25]),
+            target: None,
+            direction: None,
+            color: [1.0, 0.0, 0.0],
+            watts: 100.0,
+            radius: 0.0,
+            spot_size_deg: None,
+            spot_blend: None,
+            range: None,
+            cast_shadows: false,
+            area: None,
+        },
+        Light {
+            name: "green_spot".to_owned(),
+            kind: LightKind::Spot,
+            group: Some("bake".to_owned()),
+            mode: None,
+            position: Some([0.0, 0.0025, 0.25]),
+            target: Some([0.75, 0.01, 0.25]),
+            direction: None,
+            color: [0.0, 1.0, 0.0],
+            watts: 100.0,
+            radius: 0.0,
+            spot_size_deg: Some(120.0),
+            spot_blend: Some(0.5),
+            range: None,
+            cast_shadows: false,
+            area: None,
+        },
+    ];
+    bake.groups = vec![LightGroup {
+        name: "bake".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    bake.settings.specular_transport = false;
+    bake.pages[0].width = 4;
+    bake.pages[0].height = 4;
+    let raster = raster(&bake, &scene);
+    assert_eq!(raster.valid_texels(), 16);
+
+    let set = LightSet::build(&bake, [0.0; 3]);
+    assert_eq!(set.used_kinds, vec![0, 1]);
+    let report = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
+
+    let albedo = scene.materials[0].base_color;
+    let hit_normal = [0.0, -1.0, 0.0];
+    let steps = 64_i32;
+    for page in [11_u32, 15] {
+        let page_x = page % 4;
+        let page_y = page / 4;
+        let mut expected = [0.0_f64; 3];
+        for i in 0..steps {
+            for j in 0..steps {
+                let u = (f64::from(i) + 0.5) / f64::from(steps);
+                let v = (f64::from(j) + 0.5) / f64::from(steps);
+                let hit = [
+                    (-1.0 + 2.0 * (f64::from(page_x) + u) / 4.0) as f32,
+                    ceiling_height,
+                    (-1.0 + 2.0 * (f64::from(page_y) + v) / 4.0) as f32,
+                ];
+                for light in &set.lights {
+                    let value = light.contribution_over_pi(hit, hit_normal, light.position);
+                    for channel in 0..3 {
+                        expected[channel] += f64::from(albedo[channel]) * f64::from(value[channel]);
+                    }
+                }
+            }
+        }
+        let count = f64::from(steps) * f64::from(steps);
+        let expected = expected.map(|value| (value / count) as f32);
+        let actual = report.radiance[page as usize];
+        for channel in 0..3 {
+            let tolerance = (expected[channel] * 0.01).max(1e-4);
+            assert!(
+                (actual[channel] - expected[channel]).abs() <= tolerance,
+                "texel {page} channel {channel}: {actual:?} against full-footprint mean {expected:?}"
+            );
+        }
+        let centre = [
+            (-1.0 + 2.0 * (f64::from(page_x) + 0.5) / 4.0) as f32,
+            ceiling_height,
+            (-1.0 + 2.0 * (f64::from(page_y) + 0.5) / 4.0) as f32,
+        ];
+        for light in &set.lights {
+            let value = light.contribution_over_pi(centre, hit_normal, light.position);
+            let channel = if light.kind == LightKind::Point { 0 } else { 1 };
+            let centre_value = albedo[channel] * value[channel];
+            let change = (centre_value - expected[channel]).abs() / expected[channel];
+            assert!(
+                change > 0.05,
+                "texel {page} kind {}: the fixture must vary across the footprint, centre {centre_value} against {expected:?}",
+                light.name
+            );
+        }
     }
 }
 
