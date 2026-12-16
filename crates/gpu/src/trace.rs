@@ -3243,8 +3243,8 @@ pub const MAX_TEXTURE_BUCKETS: usize = TEXTURE_BUCKET_SIDES.len();
 /// One colour role and the texture format its arrays use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextureRole {
-    /// The base colour role, encoded in sRGB, so the sampler converts every
-    /// texel to linear light before filtering.
+    /// The base colour role, whose stored texels are sRGB-encoded. The shader
+    /// filters the encoded texels and decodes the blended colour.
     Base,
     /// The metallic-roughness role, whose green and blue channels are linear
     /// data and must not be converted.
@@ -3252,11 +3252,11 @@ enum TextureRole {
 }
 
 impl TextureRole {
-    /// The array format for the role.
+    /// The array format for the role. Both roles store their source bytes
+    /// unchanged; the base colour shader decodes the blended colour itself.
     fn format(self) -> wgpu::TextureFormat {
         match self {
-            Self::Base => wgpu::TextureFormat::Rgba8UnormSrgb,
-            Self::Metallic => wgpu::TextureFormat::Rgba8Unorm,
+            Self::Base | Self::Metallic => wgpu::TextureFormat::Rgba8Unorm,
         }
     }
 
@@ -3394,7 +3394,7 @@ pub struct TextureRoleMemory {
 /// The material texture arrays that a scene needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextureMemory {
-    /// The sRGB base colour role.
+    /// The sRGB-encoded base colour role.
     pub base: TextureRoleMemory,
     /// The linear metallic-roughness role.
     pub metallic: TextureRoleMemory,
@@ -4187,11 +4187,11 @@ mod tests {
     }
 
     #[test]
-    fn the_colour_roles_use_their_encode_formats() {
+    fn the_colour_roles_store_their_source_bytes() {
         assert_eq!(
             TextureRole::Base.format(),
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            "the base colour role must decode sRGB texels to linear light"
+            wgpu::TextureFormat::Rgba8Unorm,
+            "the base colour role stores sRGB bytes and the shader decodes the blended colour"
         );
         assert_eq!(
             TextureRole::Metallic.format(),

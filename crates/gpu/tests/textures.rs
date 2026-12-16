@@ -402,6 +402,21 @@ fn gradient_image(width: u32, height: u32) -> TextureImage {
     }
 }
 
+/// A two-by-two image whose four sRGB corners are black, red, green and blue.
+fn corner_image() -> TextureImage {
+    TextureImage {
+        name: "corners".to_owned(),
+        width: 2,
+        height: 2,
+        rgba: vec![
+            0, 0, 0, 255, // u 0, v 0: black
+            255, 0, 0, 255, // u 1, v 0: red
+            0, 255, 0, 255, // u 0, v 1: green
+            0, 0, 255, 255, // u 1, v 1: blue
+        ],
+    }
+}
+
 /// A four-by-four image whose texels span the sRGB range.
 fn varied_image() -> TextureImage {
     let mut rgba = Vec::new();
@@ -1435,6 +1450,71 @@ fn the_specular_share_scale_follows_the_factor_and_ior() {
         ratio * ratio
     };
     assert!((material.specular_share_scale() - 0.5 * f0(1.8) / f0(1.5)).abs() < 1e-6);
+}
+
+#[test]
+fn a_corner_wrap_filters_the_encoded_texels_then_decodes() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    // Every ceiling point uses the constant UV (0, 0). Repeat wrap crosses both
+    // seams, so the filter blends all four corners of the image.
+    let mut scene = textured_scene(
+        Some(corner_image()),
+        None,
+        0.0,
+        TextureTransform::default(),
+        [WrapMode::Repeat; 2],
+    );
+    scene.meshes[1].material_uvs = vec![[0.0, 0.0]; 4];
+    let bake = furnace_bake(512, 1);
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let report = trace(&device, &queue, &bake, &scene, &raster, 512, true, None);
+
+    let sample = scene.images[0].sample_base(
+        [0.0, 0.0],
+        [WrapMode::Repeat; 2],
+        &TextureTransform::default(),
+    );
+    let decoded = tandoor_core::texture::srgb_to_linear(0.25);
+    for (channel, value) in sample.iter().enumerate() {
+        assert!(
+            (value - decoded).abs() < 1e-6,
+            "the CPU sample decoded channel {channel} to {value} instead of {decoded}",
+        );
+    }
+    let set = LightSet::build(&bake, [0.0; 3]);
+    let contribution =
+        set.lights[0].contribution_over_pi([0.0, 2.0, 0.0], [0.0, -1.0, 0.0], [0.0, 2.0, 0.0]);
+    let expected = mul(contribution, decoded);
+    let decode_then_blend = mul(contribution, 0.25);
+    let indices = [0_usize, 377, raster.texels.len() - 1];
+    for index in indices {
+        let actual = report.radiance[raster.texels[index].page as usize];
+        let error = relative_error(&actual[..3], &expected[..3]);
+        assert!(
+            error < 5e-3,
+            "texel {index}: {actual:?} against {expected:?} ({error})"
+        );
+        let decode_then_blend_error = relative_error(&decode_then_blend[..3], &actual[..3]);
+        assert!(
+            decode_then_blend_error > 1.0,
+            "texel {index}: {actual:?} matches decode-then-blend {decode_then_blend:?}"
+        );
+    }
+
+    if let Some(hardware) = hardware_report(&scene, &bake, 512, &raster) {
+        for index in indices {
+            let software_value = report.radiance[raster.texels[index].page as usize];
+            let hardware_value = hardware.radiance[raster.texels[index].page as usize];
+            let error = relative_error(&hardware_value[..3], &software_value[..3]);
+            assert!(
+                error < 2e-2,
+                "texel {index}: hardware {hardware_value:?} against software \
+                 {software_value:?} ({error})"
+            );
+        }
+    }
 }
 
 #[test]

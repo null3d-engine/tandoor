@@ -813,8 +813,25 @@ fn sample_layer(
     return mix(low, high, fraction_y);
 }
 
-/// Sample the base colour array of one side bucket.
-fn sample_base(bucket: u32, uv: vec2f, packed_wrap: u32, rect: vec4f, layer: i32) -> vec4f {
+/// The sRGB transfer function, encoded value to linear light.
+fn srgb_to_linear(value: f32) -> f32 {
+    if value <= 0.04045 {
+        return value / 12.92;
+    }
+    return pow((value + 0.055) / 1.055, 2.4);
+}
+
+/// Sample the base colour array of one side bucket in its stored sRGB encoding.
+///
+/// The four taps blend in the stored encoding; the caller decodes the blended
+/// colour once.
+fn sample_base_encoded(
+    bucket: u32,
+    uv: vec2f,
+    packed_wrap: u32,
+    rect: vec4f,
+    layer: i32,
+) -> vec4f {
     if bucket == 0u { return sample_layer(base_bucket_0, uv, packed_wrap, rect, layer); }
     if bucket == 1u { return sample_layer(base_bucket_1, uv, packed_wrap, rect, layer); }
     if bucket == 2u { return sample_layer(base_bucket_2, uv, packed_wrap, rect, layer); }
@@ -824,6 +841,21 @@ fn sample_base(bucket: u32, uv: vec2f, packed_wrap: u32, rect: vec4f, layer: i32
     if bucket == 6u { return sample_layer(base_bucket_6, uv, packed_wrap, rect, layer); }
     if bucket == 7u { return sample_layer(base_bucket_7, uv, packed_wrap, rect, layer); }
     return vec4f(1.0);
+}
+
+/// Sample the base colour array of one side bucket in linear light.
+///
+/// The four taps blend in their stored sRGB encoding and the blended colour
+/// decodes once, matching Cycles. Alpha is coverage, not colour, so it stays
+/// linear.
+fn sample_base(bucket: u32, uv: vec2f, packed_wrap: u32, rect: vec4f, layer: i32) -> vec4f {
+    let sample = sample_base_encoded(bucket, uv, packed_wrap, rect, layer);
+    return vec4f(
+        srgb_to_linear(sample.r),
+        srgb_to_linear(sample.g),
+        srgb_to_linear(sample.b),
+        sample.a,
+    );
 }
 
 /// Sample the metallic-roughness array of one side bucket.
@@ -1481,7 +1513,7 @@ fn material_alpha(material: Material, uv: vec2f) -> f32 {
     if material.texture.x != NO_TEXTURE {
         let coordinate = texture_uv(uv, material.base_transform, material.base_scale);
         alpha = alpha
-            * sample_base(
+            * sample_base_encoded(
                 material.buckets.x,
                 coordinate,
                 material.texture.z,

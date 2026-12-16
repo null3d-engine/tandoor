@@ -4,8 +4,9 @@
 //! roughness from a linear image. The loader decodes both to eight-bit RGBA and
 //! this module keeps the values, the sampler's wrap modes and the texture
 //! coordinate transform. The kernel applies the same transform, wrap and
-//! bilinear filter in `trace.wgsl`; the analytic tests here pin the CPU side,
-//! and a GPU test compares the two.
+//! bilinear filter in `trace.wgsl`; base colour blends its encoded taps before
+//! decoding the result. The analytic tests here pin the CPU side, and a GPU
+//! test compares the two.
 //!
 //! The sampler reads level zero with bilinear filtering. A bake shades a point
 //! at a light-map texel centre and has no ray differentials to pick a mip, so a
@@ -29,7 +30,8 @@ pub struct TextureImage {
 impl TextureImage {
     /// Sample the base colour and return linear light.
     ///
-    /// The taps are decoded from sRGB before they are blended, as the GPU does.
+    /// The four taps blend in their stored sRGB encoding and the blended colour
+    /// decodes to linear light once. The GPU kernel follows the same order.
     pub fn sample_base(
         &self,
         uv: [f32; 2],
@@ -37,7 +39,7 @@ impl TextureImage {
         transform: &TextureTransform,
     ) -> [f32; 3] {
         let (x0, x1, y0, y1, fx, fy) = taps(self.width, self.height, transform.apply(uv), wrap);
-        let mut total = [0.0_f32; 3];
+        let mut encoded = [0.0_f32; 3];
         for (x, y, weight) in [
             (x0, y0, (1.0 - fx) * (1.0 - fy)),
             (x1, y0, fx * (1.0 - fy)),
@@ -45,11 +47,11 @@ impl TextureImage {
             (x1, y1, fx * fy),
         ] {
             let texel = self.texel(x, y);
-            for (channel, total) in total.iter_mut().enumerate() {
-                *total += srgb_to_linear(f32::from(texel[channel]) / 255.0) * weight;
+            for (channel, total) in encoded.iter_mut().enumerate() {
+                *total += f32::from(texel[channel]) / 255.0 * weight;
             }
         }
-        total
+        encoded.map(srgb_to_linear)
     }
 
     /// Sample the green and blue channels as linear factors.
@@ -295,20 +297,61 @@ mod tests {
     }
 
     #[test]
-    fn the_centre_blends_the_four_linear_taps() {
+    fn the_centre_filters_the_encoded_taps_then_decodes() {
         let image = quadrant_image();
         let identity = TextureTransform::default();
         let wrap = [WrapMode::Repeat; 2];
         let centre = image.sample_base([0.5, 0.5], wrap, &identity);
-        let grey = srgb_to_linear(128.0 / 255.0);
-        let expected = [
-            0.25 * 1.0 + 0.25 * grey,
-            0.25 * 1.0 + 0.25 * grey,
-            0.25 * 1.0 + 0.25 * grey,
-        ];
+        // Each channel averages one full byte, two zero bytes and the grey
+        // byte in the stored sRGB encoding.
+        let expected = srgb_to_linear((255.0 + 128.0) / (4.0 * 255.0));
         for channel in 0..3 {
-            assert!((centre[channel] - expected[channel]).abs() < 1e-6);
+            assert!(
+                (centre[channel] - expected).abs() < 1e-6,
+                "channel {channel}: {centre:?} against {expected}"
+            );
         }
+        // Decoding each tap before blending would average one full texel and
+        // one decoded grey texel instead.
+        let decode_then_blend = 0.25 * (1.0 + srgb_to_linear(128.0 / 255.0));
+        assert!(
+            (centre[0] - decode_then_blend).abs() > 0.1,
+            "the encoded blend decoded to {} while decode-then-blend gives {decode_then_blend}",
+            centre[0]
+        );
+    }
+
+    #[test]
+    fn a_corner_wrap_filters_the_encoded_taps_before_decoding() {
+        // Four very different sRGB corners. At (0, 0) with repeat wrap the
+        // filter footprint crosses both seams, so all four corners contribute
+        // one quarter.
+        let image = TextureImage {
+            name: "corners".to_owned(),
+            width: 2,
+            height: 2,
+            rgba: vec![
+                0, 0, 0, 255, // u 0, v 0: black
+                255, 0, 0, 255, // u 1, v 0: red
+                0, 255, 0, 255, // u 0, v 1: green
+                0, 0, 255, 255, // u 1, v 1: blue
+            ],
+        };
+        let identity = TextureTransform::default();
+        let corner = image.sample_base([0.0, 0.0], [WrapMode::Repeat; 2], &identity);
+        let expected = srgb_to_linear(0.25);
+        for channel in 0..3 {
+            assert!(
+                (corner[channel] - expected).abs() < 1e-6,
+                "channel {channel}: {corner:?} against {expected}"
+            );
+        }
+        // Decoding each tap before blending would leave a quarter in every
+        // channel instead.
+        assert!(
+            (corner[0] - 0.25).abs() > 0.1,
+            "the corner sample matched decode-then-blend: {corner:?}"
+        );
     }
 
     #[test]
@@ -360,11 +403,13 @@ mod tests {
         let at_zero = image.sample_base([0.0, 0.5], [WrapMode::Repeat; 2], &identity);
         assert!((at_one[0] - at_zero[0]).abs() < 1e-6, "1.0 and 0.0 agree");
         // The filter footprint crosses the seam, so both coordinates blend the
-        // white right edge and the black left edge. Wrapping the coordinate
-        // before filtering would read only the left edge.
+        // white right edge and the black left edge in their stored sRGB
+        // encoding before decoding. Wrapping the coordinate before filtering
+        // would read only the left edge.
+        let seam = srgb_to_linear(0.5);
         assert!(
-            (at_zero[0] - 0.5).abs() < 1e-6,
-            "the seam blends the edge texels: {at_zero:?}"
+            (at_zero[0] - seam).abs() < 1e-6,
+            "the seam blends the edge texels to {seam}: {at_zero:?}"
         );
         let middling = image.sample_base([0.25, 0.5], [WrapMode::ClampToEdge; 2], &identity);
         assert!(middling[0] < 1e-6, "the first texel centre is black");
