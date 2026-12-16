@@ -478,6 +478,43 @@ fn chart_weights(point: [f32; 2], uvs: [[f32; 2]; 3]) -> Option<[f32; 3]> {
     }
 }
 
+fn radical_inverse(index: u32, base: u32) -> f32 {
+    let mut value = index;
+    let mut result = 0.0_f32;
+    let mut denominator = 1.0_f32;
+    while value > 0 {
+        denominator *= base as f32;
+        result += (value % base) as f32 / denominator;
+        value /= base;
+    }
+    result
+}
+
+/// The barycentric weights of one primary sample in the texel's footprint,
+/// mirroring `primary_weights` in the kernel.
+fn primary_weights(
+    seed: u32,
+    width: u32,
+    height: u32,
+    page: u32,
+    uvs: [[f32; 2]; 3],
+    sample: u32,
+) -> Option<[f32; 3]> {
+    let mut shift_rng = Random::new(sample_state(seed ^ page.wrapping_mul(2_654_435_761), 0));
+    let shift = [shift_rng.uniform(), shift_rng.uniform()];
+    let offset = [
+        (radical_inverse(sample, 2) + shift[0]).fract(),
+        (radical_inverse(sample, 3) + shift[1]).fract(),
+    ];
+    let page_x = page % width;
+    let page_y = page / width;
+    let point = [
+        (page_x as f32 + offset[0]) / width as f32,
+        (page_y as f32 + offset[1]) / height as f32,
+    ];
+    chart_weights(point, uvs)
+}
+
 /// The CPU mirror of the kernel's indirect path.
 ///
 /// It walks the same hierarchy with the same random sequence, samples the same
@@ -652,9 +689,9 @@ impl<'a> Mirror<'a> {
     /// The expected radiance at a page texel after `bounces` diffuse bounces.
     fn radiance(&self, raster: &Rasterised, index: usize, samples: u32, bounces: u32) -> [f32; 3] {
         let texel = raster.texels[index];
-        let (point, normal, primary_uv) = texel_point(raster, &self.material_uvs, index);
-        let primary_material =
-            &self.scene.materials[raster.triangles[texel.triangle as usize].material as usize];
+        let triangle = &raster.triangles[texel.triangle as usize];
+        let (_, _, primary_uv) = texel_point(raster, &self.material_uvs, index);
+        let primary_material = &self.scene.materials[triangle.material as usize];
         let primary_alpha = primary_material.alpha_at(primary_uv, &self.scene.images);
         let used = &self.set.used_kinds;
         assert_eq!(used.len(), 1, "the mirror handles one light kind");
@@ -663,6 +700,26 @@ impl<'a> Mirror<'a> {
         let mut sums = [[0.0_f32; 3]; 4];
         let mut counts = [0_u32; 4];
         for path in 0..samples {
+            let Some(weights) = primary_weights(
+                self.seed,
+                raster.width,
+                raster.height,
+                texel.page,
+                triangle.uvs,
+                path,
+            ) else {
+                continue;
+            };
+            let point = std::array::from_fn(|axis| {
+                triangle.positions[0][axis] * weights[0]
+                    + triangle.positions[1][axis] * weights[1]
+                    + triangle.positions[2][axis] * weights[2]
+            });
+            let normal = normalize(std::array::from_fn(|axis| {
+                triangle.normals[0][axis] * weights[0]
+                    + triangle.normals[1][axis] * weights[1]
+                    + triangle.normals[2][axis] * weights[2]
+            }));
             // Each path's stream is a function of its global index, as the
             // kernel's sample batches are, so a batch boundary leaves the
             // estimate unchanged.
@@ -2920,6 +2977,9 @@ fn the_texture_rectangle_edges_sample_exactly() {
     let set = LightSet::build(&bake, [0.0; 3]);
     let contribution =
         set.lights[0].contribution_over_pi([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]);
+    // A chart-edge texel can reject a single footprint sample; several samples
+    // leave every covered texel with accepted light for the alpha comparison.
+    let samples = 64_u32;
 
     for wrap in [
         [WrapMode::Repeat; 2],
@@ -2928,7 +2988,7 @@ fn the_texture_rectangle_edges_sample_exactly() {
     ] {
         let scene = probe_scene(wrap);
         let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
-        let report = trace(&device, &queue, &bake, &scene, &raster, 1, true, None);
+        let report = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
         let material = &scene.materials[0];
         for texel in &raster.texels {
             let column = texel.page % 4;
@@ -2945,7 +3005,7 @@ fn the_texture_rectangle_edges_sample_exactly() {
                 );
             }
         }
-        if let Some(hardware) = hardware_report(&scene, &bake, 1, &raster) {
+        if let Some(hardware) = hardware_report(&scene, &bake, samples, &raster) {
             for texel in &raster.texels {
                 let software_value = report.radiance[texel.page as usize];
                 let hardware_value = hardware.radiance[texel.page as usize];

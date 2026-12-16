@@ -509,6 +509,102 @@ fn chart_weights(point: [f32; 2], uvs: [[f32; 2]; 3]) -> Option<[f32; 3]> {
     }
 }
 
+fn sample_state(seed: u32, index: u32) -> u32 {
+    let mut h = seed ^ index.wrapping_mul(747_796_405);
+    h = (h ^ (h >> 16)).wrapping_mul(2_246_822_519);
+    h = (h ^ (h >> 13)).wrapping_mul(3_266_489_917);
+    (h ^ (h >> 16)) | 1
+}
+
+fn radical_inverse(index: u32, base: u32) -> f32 {
+    let mut value = index;
+    let mut result = 0.0_f32;
+    let mut denominator = 1.0_f32;
+    while value > 0 {
+        denominator *= base as f32;
+        result += (value % base) as f32 / denominator;
+        value /= base;
+    }
+    result
+}
+
+/// The barycentric weights of one primary sample in the texel's footprint,
+/// mirroring `primary_weights` in the kernel.
+fn primary_weights(
+    page_seed: u32,
+    width: u32,
+    height: u32,
+    page: u32,
+    uvs: [[f32; 2]; 3],
+    sample: u32,
+) -> Option<[f32; 3]> {
+    let mut shift_rng = Random::new(sample_state(
+        page_seed ^ page.wrapping_mul(2_654_435_761),
+        0,
+    ));
+    let shift = [shift_rng.uniform(), shift_rng.uniform()];
+    let offset = [
+        (radical_inverse(sample, 2) + shift[0]).fract(),
+        (radical_inverse(sample, 3) + shift[1]).fract(),
+    ];
+    let page_x = page % width;
+    let page_y = page / width;
+    let point = [
+        (page_x as f32 + offset[0]) / width as f32,
+        (page_y as f32 + offset[1]) / height as f32,
+    ];
+    chart_weights(point, uvs)
+}
+
+/// The surface point and normal of one accepted primary footprint sample.
+fn primary_surface(
+    raster: &Rasterised,
+    page_seed: u32,
+    index: usize,
+    sample: u32,
+) -> Option<([f32; 3], [f32; 3])> {
+    let texel = raster.texels[index];
+    let triangle = raster.triangles[texel.triangle as usize];
+    let weights = primary_weights(
+        page_seed,
+        raster.width,
+        raster.height,
+        texel.page,
+        triangle.uvs,
+        sample,
+    )?;
+    let point = std::array::from_fn(|axis| {
+        triangle.positions[0][axis] * weights[0]
+            + triangle.positions[1][axis] * weights[1]
+            + triangle.positions[2][axis] * weights[2]
+    });
+    let normal = std::array::from_fn(|axis| {
+        triangle.normals[0][axis] * weights[0]
+            + triangle.normals[1][axis] * weights[1]
+            + triangle.normals[2][axis] * weights[2]
+    });
+    let magnitude = length(normal);
+    let normal = if magnitude < 1e-12 {
+        [0.0, 1.0, 0.0]
+    } else {
+        div(normal, magnitude)
+    };
+    Some((point, normal))
+}
+
+/// Count the accepted primary footprint samples over the raster's texels.
+fn accepted_primary_samples(raster: &Rasterised, page_seed: u32, samples: u32) -> u64 {
+    let mut total = 0_u64;
+    for index in 0..raster.texels.len() {
+        for sample in 0..samples {
+            if primary_surface(raster, page_seed, index, sample).is_some() {
+                total += 1;
+            }
+        }
+    }
+    total
+}
+
 #[test]
 fn the_direct_pass_matches_the_core_model() {
     let Ok((_adapter, device, queue)) = open_device(false) else {
@@ -530,8 +626,10 @@ fn the_direct_pass_matches_the_core_model() {
 
     let mut checked = 0;
     for (index, texel) in raster.texels.iter().enumerate() {
-        let (point, normal) = texel_point(&raster, index);
-        let expected = light.contribution_over_pi(point, normal, light.position);
+        let expected = match primary_surface(&raster, bake.settings.seed, index, 0) {
+            Some((point, normal)) => light.contribution_over_pi(point, normal, light.position),
+            None => [0.0; 3],
+        };
         let actual = report.radiance[texel.page as usize];
         for channel in 0..3 {
             let tolerance = 1e-4_f32.max(expected[channel] * 1e-3);
@@ -649,16 +747,36 @@ fn a_page_subset_selects_lights_in_every_pass() {
     assert_eq!(selection.direct_indices().len(), 2);
     let set = LightSet::build_selected(&selection, direct.settings.gain, [0.0; 3]);
     let report = trace(&device, &queue, &direct, &scene, &raster, 256, true, None);
+    let per_light = (256
+        / set
+            .lights
+            .iter()
+            .filter(|light| light.mode == LightMode::DirectIndirect)
+            .count() as u32)
+        .max(1);
     for (index, texel) in raster.texels.iter().enumerate() {
-        let (point, normal) = texel_point(&raster, index);
         let mut expected = [0.0_f32; 3];
-        for light in &set.lights {
-            if light.mode == LightMode::DirectIndirect {
-                expected = add(
-                    expected,
-                    light.contribution_over_pi(point, normal, light.position),
-                );
+        let mut accepted = 0_u32;
+        for attempt in 0..per_light {
+            let Some((point, normal)) =
+                primary_surface(&raster, direct.settings.seed, index, attempt)
+            else {
+                continue;
+            };
+            for light in &set.lights {
+                if light.mode == LightMode::DirectIndirect {
+                    expected = add(
+                        expected,
+                        light.contribution_over_pi(point, normal, light.position),
+                    );
+                }
             }
+            accepted += 1;
+        }
+        if accepted > 0 {
+            expected = mul(expected, 1.0 / accepted as f32);
+        } else {
+            expected = [0.0; 3];
         }
         let actual = report.radiance[texel.page as usize];
         for channel in 0..3 {
@@ -904,12 +1022,13 @@ fn the_direct_pass_matches_the_core_model_for_every_kind() {
     assert_eq!(report.bounces, 0);
 
     for (index, texel) in raster.texels.iter().enumerate() {
-        let (point, normal) = texel_point(&raster, index);
         let mut expected = [0.0_f32; 3];
-        for light in &set.lights {
-            let value = light.contribution_over_pi(point, normal, light.position);
-            for (expected, &value) in expected.iter_mut().zip(value.iter()) {
-                *expected += value;
+        if let Some((point, normal)) = primary_surface(&raster, bake.settings.seed, index, 0) {
+            for light in &set.lights {
+                let value = light.contribution_over_pi(point, normal, light.position);
+                for (expected, &value) in expected.iter_mut().zip(value.iter()) {
+                    *expected += value;
+                }
             }
         }
         let actual = report.radiance[texel.page as usize];
@@ -923,6 +1042,166 @@ fn the_direct_pass_matches_the_core_model_for_every_kind() {
             );
         }
     }
+}
+
+/// A direct-only bake with one unshadowed point light at a place.
+fn direct_footprint_bake(samples: u32, position: [f32; 3]) -> BakeDescription {
+    let mut bake = fixture_bake(0.0, samples, 0, false);
+    bake.lights[0].kind = LightKind::Point;
+    bake.lights[0].position = Some(position);
+    bake.lights[0].cast_shadows = false;
+    bake
+}
+
+/// The mean direct contribution over a texel's accepted footprint samples.
+fn direct_footprint_mean(
+    raster: &Rasterised,
+    light: &LightRecord,
+    index: usize,
+    page_seed: u32,
+    samples: u32,
+) -> ([f32; 3], u32) {
+    let mut total = [0.0_f32; 3];
+    let mut accepted = 0_u32;
+    for attempt in 0..samples {
+        let Some((point, normal)) = primary_surface(raster, page_seed, index, attempt) else {
+            continue;
+        };
+        let value = light.contribution_over_pi(point, normal, light.position);
+        add_assign(&mut total, value);
+        accepted += 1;
+    }
+    if accepted > 0 {
+        total = mul(total, 1.0 / accepted as f32);
+    }
+    (total, accepted)
+}
+
+#[test]
+fn the_direct_pass_averages_the_accepted_footprint_samples() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the footprint average run: no GPU adapter");
+        return;
+    };
+    let samples = 256_u32;
+    let scene = fixture_scene();
+    // The point light sits close above an off-diagonal texel, so the light
+    // changes steeply across the texel's square.
+    let bake = direct_footprint_bake(samples, [-0.63625, 0.08, 0.04125]);
+    let raster = raster(&bake, &scene);
+    let page = 16 * 32 + 5;
+    let index = find_texel(&raster, page);
+    let report = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
+
+    let set = LightSet::build(&bake, [0.0; 3]);
+    let light = &set.lights[0];
+    let (expected, accepted) =
+        direct_footprint_mean(&raster, light, index, bake.settings.seed, samples);
+    assert_eq!(accepted, samples, "a full texel accepts every sample");
+    let actual = report.radiance[page as usize];
+    for channel in 0..3 {
+        let tolerance = 1e-4_f32.max(expected[channel] * 1e-3);
+        assert!(
+            (actual[channel] - expected[channel]).abs() <= tolerance,
+            "channel {channel}: {actual:?} against footprint mean {expected:?}"
+        );
+    }
+    let (point, normal) = texel_point(&raster, index);
+    let centre = light.contribution_over_pi(point, normal, light.position);
+    let difference = (centre[0] - expected[0]).abs() / expected[0].max(1e-4);
+    assert!(
+        difference > 0.02,
+        "the fixture must vary across the footprint: centre {centre:?} against {expected:?}"
+    );
+
+    // Repeated runs, batches and the hardware path agree on the footprint.
+    let again = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
+    assert_eq!(report.radiance, again.radiance, "two runs differ");
+    let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        page_name: bake.pages[0].name.as_str(),
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+        rows: None,
+    };
+    let batched = trace_page_with_batch(&device, &queue, &inputs, samples, true, 37, |_, _| true)
+        .expect("batched trace");
+    assert_eq!(
+        report.radiance, batched.radiance,
+        "a batch boundary changed the footprint average"
+    );
+    if let Ok((_adapter, hardware_device, hardware_queue)) = open_device(true) {
+        let uploaded = tandoor_gpu::upload_scene(&hardware_device, &hardware_queue, &scene)
+            .expect("structures");
+        let hardware = trace(
+            &hardware_device,
+            &hardware_queue,
+            &bake,
+            &scene,
+            &raster,
+            samples,
+            false,
+            Some(&uploaded),
+        );
+        for (one, other) in report.radiance.iter().zip(hardware.radiance.iter()) {
+            for channel in 0..3 {
+                let scale = one[channel].abs().max(1e-4);
+                assert!(
+                    (one[channel] - other[channel]).abs() <= scale * 1e-5,
+                    "hardware {other:?} against software {one:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_direct_pass_rejects_footprint_samples_outside_the_triangle() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the footprint rejection run: no GPU adapter");
+        return;
+    };
+    let samples = 256_u32;
+    let scene = fixture_scene();
+    // Row 15, column 16 straddles the floor's chart diagonal, so the texel's
+    // owning triangle covers about half its square.
+    let bake = direct_footprint_bake(samples, [0.02, 0.08, 0.04]);
+    let raster = raster(&bake, &scene);
+    let page = 15 * 32 + 16;
+    let index = find_texel(&raster, page);
+    let report = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
+
+    let set = LightSet::build(&bake, [0.0; 3]);
+    let light = &set.lights[0];
+    let (expected, accepted) =
+        direct_footprint_mean(&raster, light, index, bake.settings.seed, samples);
+    assert!(
+        accepted > samples / 4 && accepted < samples * 3 / 4,
+        "a diagonal texel accepts about half its samples: {accepted} of {samples}"
+    );
+    let actual = report.radiance[page as usize];
+    for channel in 0..3 {
+        let tolerance = 1e-4_f32.max(expected[channel] * 1e-3);
+        assert!(
+            (actual[channel] - expected[channel]).abs() <= tolerance,
+            "channel {channel}: {actual:?} against accepted mean {expected:?}"
+        );
+    }
+    let biased = mul(expected, accepted as f32 / samples as f32);
+    let gap = (expected[0] - biased[0]).abs() / expected[0].max(1e-4);
+    assert!(
+        gap > 0.1,
+        "the rejection must change the estimate: accepted {expected:?} against {biased:?}"
+    );
+    assert!(
+        (actual[0] - expected[0]).abs() < (actual[0] - biased[0]).abs(),
+        "the estimate did not divide by its accepted count: {actual:?} against          accepted {expected:?} and zero-filled {biased:?}"
+    );
 }
 
 fn exr_twice(device: &wgpu::Device, queue: &wgpu::Queue) -> (PathBuf, PathBuf) {
@@ -1258,8 +1537,9 @@ fn the_mask_reads_the_covered_and_uncovered_interior_texels() {
         covered.raster.covered_texels(),
         "this scene has no sub-sample-only edge texels"
     );
-    let expected = covered.raster.shading_texels() * u64::from(samples);
-    assert_eq!(expected, 128 * u64::from(samples), "the chart's texels");
+    assert_eq!(covered.raster.shading_texels(), 128, "the chart's texels");
+    let expected = accepted_primary_samples(&covered.raster, covered.bake.settings.seed, samples);
+    assert!(expected > 0, "the chart's texels accept footprint samples");
 
     let report = trace(
         &device,
@@ -1273,7 +1553,7 @@ fn the_mask_reads_the_covered_and_uncovered_interior_texels() {
     );
     assert_eq!(
         report.footprint.checked_hits, expected,
-        "one hit for each texel and sample"
+        "one hit for each accepted footprint sample"
     );
     assert_eq!(report.footprint.outside_chart_hits, 0);
 
@@ -1318,7 +1598,7 @@ fn the_band_marks_hits_inside_and_beyond_the_ring() {
     // ring, and exactly on its boundary.
     let (scene, bake) = banded([17.5 / 32.0, 3.5 / 32.0]);
     let report = trace_distance(&device, &queue, &bake, &scene.scene, &scene.raster, samples);
-    let expected = scene.raster.shading_texels() * u64::from(samples);
+    let expected = accepted_primary_samples(&scene.raster, scene.bake.settings.seed, samples);
     assert_eq!(report.footprint.checked_hits, expected);
     assert_eq!(report.footprint.outside_chart_hits, expected);
     let distance = report
@@ -1336,7 +1616,7 @@ fn the_band_marks_hits_inside_and_beyond_the_ring() {
     // under-eight band.
     let (scene, bake) = banded([18.5 / 32.0, 3.5 / 32.0]);
     let report = trace_distance(&device, &queue, &bake, &scene.scene, &scene.raster, samples);
-    let expected = scene.raster.shading_texels() * u64::from(samples);
+    let expected = accepted_primary_samples(&scene.raster, scene.bake.settings.seed, samples);
     let distance = report
         .footprint_distance
         .as_ref()
@@ -1486,8 +1766,8 @@ fn a_chart_boundary_coordinate_reads_one_of_the_adjacent_texels() {
     let checked = report.footprint.checked_hits;
     assert_eq!(
         checked,
-        raster.shading_texels() * u64::from(samples),
-        "every shading point is sampled"
+        accepted_primary_samples(&raster, 0, samples),
+        "every accepted footprint sample is traced"
     );
     assert!(
         report.footprint.outside_chart_hits <= checked,
@@ -1601,7 +1881,7 @@ fn a_partly_clear_target_counts_and_a_fully_clear_one_does_not() {
         half_raster.covered_texels(),
         "this scene has no sub-sample-only edge texels"
     );
-    let expected = half_raster.shading_texels() * u64::from(samples);
+    let expected = accepted_primary_samples(&half_raster, bake.settings.seed, samples);
     let report = trace(
         &device,
         &queue,
@@ -1725,7 +2005,7 @@ fn the_target_records_follow_the_mesh_order() {
     assert_eq!(report.targets[1].mesh, 1, "the box");
     assert_eq!(
         report.targets[1].checked_hits,
-        covered.raster.shading_texels() * u64::from(samples)
+        accepted_primary_samples(&covered.raster, covered.bake.settings.seed, samples)
     );
     assert_eq!(
         report
@@ -1756,19 +2036,18 @@ fn the_tracer_visits_sub_sample_only_edge_texels() {
     );
 
     let report = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
-    let expected = raster.shading_texels() * u64::from(samples);
+    let expected = accepted_primary_samples(&raster, bake.settings.seed, samples);
     assert_eq!(
         report.footprint.checked_hits, expected,
-        "the tracer visits every shading texel"
+        "the tracer visits every accepted footprint sample"
     );
     println!(
-        "shading-list fixture: chart texels {}, shading texels {}, traced hits {} at {samples} samples",
+        "shading-list fixture: chart texels {}, shading texels {}, accepted hits {}, traced hits {} at {samples} samples",
         raster.covered_texels(),
         raster.shading_texels(),
+        expected,
         report.footprint.checked_hits
     );
-    // A dispatch over the chart list would count chart * samples, which is
-    // lower here, so the equality above would fail for it.
     assert!(
         report.footprint.checked_hits > raster.covered_texels() * u64::from(samples),
         "the sub-sample-only texels are visited"
@@ -1777,7 +2056,7 @@ fn the_tracer_visits_sub_sample_only_edge_texels() {
 }
 
 #[test]
-fn a_sub_sample_only_texel_is_traced_at_its_stored_point() {
+fn a_sub_sample_only_texel_traces_its_footprint_sample() {
     let Ok((_adapter, device, queue)) = open_device(false) else {
         tandoor_gpu::skip_without_adapter("the sub-sample point run: no GPU adapter is available");
         return;
@@ -1785,7 +2064,8 @@ fn a_sub_sample_only_texel_is_traced_at_its_stored_point() {
     let samples = 1_u32;
     // One bounce sends a gather ray from every shading texel into the black
     // box, so the footprint count names the visited texels while the map
-    // holds the direct term alone.
+    // holds the direct term alone. The direct term samples the texel footprint,
+    // so a texel whose sample falls outside its triangle stores zero.
     let (bake, scene) = sub_sample_fixture(samples, 1);
     let raster = raster(&bake, &scene);
     assert!(
@@ -1798,8 +2078,8 @@ fn a_sub_sample_only_texel_is_traced_at_its_stored_point() {
     let report = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
     assert_eq!(
         report.footprint.checked_hits,
-        raster.shading_texels() * u64::from(samples),
-        "the tracer visits every shading texel"
+        accepted_primary_samples(&raster, bake.settings.seed, samples),
+        "the tracer visits every accepted footprint sample"
     );
 
     let set = LightSet::build(&bake, [0.0; 3]);
@@ -1812,14 +2092,16 @@ fn a_sub_sample_only_texel_is_traced_at_its_stored_point() {
             continue;
         }
         shading_only += 1;
-        let (point, normal) = texel_point(&raster, index);
-        let expected = light.contribution_over_pi(point, normal, light.position);
+        let expected = match primary_surface(&raster, bake.settings.seed, index, 0) {
+            Some((point, normal)) => light.contribution_over_pi(point, normal, light.position),
+            None => [0.0; 3],
+        };
         let actual = report.radiance[texel.page as usize];
         for channel in 0..3 {
             let tolerance = 1e-4_f32.max(expected[channel] * 1e-3);
             assert!(
                 (actual[channel] - expected[channel]).abs() <= tolerance,
-                "texel {index} channel {channel}: {} against {} at its stored point",
+                "texel {index} channel {channel}: {} against {} at its footprint sample",
                 actual[channel],
                 expected[channel]
             );
@@ -1937,9 +2219,14 @@ fn a_shadow_ray_that_finds_an_occluder_is_not_counted() {
 
 struct CpuWorld {
     triangles: Vec<[[f32; 3]; 3]>,
+    normals: Vec<[[f32; 3]; 3]>,
+    uvs: Vec<[[f32; 2]; 3]>,
     masks: Vec<u32>,
     bvh: Bvh,
     lights: LightSet,
+    width: u32,
+    height: u32,
+    page_seed: u32,
 }
 
 impl CpuWorld {
@@ -1948,6 +2235,16 @@ impl CpuWorld {
             .triangles
             .iter()
             .map(|triangle| triangle.positions)
+            .collect();
+        let normals: Vec<[[f32; 3]; 3]> = raster
+            .triangles
+            .iter()
+            .map(|triangle| triangle.normals)
+            .collect();
+        let uvs: Vec<[[f32; 2]; 3]> = raster
+            .triangles
+            .iter()
+            .map(|triangle| triangle.uvs)
             .collect();
         let masks: Vec<u32> = raster
             .triangles
@@ -1964,9 +2261,14 @@ impl CpuWorld {
         let lights = LightSet::build(bake, [0.0; 3]);
         Self {
             triangles,
+            normals,
+            uvs,
             masks,
             bvh,
             lights,
+            width: raster.width,
+            height: raster.height,
+            page_seed: bake.settings.seed,
         }
     }
 
@@ -1995,9 +2297,10 @@ impl CpuWorld {
             .is_some()
     }
 
-    /// The kernel's direct pass: one emitter sample for each light's attempt,
-    /// shadows against the same hierarchy, per-light means added.
-    fn direct(&self, point: [f32; 3], normal: [f32; 3], samples: u32, seed: u32) -> [f32; 3] {
+    /// The kernel's direct pass: one emitter sample for each light's accepted
+    /// footprint attempt, shadows against the same hierarchy, per-light means
+    /// added. A rejected primary sample leaves the emitter stream untouched.
+    fn direct(&self, page: u32, triangle: u32, samples: u32, seed: u32) -> [f32; 3] {
         let direct: Vec<&LightRecord> = self
             .lights
             .lights
@@ -2010,9 +2313,34 @@ impl CpuWorld {
         let per_light = (samples / direct.len() as u32).max(1);
         let mut rng = Random::new(seed);
         let mut total = [0.0_f32; 3];
+        let uvs = self.uvs[triangle as usize];
         for light in direct {
             let mut accumulated = [0.0_f32; 3];
-            for _ in 0..per_light {
+            let mut accepted = 0_u32;
+            for attempt in 0..per_light {
+                let Some(weights) =
+                    primary_weights(self.page_seed, self.width, self.height, page, uvs, attempt)
+                else {
+                    continue;
+                };
+                let positions = &self.triangles[triangle as usize];
+                let point = std::array::from_fn(|axis| {
+                    positions[0][axis] * weights[0]
+                        + positions[1][axis] * weights[1]
+                        + positions[2][axis] * weights[2]
+                });
+                let normals = &self.normals[triangle as usize];
+                let normal = std::array::from_fn(|axis| {
+                    normals[0][axis] * weights[0]
+                        + normals[1][axis] * weights[1]
+                        + normals[2][axis] * weights[2]
+                });
+                let magnitude = length(normal);
+                let normal = if magnitude < 1e-12 {
+                    [0.0, 1.0, 0.0]
+                } else {
+                    div(normal, magnitude)
+                };
                 let emitter = light.sample_emitter(rng.uniform(), rng.uniform());
                 let mut value = light.contribution_over_pi(point, normal, emitter);
                 if light.cast_shadows
@@ -2022,9 +2350,12 @@ impl CpuWorld {
                     value = [0.0; 3];
                 }
                 add_assign(&mut accumulated, value);
+                accepted += 1;
             }
-            for (total, &value) in total.iter_mut().zip(accumulated.iter()) {
-                *total += value / per_light as f32;
+            if accepted > 0 {
+                for (total, &value) in total.iter_mut().zip(accumulated.iter()) {
+                    *total += value / accepted as f32;
+                }
             }
         }
         total
@@ -2275,8 +2606,8 @@ fn the_sized_emitters_soften_their_shadows() {
         for &column in &probes {
             let page = (row * 32 + column) as u32;
             let index = find_texel(&raster, page);
-            let (point, normal) = texel_point(&raster, index);
-            let expected = world.direct(point, normal, samples, 0x1234 + page);
+            let expected =
+                world.direct(page, raster.texels[index].triangle, samples, 0x1234 + page);
             let actual = software.radiance[page as usize];
             for channel in 0..3 {
                 let allowance = 0.08 * expected[channel].max(0.5);
