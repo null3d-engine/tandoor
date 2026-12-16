@@ -62,9 +62,10 @@ const HARDWARE_BODY: &str = r#"
 @group(0) @binding(11) var<storage, read> triangle_starts: array<u32>;
 @group(0) @binding(12) var accel: acceleration_structure;
 
-/// A hit whose smallest barycentric weight is below this value lies on an
-/// edge that another triangle may also claim.
-const EDGE_TIE: f32 = 0.00001;
+/// A hit within this fraction of its ray distance from a triangle edge lies
+/// on an edge that another triangle may also claim. The guard is a world-space
+/// distance so thin triangles keep the same protection as large ones.
+const EDGE_TIE_DISTANCE: f32 = 1e-5;
 
 fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
     var query: ray_query;
@@ -91,14 +92,24 @@ fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
         // Walk the hierarchy so both builds answer the same way.
         return software_trace_ray(origin, direction, t_max, mask);
     }
-    // A hit on a triangle edge belongs to either neighbouring triangle, and
+    // A hit near a triangle edge belongs to either neighbouring triangle, and
     // the structure build may commit either one. Walk the deterministic
     // hierarchy so the choice does not depend on the build.
-    let smallest = min(
-        recomputed.bary.x,
-        min(recomputed.bary.y, 1.0 - recomputed.bary.x - recomputed.bary.y),
+    let committed = triangles[triangle];
+    let edge_a = committed.p1.xyz - committed.p0.xyz;
+    let edge_b = committed.p2.xyz - committed.p0.xyz;
+    let double_area = length(cross(edge_a, edge_b));
+    let h0 = 1.0 - recomputed.bary.x - recomputed.bary.y;
+    let h1 = recomputed.bary.x;
+    let h2 = recomputed.bary.y;
+    let edge0 = max(length(committed.p2.xyz - committed.p1.xyz), 1e-20);
+    let edge1 = max(length(committed.p0.xyz - committed.p2.xyz), 1e-20);
+    let edge2 = max(length(committed.p1.xyz - committed.p0.xyz), 1e-20);
+    let edge_distance = min(
+        min(abs(h0) * double_area / edge0, abs(h1) * double_area / edge1),
+        abs(h2) * double_area / edge2,
     );
-    if smallest < EDGE_TIE {
+    if edge_distance < EDGE_TIE_DISTANCE * max(1.0, recomputed.t) {
         return software_trace_ray(origin, direction, t_max, mask);
     }
     return Hit(1u, triangle, recomputed.bary, recomputed.front);
