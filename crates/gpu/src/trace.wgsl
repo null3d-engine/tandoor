@@ -1598,11 +1598,77 @@ fn count_footprint(triangle: Triangle, bary: vec2f) {
     add_distance_bucket(target_index, bucket);
 }
 
+/// The base-`base` radical inverse of an index, the van der Corput sequence.
+fn radical_inverse(index: u32, base: u32) -> f32 {
+    var value = index;
+    var result = 0.0;
+    var denominator = 1.0;
+    while value > 0u {
+        denominator = denominator * f32(base);
+        result = result + f32(value % base) / denominator;
+        value = value / base;
+    }
+    return result;
+}
+
+/// The barycentric weights of a point in a triangle's light-map chart.
+fn chart_weights(point: vec2f, a: vec2f, b: vec2f, c: vec2f) -> vec3f {
+    let first = b - a;
+    let second = c - a;
+    let offset = point - a;
+    let denominator = first.x * second.y - second.x * first.y;
+    if abs(denominator) < 1e-20 {
+        return vec3f(-1.0, -1.0, -1.0);
+    }
+    let l1 = (offset.x * second.y - second.x * offset.y) / denominator;
+    let l2 = (first.x * offset.y - offset.x * first.y) / denominator;
+    return vec3f(1.0 - l1 - l2, l1, l2);
+}
+
+/// Clamp the barycentric weights to the triangle and renormalise their sum.
+fn normalized_weights(weights: vec3f) -> vec3f {
+    let clamped = clamp(weights, vec3f(0.0), vec3f(1.0));
+    return clamped / (clamped.x + clamped.y + clamped.z);
+}
+
+/// Interpolate the surface point and normal from the triangle at the weights.
+fn surface_from_weights(triangle: Triangle, weights: vec3f) -> Surface {
+    let point = triangle.p0.xyz * weights.x
+        + triangle.p1.xyz * weights.y
+        + triangle.p2.xyz * weights.z;
+    let normal = normalize(
+        triangle.n0.xyz * weights.x
+            + triangle.n1.xyz * weights.y
+            + triangle.n2.xyz * weights.z,
+    );
+    return Surface(point, normal, weights);
+}
+
+/// The barycentric weights of one primary sample in the texel's footprint.
+///
+/// The sample is a shifted Halton (2, 3) point in the light-map UV square the
+/// texel covers. The per-texel shift is a Cranley-Patterson rotation drawn from
+/// the page seed and page texel index, so neighbouring texels get independent
+/// patterns and a global sample index is pure across batches and paths.
+fn primary_weights(texel: Texel, triangle: Triangle, sample: u32) -> vec3f {
+    var shift_state = sample_state(uniforms.seed ^ (texel.page * 2654435761u), 0u);
+    let shift = vec2f(random(&shift_state), random(&shift_state));
+    let halton = vec2f(radical_inverse(sample, 2u), radical_inverse(sample, 3u));
+    let offset = fract(halton + shift);
+    let page_x = texel.page % uniforms.width;
+    let page_y = texel.page / uniforms.width;
+    let uv = (vec2f(f32(page_x), f32(page_y)) + offset)
+        / vec2f(f32(uniforms.width), f32(uniforms.height));
+    return chart_weights(uv, triangle.uv0.xy, triangle.uv1.xy, triangle.uv2.xy);
+}
+
 /// Direct light from every light that the bake owns.
 ///
 /// Each such light is sampled on its emitter; a light without an extent needs
-/// one sample. The per-light means add, so the estimate covers the whole set.
-fn direct_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> vec3f {
+/// one sample. The primary surface is averaged over the accepted footprint
+/// samples, and the per-light means add, so the estimate covers the whole set.
+/// A rejected primary sample does not advance the emitter random state.
+fn direct_lighting(texel: Texel, triangle: Triangle, state: ptr<function, u32>) -> vec3f {
     let direct_count = uniforms.direct_count;
     if direct_count == 0u {
         return vec3f(0.0);
@@ -1614,15 +1680,29 @@ fn direct_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> ve
         let index = direct_lights[slot];
         let light = lights[index];
         var accumulated = vec3f(0.0);
+        var accepted = 0u;
         for (var attempt = 0u; attempt < per_light; attempt = attempt + 1u) {
+            let weights = primary_weights(texel, triangle, attempt);
+            if weights.x < -1e-6 || weights.y < -1e-6 || weights.z < -1e-6 {
+                continue;
+            }
+            let primary = surface_from_weights(triangle, normalized_weights(weights));
             let emitter = sample_emitter(index, random(state), random(state));
-            var value = light_contribution(point, normal, index, emitter);
+            var value = light_contribution(primary.point, primary.normal, index, emitter);
             if light.params2.x > 0.5 && any(value > vec3f(0.0)) {
-                value = value * shadow_transmission(point, normal, index, emitter);
+                value = value * shadow_transmission(
+                    primary.point,
+                    primary.normal,
+                    index,
+                    emitter,
+                );
             }
             accumulated = accumulated + value;
+            accepted = accepted + 1u;
         }
-        total = total + accumulated / f32(per_light);
+        if accepted > 0u {
+            total = total + accumulated / f32(accepted);
+        }
     }
     return total;
 }
@@ -1642,8 +1722,10 @@ fn hit_shading_normal(normal: vec3f, front_face: u32) -> vec3f {
 /// at least once. At each hit, one light of the kind is chosen by its expected
 /// contribution there and weighted by the reciprocal of that density, which
 /// keeps the mean exact before the clamp. Each hit adds one light sample and
-/// clamps it as Cycles clamps indirect light.
-fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u32) -> vec3f {
+/// clamps it as Cycles clamps indirect light. A primary footprint sample
+/// outside the triangle is rejected before any path draws, so the accepted
+/// paths are averaged over the covered part of the texel.
+fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u32) -> vec3f {
     // The kinds that hold any light that can emit. The per-hit choice reads the
     // weights again at the hit; this list only decides which kinds take turns.
     var kind_present = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
@@ -1671,11 +1753,16 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
         // The global sample index keeps the light-kind turns and the random
         // stream continuous across a batch boundary.
         let path = uniforms.sample_start + offset;
+        let weights = primary_weights(texel, triangle, path);
+        if weights.x < -1e-6 || weights.y < -1e-6 || weights.z < -1e-6 {
+            continue;
+        }
         let kind = used[path % used_count];
         var path_state = sample_state(seed, path);
+        let primary = surface_from_weights(triangle, normalized_weights(weights));
 
-        var origin = point;
-        var shading_normal = normal;
+        var origin = primary.point;
+        var shading_normal = primary.normal;
         var throughput = vec3f(1.0);
         // The primary surface's own BSDF is excluded: the stored value is the
         // incident light, so the first direction is cosine-weighted.
@@ -1820,7 +1907,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                     if uniforms.debug_dump != 0u && path < uniforms.debug_path_limit {
                         var listed = false;
                         for (var entry = 0u; entry < uniforms.debug_texel_count; entry = entry + 1u) {
-                            if debug_texels[entry] == page {
+                            if debug_texels[entry] == texel.page {
                                 listed = true;
                                 break;
                             }
@@ -1829,7 +1916,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                             let slot = atomicAdd(&debug_counter, 1u);
                             if slot < uniforms.debug_record_limit {
                                 let base = slot * 32u;
-                                debug_records[base + 0u] = f32(page);
+                                debug_records[base + 0u] = f32(texel.page);
                                 debug_records[base + 1u] = f32(path);
                                 debug_records[base + 2u] = f32(bounce);
                                 debug_records[base + 3u] = f32(kind);
@@ -1864,8 +1951,8 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                         }
                     }
                     if uniforms.batched != 0u {
-                        let slot = texel * 4u + kind;
-                        batch_sums[slot] = batch_sums[slot] + vec4f(sampled, 0.0);
+                        let batch_slot = array_index * 4u + kind;
+                        batch_sums[batch_slot] = batch_sums[batch_slot] + vec4f(sampled, 0.0);
                     } else {
                         sums[kind] = sums[kind] + sampled;
                     }
@@ -1982,8 +2069,8 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
             }
         }
         if uniforms.batched != 0u {
-            let slot = texel * 4u + kind;
-            batch_counts[slot] = batch_counts[slot] + 1u;
+            let batch_slot = array_index * 4u + kind;
+            batch_counts[batch_slot] = batch_counts[batch_slot] + 1u;
         } else {
             counts[kind] = counts[kind] + 1u;
         }
@@ -2002,25 +2089,12 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
     return total;
 }
 
-/// The barycentric weights of a point in a triangle's light-map chart.
-fn chart_weights(point: vec2f, a: vec2f, b: vec2f, c: vec2f) -> vec3f {
-    let first = b - a;
-    let second = c - a;
-    let offset = point - a;
-    let denominator = first.x * second.y - second.x * first.y;
-    if abs(denominator) < 1e-20 {
-        return vec3f(-1.0, -1.0, -1.0);
-    }
-    let l1 = (offset.x * second.y - second.x * offset.y) / denominator;
-    let l2 = (first.x * offset.y - offset.x * first.y) / denominator;
-    return vec3f(1.0 - l1 - l2, l1, l2);
-}
-
-/// The surface point and normal of one valid texel.
+/// The representative surface point and normal of one valid texel.
 ///
-/// The texel's centre is shaded, as a bake does. The rasteriser stores the
-/// sub-sample that proved coverage; that point serves the chart's edge texels,
-/// whose centre falls outside the triangle.
+/// The texel's centre is the representative point for material, alpha and
+/// presence. The rasteriser stores the sub-sample that proved coverage; that
+/// point serves the chart's edge texels, whose centre falls outside the
+/// triangle.
 fn texel_surface(texel: Texel) -> Surface {
     let triangle = triangles[texel.triangle];
     let page_x = texel.page % uniforms.width;
@@ -2035,15 +2109,9 @@ fn texel_surface(texel: Texel) -> Surface {
         let l2 = f32(texel.bary >> 16u) / 65535.0;
         weights = vec3f(1.0 - l1 - l2, l1, l2);
     } else {
-        weights = clamp(weights, vec3f(0.0), vec3f(1.0));
-        weights = weights / (weights.x + weights.y + weights.z);
+        weights = normalized_weights(weights);
     }
-
-    let point = triangle.p0.xyz * weights.x + triangle.p1.xyz * weights.y + triangle.p2.xyz * weights.z;
-    let normal = normalize(
-        triangle.n0.xyz * weights.x + triangle.n1.xyz * weights.y + triangle.n2.xyz * weights.z,
-    );
-    return Surface(point, normal, weights);
+    return surface_from_weights(triangle, weights);
 }
 
 /// Shade one valid texel and store its radiance.
@@ -2069,11 +2137,11 @@ fn shade(index: u32) {
     var direct = vec3f(0.0);
     if uniforms.batched == 0u || uniforms.sample_start == 0u {
         var state = seed;
-        direct = direct_lighting(surface.point, surface.normal, &state);
+        direct = direct_lighting(texel, triangle, &state);
     }
     var indirect = vec3f(0.0);
     if uniforms.bounces > 0u {
-        indirect = indirect_lighting(surface.point, surface.normal, seed, index, texel.page);
+        indirect = indirect_lighting(texel, triangle, index, seed);
     }
 
     // Principled's alpha mixes the surface with a transparent BSDF, so the

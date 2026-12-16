@@ -6,7 +6,9 @@
 //! indirect-only group. The stored value is the **incident irradiance divided
 //! by pi** at the floor centre: the radiance a white Lambertian floor would
 //! leave. It does not include the floor's own albedo,
-//! which the engine applies, and it excludes the lamp's direct light.
+//! which the engine applies, and it excludes the lamp's direct light. Each
+//! check traces one texel beside the floor centre on a 16 x 16 page, so its
+//! small footprint average equals the centre value the series states.
 //!
 //! Derivation of the expected values:
 //!
@@ -79,6 +81,17 @@ const SAMPLES: u32 = 65_536;
 const TOLERANCE: f32 = 0.005;
 /// The diffuse bounce count and the CPU reference's value for each.
 const EXPECTED: [(u32, f32); 4] = [(1, 0.7477), (2, 1.0918), (3, 1.2598), (8, 1.4210)];
+
+/// The page side for the floor probe. A 16 x 16 chart maps the floor; the
+/// traced texel sits one cell off the diagonal beside the floor centre, so its
+/// footprint is small and does not cross the triangle boundary. The footprint
+/// average is then the floor-centre value the analytic series states.
+const PROBE_SIDE: u32 = 16;
+/// The probe texel's row and column (u > v, inside one floor triangle).
+const PROBE_ROW: u32 = 7;
+const PROBE_COLUMN: u32 = 8;
+/// The page texel of the probe.
+const PROBE_PAGE: u32 = PROBE_ROW * PROBE_SIDE + PROBE_COLUMN;
 
 /// The same series at the neutral specular factor under the bake pass's own
 /// semantics.
@@ -227,8 +240,8 @@ fn box_bake(bounces: u32) -> BakeDescription {
         },
         pages: vec![Page {
             name: "box".to_owned(),
-            width: 1,
-            height: 1,
+            width: PROBE_SIDE,
+            height: PROBE_SIDE,
             uv_set: 1,
             sampled_sizes: Vec::new(),
             chart_margin_texels: BTreeMap::new(),
@@ -277,17 +290,25 @@ fn box_bake(bounces: u32) -> BakeDescription {
     }
 }
 
+/// Rasterise the floor chart and keep only the floor-centre probe texel.
+fn box_raster(scene: &Scene, bake: &BakeDescription) -> Rasterised {
+    let mut raster = rasterise(scene, &bake.pages[0]).expect("raster");
+    raster.texels.retain(|texel| texel.page == PROBE_PAGE);
+    assert_eq!(
+        raster.texels.len(),
+        1,
+        "the probe texel must be a valid floor chart texel"
+    );
+    raster
+}
+
 #[test]
 fn the_closed_box_follows_the_truncated_bounce_series() {
     let scene = box_scene();
     let base = box_bake(1);
-    let raster = rasterise(&scene, &base.pages[0]).expect("raster");
-    assert_eq!(
-        raster.texels.len(),
-        1,
-        "the 1x1 floor probe must be one texel"
-    );
-    assert_eq!(raster.texels[0].page, 0);
+    let raster = box_raster(&scene, &base);
+    assert_eq!(raster.texels.len(), 1, "the floor probe must be one texel");
+    assert_eq!(raster.texels[0].page, PROBE_PAGE);
 
     // The software hierarchy path needs no ray queries, so it runs on any
     // adapter; only a machine with no adapter at all skips the series.
@@ -330,7 +351,7 @@ fn the_specular_closed_box_follows_the_total_reflectance_series() {
     const TOLERANCE: f32 = 0.015;
     let scene = box_scene_with(1.0);
     let base = box_bake(1);
-    let raster = rasterise(&scene, &base.pages[0]).expect("raster");
+    let raster = box_raster(&scene, &base);
     let Ok((_adapter, device, queue)) = open_device(false) else {
         skip_without_adapter("no GPU adapter for the specular closed-box series");
         return;
@@ -388,7 +409,7 @@ fn the_diffuse_only_switch_returns_the_diffuse_series() {
     let scene = box_scene_with(1.0);
     let mut bake = box_bake(1);
     bake.settings.specular_transport = false;
-    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let raster = box_raster(&scene, &bake);
     let Ok((_adapter, device, queue)) = open_device(false) else {
         skip_without_adapter("no GPU adapter for the diffuse-only closed box");
         return;
@@ -415,7 +436,7 @@ fn the_diffuse_only_switch_returns_the_diffuse_series() {
         };
         let report =
             trace_page(&device, &queue, &inputs, SAMPLES, true, |_, _| true).expect("trace");
-        let value = report.radiance[0][0];
+        let value = report.radiance[PROBE_PAGE as usize][0];
         assert!(value.is_finite(), "bounces {bounces}: {value}");
         let relative = (value - expected).abs() / expected;
         assert!(
@@ -427,7 +448,7 @@ fn the_diffuse_only_switch_returns_the_diffuse_series() {
             let again = trace_page(&device, &queue, &inputs, SAMPLES, true, |_, _| true)
                 .expect("trace again");
             assert_eq!(
-                report.radiance[0], again.radiance[0],
+                report.radiance[PROBE_PAGE as usize], again.radiance[PROBE_PAGE as usize],
                 "the same diffuse-only input must repeat bit for bit"
             );
             first_value = Some(value);
@@ -462,7 +483,7 @@ fn the_one_specular_default_follows_its_series() {
             bake.settings.specular_transport,
             "the default carries the one reflection"
         );
-        let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+        let raster = box_raster(&scene, &bake);
         let lights = bake
             .lights_for_page(&bake.pages[0])
             .expect("the page's lights");
@@ -479,7 +500,7 @@ fn the_one_specular_default_follows_its_series() {
         };
         let report =
             trace_page(&device, &queue, &inputs, SAMPLES, true, |_, _| true).expect("trace");
-        let value = report.radiance[0][0];
+        let value = report.radiance[PROBE_PAGE as usize][0];
         let relative = (value - expected).abs() / expected;
         assert!(
             relative <= TOLERANCE,
@@ -490,7 +511,7 @@ fn the_one_specular_default_follows_its_series() {
             let again = trace_page(&device, &queue, &inputs, SAMPLES, true, |_, _| true)
                 .expect("trace again");
             assert_eq!(
-                report.radiance[0], again.radiance[0],
+                report.radiance[PROBE_PAGE as usize], again.radiance[PROBE_PAGE as usize],
                 "the same one-specular input must repeat bit for bit"
             );
         }
@@ -522,14 +543,14 @@ fn trace_box_value(
     };
     trace_page(device, queue, &inputs, samples, true, |_, _| true)
         .expect("trace")
-        .radiance[0]
+        .radiance[PROBE_PAGE as usize]
 }
 
 /// The primary presence: a full metal stores zero, a partial metal stores E/pi.
 #[test]
 fn the_primary_presence_zeroes_a_full_metal_and_keeps_a_partial_metal() {
     let bake = box_bake(1);
-    let raster = rasterise(&box_scene_full([ALBEDO; 3], 0.0, 1.0), &bake.pages[0]).expect("raster");
+    let raster = box_raster(&box_scene_full([ALBEDO; 3], 0.0, 1.0), &bake);
     let Ok((_adapter, device, queue)) = open_device(false) else {
         skip_without_adapter("no GPU adapter for the metal primary presence");
         return;
@@ -574,7 +595,7 @@ fn the_primary_presence_zeroes_a_full_metal_and_keeps_a_partial_metal() {
 fn a_sample_batch_boundary_leaves_the_estimate_unchanged() {
     let scene = box_scene();
     let bake = box_bake(2);
-    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let raster = box_raster(&scene, &bake);
     let Ok((_adapter, device, queue)) = open_device(false) else {
         skip_without_adapter("no GPU adapter for the sample batch boundary");
         return;
@@ -596,7 +617,7 @@ fn a_sample_batch_boundary_leaves_the_estimate_unchanged() {
     let trace = |samples: u32, batch: u32| {
         trace_page_with_batch(&device, &queue, &inputs, samples, true, batch, |_, _| true)
             .expect("trace")
-            .radiance[0]
+            .radiance[PROBE_PAGE as usize]
     };
     // A total equal to one batch, a zero remainder, a one-sample remainder,
     // many batches and a one-sample batch all reproduce the single dispatch
@@ -633,7 +654,7 @@ fn a_full_metal_box_at_eight_glossy_bounces_stays_finite() {
         material.roughness = 0.3;
     }
     let bake = box_bake(8);
-    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let raster = box_raster(&scene, &bake);
     let Ok((_adapter, device, queue)) = open_device(false) else {
         skip_without_adapter("no GPU adapter for the metal finite run");
         return;
@@ -653,7 +674,7 @@ fn a_full_metal_box_at_eight_glossy_bounces_stays_finite() {
         rows: None,
     };
     let report = trace_page(&device, &queue, &inputs, SAMPLES, true, |_, _| true).expect("trace");
-    let value = report.radiance[0];
+    let value = report.radiance[PROBE_PAGE as usize];
     assert!(
         value[..3].iter().all(|channel| channel.is_finite()),
         "the metal estimate is not finite: {value:?}"
@@ -674,7 +695,7 @@ fn a_full_metal_box_at_eight_glossy_bounces_stays_finite() {
 fn a_missing_final_write_is_a_named_error() {
     let scene = box_scene();
     let bake = box_bake(2);
-    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let raster = box_raster(&scene, &bake);
     let Ok((_adapter, device, queue)) = open_device(false) else {
         skip_without_adapter("no GPU adapter for the missing finalize test");
         return;
@@ -703,7 +724,12 @@ fn a_missing_final_write_is_a_named_error() {
         message.contains("the final write did not reach 1 of 1 shaded texel(s) on page box"),
         "{message}"
     );
-    assert!(message.contains("texel 0 (row 0, column 0)"), "{message}");
+    assert!(
+        message.contains(&format!(
+            "texel {PROBE_PAGE} (row {PROBE_ROW}, column {PROBE_COLUMN})"
+        )),
+        "{message}"
+    );
     assert!(
         message.contains("the first holds [0.0, 0.0, 0.0, 0.0]"),
         "{message}"
@@ -720,7 +746,7 @@ fn a_missing_final_write_is_a_named_error() {
 fn the_glossy_continuation_stops_at_its_depth() {
     let scene = box_scene_full([0.0; 3], 0.0, 1.0);
     let base = box_bake(8);
-    let raster = rasterise(&scene, &base.pages[0]).expect("raster");
+    let raster = box_raster(&scene, &base);
     let Ok((_adapter, device, queue)) = open_device(false) else {
         skip_without_adapter("no GPU adapter for the glossy continuation depth");
         return;
@@ -783,7 +809,7 @@ fn assert_series(
 
         // The incident E/pi at the floor; the floor's own albedo is not part
         // of the stored value.
-        let value = report.radiance[0][0];
+        let value = report.radiance[PROBE_PAGE as usize][0];
         assert!(value.is_finite(), "bounces {bounces}: {value}");
         let relative = (value - expected).abs() / expected;
         assert!(
