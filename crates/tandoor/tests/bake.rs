@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use tandoor::{
     BakeError, BakeOptions, CancellationToken, FootprintStatus, OutputTarget, PageCheck,
-    PageSelection, Progress, TraceMode, bake, devices,
+    PageSelection, Progress, RowRange, TraceMode, bake, devices,
 };
 use tandoor_core::bake::{BakeDescription, LightGroup, LightMode};
+use tandoor_core::scene::Scene;
 
 fn demo_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo")
@@ -32,6 +33,7 @@ fn options() -> BakeOptions {
         direction: tandoor::DirectionOutput::Description,
         footprint_distance: None,
         diagnostics: None,
+        rows: None,
     }
 }
 
@@ -82,12 +84,19 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 /// A copy of the demo scene with the specular share removed from every
-/// material, leaving each material's diffuse albedo unchanged.
+/// material, keeping the diffuse albedo that the diffuse-only mode sees.
 ///
-/// A dielectric reflects through its specular share, so its
-/// `KHR_materials_specular.specularFactor` is zero. A metal reflects through
-/// its base colour and has no diffuse albedo, so its base colour is black.
+/// A dielectric keeps its base colour, which is its full diffuse albedo when
+/// no specular share is present. A metal reflects through its base colour and
+/// has no diffuse albedo, so its base colour is black. A metallic-roughness
+/// texture is allowed only on a fully metal material, where the black base
+/// colour removes both the diffuse share and the lobe; a textured dielectric
+/// could vary its metalness in a way that the material factors alone do not
+/// describe.
 fn specular_free_demo_scene(tag: &str) -> PathBuf {
+    let description = BakeDescription::load(description_path()).expect("bake");
+    let loaded = Scene::load(demo_dir().join("demo-room.glb"), &description.pages[0])
+        .expect("the demo scene");
     let bytes = std::fs::read(demo_dir().join("demo-room.glb")).expect("the demo glb");
     assert_eq!(&bytes[0..4], b"glTF", "a binary glTF");
     let json_length = u32::from_le_bytes(bytes[12..16].try_into().expect("json length")) as usize;
@@ -100,13 +109,46 @@ fn specular_free_demo_scene(tag: &str) -> PathBuf {
     if !used.iter().any(|name| name == "KHR_materials_specular") {
         used.push(serde_json::json!("KHR_materials_specular"));
     }
-    for material in value["materials"].as_array_mut().expect("materials") {
+    for (material_index, material) in value["materials"]
+        .as_array_mut()
+        .expect("materials")
+        .iter_mut()
+        .enumerate()
+    {
         let object = material.as_object_mut().expect("a material");
-        let metallic = object
+        let name = object
+            .get("name")
+            .and_then(|name| name.as_str())
+            .unwrap_or("material");
+        let parameters = object
             .get("pbrMetallicRoughness")
+            .and_then(|parameters| parameters.as_object());
+        let metallic = parameters
             .and_then(|parameters| parameters.get("metallicFactor"))
             .and_then(|factor| factor.as_f64())
             .unwrap_or(1.0);
+        if parameters
+            .and_then(|parameters| parameters.get("metallicRoughnessTexture"))
+            .is_some()
+        {
+            let texture = loaded.materials[material_index]
+                .metallic_roughness_texture
+                .expect("the loaded metallic-roughness texture");
+            let image = &loaded.images[texture.image as usize];
+            let metallic_texels_one = image
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|texel| texel[2] == u8::MAX);
+            assert!(
+                metallic >= 1.0 && metallic_texels_one,
+                "material `{name}` has a metallic-roughness texture and is not fully metal \
+                 (metallic factor {metallic}, every metallic texel is one: {metallic_texels_one}); \
+                 the specular-free scene reads factors only and needs a textured \
+                 metallic-roughness material to be fully metal so its diffuse albedo is zero"
+            );
+        }
         if metallic >= 0.5 {
             let parameters = object
                 .entry("pbrMetallicRoughness")
@@ -195,6 +237,7 @@ fn scale_options(
         direction: tandoor::DirectionOutput::Description,
         footprint_distance: None,
         diagnostics: None,
+        rows: None,
     }
 }
 
@@ -273,6 +316,32 @@ fn a_zero_size_is_refused() {
             field: "a sampled size"
         })
     ));
+}
+
+#[test]
+fn a_row_range_must_be_non_empty_and_fit_the_page() {
+    let mut options = options();
+    options.rows = Some(RowRange { start: 5, end: 5 });
+    let error = bake(&options, &CancellationToken::new(), |_| {}).expect_err("an empty range");
+    assert!(matches!(error, BakeError::InvalidRows { .. }), "{error}");
+
+    options.rows = Some(RowRange {
+        start: 0,
+        end: 2049,
+    });
+    let error = bake(&options, &CancellationToken::new(), |_| {}).expect_err("past the page");
+    assert!(
+        matches!(
+            error,
+            BakeError::RowsOutOfRange {
+                height: 2048,
+                start: 0,
+                end: 2049,
+                ..
+            }
+        ),
+        "{error}"
+    );
 }
 
 #[test]
@@ -553,9 +622,9 @@ fn a_gpu_bake_reports_the_traced_settings() {
 /// The off-mode proof at the bake level.
 ///
 /// A diffuse-only bake of the demo scene must equal a full-transport bake of
-/// the same scene with the specular share physically removed from every
-/// material: then the specular component is exactly zero. The same diffuse-only
-/// input baked twice must give byte-identical radiance.
+/// a scene whose specular share is removed: then the specular component is
+/// exactly zero. The same diffuse-only input baked twice must give
+/// byte-identical radiance.
 #[test]
 fn a_diffuse_only_bake_equals_a_specular_free_scene_and_repeats() {
     if !ray_query_available() {
@@ -1065,6 +1134,26 @@ fn a_one_target_page_relies_on_its_target_band() {
         "{error}"
     );
 
+    // The same description succeeds as a diagnostic row band: the footprint
+    // counts stay in the report, but a band never fails its bake on them.
+    options.rows = Some(RowRange { start: 0, end: 256 });
+    let output = path.with_extension("rows-out");
+    options.output = Some(OutputTarget::Folder(output.clone()));
+    let report = bake(&options, &CancellationToken::new(), |_| {})
+        .expect("the diagnostic row band skips the footprint failure");
+    assert_eq!(report.footprint.status, FootprintStatus::NotChecked);
+    assert_eq!(report.footprint.page_check, PageCheck::Diagnostic);
+    assert!(report.footprint.beyond_band_hits > 0);
+    assert_eq!(report.rows, Some(RowRange { start: 0, end: 256 }));
+    assert_eq!(report.traced_rows, Some((0, 256)));
+    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
+    assert_eq!(value["rows"]["diagnostic"], true);
+    assert_eq!(value["footprint"]["pageCheck"], "diagnostic");
+    let _ = std::fs::remove_dir_all(&output);
+    options.output = None;
+    options.rows = None;
+
     let _ = std::fs::remove_file(path);
 }
 
@@ -1232,6 +1321,7 @@ fn a_page_sampled_size_reaches_the_manifest() {
         direction: tandoor::DirectionOutput::Description,
         footprint_distance: None,
         diagnostics: None,
+        rows: None,
     };
     let report = bake(&options, &CancellationToken::new(), |_| {}).expect("page sampled sizes");
     let manifest =

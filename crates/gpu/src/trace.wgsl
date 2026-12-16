@@ -399,6 +399,100 @@ fn intersect_triangle(origin: vec3f, direction: vec3f, triangle: Triangle) -> Tr
 }
 
 
+/// The deterministic hierarchy over the flat triangle list.
+///
+/// The upload stores one word with the node count, then each node as eight
+/// words, then the leaf triangle order. A ray that meets an ambiguous
+/// triangle is traced here, so every process picks the same surface.
+@group(0) @binding(7) var<storage, read> bvh: array<u32>;
+
+const LEAF_FLAG: u32 = 0x80000000u;
+const STACK_SIZE: u32 = 64u;
+/// The high bit of a triangle's mask marks a surface that can tie with
+/// another surface at the same hit distance.
+const AMBIGUOUS_FLAG: u32 = 0x80000000u;
+
+struct BvhNode {
+    min: vec3f,
+    left: u32,
+    max: vec3f,
+    right: u32,
+};
+
+fn bvh_node(index: u32) -> BvhNode {
+    let at = 1u + index * 8u;
+    return BvhNode(
+        vec3f(
+            bitcast<f32>(bvh[at]),
+            bitcast<f32>(bvh[at + 1u]),
+            bitcast<f32>(bvh[at + 2u]),
+        ),
+        bvh[at + 3u],
+        vec3f(
+            bitcast<f32>(bvh[at + 4u]),
+            bitcast<f32>(bvh[at + 5u]),
+            bitcast<f32>(bvh[at + 6u]),
+        ),
+        bvh[at + 7u],
+    );
+}
+
+fn box_hit(node: BvhNode, origin: vec3f, inverse: vec3f, t_max: f32) -> bool {
+    let first = (node.min - origin) * inverse;
+    let second = (node.max - origin) * inverse;
+    let low = min(first, second);
+    let high = max(first, second);
+    let near = max(max(low.x, low.y), max(low.z, T_MIN));
+    let far = min(min(high.x, high.y), min(high.z, t_max));
+    return near <= far;
+}
+
+fn software_trace_ray(origin: vec3f, direction: vec3f, t_max: f32, cull_mask: u32) -> Hit {
+    if bvh[0] == 0u {
+        return miss();
+    }
+    let inverse = 1.0 / direction;
+    let order_base = 1u + bvh[0] * 8u;
+    var best = miss();
+    var best_t = t_max;
+    var stack: array<u32, STACK_SIZE>;
+    var top = 0u;
+    stack[0] = 0u;
+    top = 1u;
+    loop {
+        if top == 0u {
+            break;
+        }
+        top = top - 1u;
+        let node = bvh_node(stack[top]);
+        if !box_hit(node, origin, inverse, best_t) {
+            continue;
+        }
+        if (node.left & LEAF_FLAG) != 0u {
+            let first = node.left & ~LEAF_FLAG;
+            let count = node.right;
+            for (var index = 0u; index < count; index = index + 1u) {
+                let triangle_id = bvh[order_base + first + index];
+                let triangle = triangles[triangle_id];
+                if (triangle.info.z & cull_mask) == 0u {
+                    continue;
+                }
+                let result = intersect_triangle(origin, direction, triangle);
+                if result.hit != 0u && result.t < best_t {
+                    best_t = result.t;
+                    best = Hit(1u, triangle_id, result.bary, result.front);
+                }
+            }
+        } else {
+            stack[top] = node.left;
+            top = top + 1u;
+            stack[top] = node.right;
+            top = top + 1u;
+        }
+    }
+    return best;
+}
+
 // INSERT: trace_ray
 
 fn trace(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
@@ -819,32 +913,57 @@ const WHITE_ALBEDO: array<f32, 357> = array<f32, 357>(
     0.33312744, 0.3194341, 0.3068544,
 );
 
-/// The Principled diffuse retention at normal incidence and one roughness, at
-/// the neutral glTF specular factor (Blender Specular IOR Level 0.5) and the
-/// neutral IOR.
+/// The Principled diffuse remainder after the specular lobe's directional
+/// reflectance at the outgoing direction, at the neutral glTF specular factor
+/// (Blender Specular IOR Level 0.5) and the neutral IOR.
 ///
-/// The values were measured against uniform panel references: base colour
-/// one, metallic zero, those specular settings, no coat, sheen or
-/// transmission, at 0.05 roughness steps. The measurement is the
-/// normal-incidence retention; its complement is the normal-incidence specular
-/// share, not the lobe's sphere average. The share is linear between the
-/// measured points; the material's specular factor scales the complement of
-/// this curve.
-fn specular_energy_weight(roughness: f32) -> f32 {
-    let points = array<f32, 21>(
-        0.9600000, 0.9600003, 0.9600027, 0.9600134, 0.9600432,
-        0.9601122, 0.9602507, 0.9605002, 0.9609341, 0.9615996,
-        0.9626147, 0.9639828, 0.9657907, 0.9679644, 0.9704728,
-        0.9731914, 0.9760090, 0.9788009, 0.9814802, 0.9839528,
-        0.9862112,
-    );
-    let scaled = clamp(roughness, 0.0, 1.0) * 20.0;
-    let index = min(u32(floor(scaled)), 20u);
-    if index >= 20u {
-        return points[20];
-    }
-    let fraction = scaled - f32(index);
-    return points[index] + (points[index + 1u] - points[index]) * fraction;
+/// The values are 1 minus the lobe reflectance viewed from that direction:
+/// base colour one, metallic zero, those specular settings, no coat, sheen or
+/// transmission. The reflectance integrates the exact-Fresnel,
+/// height-correlated masking-shadowing and multiple-scatter lobe over the
+/// incident hemisphere, so the diffuse and specular shares together return the
+/// incoming energy at that view. Rows are roughness 0 to 1 and columns are the
+/// view cosine 0 to 1, both in 0.05 steps; the table is bilinear between the
+/// points. The material's specular factor scales the complement of this curve.
+const SPECULAR_ENERGY_WEIGHTS: array<f32, 441> = array<f32, 441>(
+    0.0005812, 0.2478695, 0.4284075, 0.5616944, 0.6611056, 0.7358096, 0.7922437, 0.8350183, 0.8674908, 0.8921393, 0.9108133, 0.9249061, 0.9354750, 0.9433275, 0.9490831, 0.9532193, 0.9561053, 0.9580274, 0.9592081, 0.9598206, 0.9600000,
+    0.0687821, 0.2507441, 0.4292166, 0.5620233, 0.6612560, 0.7358765, 0.7922724, 0.8350257, 0.8674900, 0.8921343, 0.9108057, 0.9248982, 0.9354683, 0.9433219, 0.9490787, 0.9532160, 0.9561029, 0.9580258, 0.9592072, 0.9598201, 0.9599995,
+    0.1699718, 0.2857180, 0.4388945, 0.5660421, 0.6631196, 0.7367696, 0.7926828, 0.8351905, 0.8675288, 0.8921112, 0.9107561, 0.9248401, 0.9354137, 0.9432718, 0.9490383, 0.9531844, 0.9560792, 0.9580106, 0.9591986, 0.9598170, 0.9600046,
+    0.2814443, 0.3759929, 0.4731655, 0.5809342, 0.6702752, 0.7403468, 0.7944562, 0.8360159, 0.8678498, 0.8921667, 0.9106832, 0.9247103, 0.9352686, 0.9431375, 0.9489234, 0.9530922, 0.9560110, 0.9579658, 0.9591752, 0.9598129, 0.9600167,
+    0.3876335, 0.4722904, 0.5353371, 0.6132924, 0.6871812, 0.7493196, 0.7992076, 0.8384645, 0.8690203, 0.8926339, 0.9107680, 0.9246064, 0.9350824, 0.9429337, 0.9487331, 0.9529343, 0.9558942, 0.9578908, 0.9591372, 0.9598113, 0.9600512,
+    0.4836372, 0.5533012, 0.6050419, 0.6596293, 0.7152165, 0.7657522, 0.8086657, 0.8437853, 0.8718994, 0.8940835, 0.9113936, 0.9247734, 0.9350148, 0.9427601, 0.9485346, 0.9527566, 0.9557567, 0.9578043, 0.9591075, 0.9598331, 0.9601082,
+    0.5663297, 0.6223444, 0.6671951, 0.7087441, 0.7498717, 0.7886461, 0.8232070, 0.8527486, 0.8772549, 0.8971586, 0.9130554, 0.9255858, 0.9353321, 0.9428158, 0.9484676, 0.9526549, 0.9556730, 0.9577640, 0.9591250, 0.9599131, 0.9602575,
+    0.6352337, 0.6810470, 0.7192631, 0.7530470, 0.7846780, 0.8142647, 0.8411647, 0.8648705, 0.8851810, 0.9021798, 0.9161332, 0.9273913, 0.9363398, 0.9433408, 0.9487240, 0.9527795, 0.9557547, 0.9578579, 0.9592622, 0.9601089, 0.9605135,
+    0.6915940, 0.7300399, 0.7623265, 0.7904517, 0.8158352, 0.8389765, 0.8599380, 0.8786062, 0.8949169, 0.9088882, 0.9206369, 0.9303445, 0.9382350, 0.9445411, 0.9494899, 0.9532931, 0.9561398, 0.9581976, 0.9596086, 0.9604947, 0.9609574,
+    0.7372279, 0.7703276, 0.7977014, 0.8213520, 0.8422501, 0.8608844, 0.8775389, 0.8923181, 0.9053040, 0.9165668, 0.9261941, 0.9342987, 0.9410162, 0.9464935, 0.9508795, 0.9543191, 0.9569489, 0.9588932, 0.9602634, 0.9611572, 0.9616614,
+    0.7739542, 0.8031284, 0.8266070, 0.8466671, 0.8641582, 0.8795102, 0.8930447, 0.9049471, 0.9153729, 0.9244397, 0.9322501, 0.9389008, 0.9444898, 0.9491187, 0.9528897, 0.9559021, 0.9582506, 0.9600254, 0.9613089, 0.9621752, 0.9626898,
+    0.8034240, 0.8297087, 0.8501535, 0.8673653, 0.8822011, 0.8950707, 0.9062898, 0.9160634, 0.9245715, 0.9319506, 0.9383146, 0.9437601, 0.9483721, 0.9522314, 0.9554152, 0.9579963, 0.9600431, 0.9616199, 0.9627875, 0.9636008, 0.9641092,
+    0.8270436, 0.8512206, 0.8693147, 0.8842996, 0.8970553, 0.9080098, 0.9174702, 0.9256467, 0.9327167, 0.9388215, 0.9440759, 0.9485764, 0.9524005, 0.9556198, 0.9582982, 0.9604938, 0.9622594, 0.9636434, 0.9646906, 0.9654425, 0.9659369,
+    0.8459834, 0.8686528, 0.8849562, 0.8981966, 0.9093280, 0.9187915, 0.9268984, 0.9338557, 0.9398372, 0.9449800, 0.9493944, 0.9531734, 0.9563888, 0.9591061, 0.9613809, 0.9632624, 0.9647946, 0.9660154, 0.9669600, 0.9676601, 0.9681441,
+    0.8611935, 0.8828478, 0.8977765, 0.9096674, 0.9195307, 0.9278321, 0.9348873, 0.9409046, 0.9460530, 0.9504638, 0.9542424, 0.9574759, 0.9602314, 0.9625680, 0.9645360, 0.9661784, 0.9675330, 0.9686315, 0.9695023, 0.9701711, 0.9706605,
+    0.8734388, 0.8944724, 0.9083614, 0.9192062, 0.9280811, 0.9354753, 0.9417111, 0.9469994, 0.9515049, 0.9553548, 0.9586489, 0.9614696, 0.9638790, 0.9659313, 0.9676720, 0.9691395, 0.9703674, 0.9713823, 0.9722086, 0.9728677, 0.9733793,
+    0.8833288, 0.9040520, 0.9171688, 0.9272084, 0.9353137, 0.9419992, 0.9475955, 0.9523153, 0.9563221, 0.9597387, 0.9626610, 0.9651671, 0.9673149, 0.9691544, 0.9707273, 0.9720681, 0.9732073, 0.9741678, 0.9749712, 0.9756355, 0.9761765,
+    0.8913460, 0.9120123, 0.9245647, 0.9339870, 0.9414922, 0.9476233, 0.9527190, 0.9569943, 0.9606115, 0.9636909, 0.9663250, 0.9685883, 0.9705353, 0.9722127, 0.9736590, 0.9749058, 0.9759806, 0.9769042, 0.9776953, 0.9783701, 0.9789418,
+    0.8978720, 0.9186904, 0.9308383, 0.9397874, 0.9468250, 0.9525199, 0.9572210, 0.9611460, 0.9644564, 0.9672706, 0.9696783, 0.9717509, 0.9735403, 0.9750904, 0.9764370, 0.9776091, 0.9786325, 0.9795255, 0.9803054, 0.9809864, 0.9815803,
+    0.9032077, 0.9243396, 0.9362129, 0.9448013, 0.9514718, 0.9568217, 0.9612092, 0.9648552, 0.9679211, 0.9705234, 0.9727495, 0.9746687, 0.9763301, 0.9777756, 0.9790385, 0.9801463, 0.9811226, 0.9819842, 0.9827469, 0.9834237, 0.9840255,
+    0.9075905, 0.9291697, 0.9408639, 0.9491784, 0.9555590, 0.9606321, 0.9647665, 0.9681867, 0.9710539, 0.9734830, 0.9755598, 0.9773514, 0.9789048, 0.9802597, 0.9814482, 0.9824954, 0.9834239, 0.9842491, 0.9849855, 0.9856448, 0.9862369,
+);
+
+/// Bilinear interpolation of `SPECULAR_ENERGY_WEIGHTS` at one roughness and
+/// view cosine, both clamped to the unit interval.
+fn specular_energy_weight(roughness: f32, cosine: f32) -> f32 {
+    let r = clamp(roughness, 0.0, 1.0) * 20.0;
+    let c = clamp(cosine, 0.0, 1.0) * 20.0;
+    let row = min(u32(floor(r)), 19u);
+    let column = min(u32(floor(c)), 19u);
+    let row_fraction = r - f32(row);
+    let column_fraction = c - f32(column);
+    let base = row * 21u + column;
+    let low = SPECULAR_ENERGY_WEIGHTS[base]
+        + (SPECULAR_ENERGY_WEIGHTS[base + 1u] - SPECULAR_ENERGY_WEIGHTS[base]) * column_fraction;
+    let high = SPECULAR_ENERGY_WEIGHTS[base + 21u]
+        + (SPECULAR_ENERGY_WEIGHTS[base + 22u] - SPECULAR_ENERGY_WEIGHTS[base + 21u]) * column_fraction;
+    return low + (high - low) * row_fraction;
 }
 
 /// A surface's sampled material inputs at a point.
@@ -886,16 +1005,6 @@ fn material_surface(material: Material, uv: vec2f) -> MaterialSample {
     return MaterialSample(base, clamp(metallic, 0.0, 1.0), roughness);
 }
 
-/// The diffuse share of the dielectric lobe at one roughness.
-///
-/// The layered response keeps the measured diffuse retention and scales its
-/// complement by the material's specular share. The unattenuated 1.0 counts
-/// the diffuse and the specular share twice, so the two together exceed the
-/// incoming light. A zero specular factor leaves the diffuse at 1.
-fn diffuse_weight(material: Material, roughness: f32) -> f32 {
-    return 1.0 - (1.0 - specular_energy_weight(roughness)) * material.alpha.w;
-}
-
 /// The Smith masking term for one direction.
 fn smith_g1(cosine: f32, alpha_sq: f32) -> f32 {
     return 2.0 * cosine
@@ -923,6 +1032,32 @@ fn smith_g2(n_dot_i: f32, n_dot_o: f32, alpha_sq: f32) -> f32 {
 
 /// The dielectric F0 at the neutral glTF specular factor and IOR.
 const NEUTRAL_DIELECTRIC_F0: f32 = 0.04;
+
+/// The exact unpolarised dielectric Fresnel at one cosine.
+///
+/// The glTF specular factor scales the whole curve, so F0 is the factor times
+/// the IOR's normal-incidence reflectance and F90 is the factor. The IOR is
+/// recovered from that ratio. The curve is the average of the two
+/// polarisations from the Fresnel equations, and it meets F0 at normal
+/// incidence and F90 at grazing. Schlick's polynomial underestimates it
+/// through the mid angles.
+fn dielectric_fresnel(cosine: f32, f0: f32, f90: f32) -> f32 {
+    let factor = clamp(f90, 0.0, 1.0);
+    if factor <= 0.0 {
+        return 0.0;
+    }
+    let normal = clamp(f0 / factor, 0.0, 0.999999);
+    let root = sqrt(normal);
+    let ior = (1.0 + root) / (1.0 - root);
+    let view = clamp(cosine, 0.0, 1.0);
+    let sin_i = sqrt(max(1.0 - view * view, 0.0));
+    let sin_t = sin_i / ior;
+    let cos_t = sqrt(max(1.0 - sin_t * sin_t, 0.0));
+    let parallel = (ior * view - cos_t) / max(ior * view + cos_t, 1.0e-8);
+    let perpendicular = (view - ior * cos_t) / max(view + ior * cos_t, 1.0e-8);
+    let exact = 0.5 * (parallel * parallel + perpendicular * perpendicular);
+    return factor * clamp(exact, 0.0, 1.0);
+}
 
 /// The luminance weights the light choice and lobe split read.
 const LIGHT_LUMA: vec3f = vec3f(0.2126, 0.7152, 0.0722);
@@ -1032,10 +1167,9 @@ fn dielectric_specular(
     // factor of zero removes the reflection at every angle.
     let f90 = clamp(bitcast<f32>(material.buckets.z), 0.0, 1.0);
     // The half-vector and view dot can round just above one when the light
-    // sits on the mirror direction; the Schlick polynomial then takes a
-    // negative base and pow returns NaN. Clamp the cosine to its interval.
+    // sits on the mirror direction; clamp the cosine to its interval.
     let fresnel_cosine = clamp(dot(half, outgoing), 0.0, 1.0);
-    let fresnel = f0 + (f90 - f0) * pow(1.0 - fresnel_cosine, 5.0);
+    let fresnel = dielectric_fresnel(fresnel_cosine, f0, f90);
     // Two grazing cosines multiply to a value below the smallest subnormal, and
     // a GPU that flushes that intermediate to zero turns the quotient into an
     // infinity. Scaling the denominator by 1e8 keeps it near four instead of
@@ -1493,6 +1627,15 @@ fn direct_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> ve
     return total;
 }
 
+/// The shading normal of a secondary hit from the interpolated vertex normal.
+///
+/// The interpolated normal keeps its side when the ray meets the geometric
+/// face's front side, and is flipped when the ray meets its back side.
+fn hit_shading_normal(normal: vec3f, front_face: u32) -> vec3f {
+    let unit = normalize(normal);
+    return select(unit, -unit, front_face == 0u);
+}
+
 /// Indirect light from diffuse paths.
 ///
 /// The camera samples take turns over the light kinds, so every kind is sampled
@@ -1540,6 +1683,9 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
         var ended = false;
         var specular_depth = 0u;
         var diffuse_depth = 0u;
+        // True once the path has taken a specular continuation, recorded in
+        // the per-path diagnostic record.
+        var taken_specular = false;
         for (var bounce = 0u; bounce < uniforms.bounces; bounce = bounce + 1u) {
             var ray_origin = origin + shading_normal * 1e-4;
             var transparent_hits = 0u;
@@ -1555,12 +1701,10 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                 let h2 = hit.bary.y;
                 let h0 = 1.0 - h1 - h2;
                 let hit_point = triangle.p0.xyz * h0 + triangle.p1.xyz * h1 + triangle.p2.xyz * h2;
-                var hit_normal = normalize(
+                let hit_normal = hit_shading_normal(
                     triangle.n0.xyz * h0 + triangle.n1.xyz * h1 + triangle.n2.xyz * h2,
+                    hit.front_face,
                 );
-                if dot(hit_normal, direction) > 0.0 {
-                    hit_normal = -hit_normal;
-                }
                 let material = materials[triangle.info.x];
                 let material_uv =
                     triangle.uv0.zw * h0 + triangle.uv1.zw * h1 + triangle.uv2.zw * h2;
@@ -1597,26 +1741,30 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
 
                 let hit_surface = material_surface(material, material_uv);
                 let dielectric = 1.0 - hit_surface.metallic;
-                let weight = diffuse_weight(material, hit_surface.roughness);
-                let diffuse_albedo = hit_surface.base * (dielectric * weight);
-                // The specular energy a full dielectric or metal part carries:
-                // the measured complement for the dielectric, the base colour
-                // for the metal. It splits the continuation between the lobes.
-                var specular_energy = mix(
-                    vec3f(
-                        (1.0 - specular_energy_weight(hit_surface.roughness))
-                            * material.alpha.w,
-                    ),
-                    hit_surface.base,
-                    hit_surface.metallic,
-                );
-                // Without specular transport the lobe takes no direct light
-                // and no continuation, so its energy and its pick share are
-                // both zero.
-                if uniforms.specular_transport == 0u {
-                    specular_energy = vec3f(0.0);
-                }
                 let view = -direction;
+                let view_cosine = clamp(dot(hit_normal, view), 0.0, 1.0);
+                // Without specular transport there is no specular share to
+                // subtract, so the diffuse lobe keeps its full albedo and the
+                // lobe takes no direct light and no continuation. The branch
+                // also keeps the table out of the diffuse-only trace.
+                var weight = 1.0;
+                var specular_energy = vec3f(0.0);
+                if uniforms.specular_transport != 0u {
+                    let specular = (1.0
+                        - specular_energy_weight(hit_surface.roughness, view_cosine))
+                        * material.alpha.w;
+                    weight = 1.0 - specular;
+                    // The specular energy a full dielectric or metal part
+                    // carries: the lobe's reflectance at the view for the
+                    // dielectric, the base colour for the metal. It splits the
+                    // continuation between the lobes.
+                    specular_energy = mix(
+                        vec3f(specular),
+                        hit_surface.base,
+                        hit_surface.metallic,
+                    );
+                }
+                let diffuse_albedo = hit_surface.base * (dielectric * weight);
                 let path_throughput = throughput;
                 let diffuse_luma = dot(diffuse_albedo, LIGHT_LUMA);
                 let specular_luma = dot(specular_energy, LIGHT_LUMA);
@@ -1641,7 +1789,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                         light_contribution(hit_point, hit_normal, choice.index, emitter)
                         * choice.inverse;
                     var value = path_throughput * (diffuse_albedo * contribution);
-                    var specular_value = vec3f(0.0);
+                    var specular_lobe_value = vec3f(0.0);
                     if any(contribution > vec3f(0.0)) && uniforms.specular_transport != 0u {
                         // The specular reflection of this light travels back
                         // toward the previous vertex, opposite the traced ray.
@@ -1654,7 +1802,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                             view,
                             half_vector(incoming, view),
                         );
-                        specular_value = specular;
+                        specular_lobe_value = specular;
                         // `contribution` is the incident E/pi, so the lobe's
                         // radiance term is pi times it.
                         value = value + path_throughput * (contribution * specular) * PI;
@@ -1693,9 +1841,9 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                                 debug_records[base + 9u] = diffuse_albedo.x;
                                 debug_records[base + 10u] = diffuse_albedo.y;
                                 debug_records[base + 11u] = diffuse_albedo.z;
-                                debug_records[base + 12u] = specular_value.x;
-                                debug_records[base + 13u] = specular_value.y;
-                                debug_records[base + 14u] = specular_value.z;
+                                debug_records[base + 12u] = specular_lobe_value.x;
+                                debug_records[base + 13u] = specular_lobe_value.y;
+                                debug_records[base + 14u] = specular_lobe_value.z;
                                 debug_records[base + 15u] = path_throughput.x;
                                 debug_records[base + 16u] = path_throughput.y;
                                 debug_records[base + 17u] = path_throughput.z;
@@ -1711,6 +1859,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                                 debug_records[base + 27u] = hit_normal.x;
                                 debug_records[base + 28u] = hit_normal.y;
                                 debug_records[base + 29u] = hit_normal.z;
+                                debug_records[base + 30u] = select(0.0, 1.0, taken_specular);
                             }
                         }
                     }
@@ -1802,6 +1951,7 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                                     * (next_cosine / (specular_pick * pdf));
                                 direction = normalize(next_direction);
                                 carried = true;
+                                taken_specular = true;
                             }
                         }
                         if !carried {

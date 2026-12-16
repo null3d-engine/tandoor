@@ -27,6 +27,7 @@ Schema version 0 is a draft.
 | `direction` | The direction map's record, when one was written, below. |
 | `outputs` | The files written, with each output's kind (`radiance` or `direction`). |
 | `diagnostics` | Present when `--mask` or `--raster-record` wrote a chart mask or raster record, below. |
+| `rows` | Present only for a diagnostic row-band run: the requested and traced page row spans and `diagnostic: true`, below. A manifest with `rows` is not a gate product. |
 | `timings` | `load`, `setup`, `structures` (hardware only), `bvh` (software only), `raster` and `trace`, in seconds. |
 | `texels` | `pageTexels`, `validTexels`, `mirroredTriangles` and `degenerateTriangles`. `backFacing` is 0 until that measurement lands. |
 | `footprint` | The secondary-hit test: the padding ring, the page and target epsilons, the checked, outside-chart and beyond-band counts and shares, the six distance bands, the chart-mask bytes and one record per target, below. |
@@ -62,7 +63,30 @@ names the lights a named page left out because they belong to no group.
 A page that fails any audit stops the bake with an error that names the triangle,
 material indices and sampled size. A chart pair disjoint at a large sampled page
 can share a texel at a coarser one, so the overlap and margin checks run at every
-sampled size; the per-model density uses the density-report size.
+sampled size; the per-model density uses the density-report size. In diagnostic
+row-band mode the audit counts are recorded but an audit failure and a target
+chart with no covered texel do not stop the bake.
+
+## The row-band record
+
+`rows` is absent for a full-page bake. A diagnostic row-band run writes it with:
+
+| Member | Value |
+| --- | --- |
+| `start` | The first requested page row, zero-based. |
+| `end` | The row after the last requested page row. |
+| `tracedStart` | The first page row actually traced, at the start of its full-width band. |
+| `tracedEnd` | The row after the last page row actually traced. |
+| `diagnostic` | Always `true`. The run is a diagnostic probe, never a gate product. |
+
+The tracer runs the full-width 512-row hardware bands or 256-row software bands
+that intersect the requested range, so `tracedStart` and `tracedEnd` can extend
+past `start` and `end`. The EXR keeps the full page dimensions: texels in the
+traced bands match a full-page trace, and rows outside the traced bands are
+zero. A consumer that accepts gate products must reject any manifest with
+`rows`; `Manifest::gate_product_error` returns the refusal message. The
+calibration's `nearBlackTexels` and `nearBlackShare` cover the traced rows only,
+and `nearBlackShare` divides by the traced texel count.
 
 ## The diagnostics
 
@@ -104,11 +128,15 @@ hits; a target with fewer than 16 checked hits cannot fail. The page and target
 epsilons differ because one small target can carry a page's whole accepted
 residual. Their defaults are 2e-6 and 1e-3. A zero page epsilon is exact: it
 allows no beyond hit, so its floor is zero and the page check runs subject to the
-two-target rule.
+two-target rule. In diagnostic row-band mode `pageCheck` is `diagnostic`, every
+page and target status is `notChecked`, and the counts stay as diagnostics; the
+run never fails on them.
 
 Geometric integrity is a separate failure. A target with light-map area but no
 covered texel is refused, and the audit still refuses overlaps, bad margins and
-zero-area triangles; the footprint band does not excuse a missing chart.
+zero-area triangles; the footprint band does not excuse a missing chart. Outside
+diagnostic row-band mode, an audit failure stops the bake; in that mode the
+geometric integrity failures are recorded as diagnostics and do not stop it.
 
 `maxOutsideChartShare` and the five per cent target threshold are diagnostics.
 They no longer decide a bake. The flat outside-chart share and the flat status
@@ -116,8 +144,8 @@ stay in the record so a reader can compare the old measurement with the rule.
 
 | Member | Value |
 | --- | --- |
-| `status` | The banded rule's status: `passed`, or `notChecked` when no hit was checked or the page check did not run. A failing checked page or target stops the bake with a named error. |
-| `pageCheck` | Why the page check ran or did not: `checked`, `singleTarget`, or `belowResolutionFloor`. When the page is not checked, the target bands decide. |
+| `status` | The banded rule's status: `passed`, or `notChecked` when no hit was checked, the page check did not run, or the run is a diagnostic row band. A failing checked page or target stops a full-page bake with a named error. |
+| `pageCheck` | Why the page check ran or did not: `checked`, `singleTarget`, `belowResolutionFloor` or `diagnostic`. When the page is not checked, the target bands decide; `diagnostic` marks a row-band run whose footprint checks do not decide the run. |
 | `basis` | `paddingRing`. |
 | `ringTexels` | The loader's padding ring, in texels at the loaded map's side. |
 | `loadedSize` | The loaded map's side, which sets the ring's UV width. |
@@ -184,7 +212,7 @@ because the loader's padding holds the chart's edge value.
 | `radiance` | `linear E/pi`, the radiance the EXR stores. |
 | `nearBlackRadiance` | The consumer's near-black line in linear light at map scale 1: about `0.002276`, the midpoint between the decodes of sRGB bytes 7 and 8. |
 | `nearBlackTexels` | Page texels whose largest channel is below the line. |
-| `nearBlackShare` | That count divided by `pageTexels`. |
+| `nearBlackShare` | That count divided by the page texel count, or by the traced row texel count in a diagnostic row-band run. |
 | `intensityConvention` | `map scale times material intensity`: how the consumer turns the encoded map into surface light. |
 | `unitScale` | The scene's `unitScale`, the metres in one scene unit. |
 

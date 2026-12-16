@@ -101,7 +101,7 @@ pub struct Material {
     pub base_color_alpha: f32,
     pub metallic: f32,
     pub roughness: f32,
-    /// The glTF KHR_materials_specular factor. The measured neutral is 1.0,
+    /// The glTF KHR_materials_specular factor. The neutral value is 1.0,
     /// which is Blender's Specular IOR Level 0.5; zero keeps the whole diffuse
     /// lobe. `specularColorFactor` and the specular texture are not read, so
     /// the model's specular share is achromatic.
@@ -116,54 +116,140 @@ pub struct Material {
     pub metallic_roughness_texture: Option<MaterialTextureRef>,
 }
 
-/// The Schlick Fresnel between the two ends of the curve at one cosine.
+/// The Principled diffuse energy share at one roughness and view cosine.
 ///
-/// The glTF specular factor scales both ends: F0 is the factor times the
-/// IOR's reflectance, and F90 is the factor itself. A factor of zero therefore
-/// removes the reflection at every angle.
-pub fn dielectric_fresnel(cosine: f32, f0: f32, specular_factor: f32) -> f32 {
-    let f90 = specular_factor.clamp(0.0, 1.0);
-    f0 + (f90 - f0) * (1.0 - cosine.clamp(0.0, 1.0)).powi(5)
-}
+/// The values are the diffuse remainder after the specular lobe's directional
+/// reflectance at the outgoing direction: base colour one, metallic zero, IOR
+/// 1.5, Specular IOR Level 0.5, no coat, sheen or transmission. The reflectance
+/// integrates the exact-Fresnel, height-correlated masking-shadowing and
+/// multiple-scatter lobe over the incident hemisphere, so the diffuse and
+/// specular shares together return the incoming energy at that view. Rows are
+/// roughness 0 to 1 and columns are the view cosine 0 to 1, both in 0.05
+/// steps; the table is bilinear between the points.
+pub const SPECULAR_ENERGY_WEIGHTS: [[f32; 21]; 21] = [
+    [
+        0.0005812, 0.2478695, 0.4284075, 0.5616944, 0.6611056, 0.7358096, 0.7922437, 0.8350183,
+        0.8674908, 0.8921393, 0.9108133, 0.9249061, 0.935475, 0.9433275, 0.9490831, 0.9532193,
+        0.9561053, 0.9580274, 0.9592081, 0.9598206, 0.96,
+    ],
+    [
+        0.0687821, 0.2507441, 0.4292166, 0.5620233, 0.661256, 0.7358765, 0.7922724, 0.8350257,
+        0.86749, 0.8921343, 0.9108057, 0.9248982, 0.9354683, 0.9433219, 0.9490787, 0.953216,
+        0.9561029, 0.9580258, 0.9592072, 0.9598201, 0.9599995,
+    ],
+    [
+        0.1699718, 0.285718, 0.4388945, 0.5660421, 0.6631196, 0.7367696, 0.7926828, 0.8351905,
+        0.8675288, 0.8921112, 0.9107561, 0.9248401, 0.9354137, 0.9432718, 0.9490383, 0.9531844,
+        0.9560792, 0.9580106, 0.9591986, 0.959817, 0.9600046,
+    ],
+    [
+        0.2814443, 0.3759929, 0.4731655, 0.5809342, 0.6702752, 0.7403468, 0.7944562, 0.8360159,
+        0.8678498, 0.8921667, 0.9106832, 0.9247103, 0.9352686, 0.9431375, 0.9489234, 0.9530922,
+        0.956011, 0.9579658, 0.9591752, 0.9598129, 0.9600167,
+    ],
+    [
+        0.3876335, 0.4722904, 0.5353371, 0.6132924, 0.6871812, 0.7493196, 0.7992076, 0.8384645,
+        0.8690203, 0.8926339, 0.910768, 0.9246064, 0.9350824, 0.9429337, 0.9487331, 0.9529343,
+        0.9558942, 0.9578908, 0.9591372, 0.9598113, 0.9600512,
+    ],
+    [
+        0.4836372, 0.5533012, 0.6050419, 0.6596293, 0.7152165, 0.7657522, 0.8086657, 0.8437853,
+        0.8718994, 0.8940835, 0.9113936, 0.9247734, 0.9350148, 0.9427601, 0.9485346, 0.9527566,
+        0.9557567, 0.9578043, 0.9591075, 0.9598331, 0.9601082,
+    ],
+    [
+        0.5663297, 0.6223444, 0.6671951, 0.7087441, 0.7498717, 0.7886461, 0.823207, 0.8527486,
+        0.8772549, 0.8971586, 0.9130554, 0.9255858, 0.9353321, 0.9428158, 0.9484676, 0.9526549,
+        0.955673, 0.957764, 0.959125, 0.9599131, 0.9602575,
+    ],
+    [
+        0.6352337, 0.681047, 0.7192631, 0.753047, 0.784678, 0.8142647, 0.8411647, 0.8648705,
+        0.885181, 0.9021798, 0.9161332, 0.9273913, 0.9363398, 0.9433408, 0.948724, 0.9527795,
+        0.9557547, 0.9578579, 0.9592622, 0.9601089, 0.9605135,
+    ],
+    [
+        0.691594, 0.7300399, 0.7623265, 0.7904517, 0.8158352, 0.8389765, 0.859938, 0.8786062,
+        0.8949169, 0.9088882, 0.9206369, 0.9303445, 0.938235, 0.9445411, 0.9494899, 0.9532931,
+        0.9561398, 0.9581976, 0.9596086, 0.9604947, 0.9609574,
+    ],
+    [
+        0.7372279, 0.7703276, 0.7977014, 0.821352, 0.8422501, 0.8608844, 0.8775389, 0.8923181,
+        0.905304, 0.9165668, 0.9261941, 0.9342987, 0.9410162, 0.9464935, 0.9508795, 0.9543191,
+        0.9569489, 0.9588932, 0.9602634, 0.9611572, 0.9616614,
+    ],
+    [
+        0.7739542, 0.8031284, 0.826607, 0.8466671, 0.8641582, 0.8795102, 0.8930447, 0.9049471,
+        0.9153729, 0.9244397, 0.9322501, 0.9389008, 0.9444898, 0.9491187, 0.9528897, 0.9559021,
+        0.9582506, 0.9600254, 0.9613089, 0.9621752, 0.9626898,
+    ],
+    [
+        0.803424, 0.8297087, 0.8501535, 0.8673653, 0.8822011, 0.8950707, 0.9062898, 0.9160634,
+        0.9245715, 0.9319506, 0.9383146, 0.9437601, 0.9483721, 0.9522314, 0.9554152, 0.9579963,
+        0.9600431, 0.9616199, 0.9627875, 0.9636008, 0.9641092,
+    ],
+    [
+        0.8270436, 0.8512206, 0.8693147, 0.8842996, 0.8970553, 0.9080098, 0.9174702, 0.9256467,
+        0.9327167, 0.9388215, 0.9440759, 0.9485764, 0.9524005, 0.9556198, 0.9582982, 0.9604938,
+        0.9622594, 0.9636434, 0.9646906, 0.9654425, 0.9659369,
+    ],
+    [
+        0.8459834, 0.8686528, 0.8849562, 0.8981966, 0.909328, 0.9187915, 0.9268984, 0.9338557,
+        0.9398372, 0.94498, 0.9493944, 0.9531734, 0.9563888, 0.9591061, 0.9613809, 0.9632624,
+        0.9647946, 0.9660154, 0.96696, 0.9676601, 0.9681441,
+    ],
+    [
+        0.8611935, 0.8828478, 0.8977765, 0.9096674, 0.9195307, 0.9278321, 0.9348873, 0.9409046,
+        0.946053, 0.9504638, 0.9542424, 0.9574759, 0.9602314, 0.962568, 0.964536, 0.9661784,
+        0.967533, 0.9686315, 0.9695023, 0.9701711, 0.9706605,
+    ],
+    [
+        0.8734388, 0.8944724, 0.9083614, 0.9192062, 0.9280811, 0.9354753, 0.9417111, 0.9469994,
+        0.9515049, 0.9553548, 0.9586489, 0.9614696, 0.963879, 0.9659313, 0.967672, 0.9691395,
+        0.9703674, 0.9713823, 0.9722086, 0.9728677, 0.9733793,
+    ],
+    [
+        0.8833288, 0.904052, 0.9171688, 0.9272084, 0.9353137, 0.9419992, 0.9475955, 0.9523153,
+        0.9563221, 0.9597387, 0.962661, 0.9651671, 0.9673149, 0.9691544, 0.9707273, 0.9720681,
+        0.9732073, 0.9741678, 0.9749712, 0.9756355, 0.9761765,
+    ],
+    [
+        0.891346, 0.9120123, 0.9245647, 0.933987, 0.9414922, 0.9476233, 0.952719, 0.9569943,
+        0.9606115, 0.9636909, 0.966325, 0.9685883, 0.9705353, 0.9722127, 0.973659, 0.9749058,
+        0.9759806, 0.9769042, 0.9776953, 0.9783701, 0.9789418,
+    ],
+    [
+        0.897872, 0.9186904, 0.9308383, 0.9397874, 0.946825, 0.9525199, 0.957221, 0.961146,
+        0.9644564, 0.9672706, 0.9696783, 0.9717509, 0.9735403, 0.9750904, 0.976437, 0.9776091,
+        0.9786325, 0.9795255, 0.9803054, 0.9809864, 0.9815803,
+    ],
+    [
+        0.9032077, 0.9243396, 0.9362129, 0.9448013, 0.9514718, 0.9568217, 0.9612092, 0.9648552,
+        0.9679211, 0.9705234, 0.9727495, 0.9746687, 0.9763301, 0.9777756, 0.9790385, 0.9801463,
+        0.9811226, 0.9819842, 0.9827469, 0.9834237, 0.9840255,
+    ],
+    [
+        0.9075905, 0.9291697, 0.9408639, 0.9491784, 0.955559, 0.9606321, 0.9647665, 0.9681867,
+        0.9710539, 0.973483, 0.9755598, 0.9773514, 0.9789048, 0.9802597, 0.9814482, 0.9824954,
+        0.9834239, 0.9842491, 0.9849855, 0.9856448, 0.9862369,
+    ],
+];
 
-/// The Principled diffuse energy share at one roughness.
-///
-/// The values were measured against uniform panel references: base colour
-/// one, metallic zero, IOR 1.5, Specular IOR Level 0.5, no coat, sheen or
-/// transmission, at 0.05 roughness steps. The remaining energy goes to the
-/// specular lobe, so a bounce's diffuse albedo is base colour times one minus
-/// metallic times this share. The table is linear between the measured points.
-pub fn specular_energy_weight(roughness: f32) -> f32 {
-    const POINTS: [f32; 21] = [
-        0.96,
-        0.960_000_3,
-        0.960_002_7,
-        0.960_013_4,
-        0.960_043_2,
-        0.960_112_2,
-        0.960_250_7,
-        0.960_500_2,
-        0.960_934_1,
-        0.961_599_6,
-        0.962_614_7,
-        0.963_982_8,
-        0.965_790_7,
-        0.967_964_4,
-        0.970_472_8,
-        0.973_191_4,
-        0.976_009,
-        0.978_800_9,
-        0.981_480_2,
-        0.983_952_8,
-        0.986_211_2,
-    ];
-    let scaled = roughness.clamp(0.0, 1.0) * 20.0;
-    let index = scaled.floor() as usize;
-    if index >= POINTS.len() - 1 {
-        return POINTS[POINTS.len() - 1];
-    }
-    let fraction = scaled - index as f32;
-    POINTS[index] + (POINTS[index + 1] - POINTS[index]) * fraction
+/// Bilinear interpolation of [`SPECULAR_ENERGY_WEIGHTS`] at one roughness and
+/// view cosine, both clamped to the unit interval.
+pub fn specular_energy_weight(roughness: f32, cosine: f32) -> f32 {
+    let r = roughness.clamp(0.0, 1.0) * 20.0;
+    let c = cosine.clamp(0.0, 1.0) * 20.0;
+    let row = (r.floor() as usize).min(19);
+    let column = (c.floor() as usize).min(19);
+    let row_fraction = r - row as f32;
+    let column_fraction = c - column as f32;
+    let low = SPECULAR_ENERGY_WEIGHTS[row][column]
+        + (SPECULAR_ENERGY_WEIGHTS[row][column + 1] - SPECULAR_ENERGY_WEIGHTS[row][column])
+            * column_fraction;
+    let high = SPECULAR_ENERGY_WEIGHTS[row + 1][column]
+        + (SPECULAR_ENERGY_WEIGHTS[row + 1][column + 1] - SPECULAR_ENERGY_WEIGHTS[row + 1][column])
+            * column_fraction;
+    low + (high - low) * row_fraction
 }
 
 /// The cosine-weighted average of [`WHITE_ALBEDO`] over the view hemisphere.
@@ -256,9 +342,9 @@ pub fn white_albedo(cosine: f32, roughness: f32) -> f32 {
 }
 
 impl Material {
-    /// The scale of the measured neutral specular share.
+    /// The scale of the tabled neutral specular share.
     ///
-    /// The glTF factor is 1.0 at the measured neutral, which is Blender's
+    /// The glTF factor is 1.0 at the neutral level, which is Blender's
     /// Specular IOR Level 0.5; the share is proportional to that factor and to
     /// the Fresnel F0 that the IOR sets. A factor of zero leaves no share.
     pub fn specular_share_scale(&self) -> f32 {
@@ -367,6 +453,12 @@ pub enum SceneError {
         "mesh {mesh} reads texture set 0 through material {material}, but it has no TEXCOORD_0"
     )]
     MissingMaterialUv { mesh: String, material: u32 },
+    #[error("image {name} has a zero dimension: {width} by {height}")]
+    ZeroSizeImage {
+        name: String,
+        width: u32,
+        height: u32,
+    },
     #[error("image {name} has {pixels} bytes, but its {width} by {height} size needs {expected}")]
     TextureSize {
         name: String,
@@ -805,6 +897,15 @@ fn decode_image(name: &str, data: &mut gltf::image::Data) -> Result<TextureImage
     // The decoded buffer moves into the scene, so the load holds one copy.
     let pixels = std::mem::take(&mut data.pixels);
     let (width, height, format) = (data.width, data.height, data.format);
+    // A zero-size image has no texel a sampler can read, and its wrap and
+    // bilinear arithmetic divide by a zero extent.
+    if width == 0 || height == 0 {
+        return Err(SceneError::ZeroSizeImage {
+            name: name.to_owned(),
+            width,
+            height,
+        });
+    }
     let texels = width as usize * height as usize;
     // Components per texel and bytes per texel are different measures for the
     // wider formats: a two-channel 16-bit texel holds two components in four
@@ -1305,6 +1406,32 @@ mod tests {
     }
 
     #[test]
+    fn an_image_with_a_zero_dimension_is_refused() {
+        use gltf::image::Format;
+
+        for (width, height) in [(0, 4), (4, 0), (0, 0)] {
+            let mut data = gltf::image::Data {
+                pixels: Vec::new(),
+                format: Format::R8G8B8A8,
+                width,
+                height,
+            };
+            let error = decode_image("empty", &mut data).expect_err("zero size");
+            assert!(
+                matches!(
+                    error,
+                    SceneError::ZeroSizeImage {
+                        width: fault_width,
+                        height: fault_height,
+                        ..
+                    } if fault_width == width && fault_height == height
+                ),
+                "{width} by {height}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn the_demo_materials_load_their_textures() {
         let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
         let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake.pages[0]).expect("scene");
@@ -1624,41 +1751,44 @@ mod tests {
     }
 
     #[test]
-    fn the_measured_specular_weights_interpolate() {
-        const MEASURED: [f32; 21] = [
-            0.96,
-            0.960_000_3,
-            0.960_002_7,
-            0.960_013_4,
-            0.960_043_2,
-            0.960_112_2,
-            0.960_250_7,
-            0.960_500_2,
-            0.960_934_1,
-            0.961_599_6,
-            0.962_614_7,
-            0.963_982_8,
-            0.965_790_7,
-            0.967_964_4,
-            0.970_472_8,
-            0.973_191_4,
-            0.976_009,
-            0.978_800_9,
-            0.981_480_2,
-            0.983_952_8,
-            0.986_211_2,
+    fn the_view_resolved_specular_weights_interpolate() {
+        // Bilinear interpolation at a cell centre is the corner average.
+        let corners = [
+            specular_energy_weight(0.30, 0.55),
+            specular_energy_weight(0.30, 0.60),
+            specular_energy_weight(0.35, 0.55),
+            specular_energy_weight(0.35, 0.60),
         ];
-        for (index, expected) in MEASURED.iter().enumerate() {
-            let roughness = index as f32 / 20.0;
-            let actual = specular_energy_weight(roughness);
+        let middle = corners.iter().sum::<f32>() / 4.0;
+        assert!((specular_energy_weight(0.325, 0.575) - middle).abs() <= 1e-5);
+        // Clamping and the normal-incidence smooth limit.
+        assert_eq!(
+            specular_energy_weight(1.5, 2.0),
+            specular_energy_weight(1.0, 1.0)
+        );
+        assert!((specular_energy_weight(0.0, 1.0) - 0.96).abs() <= 1e-6);
+        // Ten Cycles panel pairs: the specular lobe reflectance is the
+        // complement of the diffuse retention at roughness and view cosine
+        // 1.0 (normal) and 0.5 (60 degrees).
+        let measured = [
+            (0.0, 1.0, 0.040_000),
+            (0.25, 1.0, 0.039_891),
+            (0.5, 1.0, 0.037_261),
+            (0.75, 1.0, 0.026_637),
+            (1.0, 1.0, 0.013_805),
+            (0.0, 0.5, 0.089_187),
+            (0.25, 0.5, 0.088_537),
+            (0.5, 0.5, 0.067_726),
+            (0.75, 0.5, 0.041_448),
+            (1.0, 0.5, 0.024_436),
+        ];
+        for (roughness, cosine, lobe) in measured {
+            let actual = 1.0 - specular_energy_weight(roughness, cosine);
             assert!(
-                (actual - expected).abs() <= 1e-6,
-                "roughness {roughness}: {actual} against {expected}"
+                (actual - lobe).abs() <= 1.5e-4,
+                "roughness {roughness} cosine {cosine}: {actual} against {lobe}"
             );
         }
-        let middle = (MEASURED[0] + MEASURED[1]) * 0.5;
-        assert!((specular_energy_weight(0.025) - middle).abs() <= 1e-6);
-        assert_eq!(specular_energy_weight(1.5), MEASURED[20]);
     }
 
     /// A deterministic uniform draw for the optical tests.
@@ -1794,33 +1924,6 @@ mod tests {
             (single / samples as f64) as f32,
             (multiple / samples as f64) as f32,
         )
-    }
-
-    /// The specular factor scales both Fresnel ends.
-    ///
-    /// `KHR_materials_specular` sets the grazing end to the factor itself, so
-    /// F90 is 1, 0.5 and 0 at those factors; F0 is the factor times the IOR's
-    /// normal-incidence reflectance. The Kulla-Conty average Fresnel follows,
-    /// and a zero factor has no reflection at any angle.
-    #[test]
-    fn the_specular_factor_scales_both_fresnel_ends() {
-        for (factor, f0, expected_average) in [
-            (1.0_f32, 0.04_f32, 0.085714_f32),
-            (0.5, 0.02, 0.042857),
-            (0.25, 0.01, 0.021429),
-            (0.0, 0.0, 0.0),
-        ] {
-            assert_eq!(dielectric_fresnel(0.0, f0, factor), factor);
-            assert_eq!(dielectric_fresnel(1.0, f0, factor), f0);
-            let average = f0 + (factor - f0) / 21.0;
-            assert!(
-                (average - expected_average).abs() <= 1e-5,
-                "factor {factor}: the Kulla-Conty average is {average}"
-            );
-        }
-        assert_eq!(dielectric_fresnel(0.0, 0.0, 0.0), 0.0);
-        assert_eq!(dielectric_fresnel(0.5, 0.0, 0.0), 0.0);
-        assert_eq!(dielectric_fresnel(1.0, 0.0, 0.0), 0.0);
     }
 
     /// The multiple-scatter mixture bounds one bounce's weight.

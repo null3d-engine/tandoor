@@ -21,6 +21,33 @@ fn output(command: &mut Command) -> (ExitStatus, String, String) {
     )
 }
 
+/// Read a radiance EXR's dimensions and RGB rows.
+fn read_exr(path: &Path) -> ((usize, usize), Vec<Vec<[f32; 3]>>) {
+    use exr::prelude::{ReadChannels, ReadLayers, ReadSpecificChannel};
+
+    let image = exr::prelude::read()
+        .no_deep_data()
+        .largest_resolution_level()
+        .specific_channels()
+        .required("R")
+        .required("G")
+        .required("B")
+        .collect_pixels(
+            |resolution, _| vec![vec![[0.0_f32; 3]; resolution.width()]; resolution.height()],
+            |pixels, position, (red, green, blue): (f32, f32, f32)| {
+                pixels[position.y()][position.x()] = [red, green, blue];
+            },
+        )
+        .all_layers()
+        .all_attributes()
+        .from_file(path)
+        .expect("read the radiance");
+    let layer = image.layer_data.first().expect("one layer");
+    let size = (layer.size.width(), layer.size.height());
+    let rows = layer.channel_data.pixels.clone();
+    (size, rows)
+}
+
 #[test]
 fn validate_reports_the_description() {
     let (status, stdout, stderr) = output(
@@ -734,6 +761,26 @@ fn bake_rejects_a_signed_page_as_a_name() {
 }
 
 #[test]
+fn bake_rejects_an_invalid_or_out_of_range_row_band() {
+    for rejected in ["5:3", "5:5", "abc", "0:1:2"] {
+        let (status, _stdout, stderr) = output(bake_command().args(["--rows", rejected]));
+        assert_eq!(status.code(), Some(2), "the error is {stderr:?}");
+        assert!(
+            stderr.contains("row range"),
+            "the error for {rejected} is {stderr:?}"
+        );
+    }
+    for rejected in ["0:33", "32:33", "0:4097"] {
+        let (status, _stdout, stderr) = output(bake_command().args(["--rows", rejected]));
+        assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
+        assert!(
+            stderr.contains("outside page"),
+            "the error for {rejected} is {stderr:?}"
+        );
+    }
+}
+
+#[test]
 fn bake_names_a_page_index_out_of_range() {
     let (status, _stdout, stderr) = output(bake_command().args(["--page", "99"]));
     assert_eq!(status.code(), Some(1), "the error is {stderr:?}");
@@ -1052,6 +1099,273 @@ fn bake_refuses_an_audit_fault() {
     if stderr.contains("failed the input audit") {
         assert!(stderr.contains("claim"), "the error is {stderr:?}");
     }
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Build a copy of the analytic scene whose duplicate target overlaps the
+/// floor's charts, so the full-page audit fails.
+fn overlapping_row_band_fixture(folder: &Path, height: u32) -> (PathBuf, PathBuf) {
+    let analytic = analytic();
+    let mut gltf: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(analytic.join("analytic.gltf")).expect("the fixture"),
+    )
+    .expect("the fixture is JSON");
+    gltf["nodes"]
+        .as_array_mut()
+        .expect("the fixture's nodes")
+        .push(serde_json::json!({ "name": "floor_copy", "mesh": 0 }));
+    gltf["scenes"][0]["nodes"]
+        .as_array_mut()
+        .expect("the fixture's scene")
+        .push(serde_json::json!(1));
+    let scene = folder.join("overlap.gltf");
+    std::fs::write(&scene, serde_json::to_string(&gltf).expect("JSON")).expect("write the scene");
+    std::fs::copy(analytic.join("analytic.bin"), folder.join("analytic.bin"))
+        .expect("copy the geometry");
+
+    let mut description: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(analytic.join("analytic.bake.json")).expect("the fixture"),
+    )
+    .expect("the fixture is JSON");
+    description["scene"]["file"] = serde_json::json!(scene.display().to_string());
+    description["pages"][0]["width"] = serde_json::json!(height);
+    description["pages"][0]["height"] = serde_json::json!(height);
+    description["pages"][0]["targets"] = serde_json::json!(["floor", "floor_copy"]);
+    description["settings"]["samples"] = serde_json::json!(1);
+    let bake = folder.join("overlap.bake.json");
+    std::fs::write(&bake, serde_json::to_string(&description).expect("JSON"))
+        .expect("write the description");
+    (scene, bake)
+}
+
+#[test]
+fn bake_row_band_writes_a_full_page_diagnostic_exr_despite_audit_faults() {
+    let folder = temp_folder("row-band-audit");
+    std::fs::create_dir_all(&folder).expect("the temp folder");
+    let (scene, bake) = overlapping_row_band_fixture(&folder, 512);
+
+    // The input audit still refuses this page without a row band, and the
+    // mask command proves it without a device.
+    let mask = folder.join("mask.bin");
+    let (status, _stdout, stderr) = output(
+        tandoor()
+            .arg("mask")
+            .arg(&scene)
+            .arg(&bake)
+            .arg("--out")
+            .arg(&mask),
+    );
+    assert_eq!(status.code(), Some(1), "the audit must fail: {stderr:?}");
+    assert!(
+        stderr.contains("failed the input audit") || stderr.contains("no covered texel"),
+        "the error is {stderr:?}"
+    );
+
+    let output_folder = folder.join("out");
+    let (status, stdout, stderr) = output(
+        tandoor()
+            .arg("bake")
+            .arg(&scene)
+            .arg(&bake)
+            .args(["--samples", "1", "--software", "--rows", "300:400"])
+            .arg("--out")
+            .arg(&output_folder),
+    );
+    if !status.success() {
+        if skipped_for_no_device(&stderr, "the row-band audit bake") {
+            let _ = std::fs::remove_dir_all(&folder);
+            return;
+        }
+        panic!("the row-band bake failed: {stderr}");
+    }
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert!(
+        stdout.contains("rows: requested 300..400, traced full-width bands 256..512"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("audit: diagnostic"), "{stdout}");
+
+    let manifest = std::fs::read_to_string(output_folder.join("manifest.json")).expect("manifest");
+    let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
+    assert_eq!(
+        value["rows"],
+        serde_json::json!({
+            "start": 300,
+            "end": 400,
+            "tracedStart": 256,
+            "tracedEnd": 512,
+            "diagnostic": true
+        })
+    );
+    assert_eq!(value["footprint"]["status"], "notChecked");
+    assert_eq!(value["footprint"]["pageCheck"], "diagnostic");
+    assert!(
+        value["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .is_some_and(|text| text.contains("rows outside the traced bands are zero"))),
+        "{manifest}"
+    );
+    let near_black = value["calibration"]["nearBlackTexels"]
+        .as_u64()
+        .expect("near-black texels");
+    let near_black_share = value["calibration"]["nearBlackShare"]
+        .as_f64()
+        .expect("near-black share");
+    assert!(
+        (near_black_share - near_black as f64 / (512.0 * 256.0)).abs() < 1e-12,
+        "the calibration share must divide by the traced rows only: {manifest}"
+    );
+
+    let ((width, height), rows) = read_exr(&output_folder.join("analytic.exr"));
+    assert_eq!((width, height), (512, 512), "the EXR keeps full page dims");
+    assert!(
+        rows[..256]
+            .iter()
+            .all(|row| row.iter().all(|pixel| *pixel == [0.0; 3])),
+        "rows outside the traced band must be zero"
+    );
+    assert!(
+        rows[256..]
+            .iter()
+            .any(|row| row.iter().any(|pixel| *pixel != [0.0; 3])),
+        "the traced band must hold radiance"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Build a copy of the analytic scene with a target whose chart lies outside
+/// the page, so the full-page target-chart coverage check fails.
+fn missing_chart_row_band_fixture(folder: &Path) -> (PathBuf, PathBuf) {
+    let analytic = analytic();
+    let mut bin = std::fs::read(analytic.join("analytic.bin")).expect("the fixture binary");
+    let uv_offset = bin.len() as u64;
+    for uv in [[2.0_f32, 2.0], [3.0, 2.0], [2.0, 3.0], [3.0, 3.0]] {
+        for channel in uv {
+            bin.extend_from_slice(&channel.to_le_bytes());
+        }
+    }
+    std::fs::write(folder.join("analytic.bin"), &bin).expect("write the binary");
+    let mut gltf: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(analytic.join("analytic.gltf")).expect("the fixture"),
+    )
+    .expect("the fixture is JSON");
+    gltf["buffers"][0]["byteLength"] = serde_json::json!(bin.len());
+    gltf["bufferViews"]
+        .as_array_mut()
+        .expect("bufferViews")
+        .push(serde_json::json!({
+            "buffer": 0,
+            "byteOffset": uv_offset,
+            "byteLength": 32,
+            "target": 34962
+        }));
+    gltf["accessors"]
+        .as_array_mut()
+        .expect("accessors")
+        .push(serde_json::json!({
+            "bufferView": 5,
+            "componentType": 5126,
+            "count": 4,
+            "type": "VEC2"
+        }));
+    gltf["meshes"]
+        .as_array_mut()
+        .expect("meshes")
+        .push(serde_json::json!({
+            "name": "offpage",
+            "primitives": [{
+                "attributes": {
+                    "POSITION": 0,
+                    "NORMAL": 1,
+                    "TEXCOORD_0": 2,
+                    "TEXCOORD_1": 5
+                },
+                "indices": 4,
+                "material": 0
+            }]
+        }));
+    gltf["nodes"]
+        .as_array_mut()
+        .expect("nodes")
+        .push(serde_json::json!({ "name": "offpage", "mesh": 1 }));
+    gltf["scenes"][0]["nodes"]
+        .as_array_mut()
+        .expect("scene nodes")
+        .push(serde_json::json!(1));
+    let scene = folder.join("missing-chart.gltf");
+    std::fs::write(&scene, serde_json::to_string(&gltf).expect("JSON")).expect("write scene");
+
+    let mut description: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(analytic.join("analytic.bake.json")).expect("the fixture"),
+    )
+    .expect("the fixture is JSON");
+    description["scene"]["file"] = serde_json::json!(scene.display().to_string());
+    description["pages"][0]["targets"] = serde_json::json!(["floor", "offpage"]);
+    description["settings"]["samples"] = serde_json::json!(1);
+    let bake = folder.join("missing-chart.bake.json");
+    std::fs::write(&bake, serde_json::to_string(&description).expect("JSON"))
+        .expect("write description");
+    (scene, bake)
+}
+
+#[test]
+fn bake_row_band_skips_the_target_chart_coverage_check() {
+    let folder = temp_folder("row-band-coverage");
+    std::fs::create_dir_all(&folder).expect("the temp folder");
+    let (scene, bake) = missing_chart_row_band_fixture(&folder);
+
+    let mask = folder.join("mask.bin");
+    let (status, _stdout, stderr) = output(
+        tandoor()
+            .arg("mask")
+            .arg(&scene)
+            .arg(&bake)
+            .arg("--out")
+            .arg(&mask),
+    );
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "the coverage check must fail: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("has light-map area but no covered texel")
+            || stderr.contains("failed the input audit"),
+        "the error is {stderr:?}"
+    );
+
+    let output_folder = folder.join("out");
+    let (status, _stdout, stderr) = output(
+        tandoor()
+            .arg("bake")
+            .arg(&scene)
+            .arg(&bake)
+            .args(["--samples", "1", "--software", "--rows", "16:32"])
+            .arg("--out")
+            .arg(&output_folder),
+    );
+    if !status.success() {
+        if skipped_for_no_device(&stderr, "the row-band coverage bake") {
+            let _ = std::fs::remove_dir_all(&folder);
+            return;
+        }
+        panic!("the row-band coverage bake failed: {stderr}");
+    }
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    let manifest = std::fs::read_to_string(output_folder.join("manifest.json")).expect("manifest");
+    let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
+    assert_eq!(value["rows"]["diagnostic"], true);
+    assert_eq!(value["rows"]["tracedStart"], 0);
+    assert_eq!(value["rows"]["tracedEnd"], 32);
+    assert_eq!(value["footprint"]["pageCheck"], "diagnostic");
+    let ((width, height), _rows) = read_exr(&output_folder.join("analytic.exr"));
+    assert_eq!((width, height), (32, 32));
 
     let _ = std::fs::remove_dir_all(&folder);
 }

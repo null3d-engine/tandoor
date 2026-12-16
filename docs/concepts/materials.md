@@ -37,26 +37,34 @@ cause, the failure mode and how to detect it.
 ## Specular and IOR
 
 The bake reads `KHR_materials_specular.specularFactor` and
-`KHR_materials_ior.ior`. The specular factor is neutral at 1.0, the setting the
-measured panels use. The IOR defaults to 1.5 and scales the share through the
-Fresnel F0 ratio to IOR 1.5. The diffuse weight follows a table measured from
-uniform panel references at that neutral level, across the roughness range. The
-table is linear between the measured points.
+`KHR_materials_ior.ior`. The specular factor is neutral at 1.0. The IOR
+defaults to 1.5 and scales the share through the
+Fresnel F0 ratio to IOR 1.5. The diffuse weight follows a table computed at that
+neutral level from the specular lobe's exact-Fresnel, height-correlated
+masking-shadowing and multiple-scatter reflectance. The table is indexed by the
+bounce surface's roughness and its outgoing view cosine, the cosine between the
+surface normal and the direction toward the previous path vertex, in 0.05 steps
+and bilinear between them.
 
-The measured quantity is the diffuse retention at normal incidence. Its
-complement is the normal-incidence specular share, not the lobe's average over
-the sphere: the uniform panels measured the normal-direction value.
+The tabled quantity is the diffuse retention at that view: one minus the lobe's
+directional reflectance, so the diffuse and specular shares together return the
+incoming light. The reflectance grows toward grazing, more so on smooth
+surfaces; a single roughness-only share would leave the smooth and grazing
+bounces over-provided.
 
-The specular factor scales the share: 1.0 keeps the measured share, 0 leaves
+The specular factor scales the share: 1.0 keeps the tabled share, 0 leaves
 the whole diffuse lobe, and a factor above the neutral enlarges the share. The
 factor scales both ends of the Fresnel curve, so a factor of zero reflects
-nothing at any angle. The diffuse weight takes the remainder. At an indirect hit, a dielectric reflects
-its diffuse colour times that remaining weight and a directional GGX specular
-lobe. The lobe keeps its Fresnel rise toward grazing; it is sampled into the
-path and its reflection continues to the next surface, so specular
-interreflection is traced. The continuation depth is `glossyBounces` in the bake
-description; the map's specular content saturates by depth two, and the default
-depth has headroom. A metal reflects its base colour on the single
+nothing at any angle. The diffuse weight takes the remainder. When
+`specularTransport` is off there is no specular share to remove, so a bounce
+surface keeps the full diffuse albedo and the attenuation is not applied. At an
+indirect hit, a dielectric reflects its diffuse colour times that remaining
+weight and a directional GGX specular lobe. The lobe keeps its Fresnel rise
+toward grazing; it is sampled into the path and its reflection continues to the
+next surface, so specular interreflection is traced. The continuation depth is
+`glossyBounces` in the bake description; the map's specular content saturates
+by depth two, and the default depth has headroom. A metal reflects its base
+colour on the single
 scatter and its base colour squared on the multiple scatter, because the
 multiple lobe reflects at least twice. A rough coloured metal is therefore
 darker than its base, and the two terms restore the white lobe's unit energy.

@@ -10,13 +10,19 @@
 //! triangle. The software variant walks a binary hierarchy over the same flat
 //! triangles and needs no ray-query feature. The shading, light sampling and
 //! mask test are the same source in both variants.
+//!
+//! The hierarchy also resolves a ray that meets a triangle which can tie with
+//! another surface at the same distance, from a shared contact or a coplanar
+//! overlap. The structure build can commit either surface, in an order that
+//! differs between processes, so those hits take the deterministic traversal.
 
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
+use tandoor_core::RowRange;
 use tandoor_core::bake::{BakeDescription, LightMode, PageLights};
-use tandoor_core::bvh::Bvh;
+use tandoor_core::bvh::{Bvh, LEAF_FLAG};
 use tandoor_core::direction::DirectionLight;
 use tandoor_core::light::{Extent, LightSet, kind_index};
 use tandoor_core::raster::Rasterised;
@@ -33,7 +39,7 @@ use wgpu::{
     TextureUsages, TextureView, TextureViewDimension,
 };
 
-use crate::scene::{NO_SHADOW_MASK, SHADOW_MASK, UploadedScene};
+use crate::scene::{NO_SHADOW_MASK, SHADOW_MASK, UploadedScene, canonical_vertices};
 
 const WORKGROUP: u32 = 64;
 /// The hardware path keeps each submit well under the watchdog limit.
@@ -42,6 +48,10 @@ const HARDWARE_BAND_ROWS: u32 = 512;
 const SOFTWARE_BAND_ROWS: u32 = 256;
 const EMPTY_STORAGE_BYTES: usize = 32;
 const VARIANT_MARKER: &str = "// INSERT: trace_ray";
+/// The high bit of a triangle's mask marks a surface that can tie with
+/// another surface at the same hit distance. The ray masks use the low
+/// eight bits, so the flag never selects a surface.
+const AMBIGUOUS_FLAG: u32 = 0x8000_0000;
 /// The most ray-accounting work one direction dispatch may hold, so its 32-bit
 /// counter cannot wrap.
 const DIRECTION_MAX_TEXELS: usize = 1 << 20;
@@ -51,6 +61,14 @@ const DIRECTION_MAX_TEXELS: usize = 1 << 20;
 const HARDWARE_BODY: &str = r#"
 @group(0) @binding(11) var<storage, read> triangle_starts: array<u32>;
 @group(0) @binding(12) var accel: acceleration_structure;
+
+/// A hit whose smallest barycentric weight is below this value lies on an
+/// edge that another triangle may also claim.
+const EDGE_TIE: f32 = 0.00001;
+/// A hit within this fraction of its ray distance from a triangle edge lies
+/// on an edge that another triangle may also claim. The world-space check
+/// protects thin triangles as well as large ones.
+const EDGE_TIE_DISTANCE: f32 = 1e-5;
 
 fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
     var query: ray_query;
@@ -64,79 +82,48 @@ fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
     // builds, so recompute them from the committed triangle with the same
     // watertight test the software path uses.
     let triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
+    // Two surfaces that can tie carry the same hit distance, and the
+    // structure build may commit either one. Walk the deterministic hierarchy
+    // instead, so the choice does not depend on the build.
+    if (triangles[triangle].info.z & AMBIGUOUS_FLAG) != 0u {
+        return software_trace_ray(origin, direction, t_max, mask);
+    }
     let recomputed = intersect_triangle(origin, direction, triangles[triangle]);
     if recomputed.hit == 0u {
-        return miss();
+        // A boundary triangle that our watertight test rejects can still be
+        // the committed one in another build, whose neighbour answers a hit.
+        // Walk the hierarchy so both builds answer the same way.
+        return software_trace_ray(origin, direction, t_max, mask);
+    }
+    // A hit near a triangle edge belongs to either neighbouring triangle, and
+    // the structure build may commit either one. Walk the deterministic
+    // hierarchy so the choice does not depend on the build.
+    let committed = triangles[triangle];
+    let edge_a = committed.p1.xyz - committed.p0.xyz;
+    let edge_b = committed.p2.xyz - committed.p0.xyz;
+    let double_area = length(cross(edge_a, edge_b));
+    let h0 = 1.0 - recomputed.bary.x - recomputed.bary.y;
+    let h1 = recomputed.bary.x;
+    let h2 = recomputed.bary.y;
+    let edge0 = max(length(committed.p2.xyz - committed.p1.xyz), 1e-20);
+    let edge1 = max(length(committed.p0.xyz - committed.p2.xyz), 1e-20);
+    let edge2 = max(length(committed.p1.xyz - committed.p0.xyz), 1e-20);
+    let edge_distance = min(
+        min(abs(h0) * double_area / edge0, abs(h1) * double_area / edge1),
+        abs(h2) * double_area / edge2,
+    );
+    let smallest = min(h0, min(h1, h2));
+    if smallest < EDGE_TIE || edge_distance < EDGE_TIE_DISTANCE * max(1.0, recomputed.t) {
+        return software_trace_ray(origin, direction, t_max, mask);
     }
     return Hit(1u, triangle, recomputed.bary, recomputed.front);
 }
 "#;
 
-/// The software variant walks the binary hierarchy and uses no ray-query type.
+/// The software variant walks the binary hierarchy in the shared source.
 const SOFTWARE_BODY: &str = r#"
-struct BvhNode {
-    min: vec3f,
-    left: u32,
-    max: vec3f,
-    right: u32,
-};
-
-@group(0) @binding(7) var<storage, read> bvh_nodes: array<BvhNode>;
-@group(0) @binding(8) var<storage, read> bvh_order: array<u32>;
-
-const LEAF_FLAG: u32 = 0x80000000u;
-const STACK_SIZE: u32 = 64u;
-
-fn box_hit(node: BvhNode, origin: vec3f, inverse: vec3f, t_max: f32) -> bool {
-    let first = (node.min - origin) * inverse;
-    let second = (node.max - origin) * inverse;
-    let low = min(first, second);
-    let high = max(first, second);
-    let near = max(max(low.x, low.y), max(low.z, T_MIN));
-    let far = min(min(high.x, high.y), min(high.z, t_max));
-    return near <= far;
-}
-
 fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, cull_mask: u32) -> Hit {
-    let inverse = 1.0 / direction;
-    var best = miss();
-    var best_t = t_max;
-    var stack: array<u32, STACK_SIZE>;
-    var top = 0u;
-    stack[0] = 0u;
-    top = 1u;
-    loop {
-        if top == 0u {
-            break;
-        }
-        top = top - 1u;
-        let node = bvh_nodes[stack[top]];
-        if !box_hit(node, origin, inverse, best_t) {
-            continue;
-        }
-        if (node.left & LEAF_FLAG) != 0u {
-            let first = node.left & ~LEAF_FLAG;
-            let count = node.right;
-            for (var index = 0u; index < count; index = index + 1u) {
-                let triangle_id = bvh_order[first + index];
-                let triangle = triangles[triangle_id];
-                if (triangle.info.z & cull_mask) == 0u {
-                    continue;
-                }
-                let result = intersect_triangle(origin, direction, triangle);
-                if result.hit != 0u && result.t < best_t {
-                    best_t = result.t;
-                    best = Hit(1u, triangle_id, result.bary, result.front);
-                }
-            }
-        } else {
-            stack[top] = node.left;
-            top = top + 1u;
-            stack[top] = node.right;
-            top = top + 1u;
-        }
-    }
-    return best;
+    return software_trace_ray(origin, direction, t_max, cull_mask);
 }
 "#;
 
@@ -325,6 +312,14 @@ pub struct ProbeHit {
 }
 
 /// The floats in one per-path diagnostic record.
+///
+/// The slots are the page, path, bounce, light kind, choice index and choice
+/// inverse (0 to 5), the sampled light contribution RGB (6 to 8), the diffuse
+/// albedo RGB (9 to 11), the specular lobe RGB (12 to 14), the path throughput
+/// RGB (15 to 17), the value entering the shadow and clamp step RGB (18 to 20),
+/// the sampled RGB (21 to 23), the hit point xyz (24 to 26), the hit normal xyz
+/// (27 to 29), one when the path has taken a specular continuation (30) and a
+/// reserved slot (31).
 pub const DEBUG_STRIDE: usize = 32;
 
 /// The selected page texels and caps for the per-path diagnostic.
@@ -367,6 +362,10 @@ pub struct TraceInputs<'a> {
     /// sets this so the manifest can state the banded footprint rule; the
     /// facade keeps the per-hit histogram in its report only when asked.
     pub footprint_distance: bool,
+    /// The diagnostic row range, or none for the full page. A row-range trace
+    /// runs only the full-width bands that intersect these rows, so the probe
+    /// can reproduce the page's values there without tracing the rest.
+    pub rows: Option<RowRange>,
 }
 
 /// The direction page and the lights that build it.
@@ -417,6 +416,9 @@ pub struct TraceReport {
     pub rays: u64,
     pub seconds: f64,
     pub bands: Vec<BandTiming>,
+    /// The page rows the trace covered: the full page normally, or the whole
+    /// bands intersecting a diagnostic row range.
+    pub traced_rows: (u32, u32),
     /// The secondary-hit counts that the chart mask produced.
     pub footprint: FootprintCounts,
     /// The checked and outside counts for each target, in target order. Every
@@ -424,7 +426,7 @@ pub struct TraceReport {
     pub targets: Vec<TargetFootprint>,
     /// The number of software hierarchy nodes, or 0 for the hardware path.
     pub bvh_nodes: usize,
-    /// The software hierarchy's build time, or 0 for the hardware path.
+    /// The deterministic hierarchy's build time.
     pub bvh_seconds: f64,
     /// The direction map, when the bake made one.
     pub direction: Option<DirectionTrace>,
@@ -716,6 +718,20 @@ fn trace_page_batched(
         .min(inputs.bake.settings.bounces);
     let width = inputs.raster.width;
     let height = inputs.raster.height;
+    if let Some(rows) = inputs.rows {
+        anyhow::ensure!(
+            rows.start < rows.end,
+            "the row range {}:{} must have START < END",
+            rows.start,
+            rows.end
+        );
+        anyhow::ensure!(
+            rows.end <= height,
+            "the row range {}:{} ends above the page height {height}",
+            rows.start,
+            rows.end
+        );
+    }
     // The loader's ring is a UV distance; the kernel compares it against the
     // squared distance map, which is in this page's texels.
     let band_squared = tandoor_core::footprint::band_squared(
@@ -729,6 +745,7 @@ fn trace_page_batched(
     } else {
         HARDWARE_BAND_ROWS
     };
+    let (first_band_row, last_band_row) = selected_band_rows(inputs.rows, height, band_rows);
     let page_bytes = width as u64 * height as u64 * 16;
     let (
         output,
@@ -845,7 +862,7 @@ fn trace_page_batched(
             &vec![0_u8; trace.distance_bucket_bytes as usize],
         );
     }
-    for row_start in (0..height).step_by(band_rows as usize) {
+    for row_start in (first_band_row..last_band_row).step_by(band_rows as usize) {
         let row_end = (row_start + band_rows).min(height);
         let page_start = row_start as usize * width as usize;
         let page_end = row_end as usize * width as usize;
@@ -857,7 +874,8 @@ fn trace_page_batched(
             .raster
             .texels
             .partition_point(|texel| (texel.page as usize) < page_end);
-        let fraction = row_end as f32 / height as f32;
+        let traced_span = last_band_row.saturating_sub(first_band_row).max(1);
+        let fraction = row_end.saturating_sub(first_band_row) as f32 / traced_span as f32;
         if start == end {
             // The band holds no valid texels, but its rows still complete the
             // page. Report them so the final event finishes at one.
@@ -1036,7 +1054,13 @@ fn trace_page_batched(
         read_values::<[f32; 4]>(device, &readback, page_bytes)
     })?;
     if batched {
-        ensure_finalized(page_name, width, inputs.raster, &radiance)?;
+        ensure_finalized(
+            page_name,
+            width,
+            (first_band_row, last_band_row),
+            inputs.raster,
+            &radiance,
+        )?;
     }
     let seconds = started.elapsed().as_secs_f64();
 
@@ -1162,13 +1186,18 @@ fn trace_page_batched(
             rays: ray_total,
             seconds,
             bands,
+            traced_rows: (first_band_row, last_band_row),
             footprint: FootprintCounts {
                 checked_hits: checked_total,
                 outside_chart_hits: outside_total,
                 mask_bytes: trace.mask_bytes,
             },
             targets,
-            bvh_nodes: trace.bvh.as_ref().map_or(0, |bvh| bvh.nodes().len()),
+            bvh_nodes: if trace.software {
+                trace.bvh.nodes().len()
+            } else {
+                0
+            },
             bvh_seconds: trace.bvh_seconds,
             direction,
             footprint_distance,
@@ -1643,11 +1672,10 @@ struct GpuTrace {
     starts: Buffer,
     /// The material texture arrays and the layer that each image uses.
     textures: UploadedTextures,
-    /// The software hierarchy's nodes, or none on the hardware path.
-    bvh_nodes: Option<Buffer>,
-    /// The software hierarchy's triangle order, or none on the hardware path.
-    bvh_order: Option<Buffer>,
-    bvh: Option<Bvh>,
+    /// The deterministic hierarchy's packed words: the node count, the nodes
+    /// and the triangle order.
+    hierarchy: Buffer,
+    bvh: Bvh,
     bvh_seconds: f64,
     light_count: u32,
     direct_count: u32,
@@ -1694,7 +1722,14 @@ impl GpuTrace {
             anyhow::bail!("the hardware path needs acceleration structures");
         }
         let (target_indices, target_meshes) = target_order(inputs.scene);
-        let triangles = triangle_records(inputs.scene, inputs.raster, &target_indices)?;
+        let (bvh, bvh_seconds) = build_hierarchy(inputs.raster);
+        let ambiguous = ambiguous_triangles(inputs.raster, &bvh);
+        let mut triangles = triangle_records(inputs.scene, inputs.raster, &target_indices)?;
+        for (record, &can_tie) in triangles.iter_mut().zip(&ambiguous) {
+            if can_tie {
+                record.info[2] |= AMBIGUOUS_FLAG;
+            }
+        }
         let textures = upload_textures(device, queue, inputs.scene)?;
         let textures_memory = texture_memory(inputs.scene)?;
         let materials = material_records(inputs.scene, &textures);
@@ -1714,8 +1749,10 @@ impl GpuTrace {
                 .map(|mesh| inputs.raster.mesh_triangle_start[mesh.scene_mesh])
                 .collect()
         };
-        let (bvh_nodes, bvh_order, bvh, bvh_seconds) =
-            soft_structure(device, inputs.raster, software);
+        // Both paths can walk the hierarchy: the software path for every ray,
+        // and the hardware path whenever a hit lands on an edge or a triangle
+        // our watertight test rejects. Upload it for every bake.
+        let hierarchy = soft_structure(device, &bvh);
 
         let texel_buffer = create_storage(
             device,
@@ -1939,8 +1976,7 @@ impl GpuTrace {
             direction_offset,
             starts: starts_buffer,
             textures,
-            bvh_nodes,
-            bvh_order,
+            hierarchy,
             bvh,
             bvh_seconds,
             light_count: tables.records.len() as u32,
@@ -1998,25 +2034,10 @@ impl GpuTrace {
                     resource: self.ray_counter.as_entire_binding(),
                 },
             ];
-            if self.software {
-                // The hierarchy buffers exist only when the software path runs.
-                entries.push(BindGroupEntry {
-                    binding: 7,
-                    resource: self
-                        .bvh_nodes
-                        .as_ref()
-                        .expect("the software path keeps its hierarchy nodes")
-                        .as_entire_binding(),
-                });
-                entries.push(BindGroupEntry {
-                    binding: 8,
-                    resource: self
-                        .bvh_order
-                        .as_ref()
-                        .expect("the software path keeps its triangle order")
-                        .as_entire_binding(),
-                });
-            }
+            entries.push(BindGroupEntry {
+                binding: 7,
+                resource: self.hierarchy.as_entire_binding(),
+            });
             entries.extend([
                 BindGroupEntry {
                     binding: 9,
@@ -2299,14 +2320,592 @@ fn triangle_records(
         .collect())
 }
 
-fn soft_structure(
-    device: &Device,
-    raster: &Rasterised,
-    software: bool,
-) -> (Option<Buffer>, Option<Buffer>, Option<Bvh>, f64) {
-    if !software {
-        return (None, None, None, 0.0);
+/// The unit normal of a triangle, or zero when its corners are collinear.
+fn plane_normal(positions: [[f32; 3]; 3]) -> [f32; 3] {
+    let edge_a = [
+        positions[1][0] - positions[0][0],
+        positions[1][1] - positions[0][1],
+        positions[1][2] - positions[0][2],
+    ];
+    let edge_b = [
+        positions[2][0] - positions[0][0],
+        positions[2][1] - positions[0][1],
+        positions[2][2] - positions[0][2],
+    ];
+    let normal = [
+        edge_a[1] * edge_b[2] - edge_a[2] * edge_b[1],
+        edge_a[2] * edge_b[0] - edge_a[0] * edge_b[2],
+        edge_a[0] * edge_b[1] - edge_a[1] * edge_b[0],
+    ];
+    let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    if length == 0.0 || !length.is_finite() {
+        return [0.0; 3];
     }
+    [normal[0] / length, normal[1] / length, normal[2] / length]
+}
+
+/// The signed area of a polygon in the plane.
+fn signed_area(polygon: &[[f32; 2]]) -> f32 {
+    let mut area = 0.0;
+    for index in 0..polygon.len() {
+        let current = polygon[index];
+        let next = polygon[(index + 1) % polygon.len()];
+        area += current[0] * next[1] - next[0] * current[1];
+    }
+    area * 0.5
+}
+
+/// The side of the directed line from `a` to `b` that a point lies on.
+fn side_of(a: [f32; 2], b: [f32; 2], point: [f32; 2]) -> f32 {
+    (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0])
+}
+
+/// Where a segment crosses a directed line, from its two side values.
+fn crossing(previous: [f32; 2], current: [f32; 2], before: f32, after: f32) -> [f32; 2] {
+    let share = before / (before - after);
+    [
+        previous[0] + (current[0] - previous[0]) * share,
+        previous[1] + (current[1] - previous[1]) * share,
+    ]
+}
+
+/// Keep the part of a polygon on the left of a directed edge.
+fn clip_polygon(polygon: &[[f32; 2]], a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]> {
+    let mut kept = Vec::with_capacity(polygon.len() + 1);
+    for index in 0..polygon.len() {
+        let current = polygon[index];
+        let previous = polygon[(index + polygon.len() - 1) % polygon.len()];
+        let current_side = side_of(a, b, current);
+        let previous_side = side_of(a, b, previous);
+        if current_side >= 0.0 {
+            if previous_side < 0.0 {
+                kept.push(crossing(previous, current, previous_side, current_side));
+            }
+            kept.push(current);
+        } else if previous_side >= 0.0 {
+            kept.push(crossing(previous, current, previous_side, current_side));
+        }
+    }
+    kept
+}
+
+/// The smallest coplanar overlap area, in square metres, treated as a shared
+/// patch rather than float clipping noise.
+const COPLANAR_OVERLAP_FLOOR: f32 = 1e-14;
+
+/// The area that two coplanar triangles share.
+///
+/// Two triangles that only meet at an edge or a corner share no area, so a
+/// subdivided surface does not flag its own neighbours.
+fn coplanar_overlap_area(normal: [f32; 3], first: [[f32; 3]; 3], second: [[f32; 3]; 3]) -> f32 {
+    // Project onto the plane's two widest axes, so no triangle collapses.
+    let mut drop = 0;
+    for axis in 1..3 {
+        if normal[axis].abs() > normal[drop].abs() {
+            drop = axis;
+        }
+    }
+    let project = |point: [f32; 3]| -> [f32; 2] {
+        match drop {
+            0 => [point[1], point[2]],
+            1 => [point[0], point[2]],
+            _ => [point[0], point[1]],
+        }
+    };
+    let mut polygon: Vec<[f32; 2]> = first.iter().map(|&point| project(point)).collect();
+    let mut clip: Vec<[f32; 2]> = second.iter().map(|&point| project(point)).collect();
+    if signed_area(&clip) < 0.0 {
+        clip.reverse();
+    }
+    for edge in 0..3 {
+        polygon = clip_polygon(&polygon, clip[edge], clip[(edge + 1) % 3]);
+        if polygon.is_empty() {
+            return 0.0;
+        }
+    }
+    signed_area(&polygon).abs()
+}
+
+/// The distance from a point to a plane through a known point.
+fn plane_distance(normal: [f32; 3], origin: [f32; 3], point: [f32; 3]) -> f32 {
+    (normal[0] * (point[0] - origin[0])
+        + normal[1] * (point[1] - origin[1])
+        + normal[2] * (point[2] - origin[2]))
+        .abs()
+}
+
+/// True when every corner of a triangle lies within `tolerance` of a plane.
+fn triangle_coplanar(
+    positions: [[f32; 3]; 3],
+    origin: [f32; 3],
+    normal: [f32; 3],
+    tolerance: f32,
+) -> bool {
+    positions
+        .iter()
+        .all(|&point| plane_distance(normal, origin, point) <= tolerance)
+}
+
+/// The dot product of two three-component vectors.
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// The cross product of two three-component vectors.
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// The vector from one point to another.
+fn offset3(end: [f32; 3], start: [f32; 3]) -> [f32; 3] {
+    [end[0] - start[0], end[1] - start[1], end[2] - start[2]]
+}
+
+/// The squared distance between two points.
+fn distance_squared(first: [f32; 3], second: [f32; 3]) -> f32 {
+    let delta = offset3(first, second);
+    dot3(delta, delta)
+}
+
+/// The point where a segment meets a triangle, its boundary included.
+///
+/// The point lets a caller tell contact at a known corner from a meeting
+/// anywhere else along the segment.
+fn segment_triangle_contact(
+    start: [f32; 3],
+    end: [f32; 3],
+    triangle: [[f32; 3]; 3],
+) -> Option<[f32; 3]> {
+    let direction = offset3(end, start);
+    let edge_a = offset3(triangle[1], triangle[0]);
+    let edge_b = offset3(triangle[2], triangle[0]);
+    let normal = cross3(direction, edge_b);
+    let determinant = dot3(edge_a, normal);
+    if determinant.abs() < 1e-12 {
+        return None;
+    }
+    let inverse = 1.0 / determinant;
+    let from_corner = offset3(start, triangle[0]);
+    let second = inverse * dot3(from_corner, normal);
+    if second < -1e-6 || second > 1.0 + 1e-6 {
+        return None;
+    }
+    let across = cross3(from_corner, edge_a);
+    let third = inverse * dot3(direction, across);
+    if third < -1e-6 || second + third > 1.0 + 1e-6 {
+        return None;
+    }
+    let along = inverse * dot3(edge_b, across);
+    if !(-1e-6..=1.0 + 1e-6).contains(&along) {
+        return None;
+    }
+    Some([
+        start[0] + along * direction[0],
+        start[1] + along * direction[1],
+        start[2] + along * direction[2],
+    ])
+}
+
+/// True when a point lies within `tolerance` of one of `corners`.
+fn near_corner(point: [f32; 3], corners: &[[f32; 3]], tolerance: f32) -> bool {
+    corners
+        .iter()
+        .any(|&corner| distance_squared(point, corner) <= tolerance * tolerance)
+}
+
+/// True when two triangles cross or touch away from the corners they share.
+///
+/// A ray that meets the line where the surfaces intersect can take the same
+/// distance to either triangle, so both are treated as ties. Two triangles of
+/// one mesh meet at a shared corner by ordinary adjacency, so contact within
+/// the seam tolerance of a shared corner does not count; a meeting anywhere
+/// else is a crossing.
+fn triangles_intersect(
+    first: [[f32; 3]; 3],
+    second: [[f32; 3]; 3],
+    shared: &[[f32; 3]],
+    seam_tolerance: f32,
+) -> bool {
+    for edge in 0..3 {
+        for (start, end, triangle) in [
+            (first[edge], first[(edge + 1) % 3], second),
+            (second[edge], second[(edge + 1) % 3], first),
+        ] {
+            if let Some(contact) = segment_triangle_contact(start, end, triangle)
+                && !near_corner(contact, shared, seam_tolerance)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when a point lies strictly inside a triangle by `tolerance`.
+///
+/// A shared corner of two adjacent triangles lies on the boundary, so the
+/// strict test keeps a same-mesh pair from marking the whole mesh.
+fn point_inside_triangle(
+    point: [f32; 3],
+    triangle: [[f32; 3]; 3],
+    normal: [f32; 3],
+    tolerance: f32,
+) -> bool {
+    if plane_distance(normal, triangle[0], point) > tolerance {
+        return false;
+    }
+    for edge in 0..3 {
+        let start = triangle[edge];
+        let end = triangle[(edge + 1) % 3];
+        let along = offset3(end, start);
+        let length = dot3(along, along).sqrt();
+        if length == 0.0 {
+            return false;
+        }
+        let to_point = offset3(point, start);
+        let across = dot3(cross3(along, to_point), normal) / length;
+        if across < tolerance {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when one of a triangle's corners lies strictly inside another's face.
+fn corner_inside_surface(
+    corners: [[f32; 3]; 3],
+    surface: [[f32; 3]; 3],
+    normal: [f32; 3],
+    tolerance: f32,
+) -> bool {
+    corners
+        .iter()
+        .any(|&point| point_inside_triangle(point, surface, normal, tolerance))
+}
+
+/// True when a point lies on a triangle's face within `tolerance`.
+fn point_meets_triangle(
+    point: [f32; 3],
+    triangle: [[f32; 3]; 3],
+    normal: [f32; 3],
+    tolerance: f32,
+) -> bool {
+    if plane_distance(normal, triangle[0], point) > tolerance {
+        return false;
+    }
+    for edge in 0..3 {
+        let start = triangle[edge];
+        let end = triangle[(edge + 1) % 3];
+        let along = offset3(end, start);
+        let length = dot3(along, along).sqrt();
+        if length == 0.0 {
+            continue;
+        }
+        let to_point = offset3(point, start);
+        let across = dot3(cross3(along, to_point), normal) / length;
+        if across < -tolerance {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when one of a triangle's corners lies on another triangle's face.
+///
+/// A T-junction ends one surface on another without sharing a corner or a
+/// plane, so the corner and coplanar passes miss it.
+fn corner_meets_surface(
+    corners: [[f32; 3]; 3],
+    surface: [[f32; 3]; 3],
+    normal: [f32; 3],
+    tolerance: f32,
+) -> bool {
+    corners
+        .iter()
+        .any(|&point| point_meets_triangle(point, surface, normal, tolerance))
+}
+
+/// Mark the triangles whose surface can tie with another surface.
+///
+/// A ray that meets such a triangle takes the deterministic hierarchy,
+/// because the hardware structure build can commit either surface at the same
+/// distance and the choice can differ between processes. Two shapes make a
+/// tie: a corner that two meshes share, and two coplanar surfaces that overlap
+/// in area, in one mesh or across meshes. The set over-approximates the ties,
+/// so a flagged ray still takes the exact nearest hit.
+fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
+    let triangles = &raster.triangles;
+    let mut flagged = vec![false; triangles.len()];
+    if triangles.is_empty() {
+        return flagged;
+    }
+
+    // A triangle that repeats an earlier one exactly is collapsed from the
+    // hardware structure, so it cannot take part in a tie.
+    let mut present = vec![false; triangles.len()];
+    let mut seen = std::collections::HashSet::new();
+    for (index, triangle) in triangles.iter().enumerate() {
+        present[index] = seen.insert(canonical_vertices(triangle.positions));
+    }
+
+    // Every triangle at a corner that two meshes share can return the same
+    // distance to a ray through the contact, so flag both sides.
+    let mut corners: Vec<([u32; 3], u32, u32)> = Vec::with_capacity(triangles.len() * 3);
+    for (index, triangle) in triangles.iter().enumerate() {
+        if !present[index] {
+            continue;
+        }
+        for position in triangle.positions {
+            corners.push((position.map(f32::to_bits), triangle.mesh, index as u32));
+        }
+    }
+    corners.sort_unstable_by_key(|entry| entry.0);
+    let mut start = 0;
+    while start < corners.len() {
+        let mut end = start + 1;
+        while end < corners.len() && corners[end].0 == corners[start].0 {
+            end += 1;
+        }
+        let first_mesh = corners[start].1;
+        if corners[start..end]
+            .iter()
+            .any(|entry| entry.1 != first_mesh)
+        {
+            for entry in &corners[start..end] {
+                flagged[entry.2 as usize] = true;
+            }
+        }
+        start = end;
+    }
+
+    // Two nearly coplanar surfaces that overlap can return the same distance.
+    // Walk pairs of hierarchy nodes whose bounds overlap, so only nearby
+    // triangles are compared.
+    let mut bounds = Vec::with_capacity(triangles.len());
+    for triangle in triangles {
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for position in triangle.positions {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(position[axis]);
+                max[axis] = max[axis].max(position[axis]);
+            }
+        }
+        bounds.push((min, max, plane_normal(triangle.positions)));
+    }
+    let mut scene_min = [f32::INFINITY; 3];
+    let mut scene_max = [f32::NEG_INFINITY; 3];
+    for (min, max, _) in &bounds {
+        for axis in 0..3 {
+            scene_min[axis] = scene_min[axis].min(min[axis]);
+            scene_max[axis] = scene_max[axis].max(max[axis]);
+        }
+    }
+    let extent = (0..3)
+        .map(|axis| scene_max[axis] - scene_min[axis])
+        .fold(0.0_f32, f32::max);
+    let tolerance = (extent * 1e-4).max(1e-6);
+
+    let node_overlaps = |first: usize, second: usize| -> bool {
+        let a = &bvh.nodes()[first];
+        let b = &bvh.nodes()[second];
+        (0..3).all(|axis| {
+            a.min[axis] <= b.max[axis] + tolerance && b.min[axis] <= a.max[axis] + tolerance
+        })
+    };
+    let mut stack: Vec<(u32, u32)> = vec![(0, 0)];
+    let mut test_pair = |index: usize, other: usize| {
+        if index == other || !present[index] || !present[other] {
+            return;
+        }
+        let (min, max, normal) = bounds[index];
+        let other_min = bounds[other].0;
+        let other_max = bounds[other].1;
+        let apart = other_min[0] > max[0] + tolerance
+            || min[0] > other_max[0] + tolerance
+            || other_min[1] > max[1] + tolerance
+            || min[1] > other_max[1] + tolerance
+            || other_min[2] > max[2] + tolerance
+            || min[2] > other_max[2] + tolerance;
+        if apart {
+            return;
+        }
+        let other_normal = bounds[other].2;
+        let alignment =
+            normal[0] * other_normal[0] + normal[1] * other_normal[1] + normal[2] * other_normal[2];
+        // Two triangles whose planes agree within the face tolerance never
+        // cross each other's plane, so their tie comes from an overlap in
+        // area. Every other pair may cross, whatever the angle between the
+        // normals.
+        let second_plane = triangle_coplanar(
+            triangles[other].positions,
+            triangles[index].positions[0],
+            normal,
+            tolerance,
+        );
+        let first_plane = triangle_coplanar(
+            triangles[index].positions,
+            triangles[other].positions[0],
+            other_normal,
+            tolerance,
+        );
+        let coplanar = second_plane && first_plane;
+        if !coplanar {
+            let same_mesh = triangles[other].mesh == triangles[index].mesh;
+            // Two triangles inside one mesh that share a corner are the
+            // ordinary vertex fan. The comparison uses a seam tolerance much
+            // smaller than the face tolerance, with an absolute floor that
+            // keeps a last-bit watertight seam shared. Contact within the seam
+            // tolerance of the corner is adjacency, not a crossing.
+            let seam_tolerance = (tolerance * 0.01).max(1e-8);
+            let mut shared = [[0.0_f32; 3]; 3];
+            let mut shared_count = 0;
+            if same_mesh {
+                for corner in triangles[index].positions {
+                    if triangles[other].positions.iter().any(|&other_corner| {
+                        distance_squared(corner, other_corner) <= seam_tolerance * seam_tolerance
+                    }) {
+                        shared[shared_count] = corner;
+                        shared_count += 1;
+                    }
+                }
+            }
+            let shared = &shared[..shared_count];
+            // Surfaces that cross or touch meet on a line where a ray can take
+            // the same distance to either one. The test runs for every
+            // non-coplanar pair, so a shallow crossing cannot fall between it
+            // and the coplanar test.
+            if triangles_intersect(
+                triangles[index].positions,
+                triangles[other].positions,
+                shared,
+                seam_tolerance,
+            ) {
+                flagged[index] = true;
+                flagged[other] = true;
+                return;
+            }
+            if alignment.abs() < 0.999 {
+                let touching = other_min[0] <= max[0]
+                    && min[0] <= other_max[0]
+                    && other_min[1] <= max[1]
+                    && min[1] <= other_max[1]
+                    && other_min[2] <= max[2]
+                    && min[2] <= other_max[2];
+                if touching {
+                    // A corner of one triangle that lies strictly inside
+                    // another of the same mesh, with no shared corner, is a
+                    // T-junction. The boundary case is the ordinary adjacency
+                    // of two triangles that share a corner, so that pair is
+                    // left to the crossing test.
+                    if same_mesh
+                        && shared.is_empty()
+                        && (corner_inside_surface(
+                            triangles[index].positions,
+                            triangles[other].positions,
+                            other_normal,
+                            tolerance,
+                        ) || corner_inside_surface(
+                            triangles[other].positions,
+                            triangles[index].positions,
+                            normal,
+                            tolerance,
+                        ))
+                    {
+                        flagged[index] = true;
+                        flagged[other] = true;
+                    }
+                    return;
+                }
+                if same_mesh {
+                    return;
+                }
+                if corner_meets_surface(
+                    triangles[index].positions,
+                    triangles[other].positions,
+                    other_normal,
+                    tolerance,
+                ) || corner_meets_surface(
+                    triangles[other].positions,
+                    triangles[index].positions,
+                    normal,
+                    tolerance,
+                ) {
+                    flagged[index] = true;
+                    flagged[other] = true;
+                }
+                return;
+            }
+            return;
+        }
+        // Coplanar surfaces that overlap in area return the same distance to a
+        // ray through the shared patch. Surfaces that only meet at an edge or
+        // a corner share no area, and the edge check in the shader covers a
+        // ray that lands there. Overlap at or below the roundoff floor is
+        // float clipping noise, not a shared patch.
+        if coplanar_overlap_area(
+            normal,
+            triangles[index].positions,
+            triangles[other].positions,
+        ) > COPLANAR_OVERLAP_FLOOR
+        {
+            flagged[index] = true;
+            flagged[other] = true;
+        }
+    };
+    while let Some((first, second)) = stack.pop() {
+        if !node_overlaps(first as usize, second as usize) {
+            continue;
+        }
+        let nodes = bvh.nodes();
+        let a = &nodes[first as usize];
+        let b = &nodes[second as usize];
+        let a_leaf = Bvh::is_leaf(a);
+        let b_leaf = Bvh::is_leaf(b);
+        if a_leaf && b_leaf {
+            let a_first = (a.left & !LEAF_FLAG) as usize;
+            let b_first = (b.left & !LEAF_FLAG) as usize;
+            for left in 0..a.right as usize {
+                for right in 0..b.right as usize {
+                    if first == second && left >= right {
+                        continue;
+                    }
+                    let left_triangle = bvh.order()[a_first + left] as usize;
+                    let right_triangle = bvh.order()[b_first + right] as usize;
+                    test_pair(left_triangle, right_triangle);
+                }
+            }
+        } else if a_leaf {
+            stack.push((first, b.left));
+            stack.push((first, b.right));
+        } else if b_leaf {
+            stack.push((a.left, second));
+            stack.push((a.right, second));
+        } else if first == second {
+            stack.push((a.left, a.left));
+            stack.push((a.left, a.right));
+            stack.push((a.right, a.right));
+        } else {
+            stack.push((a.left, b.left));
+            stack.push((a.left, b.right));
+            stack.push((a.right, b.left));
+            stack.push((a.right, b.right));
+        }
+    }
+
+    flagged
+}
+
+/// Build the deterministic hierarchy over the flat triangle list.
+///
+/// Both paths may walk it: the software path walks it for every ray, and the
+/// hardware path walks it for a ray that meets a triangle that can tie with
+/// another surface. The ambiguity scan also uses it to find nearby triangles.
+fn build_hierarchy(raster: &Rasterised) -> (Bvh, f64) {
     let started = Instant::now();
     let triangles: Vec<[[f32; 3]; 3]> = raster
         .triangles
@@ -2314,10 +2913,19 @@ fn soft_structure(
         .map(|triangle| triangle.positions)
         .collect();
     let bvh = Bvh::build(&triangles);
-    let seconds = started.elapsed().as_secs_f64();
-    let nodes = create_storage(device, "bvh nodes", bytemuck::cast_slice(bvh.nodes()));
-    let order = create_storage(device, "bvh order", bytemuck::cast_slice(bvh.order()));
-    (Some(nodes), Some(order), Some(bvh), seconds)
+    (bvh, started.elapsed().as_secs_f64())
+}
+
+/// Upload the hierarchy, or a buffer that reports an empty hierarchy.
+///
+/// One buffer holds the node count, the nodes and the triangle order. A single
+/// binding keeps the shader's buffer count inside the device limit.
+fn soft_structure(device: &Device, bvh: &Bvh) -> Buffer {
+    let mut words: Vec<u32> = Vec::with_capacity(1 + bvh.nodes().len() * 8 + bvh.order().len());
+    words.push(bvh.nodes().len() as u32);
+    words.extend_from_slice(bytemuck::cast_slice(bvh.nodes()));
+    words.extend_from_slice(bvh.order());
+    create_storage(device, "bvh", bytemuck::cast_slice(&words))
 }
 
 /// Run `action` inside GPU error scopes and turn any captured fault into a
@@ -2382,13 +2990,23 @@ const FINALIZE_LIST_LIMIT: usize = 16;
 fn ensure_finalized(
     page: &str,
     width: u32,
+    rows: (u32, u32),
     raster: &Rasterised,
     radiance: &[[f32; 4]],
 ) -> Result<()> {
     let width = width.max(1);
+    let page_start = rows.0 as usize * width as usize;
+    let page_end = rows.1 as usize * width as usize;
+    let start = raster
+        .texels
+        .partition_point(|texel| (texel.page as usize) < page_start);
+    let end = raster
+        .texels
+        .partition_point(|texel| (texel.page as usize) < page_end);
+    let traced = &raster.texels[start..end];
     let mut listed = Vec::new();
     let mut missing = 0u64;
-    for texel in &raster.texels {
+    for texel in traced {
         let index = texel.page;
         if radiance
             .get(index as usize)
@@ -2412,8 +3030,28 @@ fn ensure_finalized(
         .copied();
     anyhow::bail!(
         "{}",
-        finalize_error(page, width, &listed, missing, raster.texels.len(), first)
+        finalize_error(page, width, &listed, missing, traced.len(), first)
     )
+}
+
+/// The row span of the full-width bands that intersect a selected row range.
+///
+/// The band grid starts at row zero and keeps the path's fixed band height.
+/// A selected range runs every band it touches, so the traced rows are the
+/// whole bands covering the range.
+fn selected_band_rows(rows: Option<RowRange>, height: u32, band_rows: u32) -> (u32, u32) {
+    match rows {
+        None => (0, height),
+        Some(rows) => {
+            let first = (rows.start / band_rows) * band_rows;
+            let last = rows
+                .end
+                .div_ceil(band_rows)
+                .saturating_mul(band_rows)
+                .min(height);
+            (first.min(height), last)
+        }
+    }
 }
 
 /// The named error for a final write that left shaded texels unwritten.
@@ -3167,8 +3805,9 @@ fn reference_point(raster: &Rasterised) -> [f32; 3] {
     ]
 }
 
-/// The bindings each path uses. The software path binds no acceleration
-/// structure and no instance-to-triangle table.
+/// The bindings each path uses. Both paths read the deterministic hierarchy;
+/// only the hardware path binds an acceleration structure and an
+/// instance-to-triangle table.
 fn bind_group_entries(software: bool) -> Vec<BindGroupLayoutEntry> {
     let mut entries = vec![
         storage_entry(0, true),
@@ -3187,12 +3826,8 @@ fn bind_group_entries(software: bool) -> Vec<BindGroupLayoutEntry> {
             count: None,
         },
         storage_entry(6, false),
+        storage_entry(7, true),
     ];
-    if software {
-        // Only the software body declares the hierarchy.
-        entries.push(storage_entry(7, true));
-        entries.push(storage_entry(8, true));
-    }
     entries.extend([storage_entry(9, true), storage_entry(10, false)]);
     if !software {
         entries.push(storage_entry(11, true));
@@ -3313,6 +3948,7 @@ fn read_values<T: Pod>(device: &Device, buffer: &Buffer, bytes: u64) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tandoor_core::raster::Triangle;
     use tandoor_core::scene::AlphaMode;
     use tandoor_core::texture::TextureTransform;
 
@@ -3444,6 +4080,23 @@ mod tests {
         }
     }
 
+    /// The shader's view-resolved diffuse table and the core copy carry the
+    /// same numbers in the same order.
+    #[test]
+    fn the_specular_energy_table_matches_the_core_copy() {
+        let shader = shader_source(false);
+        let parsed = wgsl_float_array(&shader, "SPECULAR_ENERGY_WEIGHTS");
+        let core: Vec<f32> = tandoor_core::scene::SPECULAR_ENERGY_WEIGHTS
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(parsed.len(), core.len(), "the table length");
+        for (index, (shader_value, core_value)) in parsed.iter().zip(&core).enumerate() {
+            assert_eq!(shader_value, core_value, "the table[{index}]");
+        }
+    }
+
     /// The numbers of one shader array of floats.
     fn wgsl_float_array(source: &str, name: &str) -> Vec<f32> {
         let header = format!("const {name}: array<f32");
@@ -3470,6 +4123,49 @@ mod tests {
         assert!(
             message.contains("a GPU command did not complete"),
             "{message}"
+        );
+    }
+
+    #[test]
+    fn a_row_range_selects_the_bands_that_intersect_it() {
+        assert_eq!(selected_band_rows(None, 4096, 512), (0, 4096));
+        assert_eq!(
+            selected_band_rows(
+                Some(RowRange {
+                    start: 600,
+                    end: 900
+                }),
+                4096,
+                512
+            ),
+            (512, 1024)
+        );
+        assert_eq!(
+            selected_band_rows(Some(RowRange { start: 0, end: 512 }), 4096, 512),
+            (0, 512)
+        );
+        assert_eq!(
+            selected_band_rows(
+                Some(RowRange {
+                    start: 256,
+                    end: 257
+                }),
+                1024,
+                256
+            ),
+            (256, 512)
+        );
+        // A final short band stops at the page height.
+        assert_eq!(
+            selected_band_rows(
+                Some(RowRange {
+                    start: 900,
+                    end: 1000
+                }),
+                1000,
+                512
+            ),
+            (512, 1000)
         );
     }
 
@@ -3930,5 +4626,319 @@ mod tests {
         assert!(text.contains("base buckets: 1"), "{text}");
         assert!(text.contains("metallic-roughness buckets: 1"), "{text}");
         assert!(text.contains("largest side 4096"), "{text}");
+    }
+
+    fn raster_triangle(mesh: u32, positions: [[f32; 3]; 3]) -> Triangle {
+        Triangle {
+            positions,
+            normals: [[0.0, 0.0, 1.0]; 3],
+            uvs: [[0.0, 0.0]; 3],
+            material: 0,
+            mesh,
+            group: mesh,
+        }
+    }
+
+    fn ambiguous_set(triangles: Vec<Triangle>) -> Vec<bool> {
+        let raster = Rasterised {
+            width: 1,
+            height: 1,
+            triangles,
+            texels: Vec::new(),
+            covered: Vec::new(),
+            mesh_triangle_start: Vec::new(),
+            mirrored_triangles: 0,
+            degenerate_triangles: 0,
+            owners: Vec::new(),
+            islands: Vec::new(),
+            overlaps: Vec::new(),
+            zero_area: Vec::new(),
+        };
+        let positions: Vec<[[f32; 3]; 3]> = raster
+            .triangles
+            .iter()
+            .map(|triangle| triangle.positions)
+            .collect();
+        let bvh = Bvh::build(&positions);
+        ambiguous_triangles(&raster, &bvh)
+    }
+
+    #[test]
+    fn a_corner_that_two_meshes_share_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            raster_triangle(1, [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 1.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn overlapping_coplanar_triangles_in_one_mesh_are_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [0.4, 0.0, 0.0], [0.0, 0.4, 0.0]]),
+            raster_triangle(0, [[0.05, 0.05, 0.0], [0.3, 0.05, 0.0], [0.05, 0.3, 0.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn coplanar_neighbours_in_one_mesh_do_not_overlap() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]),
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]),
+        ]);
+        assert_eq!(flagged, vec![false, false]);
+    }
+
+    #[test]
+    fn a_t_junction_corner_on_another_surface_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(1, [[0.5, 0.5, 0.0], [0.5, 0.5, 2.0], [1.5, 0.5, 2.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn crossing_surfaces_are_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(1, [[0.5, 0.5, -1.0], [0.5, 0.5, 1.0], [1.5, 0.5, 0.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_same_mesh_corner_inside_another_face_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(0, [[0.5, 0.5, 0.0], [0.5, 0.5, 2.0], [1.5, 0.5, 2.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_nearly_coplanar_pair_across_meshes_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(
+                1,
+                [[0.5, 0.5, 0.0001], [2.5, 0.5, 0.0001], [0.5, 2.5, 0.0001]],
+            ),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_corner_within_one_mesh_is_not_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            raster_triangle(0, [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 1.0]]),
+        ]);
+        assert_eq!(flagged, vec![false, false]);
+    }
+
+    #[test]
+    fn separate_surfaces_are_not_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            raster_triangle(1, [[5.0, 5.0, 5.0], [6.0, 5.0, 5.0], [5.0, 5.0, 6.0]]),
+        ]);
+        assert_eq!(flagged, vec![false, false]);
+    }
+
+    #[test]
+    fn an_exact_duplicate_is_collapsed_before_the_scan() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, positions),
+            raster_triangle(1, positions),
+        ]);
+        assert_eq!(flagged, vec![false, false]);
+    }
+
+    #[test]
+    fn a_crossing_inside_one_mesh_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(0, [[0.5, 0.5, -1.0], [0.5, 0.5, 1.0], [1.5, 0.5, 0.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_shared_corner_does_not_hide_a_crossing_inside_one_mesh() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(0, [[0.0, 0.0, 0.0], [0.5, -0.5, 1.0], [0.5, 1.5, -1.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn an_edge_on_edge_touch_inside_one_mesh_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(0, [[1.0, 0.0, 1.0], [1.0, 0.0, -1.0], [1.0, 1.0, 0.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_corner_exactly_on_an_edge_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(0, [[1.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_watertight_fan_with_a_last_bit_seam_is_not_ambiguous() {
+        let next = f32::from_bits(1.0_f32.to_bits() + 1);
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            raster_triangle(0, [[next, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 1.0]]),
+        ]);
+        assert_eq!(flagged, vec![false, false]);
+    }
+
+    #[test]
+    fn a_fan_offset_between_the_seam_and_the_face_tolerance_is_ambiguous() {
+        // At a 100 m extent the face tolerance is 10 mm and the seam tolerance
+        // is 100 um. The 0.5 mm corner offset lies between them, so the seam
+        // tolerance rejects the shared fan and the crossing is flagged.
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [0.0, 100.0, 0.0]]),
+            raster_triangle(
+                0,
+                [[0.0, 0.0, 0.0], [5e-4, -5e-4, 0.001], [5e-4, 5e-4, -0.001]],
+            ),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_small_extent_keeps_the_seam_tighter_than_the_face_tolerance() {
+        // At a 0.01 m extent the face tolerance hits its 1 um floor, so the
+        // seam tolerance is the much smaller 1e-8 m floor.
+        let crossing = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]]),
+            raster_triangle(
+                0,
+                [[0.0, 0.0, 0.0], [5e-7, -5e-7, 2e-6], [5e-7, 5e-7, -2e-6]],
+            ),
+        ]);
+        assert_eq!(crossing, vec![true, true]);
+        let next = f32::from_bits(0.01_f32.to_bits() + 1);
+        let watertight = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]]),
+            raster_triangle(0, [[next, 0.0, 0.0], [0.01, 0.01, 0.0], [0.01, 0.0, 0.01]]),
+        ]);
+        assert_eq!(watertight, vec![false, false]);
+    }
+
+    #[test]
+    fn rotated_coplanar_neighbours_are_not_ambiguous() {
+        for (angle, translation, size) in [
+            (0.7_f32, [123.456_f32, -67.89, 45.678], 1.0_f32),
+            (0.1, [1e4, -2e4, 3e4], 1.0),
+            (1.3, [1e4, -2e4, 3e4], 100.0),
+            (2.1, [0.0, 0.0, 0.0], 0.01),
+        ] {
+            let rotate = |point: [f32; 3]| -> [f32; 3] {
+                let [x, y, z] = point;
+                let (sin_y, cos_y) = angle.sin_cos();
+                let (sin_x, cos_x) = (angle * 0.7).sin_cos();
+                let x1 = x * cos_y + z * sin_y;
+                let z1 = -x * sin_y + z * cos_y;
+                let y2 = y * cos_x - z1 * sin_x;
+                let z2 = y * sin_x + z1 * cos_x;
+                [
+                    x1 + translation[0],
+                    y2 + translation[1],
+                    z2 + translation[2],
+                ]
+            };
+            let first = [[0.0, 0.0, 0.0], [size, 0.0, 0.0], [size, size, 0.0]].map(rotate);
+            let second = [[0.0, 0.0, 0.0], [size, size, 0.0], [0.0, size, 0.0]].map(rotate);
+            let flagged =
+                ambiguous_set(vec![raster_triangle(0, first), raster_triangle(0, second)]);
+            assert_eq!(flagged, vec![false, false]);
+        }
+    }
+
+    #[test]
+    fn a_shallow_crossing_with_a_shared_corner_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]]),
+            raster_triangle(0, [[0.0, 0.0, 0.0], [10.0, 0.0, 0.2], [0.0, 10.0, -0.1]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn an_edge_on_edge_touch_without_penetration_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]),
+            raster_triangle(0, [[1.0, -1.0, -1.0], [1.0, 1.0, 1.0], [2.0, -2.0, 0.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_short_crossing_outside_the_seam_tolerance_of_a_corner_is_ambiguous() {
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            raster_triangle(
+                0,
+                [[0.0, 0.0, 0.0], [5e-5, -5e-5, 2e-4], [5e-5, 5e-5, -2e-4]],
+            ),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_gate_room_corner_offset_crossing_is_ambiguous() {
+        // A fourteen-metre room gives a face tolerance of 1.4 mm and a seam
+        // tolerance of 14 um; a 0.3 mm corner offset is not a shared fan, so
+        // its crossing is flagged.
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [14.0, 0.0, 0.0], [0.0, 14.0, 0.0]]),
+            raster_triangle(
+                0,
+                [[0.0, 0.0, 0.0], [3e-4, -3e-4, 0.001], [3e-4, 3e-4, -0.001]],
+            ),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_positive_coplanar_sliver_is_ambiguous() {
+        // The overlap area is 5e-11 square metres, below the old 1e-10 cut but
+        // above the clipping-noise floor.
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2e-5, 0.0, 0.0], [0.0, 2e-5, 0.0]]),
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1e-5, 0.0, 0.0], [0.0, 1e-5, 0.0]]),
+        ]);
+        assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_coplanar_overlap_below_the_noise_floor_is_not_ambiguous() {
+        let area = coplanar_overlap_area(
+            [0.0, 0.0, 1.0],
+            [[0.0, 0.0, 0.0], [2e-7, 0.0, 0.0], [0.0, 2e-7, 0.0]],
+            [[0.0, 0.0, 0.0], [1e-7, 0.0, 0.0], [0.0, 1e-7, 0.0]],
+        );
+        assert!(
+            area > 0.0 && area <= COPLANAR_OVERLAP_FLOOR,
+            "the sliver must sit in the noise band: {area}"
+        );
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [2e-7, 0.0, 0.0], [0.0, 2e-7, 0.0]]),
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1e-7, 0.0, 0.0], [0.0, 1e-7, 0.0]]),
+        ]);
+        assert_eq!(flagged, vec![false, false]);
     }
 }
