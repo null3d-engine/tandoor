@@ -15,7 +15,7 @@ use tandoor_core::bake::{
     BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SceneRef, Settings,
 };
 use tandoor_core::bvh::{Bvh, Ray};
-use tandoor_core::light::{Extent, LightRecord, LightSet, Random, kind_index};
+use tandoor_core::light::{LightRecord, LightSet, Random, kind_index};
 use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{
     AlphaMode, Material, Mesh, Scene, specular_energy_weight, white_albedo, white_albedo_average,
@@ -880,25 +880,11 @@ impl<'a> Mirror<'a> {
                                 view,
                                 half_vector(incoming, view),
                             );
-                            let mis_weight = if light.extent == Extent::Delta {
-                                nee_specular_mis_weight(
-                                    light_sampling_pdf(light, hit_point, emitter, inverse),
-                                    specular_sampling_pdf(
-                                        spec_normal,
-                                        view,
-                                        incoming,
-                                        hit_surface.roughness,
-                                        specular_pick,
-                                    ),
-                                )
-                            } else {
-                                1.0
-                            };
                             value = add(
                                 value,
                                 mul(
                                     cmul(cmul(path_throughput, spec_contribution), specular),
-                                    std::f32::consts::PI * mis_weight,
+                                    std::f32::consts::PI,
                                 ),
                             );
                         }
@@ -1422,58 +1408,6 @@ fn ggx_visible_pdf(normal: [f32; 3], view: [f32; 3], half: [f32; 3], roughness: 
     let alpha_sq = alpha * alpha;
     ggx_distribution(n_dot_h, alpha_sq) * smith_g1(n_dot_v, alpha_sq)
         / (4.0 * n_dot_v * GGX_TRUNCATION)
-}
-
-fn light_sampling_pdf(
-    light: &LightRecord,
-    point: [f32; 3],
-    emitter: [f32; 3],
-    inverse: f32,
-) -> f32 {
-    if inverse <= 0.0 {
-        return 0.0;
-    }
-    let selection = 1.0 / inverse;
-    if light.kind == LightKind::Sun {
-        return selection;
-    }
-    let delta = sub(emitter, point);
-    let distance_squared = dot(delta, delta);
-    if distance_squared <= 1e-8 {
-        return 0.0;
-    }
-    selection * distance_squared
-}
-
-fn specular_sampling_pdf(
-    normal: [f32; 3],
-    view: [f32; 3],
-    incoming: [f32; 3],
-    roughness: f32,
-    specular_pick: f32,
-) -> f32 {
-    if specular_pick <= 0.0 {
-        return 0.0;
-    }
-    let cosine = dot(normal, incoming).max(0.0);
-    let pdf_cosine = cosine / std::f32::consts::PI;
-    let mut pdf_ggx = 0.0;
-    if cosine > 0.0 {
-        let half = half_vector(incoming, view);
-        if dot(view, half) > 0.0 {
-            pdf_ggx = ggx_visible_pdf(normal, view, half, roughness);
-        }
-    }
-    specular_pick * (MULTIPLE_SAMPLE_MIX * pdf_cosine + (1.0 - MULTIPLE_SAMPLE_MIX) * pdf_ggx)
-}
-
-fn nee_specular_mis_weight(light_pdf: f32, specular_pdf: f32) -> f32 {
-    if light_pdf <= 0.0 || specular_pdf <= 0.0 {
-        return 1.0;
-    }
-    let light_squared = light_pdf * light_pdf;
-    let specular_squared = specular_pdf * specular_pdf;
-    light_squared / (light_squared + specular_squared)
 }
 
 fn open() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
