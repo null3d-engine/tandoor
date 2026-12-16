@@ -62,9 +62,12 @@ const HARDWARE_BODY: &str = r#"
 @group(0) @binding(11) var<storage, read> triangle_starts: array<u32>;
 @group(0) @binding(12) var accel: acceleration_structure;
 
+/// A hit whose smallest barycentric weight is below this value lies on an
+/// edge that another triangle may also claim.
+const EDGE_TIE: f32 = 0.00001;
 /// A hit within this fraction of its ray distance from a triangle edge lies
-/// on an edge that another triangle may also claim. The guard is a world-space
-/// distance so thin triangles keep the same protection as large ones.
+/// on an edge that another triangle may also claim. The world-space check
+/// protects thin triangles as well as large ones.
 const EDGE_TIE_DISTANCE: f32 = 1e-5;
 
 fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
@@ -109,7 +112,8 @@ fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
         min(abs(h0) * double_area / edge0, abs(h1) * double_area / edge1),
         abs(h2) * double_area / edge2,
     );
-    if edge_distance < EDGE_TIE_DISTANCE * max(1.0, recomputed.t) {
+    let smallest = min(h0, min(h1, h2));
+    if smallest < EDGE_TIE || edge_distance < EDGE_TIE_DISTANCE * max(1.0, recomputed.t) {
         return software_trace_ray(origin, direction, t_max, mask);
     }
     return Hit(1u, triangle, recomputed.bary, recomputed.front);

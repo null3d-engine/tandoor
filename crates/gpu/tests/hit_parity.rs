@@ -882,6 +882,123 @@ fn a_ray_near_a_sharp_shared_edge_takes_the_deterministic_path() {
     }
 }
 
+/// A short hit near the edge of large triangles can sit inside the old
+/// barycentric guard while its world-space edge distance is beyond the
+/// distance-scaled guard. Both guards must route it to the software hierarchy.
+#[test]
+fn a_short_hit_near_a_large_triangle_edge_takes_the_deterministic_path() {
+    let (mut scene, page) = shared_edge_scene();
+    for position in &mut scene.meshes[0].positions {
+        position[1] = -100.0;
+    }
+    let c = [0.0_f32, 0.0, 0.0];
+    let b = [20.0_f32, 0.0, 0.0];
+    let a = [10.0_f32, -8.0, 0.0];
+    let d = [10.0_f32, 0.0, 8.0];
+    scene.meshes[1].positions = vec![c, b, a, d];
+    scene.meshes[1].indices = vec![0, 1, 2, 1, 0, 3];
+
+    let bake = shared_edge_bake(page.clone());
+    let raster = rasterise(&scene, &page).expect("raster");
+    let lights = bake.lights_for_page(&page).expect("page lights");
+    let Ok((_adapter, device, queue)) = tandoor_gpu::open_device(true) else {
+        tandoor_gpu::skip_without_ray_query_device(
+            "the large-triangle near-edge comparison: no adapter with experimental ray queries is available",
+        );
+        return;
+    };
+
+    // A 30 micrometre offset is a barycentric weight of 3.75e-6 on the 8 m
+    // altitude, inside the old guard, while the short hit distance makes the
+    // world-space guard one micrometre.
+    let offset = 3e-5_f32;
+    let direction = normalize([0.0, 1.0, 1.0]);
+    let origin = [10.0_f32, -0.2, -0.2 + offset];
+    let rays = vec![ProbeRay {
+        origin: [origin[0], origin[1], origin[2], 1e30],
+        direction: [direction[0], direction[1], direction[2], 0.0],
+    }];
+    let software_inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        page_name: page.name.as_str(),
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+        rows: None,
+    };
+    let software = probe_ray_hits(&device, &queue, &software_inputs, true, GATHER_CULL, &rays)
+        .expect("software hits");
+    assert!(
+        matches!(software[0].triangle, 2 | 3),
+        "software triangle {}",
+        software[0].triangle
+    );
+    // Prove the hit lies in the old-guard-only region: the barycentric weight
+    // is inside the old guard, while the world edge distance is beyond the
+    // distance-scaled guard for its short hit distance.
+    let hit_bary = [
+        1.0 - software[0].bary[0] - software[0].bary[1],
+        software[0].bary[0],
+        software[0].bary[1],
+    ];
+    let hit_triangle = match software[0].triangle {
+        2 => [c, b, a],
+        3 => [b, c, d],
+        other => panic!("unexpected triangle {other}"),
+    };
+    let hit_point = add(
+        add(
+            scale(hit_triangle[0], hit_bary[0]),
+            scale(hit_triangle[1], hit_bary[1]),
+        ),
+        scale(hit_triangle[2], hit_bary[2]),
+    );
+    let hit_distance = length(sub(hit_point, origin));
+    let bary_smallest = hit_bary[0].min(hit_bary[1]).min(hit_bary[2]);
+    assert!(
+        bary_smallest.abs() < 1e-5,
+        "the old barycentric guard must trigger: {bary_smallest}"
+    );
+    let edge_a = sub(hit_triangle[1], hit_triangle[0]);
+    let edge_b = sub(hit_triangle[2], hit_triangle[0]);
+    let double_area = length(cross(edge_a, edge_b));
+    let edge_distance = [
+        bary_smallest.abs() * double_area / length(sub(hit_triangle[2], hit_triangle[1])),
+        hit_bary[1].abs() * double_area / length(sub(hit_triangle[0], hit_triangle[2])),
+        hit_bary[2].abs() * double_area / length(sub(hit_triangle[1], hit_triangle[0])),
+    ]
+    .into_iter()
+    .fold(f32::INFINITY, f32::min);
+    assert!(
+        hit_distance < 1.0 && edge_distance > 1e-5,
+        "the world-space guard must not trigger: distance {hit_distance}, edge {edge_distance}"
+    );
+    for attempt in 0..4 {
+        let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("structures");
+        let hardware_inputs = TraceInputs {
+            uploaded: Some(&uploaded),
+            scene: &scene,
+            raster: &raster,
+            bake: &bake,
+            page_name: page.name.as_str(),
+            lights: &lights,
+            direction: None,
+            footprint_distance: false,
+            rows: None,
+        };
+        let hardware = probe_ray_hits(&device, &queue, &hardware_inputs, false, GATHER_CULL, &rays)
+            .expect("hardware hits");
+        assert_eq!(
+            hardware[0].triangle, software[0].triangle,
+            "attempt {attempt}: hardware committed triangle {} instead of deterministic {}",
+            hardware[0].triangle, software[0].triangle
+        );
+    }
+}
+
 #[test]
 fn the_hit_comparison_enforces_its_bounds() {
     let triangles = vec![flat_triangle(0.0, 0), flat_triangle(0.0, 1)];
