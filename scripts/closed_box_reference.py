@@ -3,29 +3,32 @@
 A 2 m interior cube (x, y, z from -1 to 1 m), base colour 0.5 on every face,
 and a 100 W point lamp at the centre. The floor centre is the probe. The
 DIFFUSE-indirect pass stores the incident light with the bounce surface's
-attenuated diffuse closure, 0.4931056, plus the specular lobe's sphere albedo,
-0.0139003 at roughness one with the exact dielectric Fresnel, the
-height-correlated masking-shadowing term and the reciprocal-energy
-multiple-scatter scaling. The total per-bounce reflectance is 0.5070059.
+closure. Three series model the bake's modes:
 
-The neutral-specular series applies the specular continuation rule: once a
-ray has bounced specularly, every later vertex keeps only the light the lamp
-sends through the specular lobe and drops the diffuse light. With diffuse
-reflectance D, specular lobe reflectance S and total per-bounce reflectance
-R = D + S, the expected weight of bounce k (k = 1 for the first wall hit) is
-    w_k = D^k + S * R^(k - 1).
-The diffuse-only series has no specular bounce and keeps the per-bounce
-weight D^k.
+- The diffuse-only pass has no specular lobe, so its bounce surfaces keep the
+  full diffuse albedo 0.5 with no view attenuation.
+- The neutral-specular pass keeps the view-resolved diffuse closure at
+  roughness one: its per-bounce diffuse reflectance is base colour times the
+  retention at the cosine between the hit normal and the direction to the
+  previous path vertex. The specular lobe adds its box reflectance, 0.0139003,
+  with the exact dielectric Fresnel, the height-correlated masking-shadowing
+  term and the reciprocal-energy multiple-scatter scaling. At every vertex the
+  next-event light carries both the diffuse closure and the specular
+  reflectance, and the path continues on their sum.
+- The one-specular pass uses the same view-resolved diffuse closure and
+  specular next-event reflectance, but continues on the diffuse closure only.
 
 Two independent computations:
 
 1. The exact first-bounce transport integral over the five hit faces:
-       E1 = (rho / pi) * integral L_d(Q) cos_probe cos_hit / r_QP^2 dA
-   with L_d(Q) = P cos_lamp(Q) / (4 pi^2 r_Q^2), evaluated by midpoint
+       E1 = (1 / pi) * integral rho_nee(cos_hit) L_d(Q) cos_probe cos_hit / r_QP^2 dA
+   with L_d(Q) = P cos_lamp(Q) / (4 pi^2 r_Q^2) and rho_nee the mode's
+   next-event reflectance at the hit's view cosine, evaluated by midpoint
    quadrature on each face.
-2. A cosine-weighted diffuse path tracer that applies the same transport
-   operator repeatedly. The thousands of samples make the means at 1, 2, 3 and
-   8 bounces the expected values used by `crates/gpu/tests/closed_box.rs`.
+2. A cosine-weighted diffuse path tracer that applies the mode's next-event
+   and continuation reflectances repeatedly. The thousands of samples make the
+   means at 1, 2, 3 and 8 bounces the expected values used by
+   `crates/gpu/tests/closed_box.rs`.
 
 Run from the repository root:
 
@@ -36,11 +39,8 @@ import math
 import random
 
 HALF = 1.0
-DIFFUSE_RETENTION = 0.9862112
 BASE_COLOUR = 0.5
 SPECULAR_ALBEDO = 0.0139003
-DIFFUSE_ONLY = DIFFUSE_RETENTION * BASE_COLOUR
-TOTAL = DIFFUSE_ONLY + SPECULAR_ALBEDO
 WATTS = 100.0
 PI = math.pi
 PROBE = (0.0, -HALF, 0.0)
@@ -50,8 +50,37 @@ PATHS = 1_000_000
 BOUNCES = 9
 SEED = 12345
 
+# The diffuse retention at roughness one for view cosine 0 to 1 in 0.05 steps.
+# It mirrors the shader table's last row; the box material uses roughness one.
+RETENTION_AT_ONE = [
+    0.9075905, 0.9291697, 0.9408639, 0.9491784, 0.9555590, 0.9606321,
+    0.9647665, 0.9681867, 0.9710539, 0.9734830, 0.9755598, 0.9773514,
+    0.9789048, 0.9802597, 0.9814482, 0.9824954, 0.9834239, 0.9842491,
+    0.9849855, 0.9856448, 0.9862369,
+]
 
-def first_bounce_analytic() -> float:
+
+def retention(cosine):
+    """The diffuse retention at roughness one and a view cosine, linear between points."""
+    c = min(max(cosine, 0.0), 1.0) * 20.0
+    index = min(int(c), 19)
+    fraction = c - index
+    return RETENTION_AT_ONE[index] + (
+        RETENTION_AT_ONE[index + 1] - RETENTION_AT_ONE[index]
+    ) * fraction
+
+
+def per_bounce_reflectance(view_cosine, mode):
+    """The NEE reflectance and the continuation reflectance at a hit's view cosine."""
+    if mode == "diffuse":
+        return BASE_COLOUR, BASE_COLOUR
+    diffuse = BASE_COLOUR * retention(view_cosine)
+    if mode == "neutral":
+        return diffuse + SPECULAR_ALBEDO, diffuse + SPECULAR_ALBEDO
+    return diffuse + SPECULAR_ALBEDO, diffuse
+
+
+def first_bounce_analytic(mode):
     """Exact first-bounce integral over the five faces, by midpoint quadrature."""
 
     def integrand(point, normal):
@@ -66,7 +95,8 @@ def first_bounce_analytic() -> float:
         ray = math.sqrt(dx * dx + dy * dy + dz * dz)
         cos_probe = (y + HALF) / ray
         cos_hit = (normal[0] * dx + normal[1] * dy + normal[2] * dz) / ray
-        return lamp * cos_probe * cos_hit / (ray * ray)
+        nee, _ = per_bounce_reflectance(max(cos_hit, 0.0), mode)
+        return lamp * cos_probe * cos_hit / (ray * ray) * nee / PI
 
     faces = [
         (lambda u, v: (u, HALF, v), (0.0, -1.0, 0.0)),
@@ -86,7 +116,7 @@ def first_bounce_analytic() -> float:
                 v = -HALF + (j + 0.5) * step
                 subtotal += integrand(point(u, v), normal)
         total += subtotal * area
-    return TOTAL / PI * total
+    return total
 
 
 def intersect(origin, direction):
@@ -152,20 +182,19 @@ def lamp_irradiance_over_pi(point, normal):
     return WATTS * cosine / (4.0 * PI * PI * distance * distance)
 
 
-def gate_weights():
-    """The expected per-bounce weight of the neutral-specular gate series."""
-    return [
-        DIFFUSE_ONLY**bounce + SPECULAR_ALBEDO * TOTAL ** (bounce - 1)
-        for bounce in range(1, BOUNCES + 1)
-    ]
+def path_series(mode):
+    """The cumulative means at each bounce for one pass mode.
 
-
-def path_series(weights):
+    The diffuse-only pass continues on the full diffuse albedo, the
+    one-specular pass on the view-resolved diffuse closure, and the neutral
+    pass on the diffuse closure plus the specular reflectance.
+    """
     rng = random.Random(SEED)
     totals = [0.0] * (BOUNCES + 1)
     for _ in range(PATHS):
         origin = PROBE
         normal = PROBE_NORMAL
+        throughput = 1.0
         path_sum = 0.0
         for bounce in range(1, BOUNCES + 1):
             direction = cosine_hemisphere(normal, rng.random(), rng.random())
@@ -176,7 +205,15 @@ def path_series(weights):
             hit = [ray_origin[i] + direction[i] * distance for i in range(3)]
             if sum(hit_normal[i] * direction[i] for i in range(3)) > 0.0:
                 hit_normal = tuple(-c for c in hit_normal)
-            path_sum += weights[bounce - 1] * lamp_irradiance_over_pi(hit, hit_normal)
+            # The view at the hit is the direction back to the previous vertex.
+            to_origin = [origin[i] - hit[i] for i in range(3)]
+            length = math.sqrt(sum(c * c for c in to_origin))
+            view_cosine = max(
+                sum(hit_normal[i] * to_origin[i] for i in range(3)) / length, 0.0
+            )
+            nee, continued = per_bounce_reflectance(view_cosine, mode)
+            path_sum += throughput * nee * lamp_irradiance_over_pi(hit, hit_normal)
+            throughput *= continued
             totals[bounce] += path_sum
             origin = tuple(hit)
             normal = hit_normal
@@ -184,15 +221,14 @@ def path_series(weights):
 
 
 def main():
-    analytic = first_bounce_analytic()
-    print(f"first-bounce analytic quadrature at the total reflectance: {analytic:.6f}")
-    cases = (
-        ("diffuse-only", [DIFFUSE_ONLY**bounce for bounce in range(1, BOUNCES + 1)], DIFFUSE_ONLY),
-        ("neutral-specular", gate_weights(), TOTAL),
-    )
-    for name, weights, first in cases:
-        print(f"{name}: first-bounce reflectance {first:.7f}, quadrature {analytic * first / TOTAL:.6f}")
-        values = path_series(weights)
+    for mode, label in (
+        ("diffuse", "diffuse-only"),
+        ("neutral", "neutral-specular"),
+        ("one_specular", "one-specular"),
+    ):
+        analytic = first_bounce_analytic(mode)
+        print(f"{label}: first-bounce quadrature {analytic:.6f}")
+        values = path_series(mode)
         previous_value = 0.0
         previous_term = None
         for bounce in range(1, BOUNCES + 1):

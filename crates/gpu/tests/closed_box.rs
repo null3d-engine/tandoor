@@ -19,20 +19,18 @@
 //! - Later terms apply the same diffuse transport operator. The public CPU
 //!   reference `scripts/closed_box_reference.py` (cosine-weighted paths,
 //!   1,000,000 paths, seed 12345, 9 bounces) gives the cumulative means
-//!   0.737413, 1.072041, 1.233226 and 1.383994 at 1, 2, 3 and 8 bounces at
-//!   the attenuated diffuse closure 0.4931056. `DIFFUSE_REFERENCE` holds
-//!   those values.
-//! - The neutral-specular box keeps the layered per-bounce reflectance: the
-//!   attenuated diffuse closure 0.4931056 plus the specular lobe's sphere
-//!   albedo 0.0139003 with the exact dielectric Fresnel, the height-correlated
-//!   masking-shadowing term and the reciprocal-energy multiple-scatter
-//!   scaling, so 0.5070059. Once a ray has bounced specularly, every later
-//!   vertex keeps only the specular lobe's light from the lamp and drops the
-//!   diffuse light. With diffuse reflectance D, specular lobe reflectance S
-//!   and total reflectance R = D + S, bounce k has expected weight
-//!   D^k + S * R^(k - 1). The same script with that rule gives the
-//!   first-bounce quadrature 0.758506 and the cumulative means 0.758200,
-//!   1.102527, 1.268515 and 1.424012 at 1, 2, 3 and 8 bounces.
+//!   0.747723, 1.091774, 1.259815 and 1.421037 at 1, 2, 3 and 8 bounces at
+//!   the full diffuse albedo 0.5. `DIFFUSE_REFERENCE` holds those values.
+//! - The neutral-specular box applies the view-resolved diffuse retention at
+//!   each hit: base colour 0.5 times the retention at the roughness-one row
+//!   and the cosine between the hit normal and the direction to the previous
+//!   vertex. The specular lobe adds its box reflectance 0.0139003 with the
+//!   exact dielectric Fresnel, the height-correlated masking-shadowing term
+//!   and the reciprocal-energy multiple-scatter scaling. Every vertex keeps
+//!   both its diffuse and its specular next-event light, and the path
+//!   continues on their total reflectance. The same script gives the
+//!   first-bounce quadrature 0.755457 and the cumulative means 0.755150,
+//!   1.104921, 1.276807 and 1.443544 at 1, 2, 3 and 8 bounces.
 //!   `SPECULAR_EXPECTED` holds those values rounded to four decimals. The
 //!   directional lobe spreads the reflected light, so the box level keeps the
 //!   1.5 per cent tolerance.
@@ -86,22 +84,22 @@ const EXPECTED: [(u32, f32); 4] = [(1, 0.7477), (2, 1.0918), (3, 1.2598), (8, 1.
 /// semantics.
 ///
 /// The DIFFUSE-indirect pass stores the incident light with the bounce
-/// surface's attenuated diffuse closure: the measured retention 0.9862112 at
-/// roughness one times base colour 0.5, 0.4931056 here. The specular lobe adds
-/// its sphere albedo, 0.0139003 with the exact dielectric Fresnel, the
-/// height-correlated masking-shadowing term and the reciprocal-energy
-/// multiple-scatter scaling. The layered per-bounce reflectance is 0.5070059.
-/// Once a ray has bounced specularly, every later vertex keeps only the
-/// specular lobe's light from the lamp and drops the diffuse light, so bounce
-/// k has expected weight D^k + S * R^(k - 1). `scripts/closed_box_reference.py`
-/// gives these cumulative means with that rule. The unattenuated series
-/// remains the tracer's product-contract check.
+/// surface's view-resolved diffuse closure: base colour 0.5 times the retention
+/// at the hit's view cosine. The specular lobe adds its box reflectance,
+/// 0.0139003 with the exact dielectric Fresnel, the height-correlated
+/// masking-shadowing term and the reciprocal-energy multiple-scatter scaling.
+/// Every vertex keeps both its diffuse and its specular next-event light, and
+/// the path continues on their total reflectance.
+/// `scripts/closed_box_reference.py` applies the retention at each hit's view
+/// cosine and gives the first-bounce quadrature 0.755457 and the cumulative
+/// means 0.755150, 1.104921, 1.276807 and 1.443544 at 1, 2, 3 and 8 bounces.
+/// The diffuse-only series remains the tracer's product-contract check.
 ///
 /// This is a transport and parity check of the bounce series at the pass's
 /// own per-bounce reflectance. It is not an independent lobe-energy oracle;
 /// the lobe's energy is tested by the core white-metal and coloured-metal
 /// directional-reflectance integrals and their Cycles points.
-const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7582), (2, 1.1025), (3, 1.2685), (8, 1.4240)];
+const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7552), (2, 1.1049), (3, 1.2768), (8, 1.4435)];
 
 /// One inward-facing quad as four positions, four normals and two triangles.
 fn quad(corners: [[f32; 3]; 4], normal: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
@@ -325,11 +323,10 @@ fn the_closed_box_follows_the_truncated_bounce_series() {
 
 #[test]
 fn the_specular_closed_box_follows_the_total_reflectance_series() {
-    // The scalar reference carries the lobe's sphere albedo as a Lambertian
-    // reflectance and applies the specular continuation gate: a vertex reached
-    // after a specular reflection keeps the specular lobe's light and drops the
-    // diffuse light. The directional lobe spreads the reflected light, so the
-    // box level keeps a 1.5 per cent tolerance.
+    // The scalar reference carries the lobe's box reflectance as a Lambertian
+    // reflectance and keeps both the diffuse and specular next-event light at
+    // every vertex after a specular continuation. The directional lobe spreads
+    // the reflected light, so the box level keeps a 1.5 per cent tolerance.
     const TOLERANCE: f32 = 0.015;
     let scene = box_scene_with(1.0);
     let base = box_bake(1);
@@ -371,20 +368,20 @@ fn the_specular_closed_box_follows_the_total_reflectance_series() {
 /// The CPU reference's cumulative means at 1, 2, 3 and 8 diffuse bounces,
 /// quoted to six figures. The switch test compares against these directly.
 const DIFFUSE_REFERENCE: [(u32, f32); 4] = [
-    (1, 0.737_413),
-    (2, 1.072_041),
-    (3, 1.233_226),
-    (8, 1.383_994),
+    (1, 0.747_723),
+    (2, 1.091_774),
+    (3, 1.259_815),
+    (8, 1.421_037),
 ];
 
 /// The diffuse-only switch removes the specular lobe completely.
 ///
-/// The surface keeps the layered diffuse retention, so its per-bounce
-/// reflectance is 0.9862112 * 0.5 = 0.4931056. With the switch off, neither
-/// the direct light's specular reflection nor the specular continuation may
-/// enter, so the stored value must match the diffuse-only series that
-/// `scripts/closed_box_reference.py` gives at that reflectance (quadrature
-/// 0.737710). The same input traced twice must give the same value bit for
+/// With the switch off there is no specular share to subtract, so the bounce
+/// surface keeps the full diffuse albedo 0.5. Neither the direct light's
+/// specular reflection nor the specular continuation may enter, so the stored
+/// value must match the diffuse-only series that
+/// `scripts/closed_box_reference.py` gives at that albedo (quadrature
+/// 0.748024). The same input traced twice must give the same value bit for
 /// bit.
 #[test]
 fn the_diffuse_only_switch_returns_the_diffuse_series() {
@@ -440,15 +437,15 @@ fn the_diffuse_only_switch_returns_the_diffuse_series() {
 }
 
 /// The one-specular series at the neutral specular factor: one reflection at
-/// each hit and no continuation, measured on the software path with the exact
-/// dielectric Fresnel. The specular part is mode-independent, so each value
-/// is the diffuse-only series plus the specular term 0.020787, 0.031231,
-/// 0.036733 and 0.041913 at 1, 2, 3 and 8 bounces.
+/// each hit and no continuation. `scripts/closed_box_reference.py` applies the
+/// view-resolved diffuse closure at each hit and the box specular reflectance
+/// at the hit's next-event light, so each value carries the specular term
+/// through the preceding diffuse throughput.
 const ONE_SPECULAR_EXPECTED: [(u32, f32); 4] = [
-    (1, 0.758_200),
-    (2, 1.103_272),
-    (3, 1.269_959),
-    (8, 1.425_907),
+    (1, 0.755_150),
+    (2, 1.095_291),
+    (3, 1.257_829),
+    (8, 1.407_628),
 ];
 
 #[test]

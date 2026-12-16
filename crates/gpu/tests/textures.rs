@@ -223,8 +223,8 @@ fn furnace_bake(samples: u32, bounces: u32) -> BakeDescription {
     }
 }
 
-/// A gate-scene material at one base colour and specular factor.
-fn gate_material(name: &str, base_color: [f32; 3], specular_factor: f32) -> Material {
+/// A continuation-scene material at one base colour and specular factor.
+fn continuation_material(name: &str, base_color: [f32; 3], specular_factor: f32) -> Material {
     Material {
         name: name.to_owned(),
         base_color,
@@ -242,7 +242,7 @@ fn gate_material(name: &str, base_color: [f32; 3], specular_factor: f32) -> Mate
 }
 
 /// Two huge planes with a point lamp between them, for the continuation chain.
-fn gate_scene_with(floor: Material, ceiling: Material) -> Scene {
+fn continuation_scene_with(floor: Material, ceiling: Material) -> Scene {
     let floor_mesh = Mesh {
         name: "floor".to_owned(),
         positions: vec![
@@ -269,17 +269,17 @@ fn gate_scene_with(floor: Material, ceiling: Material) -> Scene {
     }
 }
 
-/// The continuation gate scene: the first hit is a black dielectric ceiling
-/// whose specular pick is one, and the next is a diffuse floor.
-fn gate_scene() -> Scene {
-    gate_scene_with(
-        gate_material("floor", [0.8, 0.8, 0.8], 0.0),
-        gate_material("ceiling", [0.0; 3], 1.0),
+/// The continuation scene: the first hit is a black dielectric ceiling whose
+/// specular pick is one, and the next is a diffuse floor.
+fn continuation_scene() -> Scene {
+    continuation_scene_with(
+        continuation_material("floor", [0.8, 0.8, 0.8], 0.0),
+        continuation_material("ceiling", [0.0; 3], 1.0),
     )
 }
 
 /// The page texel whose surface point is closest to the scene origin.
-fn gate_centre_texel(scene: &Scene, raster: &Rasterised) -> usize {
+fn continuation_centre_texel(scene: &Scene, raster: &Rasterised) -> usize {
     let uvs = corner_uvs(scene);
     (0..raster.texels.len())
         .min_by(|&first, &second| {
@@ -289,14 +289,14 @@ fn gate_centre_texel(scene: &Scene, raster: &Rasterised) -> usize {
             };
             distance(first).total_cmp(&distance(second))
         })
-        .expect("the gate page covers a texel")
+        .expect("the continuation page covers a texel")
 }
 
-fn gate_bake(samples: u32, bounces: u32) -> BakeDescription {
+fn continuation_bake(samples: u32, bounces: u32) -> BakeDescription {
     BakeDescription {
         schema_version: tandoor_core::bake::SCHEMA_VERSION,
         scene: SceneRef {
-            file: "gate.glb".to_owned(),
+            file: "continuation.glb".to_owned(),
             unit_scale: 1.0,
         },
         pages: vec![page(32, 32)],
@@ -482,9 +482,8 @@ fn chart_weights(point: [f32; 2], uvs: [[f32; 2]; 3]) -> Option<[f32; 3]> {
 ///
 /// It walks the same hierarchy with the same random sequence, samples the same
 /// material images with the core sampler and adds the same light contribution.
-/// It models full transport only: specular transport is always enabled and one
-/// depth limit caps both lobes, so it does not mirror a diffuse-only switch or
-/// separate diffuse and glossy bounce caps.
+/// One depth limit caps both lobes, so it does not mirror separate diffuse and
+/// glossy bounce caps.
 struct Mirror<'a> {
     scene: &'a Scene,
     triangles: Vec<[[f32; 3]; 3]>,
@@ -494,6 +493,7 @@ struct Mirror<'a> {
     bvh: Bvh,
     set: LightSet,
     seed: u32,
+    specular_transport: bool,
 }
 
 impl<'a> Mirror<'a> {
@@ -538,6 +538,7 @@ impl<'a> Mirror<'a> {
             bvh,
             set,
             seed: bake.settings.seed,
+            specular_transport: bake.settings.specular_transport,
         }
     }
 
@@ -674,10 +675,6 @@ impl<'a> Mirror<'a> {
             // direction is cosine-weighted.
             let mut direction = cosine_hemisphere(shading_normal, rng.uniform(), rng.uniform());
             let mut ended = false;
-            // True once the path has taken a specular continuation. Later
-            // vertices keep their specular next-event light and drop their
-            // diffuse next-event light.
-            let mut taken_specular = false;
             for _ in 0..bounces {
                 let mut ray_origin = add(origin, mul(shading_normal, 1e-4));
                 let mut transparent_hits = 0_u32;
@@ -734,9 +731,20 @@ impl<'a> Mirror<'a> {
                     }
 
                     let hit_surface = material_sample(material, material_uv, &self.scene.images);
-                    let diffuse = diffuse_albedo(material, &hit_surface);
-                    let specular_energy = specular_energy(material, &hit_surface);
                     let view = mul(direction, -1.0);
+                    let view_cosine = dot(hit_normal, view).clamp(0.0, 1.0);
+                    let diffuse = diffuse_albedo(
+                        material,
+                        &hit_surface,
+                        view_cosine,
+                        self.specular_transport,
+                    );
+                    let specular_energy = specular_energy(
+                        material,
+                        &hit_surface,
+                        view_cosine,
+                        self.specular_transport,
+                    );
                     let path_throughput = throughput;
                     let diffuse_luma = dot(diffuse, LIGHT_LUMA);
                     let specular_luma = dot(specular_energy, LIGHT_LUMA);
@@ -765,26 +773,27 @@ impl<'a> Mirror<'a> {
                             inverse,
                         );
                         let mut value = cmul(path_throughput, cmul(diffuse, contribution));
-                        let incoming = if light.kind == LightKind::Sun {
-                            light.direction
-                        } else {
-                            normalize(sub(emitter, hit_point))
-                        };
-                        let specular = specular_lobe(
-                            material,
-                            &hit_surface,
-                            hit_normal,
-                            incoming,
-                            view,
-                            half_vector(incoming, view),
-                        );
-                        let specular_radiance = mul(
-                            cmul(cmul(path_throughput, contribution), specular),
-                            std::f32::consts::PI,
-                        );
-                        value = add(value, specular_radiance);
-                        if taken_specular {
-                            value = specular_radiance;
+                        if self.specular_transport {
+                            let incoming = if light.kind == LightKind::Sun {
+                                light.direction
+                            } else {
+                                normalize(sub(emitter, hit_point))
+                            };
+                            let specular = specular_lobe(
+                                material,
+                                &hit_surface,
+                                hit_normal,
+                                incoming,
+                                view,
+                                half_vector(incoming, view),
+                            );
+                            value = add(
+                                value,
+                                mul(
+                                    cmul(cmul(path_throughput, contribution), specular),
+                                    std::f32::consts::PI,
+                                ),
+                            );
                         }
                         if light.cast_shadows && value.iter().any(|channel| *channel > 0.0) {
                             value = mul(
@@ -861,7 +870,6 @@ impl<'a> Mirror<'a> {
                                 );
                                 direction = normalize(next_direction);
                                 carried = true;
-                                taken_specular = true;
                             }
                         }
                         if !carried {
@@ -1019,17 +1027,33 @@ fn material_sample(material: &Material, uv: [f32; 2], images: &[TextureImage]) -
 
 /// The pass's diffuse closure at one bounce surface.
 ///
-/// The layered response keeps the measured diffuse retention and scales its
-/// complement by the material's specular share. The unattenuated share counts
-/// the diffuse and the specular lobe twice.
-fn diffuse_weight(material: &Material, roughness: f32) -> f32 {
-    1.0 - (1.0 - specular_energy_weight(roughness)) * material.specular_share_scale()
+/// The layered response keeps the view-resolved diffuse retention and scales
+/// its complement, the specular lobe's reflectance at that view, by the
+/// material's specular factor. The two shares return the incoming light. With
+/// specular transport disabled there is no specular share to subtract, so the
+/// diffuse lobe keeps its full albedo.
+fn diffuse_weight(
+    material: &Material,
+    roughness: f32,
+    cosine: f32,
+    specular_transport: bool,
+) -> f32 {
+    if !specular_transport {
+        return 1.0;
+    }
+    1.0 - (1.0 - specular_energy_weight(roughness, cosine)) * material.specular_share_scale()
 }
 
-fn diffuse_albedo(material: &Material, sample: &MaterialSample) -> [f32; 3] {
+fn diffuse_albedo(
+    material: &Material,
+    sample: &MaterialSample,
+    cosine: f32,
+    specular_transport: bool,
+) -> [f32; 3] {
     mul(
         sample.base,
-        (1.0 - sample.metallic) * diffuse_weight(material, sample.roughness),
+        (1.0 - sample.metallic)
+            * diffuse_weight(material, sample.roughness, cosine, specular_transport),
     )
 }
 
@@ -1056,9 +1080,17 @@ fn ggx_distribution(n_dot_h: f32, alpha_sq: f32) -> f32 {
     alpha_sq / (std::f32::consts::PI * denominator * denominator)
 }
 
-fn specular_energy(material: &Material, sample: &MaterialSample) -> [f32; 3] {
+fn specular_energy(
+    material: &Material,
+    sample: &MaterialSample,
+    cosine: f32,
+    specular_transport: bool,
+) -> [f32; 3] {
+    if !specular_transport {
+        return [0.0; 3];
+    }
     let complement =
-        (1.0 - specular_energy_weight(sample.roughness)) * material.specular_share_scale();
+        (1.0 - specular_energy_weight(sample.roughness, cosine)) * material.specular_share_scale();
     std::array::from_fn(|channel| {
         complement * (1.0 - sample.metallic) + sample.base[channel] * sample.metallic
     })
@@ -1491,17 +1523,17 @@ fn compare_with_mirror(scene: &Scene, bake: &BakeDescription, samples: u32, labe
     }
 }
 
-/// The CPU mirror drops the diffuse next-event light after a specular
+/// The CPU mirror keeps the diffuse next-event light after a specular
 /// continuation.
 ///
 /// The first hit is a black dielectric ceiling, so its specular pick is one
 /// and the continuation is a specular reflection; the next hit is the diffuse
-/// floor. With the gate the second vertex adds nothing, so the one- and
-/// two-bounce values are identical and the first-bounce value is positive.
+/// floor. The second vertex adds its diffuse next-event light, so the
+/// two-bounce value is strictly above the one-bounce value.
 #[test]
-fn the_specular_continuation_drops_the_diffuse_next_event() {
-    let scene = gate_scene();
-    let bake = gate_bake(512, 2);
+fn the_specular_continuation_keeps_the_diffuse_next_event() {
+    let scene = continuation_scene();
+    let bake = continuation_bake(512, 2);
     let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
     let mirror = Mirror::new(&scene, &raster, &bake);
     let index = raster.texels.len() / 2;
@@ -1511,31 +1543,33 @@ fn the_specular_continuation_drops_the_diffuse_next_event() {
         one.iter().any(|value| *value > 0.0),
         "the first bounce must contribute: {one:?}"
     );
-    assert_eq!(
-        two, one,
-        "a vertex reached after a specular continuation dropped no diffuse light"
-    );
+    for channel in 0..3 {
+        assert!(
+            two[channel] > one[channel],
+            "a vertex reached after a specular continuation dropped its diffuse light: \
+             {one:?} against {two:?}"
+        );
+    }
 }
 
-/// The kernel matches the mirror's specular continuation gate.
+/// The kernel matches the mirror's post-continuation next-event light.
 #[test]
-fn the_specular_continuation_gate_matches_the_kernel() {
-    let scene = gate_scene();
-    let raster = rasterise(&scene, &gate_bake(512, 1).pages[0]).expect("raster");
+fn the_specular_continuation_matches_the_kernel() {
+    let scene = continuation_scene();
+    let raster = rasterise(&scene, &continuation_bake(512, 1).pages[0]).expect("raster");
     let index = raster.texels.len() / 2;
     let page_index = raster.texels[index].page as usize;
-    let mirror = Mirror::new(&scene, &raster, &gate_bake(512, 1));
-    let expected = mirror.radiance(&raster, index, 512, 2);
+    let mirror = Mirror::new(&scene, &raster, &continuation_bake(512, 1));
+    let expected_one = mirror.radiance(&raster, index, 512, 1);
+    let expected_two = mirror.radiance(&raster, index, 512, 2);
     let Ok((_adapter, device, queue)) = open_device(false) else {
-        tandoor_gpu::skip_without_adapter(
-            "the specular continuation gate: no GPU adapter is available",
-        );
+        tandoor_gpu::skip_without_adapter("the specular continuation: no GPU adapter is available");
         return;
     };
     let one = trace(
         &device,
         &queue,
-        &gate_bake(512, 1),
+        &continuation_bake(512, 1),
         &scene,
         &raster,
         512,
@@ -1546,7 +1580,7 @@ fn the_specular_continuation_gate_matches_the_kernel() {
     let two = trace(
         &device,
         &queue,
-        &gate_bake(512, 2),
+        &continuation_bake(512, 2),
         &scene,
         &raster,
         512,
@@ -1554,19 +1588,26 @@ fn the_specular_continuation_gate_matches_the_kernel() {
         None,
     )
     .radiance[page_index];
-    let magnitude = expected
+    let magnitude = expected_two
         .iter()
         .map(|value| value.abs())
         .fold(0.0_f32, f32::max);
-    assert!(magnitude > 0.0, "the gate scene must be lit: {expected:?}");
+    assert!(
+        magnitude > 0.0,
+        "the continuation scene must be lit: {expected_two:?}"
+    );
     for channel in 0..3 {
         assert!(
-            (one[channel] - two[channel]).abs() <= magnitude * 1.0e-5,
-            "the extra bounce added channel {channel}: {one:?} against {two:?}"
+            two[channel] > one[channel],
+            "the extra bounce added no channel {channel}: {one:?} against {two:?}"
         );
         assert!(
-            (two[channel] - expected[channel]).abs() <= magnitude * 2.0e-2,
-            "kernel {two:?} against the mirror {expected:?}"
+            (one[channel] - expected_one[channel]).abs() <= magnitude * 2.0e-2,
+            "kernel one-bounce {one:?} against the mirror {expected_one:?}"
+        );
+        assert!(
+            (two[channel] - expected_two[channel]).abs() <= magnitude * 2.0e-2,
+            "kernel two-bounce {two:?} against the mirror {expected_two:?}"
         );
     }
 }
@@ -1574,20 +1615,19 @@ fn the_specular_continuation_gate_matches_the_kernel() {
 /// The post-continuation vertex keeps its specular next-event light.
 ///
 /// The first hit is the black dielectric ceiling, so the continuation is a
-/// specular reflection. The second hit is a dielectric floor with a specular
-/// lobe, so the gate drops its diffuse next-event light but must keep its
-/// specular next-event light. The two-bounce value is then strictly above the
-/// one-bounce value.
+/// specular reflection. The second hit is a black dielectric floor whose only
+/// next-event light is specular, so its addition must raise the two-bounce
+/// value above the one-bounce value.
 #[test]
 fn the_specular_continuation_keeps_the_specular_next_event() {
-    let scene = gate_scene_with(
-        gate_material("floor", [0.8, 0.8, 0.8], 1.0),
-        gate_material("ceiling", [0.0; 3], 1.0),
+    let scene = continuation_scene_with(
+        continuation_material("floor", [0.0; 3], 1.0),
+        continuation_material("ceiling", [0.0; 3], 1.0),
     );
-    let bake = gate_bake(512, 2);
+    let bake = continuation_bake(512, 2);
     let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
     let mirror = Mirror::new(&scene, &raster, &bake);
-    let index = gate_centre_texel(&scene, &raster);
+    let index = continuation_centre_texel(&scene, &raster);
     let one = mirror.radiance(&raster, index, 512, 1);
     let two = mirror.radiance(&raster, index, 512, 2);
     assert!(
@@ -1611,7 +1651,7 @@ fn the_specular_continuation_keeps_the_specular_next_event() {
     let one_kernel = trace(
         &device,
         &queue,
-        &gate_bake(512, 1),
+        &continuation_bake(512, 1),
         &scene,
         &raster,
         512,
@@ -1622,7 +1662,10 @@ fn the_specular_continuation_keeps_the_specular_next_event() {
     let two_kernel =
         trace(&device, &queue, &bake, &scene, &raster, 512, true, None).radiance[page_index];
     let magnitude = two.iter().map(|value| value.abs()).fold(0.0_f32, f32::max);
-    assert!(magnitude > 0.0, "the gate scene must be lit: {two:?}");
+    assert!(
+        magnitude > 0.0,
+        "the continuation scene must be lit: {two:?}"
+    );
     for channel in 0..3 {
         assert!(
             two_kernel[channel] > one_kernel[channel],
@@ -1637,13 +1680,13 @@ fn the_specular_continuation_keeps_the_specular_next_event() {
 }
 
 /// Three bounces carry the specular continuation flag through a diffuse
-/// continuation, and the debug record stores the gate's value.
+/// continuation, and the debug record stores the full next-event value.
 #[test]
 fn the_specular_continuation_flag_persists_and_the_debug_record_tracks_it() {
-    let scene = gate_scene();
-    let bake = gate_bake(64, 3);
+    let scene = continuation_scene();
+    let bake = continuation_bake(64, 3);
     let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
-    let index = gate_centre_texel(&scene, &raster);
+    let index = continuation_centre_texel(&scene, &raster);
     let page_index = raster.texels[index].page;
     let Ok((_adapter, device, queue)) = open_device(false) else {
         tandoor_gpu::skip_without_adapter(
@@ -1691,8 +1734,9 @@ fn the_specular_continuation_flag_persists_and_the_debug_record_tracks_it() {
                 "the second vertex is the diffuse floor: {record:?}"
             );
             assert!(
-                record[18..21].iter().all(|value| *value == 0.0),
-                "the second vertex's diffuse next-event light was not gated before recording: {record:?}"
+                record[18..21].iter().all(|value| *value > 0.0),
+                "the second vertex's diffuse next-event light was dropped before recording: \
+                 {record:?}"
             );
         }
     }
@@ -1708,6 +1752,41 @@ fn the_specular_continuation_flag_persists_and_the_debug_record_tracks_it() {
         seen.contains(&(2, 1)),
         "the specular flag did not persist through the diffuse continuation: {seen:?}"
     );
+}
+
+/// The diffuse-only switch keeps the full diffuse albedo at bounce surfaces.
+#[test]
+fn the_diffuse_only_switch_uses_the_full_diffuse_albedo() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let scene = roughness_furnace(1.0, 0.0, 0.5, 1.0);
+    let mut bake = furnace_bake(512, 1);
+    bake.settings.specular_transport = false;
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let mirror = Mirror::new(&scene, &raster, &bake);
+    let software = trace(&device, &queue, &bake, &scene, &raster, 512, true, None);
+    let set = LightSet::build(&bake, [0.0; 3]);
+    let contribution =
+        set.lights[0].contribution_over_pi([0.0, 2.0, 0.0], [0.0, -1.0, 0.0], [0.0, 2.0, 0.0]);
+    let expected = mul(contribution, 0.5);
+    let stride = (raster.texels.len() / 12).max(1);
+    for index in (0..raster.texels.len()).step_by(stride).take(12) {
+        let mirror_value = mirror.radiance(&raster, index, 512, 1);
+        let actual = software.radiance[raster.texels[index].page as usize];
+        let mirror_error = relative_error(&mirror_value[..3], &expected[..3]);
+        assert!(
+            mirror_error < 5e-3,
+            "texel {index}: the mirror attenuated the diffuse albedo: {mirror_value:?} \
+             against {expected:?} ({mirror_error})"
+        );
+        let error = relative_error(&actual[..3], &expected[..3]);
+        assert!(
+            error < 5e-3,
+            "texel {index}: the kernel attenuated the diffuse albedo: {actual:?} \
+             against {expected:?} ({error})"
+        );
+    }
 }
 
 #[test]

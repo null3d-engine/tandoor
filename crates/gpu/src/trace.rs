@@ -4080,10 +4080,31 @@ mod tests {
         }
     }
 
+    /// The shader's view-resolved diffuse table and the core copy carry the
+    /// same numbers in the same order.
+    #[test]
+    fn the_specular_energy_table_matches_the_core_copy() {
+        let shader = shader_source(false);
+        let parsed = wgsl_float_array_after(&shader, "let points = array<f32, 441>");
+        let core: Vec<f32> = tandoor_core::scene::SPECULAR_ENERGY_WEIGHTS
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(parsed.len(), core.len(), "the table length");
+        for (index, (shader_value, core_value)) in parsed.iter().zip(&core).enumerate() {
+            assert_eq!(shader_value, core_value, "the table[{index}]");
+        }
+    }
+
     /// The numbers of one shader array of floats.
     fn wgsl_float_array(source: &str, name: &str) -> Vec<f32> {
-        let header = format!("const {name}: array<f32");
-        let start = source.find(&header).expect("the shader declares the table");
+        wgsl_float_array_after(source, &format!("const {name}: array<f32"))
+    }
+
+    /// The numbers of one shader array of floats that follows a marker.
+    fn wgsl_float_array_after(source: &str, marker: &str) -> Vec<f32> {
+        let start = source.find(marker).expect("the shader declares the table");
         let start = source[start..].find('(').expect("the array opens") + start + 1;
         let end = source[start..].find(");").expect("the array closes") + start;
         source[start..end]
