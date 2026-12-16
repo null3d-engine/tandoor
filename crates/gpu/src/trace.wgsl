@@ -1387,6 +1387,79 @@ fn ggx_visible_pdf(
         / (4.0 * n_dot_v * GGX_TRUNCATION);
 }
 
+/// The solid-angle density of a light sample at a surface point.
+///
+/// The density combines the inverse of the light selection weight with the
+/// emitter sampling density. A sun has a fixed direction. A delta point or
+/// spot light uses Cycles' area-to-solid-angle convention for a unit-area
+/// emitter, so its density is the squared distance.
+fn light_sampling_pdf(
+    light: Light,
+    point: vec3f,
+    emitter: vec3f,
+    inverse: f32,
+) -> f32 {
+    if inverse <= 0.0 {
+        return 0.0;
+    }
+    let selection = 1.0 / inverse;
+    if u32(light.params.x) == 2u {
+        return selection;
+    }
+    let delta = emitter - point;
+    let distance_squared = dot(delta, delta);
+    if distance_squared <= 1e-8 {
+        return 0.0;
+    }
+    return selection * distance_squared;
+}
+
+/// The solid-angle density of the specular lobe for a sampled direction.
+///
+/// The continuation samples the specular lobe with probability
+/// `specular_pick`, and inside that lobe it mixes a cosine draw with the
+/// visible GGX draw. The density returned is the direction density of that
+/// mixture, scaled by the lobe's pick probability.
+fn specular_sampling_pdf(
+    normal: vec3f,
+    view: vec3f,
+    incoming: vec3f,
+    roughness: f32,
+    specular_pick: f32,
+) -> f32 {
+    if specular_pick <= 0.0 {
+        return 0.0;
+    }
+    let cosine = max(dot(normal, incoming), 0.0);
+    let pdf_cosine = cosine / PI;
+    var pdf_ggx = 0.0;
+    if cosine > 0.0 {
+        let half = half_vector(incoming, view);
+        if dot(view, half) > 0.0 {
+            pdf_ggx = ggx_visible_pdf(normal, view, half, roughness);
+        }
+    }
+    return specular_pick
+        * (MULTIPLE_SAMPLE_MIX * pdf_cosine + (1.0 - MULTIPLE_SAMPLE_MIX) * pdf_ggx);
+}
+
+/// The power-heuristic weight for the direct light sample against the
+/// specular sampling density.
+///
+/// The weight is one when either density is zero, so a direction the lobe
+/// cannot sample keeps its full light-sample value. A direction that lies in
+/// a very narrow specular peak is weighted down by the squared light density
+/// over the sum of the squared densities, as Cycles balances its direct light
+/// samples.
+fn nee_specular_mis_weight(light_pdf: f32, specular_pdf: f32) -> f32 {
+    if light_pdf <= 0.0 || specular_pdf <= 0.0 {
+        return 1.0;
+    }
+    let light_squared = light_pdf * light_pdf;
+    let specular_squared = specular_pdf * specular_pdf;
+    return light_squared / (light_squared + specular_squared);
+}
+
 /// The unit direction from a surface point toward a light or its sample.
 fn light_toward(index: u32, point: vec3f, emitter: vec3f) -> vec3f {
     let light = lights[index];
@@ -1987,9 +2060,35 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                             half_vector(incoming, view),
                         );
                         specular_lobe_value = specular;
+                        let chosen_light = lights[choice.index];
+                        let chosen_extent = u32(chosen_light.params3.z);
+                        // A finite emitter needs a forward light hit to balance
+                        // its specular light sample, so it keeps the full
+                        // next-event term. A delta light has no forward hit;
+                        // the balance stops its narrow specular peaks from
+                        // dominating a sample while broad lobes keep weight one.
+                        var mis_weight = 1.0;
+                        if chosen_extent == 0u {
+                            mis_weight = nee_specular_mis_weight(
+                                light_sampling_pdf(
+                                    chosen_light,
+                                    hit_point,
+                                    emitter,
+                                    choice.inverse,
+                                ),
+                                specular_sampling_pdf(
+                                    spec_normal,
+                                    view,
+                                    incoming,
+                                    hit_surface.roughness,
+                                    specular_pick,
+                                ),
+                            );
+                        }
                         // The contribution is the incident E/pi, so the lobe's
                         // radiance term is pi times it.
-                        value = value + path_throughput * (spec_contribution * specular) * PI;
+                        value = value + path_throughput * (spec_contribution * specular)
+                            * PI * mis_weight;
                     }
                     let value_before_shadow = value;
                     if lights[choice.index].params2.x > 0.5 && any(value > vec3f(0.0)) {
