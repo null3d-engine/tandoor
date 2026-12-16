@@ -105,6 +105,40 @@ fn fixture_scene() -> Scene {
     }
 }
 
+/// A floor under a ceiling whose interpolated vertex normals are given. The
+/// winding faces up or down according to the geometric direction.
+fn tilted_ceiling_scene(geometric_up: bool, smooth_normal: [f32; 3]) -> Scene {
+    let indices = if geometric_up {
+        vec![0, 3, 2, 0, 1, 3]
+    } else {
+        vec![0, 2, 3, 0, 3, 1]
+    };
+    let ceiling = Mesh {
+        name: "ceiling".to_owned(),
+        positions: vec![
+            [-1000.0, 2.0, 1000.0],
+            [1000.0, 2.0, 1000.0],
+            [-1000.0, 2.0, -1000.0],
+            [1000.0, 2.0, -1000.0],
+        ],
+        normals: vec![smooth_normal; 4],
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices,
+        material: 0,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    Scene {
+        meshes: vec![fixture_floor(), ceiling],
+        materials: vec![white_material()],
+        images: Vec::new(),
+        triangle_count: 4,
+    }
+}
+
 fn floor_scene() -> Scene {
     Scene {
         meshes: vec![fixture_floor()],
@@ -2034,6 +2068,52 @@ fn find_texel(raster: &Rasterised, page: u32) -> usize {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn a_secondary_hit_uses_the_geometric_face_for_its_normal() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the secondary normal run: no GPU adapter is available");
+        return;
+    };
+    for (geometric_up, smooth_normal, label) in [
+        (
+            false,
+            [0.0, 1.0, 0.0],
+            "a front-face hit keeps the interpolated normal",
+        ),
+        (
+            true,
+            [0.0, -1.0, 0.0],
+            "a back-face hit flips the interpolated normal",
+        ),
+    ] {
+        let mut scene = tilted_ceiling_scene(geometric_up, smooth_normal);
+        scene.materials[0].specular_factor = 0.0;
+        let mut bake = fixture_bake(0.0, 64, 1, false);
+        bake.groups[0].mode = LightMode::Indirect;
+        bake.settings.specular_transport = false;
+        bake.lights = vec![sun_light("overhead", [1.0, 1.0, 1.0], 4.0)];
+        bake.lights[0].direction = Some([0.0, -1.0, 0.0]);
+        let raster = raster(&bake, &scene);
+        let report = trace(&device, &queue, &bake, &scene, &raster, 64, true, None);
+        assert_eq!(report.bounces, 1);
+        assert!(
+            report
+                .radiance
+                .iter()
+                .all(|pixel| pixel[..3].iter().all(|value| value.is_finite()))
+        );
+        assert!(
+            report.radiance.iter().all(|pixel| pixel[0] > 0.0),
+            "{label}: the ceiling must take the overhead sun: {:?}",
+            report
+                .radiance
+                .iter()
+                .map(|pixel| pixel[0])
+                .collect::<Vec<_>>()
+        );
+    }
+}
 
 #[test]
 fn the_indirect_estimator_matches_two_lights_of_one_kind() {

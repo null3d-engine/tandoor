@@ -709,7 +709,7 @@ impl<'a> Mirror<'a> {
                             + triangle.normals[1][axis] * h1
                             + triangle.normals[2][axis] * h2
                     }));
-                    if dot(hit_normal, direction) > 0.0 {
+                    if !hit.front_face {
                         hit_normal = mul(hit_normal, -1.0);
                     }
                     let uv = self.material_uvs[hit.triangle as usize];

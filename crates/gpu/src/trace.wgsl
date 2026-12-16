@@ -1612,6 +1612,15 @@ fn direct_lighting(point: vec3f, normal: vec3f, state: ptr<function, u32>) -> ve
     return total;
 }
 
+/// The shading normal of a secondary hit from the interpolated vertex normal.
+///
+/// The interpolated normal keeps its side when the ray meets the geometric
+/// face's front side, and is flipped when the ray meets its back side.
+fn hit_shading_normal(normal: vec3f, front_face: u32) -> vec3f {
+    let unit = normalize(normal);
+    return select(unit, -unit, front_face == 0u);
+}
+
 /// Indirect light from diffuse paths.
 ///
 /// The camera samples take turns over the light kinds, so every kind is sampled
@@ -1679,12 +1688,10 @@ fn indirect_lighting(point: vec3f, normal: vec3f, seed: u32, texel: u32, page: u
                 let h2 = hit.bary.y;
                 let h0 = 1.0 - h1 - h2;
                 let hit_point = triangle.p0.xyz * h0 + triangle.p1.xyz * h1 + triangle.p2.xyz * h2;
-                var hit_normal = normalize(
+                let hit_normal = hit_shading_normal(
                     triangle.n0.xyz * h0 + triangle.n1.xyz * h1 + triangle.n2.xyz * h2,
+                    hit.front_face,
                 );
-                if dot(hit_normal, direction) > 0.0 {
-                    hit_normal = -hit_normal;
-                }
                 let material = materials[triangle.info.x];
                 let material_uv =
                     triangle.uv0.zw * h0 + triangle.uv1.zw * h1 + triangle.uv2.zw * h2;
