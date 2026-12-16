@@ -787,6 +787,15 @@ impl<'a> Mirror<'a> {
                     if !hit.front_face {
                         hit_normal = mul(hit_normal, -1.0);
                     }
+                    let geometric_normal = normalize(cross(
+                        sub(triangle.positions[1], triangle.positions[0]),
+                        sub(triangle.positions[2], triangle.positions[0]),
+                    ));
+                    let face_normal = if hit.front_face {
+                        geometric_normal
+                    } else {
+                        mul(geometric_normal, -1.0)
+                    };
                     let uv = self.material_uvs[hit.triangle as usize];
                     let material_uv = [
                         uv[0][0] * h0 + uv[1][0] * h1 + uv[2][0] * h2,
@@ -810,17 +819,19 @@ impl<'a> Mirror<'a> {
 
                     let hit_surface = material_sample(material, material_uv, &self.scene.images);
                     let view = mul(direction, -1.0);
-                    let view_cosine = dot(hit_normal, view).clamp(0.0, 1.0);
+                    let spec_normal =
+                        ensure_valid_specular_reflection(face_normal, view, hit_normal);
+                    let view_cosine_spec = dot(spec_normal, view).clamp(0.0, 1.0);
                     let diffuse = diffuse_albedo(
                         material,
                         &hit_surface,
-                        view_cosine,
+                        view_cosine_spec,
                         self.specular_transport,
                     );
                     let specular_energy = specular_energy(
                         material,
                         &hit_surface,
-                        view_cosine,
+                        view_cosine_spec,
                         self.specular_transport,
                     );
                     let path_throughput = throughput;
@@ -846,11 +857,15 @@ impl<'a> Mirror<'a> {
                     if let Some((index, inverse)) = choice {
                         let light = &self.set.lights[index];
                         let emitter = light.sample_emitter(rng.uniform(), rng.uniform());
-                        let contribution = mul(
+                        let diffuse_contribution = mul(
                             light.contribution_over_pi(hit_point, hit_normal, emitter),
                             inverse,
                         );
-                        let mut value = cmul(path_throughput, cmul(diffuse, contribution));
+                        let spec_contribution = mul(
+                            light.contribution_over_pi(hit_point, spec_normal, emitter),
+                            inverse,
+                        );
+                        let mut value = cmul(path_throughput, cmul(diffuse, diffuse_contribution));
                         if self.specular_transport {
                             let incoming = if light.kind == LightKind::Sun {
                                 light.direction
@@ -860,7 +875,7 @@ impl<'a> Mirror<'a> {
                             let specular = specular_lobe(
                                 material,
                                 &hit_surface,
-                                hit_normal,
+                                spec_normal,
                                 incoming,
                                 view,
                                 half_vector(incoming, view),
@@ -868,7 +883,7 @@ impl<'a> Mirror<'a> {
                             value = add(
                                 value,
                                 mul(
-                                    cmul(cmul(path_throughput, contribution), specular),
+                                    cmul(cmul(path_throughput, spec_contribution), specular),
                                     std::f32::consts::PI,
                                 ),
                             );
@@ -893,10 +908,10 @@ impl<'a> Mirror<'a> {
                         let use_cosine = rng.uniform() < MULTIPLE_SAMPLE_MIX;
                         let mut half = [0.0_f32; 3];
                         let next_direction = if use_cosine {
-                            cosine_hemisphere(hit_normal, rng.uniform(), rng.uniform())
+                            cosine_hemisphere(spec_normal, rng.uniform(), rng.uniform())
                         } else {
                             half = sample_ggx_visible(
-                                hit_normal,
+                                spec_normal,
                                 view,
                                 hit_surface.roughness,
                                 rng.uniform(),
@@ -904,17 +919,17 @@ impl<'a> Mirror<'a> {
                             );
                             sub(mul(half, 2.0 * dot(view, half)), view)
                         };
-                        let next_cosine = dot(hit_normal, next_direction);
+                        let next_cosine = dot(spec_normal, next_direction);
                         let mut pdf_ggx = 0.0;
                         let mut pdf_cos = 0.0;
                         let mut valid = false;
-                        if next_cosine > 0.0 {
+                        if next_cosine > 0.0 && dot(face_normal, next_direction) >= 0.0 {
                             if use_cosine {
                                 let half_sum = add(next_direction, view);
                                 if dot(half_sum, half_sum) > 1e-12 {
                                     half = normalize(half_sum);
                                     pdf_ggx = ggx_visible_pdf(
-                                        hit_normal,
+                                        spec_normal,
                                         view,
                                         half,
                                         hit_surface.roughness,
@@ -924,7 +939,7 @@ impl<'a> Mirror<'a> {
                                 }
                             } else if dot(view, half) > 0.0 {
                                 pdf_ggx =
-                                    ggx_visible_pdf(hit_normal, view, half, hit_surface.roughness);
+                                    ggx_visible_pdf(spec_normal, view, half, hit_surface.roughness);
                                 pdf_cos = next_cosine / std::f32::consts::PI;
                                 valid = true;
                             }
@@ -937,7 +952,7 @@ impl<'a> Mirror<'a> {
                                 let specular = specular_lobe(
                                     material,
                                     &hit_surface,
-                                    hit_normal,
+                                    spec_normal,
                                     normalize(next_direction),
                                     view,
                                     half,
@@ -959,6 +974,9 @@ impl<'a> Mirror<'a> {
                             throughput = mul(path_throughput, 1.0 / diffuse_pick);
                             throughput = cmul(throughput, diffuse);
                             direction = cosine_hemisphere(hit_normal, rng.uniform(), rng.uniform());
+                            if dot(face_normal, direction) <= 0.0 {
+                                ended = true;
+                            }
                         } else {
                             ended = true;
                         }
@@ -1614,6 +1632,181 @@ fn the_directional_specular_matches_the_mirror() {
             }
         }
     }
+}
+
+/// The smooth shading normal of the tilted secondary ceiling: tilted 70
+/// degrees from the geometric normal toward +x, so its mirror reflection of a
+/// view along the geometric normal points above the geometric surface.
+const TILTED_SECONDARY_NORMAL: [f32; 3] = [0.939_692_6, -0.342_020_15, 0.0];
+
+/// A floor under a ceiling whose geometric normal faces down and whose smooth
+/// shading normal is tilted toward +x. The light sits along the corrected
+/// mirror reflection, in the room below the ceiling.
+fn tilted_secondary_scene(ceiling: Material) -> Scene {
+    let smooth_normal = normalize(TILTED_SECONDARY_NORMAL);
+    let mesh = Mesh {
+        name: "ceiling".to_owned(),
+        positions: vec![
+            [-HALF, 2.0, HALF],
+            [HALF, 2.0, HALF],
+            [-HALF, 2.0, -HALF],
+            [HALF, 2.0, -HALF],
+        ],
+        normals: vec![smooth_normal; 4],
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices: vec![0, 2, 3, 0, 3, 1],
+        material: 1,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    Scene {
+        meshes: vec![floor_mesh(), mesh],
+        materials: vec![white_material(), ceiling],
+        images: Vec::new(),
+        triangle_count: 4,
+    }
+}
+
+fn tilted_secondary_bake(samples: u32, bounces: u32) -> BakeDescription {
+    let mut bake = continuation_bake(samples, bounces);
+    bake.lights[0].position = Some([4.0, 1.8, 0.0]);
+    bake
+}
+
+/// The Cycles bump-map correction lifts a tilted secondary glossy reflection
+/// above the geometric surface while the diffuse arm keeps the raw normal.
+#[test]
+fn the_secondary_specular_normal_follows_cycles_bump_correction() {
+    let ng = [0.0_f32, -1.0, 0.0];
+    let view = [0.0_f32, -1.0, 0.0];
+    let raw_normal = normalize(TILTED_SECONDARY_NORMAL);
+    let raw_reflection = sub(mul(raw_normal, 2.0 * dot(raw_normal, view)), view);
+    let threshold = (0.9 * dot(view, ng)).min(0.01);
+    assert!(
+        dot(ng, raw_reflection) < threshold,
+        "the raw reflection must fall below the geometric surface: {} against {threshold}",
+        dot(ng, raw_reflection)
+    );
+    let spec_normal = ensure_valid_specular_reflection(ng, view, raw_normal);
+    let spec_reflection = sub(mul(spec_normal, 2.0 * dot(spec_normal, view)), view);
+    assert!(
+        dot(ng, spec_reflection) >= threshold - 1e-5,
+        "the corrected reflection must be lifted above the surface: {} against {threshold}",
+        dot(ng, spec_reflection)
+    );
+    assert!(
+        (length(spec_normal) - 1.0).abs() < 1e-5,
+        "the corrected normal must stay unit length: {spec_normal:?}"
+    );
+    assert_eq!(
+        ensure_valid_specular_reflection(ng, view, ng),
+        ng,
+        "a valid geometric-normal reflection stays unchanged"
+    );
+
+    let mut material = continuation_material("ceiling", [0.8; 3], 1.0);
+    material.roughness = 0.3;
+    let sample = MaterialSample {
+        base: material.base_color,
+        metallic: material.metallic,
+        roughness: material.roughness,
+    };
+    let point = [0.0_f32, 2.0, 0.0];
+    let emitter = [4.0_f32, 1.8, 0.0];
+    let incoming = normalize(sub(emitter, point));
+    let half = half_vector(incoming, view);
+    let raw_lobe = specular_lobe(&material, &sample, raw_normal, incoming, view, half);
+    let corrected_lobe = specular_lobe(&material, &sample, spec_normal, incoming, view, half);
+    assert!(
+        corrected_lobe[0] > raw_lobe[0] * 10.0,
+        "the corrected normal must raise the glossy lobe: {} against {}",
+        corrected_lobe[0],
+        raw_lobe[0]
+    );
+
+    // The diffuse arm keeps the raw normal for its light contribution. Check
+    // the kernel's own recorded diffuse contribution at a secondary hit.
+    let diffuse_material = continuation_material("ceiling", [0.8; 3], 0.0);
+    let diffuse_scene = tilted_secondary_scene(diffuse_material);
+    let mut diffuse_bake = tilted_secondary_bake(16, 1);
+    diffuse_bake.settings.specular_transport = false;
+    diffuse_bake.settings.glossy_bounces = 0;
+    diffuse_bake.settings.diffuse_bounces = 1;
+    diffuse_bake.groups[0].mode = LightMode::Indirect;
+    let raster = rasterise(&diffuse_scene, &diffuse_bake.pages[0]).expect("raster");
+    let index = continuation_centre_texel(&diffuse_scene, &raster);
+    let page_index = raster.texels[index].page;
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter(
+            "the tilted secondary specular normal: no GPU adapter is available",
+        );
+        return;
+    };
+    let lights = diffuse_bake
+        .lights_for_page(&diffuse_bake.pages[0])
+        .expect("page lights");
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene: &diffuse_scene,
+        raster: &raster,
+        bake: &diffuse_bake,
+        page_name: diffuse_bake.pages[0].name.as_str(),
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+        rows: None,
+    };
+    let debug = DebugInputs {
+        texels: &[page_index],
+        path_limit: 16,
+        record_limit: 64,
+    };
+    let (_report, dump) = trace_page_debug(&device, &queue, &inputs, 16, true, &debug, |_, _| true)
+        .expect("debug trace");
+    let set = LightSet::build(&diffuse_bake, [0.0; 3]);
+    let light = &set.lights[0];
+    let mut checked = 0_usize;
+    let mut differing = 0_usize;
+    for record in dump.records.as_chunks::<DEBUG_STRIDE>().0 {
+        if record[2] != 0.0 {
+            continue;
+        }
+        let hit_point = [record[24], record[25], record[26]];
+        let hit_normal = [record[27], record[28], record[29]];
+        let recorded = [record[6], record[7], record[8]];
+        let raw = light.contribution_over_pi(hit_point, hit_normal, light.position);
+        let geometric = light.contribution_over_pi(hit_point, ng, light.position);
+        let raw_error = relative_error(&recorded, &raw);
+        assert!(
+            raw_error < 2e-3,
+            "the diffuse light contribution must use the raw normal: {recorded:?} \
+             against {raw:?} ({raw_error})"
+        );
+        if relative_error(&raw, &geometric) > 0.1 {
+            differing += 1;
+        }
+        checked += 1;
+    }
+    assert!(checked > 0, "the debug trace recorded no secondary hit");
+    assert!(
+        differing > 0,
+        "the fixture's raw normal must give a different diffuse light than the geometric normal"
+    );
+
+    // The glossy kernel and CPU mirror agree on the corrected normal.
+    let mut glossy = continuation_material("ceiling", [0.8; 3], 1.0);
+    glossy.roughness = 0.3;
+    let glossy_scene = tilted_secondary_scene(glossy);
+    let glossy_bake = tilted_secondary_bake(256, 1);
+    compare_with_mirror(
+        &glossy_scene,
+        &glossy_bake,
+        256,
+        "the tilted glossy ceiling",
+    );
 }
 
 /// Trace a furnace scene on both paths and compare a sample of texels with the
@@ -3830,6 +4023,53 @@ fn normalize(value: [f32; 3]) -> [f32; 3] {
     } else {
         div(value, magnitude)
     }
+}
+
+/// Rotate a smooth shading normal toward the geometric normal just enough that
+/// its mirror reflection of the view direction stays above the geometric
+/// surface, mirroring the kernel and Cycles.
+fn ensure_valid_specular_reflection(ng: [f32; 3], i: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+    if dot(ng, ng) < 0.5 || dot(n, n) < 0.5 {
+        return n;
+    }
+    let difference = sub(n, ng);
+    if dot(difference, difference) < 1e-10 {
+        return n;
+    }
+    let iz = dot(i, ng);
+    if iz <= 0.0 {
+        return n;
+    }
+    let r = sub(mul(n, 2.0 * dot(n, i)), i);
+    let threshold = (0.9 * iz).min(0.01);
+    if dot(ng, r) >= threshold {
+        return n;
+    }
+    let projected = sub(n, mul(ng, dot(n, ng)));
+    let projected_length = length(projected);
+    let x_axis = if projected_length > 1e-8 {
+        div(projected, projected_length.max(1e-20))
+    } else {
+        n
+    };
+    let ix = dot(i, x_axis);
+    let a = ix * ix + iz * iz;
+    if a <= 1e-12 {
+        return n;
+    }
+    let b = 2.0 * (a + iz * threshold);
+    let c = (threshold + iz) * (threshold + iz);
+    let discriminant = (b * b - 4.0 * a * c).max(0.0).sqrt();
+    let nz2 = if ix < 0.0 {
+        0.25 * (b + discriminant) / a
+    } else {
+        0.25 * (b - discriminant) / a
+    }
+    .clamp(0.0, 1.0);
+    normalize(add(
+        mul(x_axis, (1.0 - nz2).max(0.0).sqrt()),
+        mul(ng, nz2.sqrt()),
+    ))
 }
 
 /// Cosine-weighted hemisphere sample, mirroring the kernel.
