@@ -57,6 +57,9 @@ const AMBIGUOUS_FLAG: u32 = 0x8000_0000;
 /// they skip only the source and meet another overlapping plane at zero
 /// distance as Cycles does.
 const COPLANAR_OVERLAP_FLAG: u32 = 0x4000_0000;
+/// Marks a repeated triangle that the hardware structure collapses. The
+/// software hierarchy must ignore it too, so the two paths see one surface.
+const DUPLICATE_FLAG: u32 = 0x2000_0000;
 /// The most ray-accounting work one direction dispatch may hold, so its 32-bit
 /// counter cannot wrap.
 const DIRECTION_MAX_TEXELS: usize = 1 << 20;
@@ -1856,16 +1859,17 @@ impl GpuTrace {
         }
         let (target_indices, target_meshes) = target_order(inputs.scene);
         let (bvh, bvh_seconds) = build_hierarchy(inputs.raster);
-        let (ambiguous, coplanar_overlap) = tie_triangle_flags(inputs.raster, &bvh);
+        let (ambiguous, coplanar_overlap, duplicate) = tie_triangle_flags(inputs.raster, &bvh);
         let mut triangles = triangle_records(inputs.scene, inputs.raster, &target_indices)?;
-        for ((record, &can_tie), &overlap) in
-            triangles.iter_mut().zip(&ambiguous).zip(&coplanar_overlap)
-        {
-            if can_tie {
+        for (index, record) in triangles.iter_mut().enumerate() {
+            if ambiguous[index] {
                 record.info[2] |= AMBIGUOUS_FLAG;
             }
-            if overlap {
+            if coplanar_overlap[index] {
                 record.info[2] |= COPLANAR_OVERLAP_FLAG;
+            }
+            if duplicate[index] {
+                record.info[2] |= DUPLICATE_FLAG;
             }
         }
         let textures = upload_textures(device, queue, inputs.scene)?;
@@ -2767,8 +2771,9 @@ fn corner_meets_surface(
         .any(|&point| point_meets_triangle(point, surface, normal, tolerance))
 }
 
-/// Mark the triangles whose surface can tie with another surface, and the
-/// subset that takes part in a coplanar overlap.
+/// Mark the triangles whose surface can tie with another surface, the subset
+/// that takes part in a coplanar overlap, and the exact repeats collapsed by
+/// the hardware structure.
 ///
 /// A ray that meets a tied triangle takes the deterministic hierarchy,
 /// because the hardware structure build can commit either surface at the same
@@ -2777,12 +2782,12 @@ fn corner_meets_surface(
 /// in area, in one mesh or across meshes. The set over-approximates the ties,
 /// so a flagged ray still takes the exact nearest hit. A coplanar overlap
 /// pair is marked in both vectors; other tie kinds are marked only ambiguous.
-fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>) {
+fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
     let triangles = &raster.triangles;
     let mut flagged = vec![false; triangles.len()];
     let mut coplanar_overlap = vec![false; triangles.len()];
     if triangles.is_empty() {
-        return (flagged, coplanar_overlap);
+        return (flagged, coplanar_overlap, vec![false; triangles.len()]);
     }
 
     // A triangle that repeats an earlier one exactly is collapsed from the
@@ -2792,6 +2797,7 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>) 
     for (index, triangle) in triangles.iter().enumerate() {
         present[index] = seen.insert(canonical_vertices(triangle.positions));
     }
+    let duplicate: Vec<bool> = present.iter().map(|present| !present).collect();
 
     // Every triangle at a corner that two meshes share can return the same
     // distance to a ray through the contact, so flag both sides.
@@ -3040,7 +3046,7 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>) 
         }
     }
 
-    (flagged, coplanar_overlap)
+    (flagged, coplanar_overlap, duplicate)
 }
 
 /// Build the deterministic hierarchy over the flat triangle list.
@@ -4782,7 +4788,7 @@ mod tests {
         }
     }
 
-    fn tie_sets(triangles: Vec<Triangle>) -> (Vec<bool>, Vec<bool>) {
+    fn tie_sets(triangles: Vec<Triangle>) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
         let raster = Rasterised {
             width: 1,
             height: 1,
@@ -4839,7 +4845,7 @@ mod tests {
         let triangle = |ids: [usize; 3]| {
             raster_triangle(0, [corners[ids[0]], corners[ids[1]], corners[ids[2]]])
         };
-        let (ambiguous, coplanar) = tie_sets(vec![
+        let (ambiguous, coplanar, duplicate) = tie_sets(vec![
             triangle([0, 2, 1]),
             triangle([1, 2, 3]),
             triangle([0, 2, 3]),
@@ -4847,6 +4853,17 @@ mod tests {
         ]);
         assert_eq!(ambiguous, vec![true; 4]);
         assert_eq!(coplanar, vec![true; 4]);
+        assert_eq!(duplicate, vec![false; 4]);
+    }
+
+    #[test]
+    fn repeated_triangles_are_flagged_for_duplicate_collapse() {
+        let first = raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let second = raster_triangle(1, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let (ambiguous, coplanar, duplicate) = tie_sets(vec![first, second]);
+        assert_eq!(ambiguous, vec![false, false]);
+        assert_eq!(coplanar, vec![false, false]);
+        assert_eq!(duplicate, vec![false, true]);
     }
 
     #[test]

@@ -436,6 +436,8 @@ const AMBIGUOUS_FLAG: u32 = 0x80000000u;
 /// overlap. Its shadow rays use the deterministic hierarchy so the other
 /// overlapping plane blocks at zero distance.
 const COPLANAR_OVERLAP_FLAG: u32 = 0x40000000u;
+/// Marks a repeated triangle that the hardware structure collapses.
+const DUPLICATE_FLAG: u32 = 0x20000000u;
 
 struct BvhNode {
     min: vec3f,
@@ -515,7 +517,9 @@ fn software_trace(
                     continue;
                 }
                 let triangle = triangles[triangle_id];
-                if (triangle.info.z & cull_mask) == 0u {
+                if (triangle.info.z & cull_mask) == 0u
+                    || (triangle.info.z & DUPLICATE_FLAG) != 0u
+                {
                     continue;
                 }
                 let result = intersect_triangle_from(origin, direction, triangle, t_min);
