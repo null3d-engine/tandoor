@@ -222,13 +222,12 @@ struct HitTie {
 fn hit_point(triangle: &Triangle, bary: [f32; 2]) -> [f32; 3] {
     let h1 = bary[0];
     let h2 = bary[1];
-    let h0 = 1.0 - h1 - h2;
     add(
+        triangle.positions[0],
         add(
-            scale(triangle.positions[0], h0),
-            scale(triangle.positions[1], h1),
+            scale(sub(triangle.positions[1], triangle.positions[0]), h1),
+            scale(sub(triangle.positions[2], triangle.positions[0]), h2),
         ),
-        scale(triangle.positions[2], h2),
     )
 }
 

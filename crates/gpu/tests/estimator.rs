@@ -493,6 +493,17 @@ fn trace_distance(
     trace_page(device, queue, &inputs, samples, true, |_, _| true).expect("trace")
 }
 
+/// The point on a triangle at barycentric weights: the first vertex plus the
+/// two edge offsets, matching Cycles and the kernel so a point on a coincident
+/// plane stays exactly on that plane.
+fn triangle_point(positions: &[[f32; 3]; 3], weights: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|axis| {
+        positions[0][axis]
+            + weights[1] * (positions[1][axis] - positions[0][axis])
+            + weights[2] * (positions[2][axis] - positions[0][axis])
+    })
+}
+
 fn texel_point(raster: &Rasterised, index: usize) -> ([f32; 3], [f32; 3]) {
     let texel = raster.texels[index];
     let triangle = raster.triangles[texel.triangle as usize];
@@ -507,11 +518,7 @@ fn texel_point(raster: &Rasterised, index: usize) -> ([f32; 3], [f32; 3]) {
         let l2 = f32::from((texel.bary >> 16) as u16) / 65535.0;
         [1.0 - l1 - l2, l1, l2]
     });
-    let point = std::array::from_fn(|axis| {
-        triangle.positions[0][axis] * weights[0]
-            + triangle.positions[1][axis] * weights[1]
-            + triangle.positions[2][axis] * weights[2]
-    });
+    let point = triangle_point(&triangle.positions, weights);
     let normal = std::array::from_fn(|axis| {
         triangle.normals[0][axis] * weights[0]
             + triangle.normals[1][axis] * weights[1]
@@ -605,11 +612,7 @@ fn primary_surface(
         sample,
         0,
     )?;
-    let point = std::array::from_fn(|axis| {
-        triangle.positions[0][axis] * weights[0]
-            + triangle.positions[1][axis] * weights[1]
-            + triangle.positions[2][axis] * weights[2]
-    });
+    let point = triangle_point(&triangle.positions, weights);
     let normal = std::array::from_fn(|axis| {
         triangle.normals[0][axis] * weights[0]
             + triangle.normals[1][axis] * weights[1]
@@ -2460,11 +2463,7 @@ impl CpuWorld {
                     continue;
                 };
                 let positions = &self.triangles[triangle as usize];
-                let point = std::array::from_fn(|axis| {
-                    positions[0][axis] * weights[0]
-                        + positions[1][axis] * weights[1]
-                        + positions[2][axis] * weights[2]
-                });
+                let point = triangle_point(positions, weights);
                 let normals = &self.normals[triangle as usize];
                 let normal = std::array::from_fn(|axis| {
                     normals[0][axis] * weights[0]
