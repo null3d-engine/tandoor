@@ -56,6 +56,57 @@ struct Material {
     buckets: vec4u,
     // x base colour filter_mode code, y metallic-roughness filter_mode code, z/w spare.
     filter_mode: vec4u,
+    // rgb specular tint, w diffuse roughness.
+    spec: vec4f,
+    // x anisotropy, y anisotropic rotation in turns, z transmission weight,
+    // w thin-wall flag.
+    general: vec4f,
+    // x dispersion scale, y Abbe number, z subsurface weight, w subsurface
+    // scale.
+    dispersion: vec4f,
+    // rgb subsurface radius, w subsurface anisotropy.
+    subsurface: vec4f,
+    // x subsurface IOR, y subsurface method code, z coat weight, w coat
+    // roughness.
+    subsurface_params: vec4f,
+    // x coat IOR, rgb coat tint.
+    coat: vec4f,
+    // x sheen weight, y sheen roughness, z/w sheen tint red and green.
+    sheen: vec4f,
+    // x sheen tint blue, y thin-film thickness, z thin-film IOR, w emission
+    // strength.
+    sheen2: vec4f,
+    // xyz shading normal override, w valid flag.
+    normal: vec4f,
+    // xyz coat normal override, w valid flag.
+    coat_normal: vec4f,
+    // Extra texture slots: layer, bucket, packed wrap and spare word.
+    emissive_meta: vec4u,
+    // Emissive map transform.
+    emissive_xform: vec4f,
+    // Emissive map scale x and y, rectangle size x and y.
+    emissive_scale: vec4f,
+    specular_meta: vec4u,
+    specular_xform: vec4f,
+    specular_scale: vec4f,
+    specular_color_meta: vec4u,
+    specular_color_xform: vec4f,
+    specular_color_scale: vec4f,
+    transmission_meta: vec4u,
+    transmission_xform: vec4f,
+    transmission_scale: vec4f,
+    coat_weight_meta: vec4u,
+    coat_weight_xform: vec4f,
+    coat_weight_scale: vec4f,
+    coat_roughness_meta: vec4u,
+    coat_roughness_xform: vec4f,
+    coat_roughness_scale: vec4f,
+    sheen_color_meta: vec4u,
+    sheen_color_xform: vec4f,
+    sheen_color_scale: vec4f,
+    sheen_roughness_meta: vec4u,
+    sheen_roughness_xform: vec4f,
+    sheen_roughness_scale: vec4f,
 };
 
 struct Light {
@@ -2490,6 +2541,392 @@ fn sample_metallic_filtered(
     if bucket == 7u { return sample_filtered_layer(metallic_bucket_7, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
     return vec4f(1.0);
 }
+// ---- General Principled lobe functions ----
+struct GSheenLtc {
+    transform_a: f32,
+    transform_b: f32,
+    albedo: f32,
+    normal: vec3f,
+    tangent: vec3f,
+    bitangent: vec3f,
+    valid: bool,
+};
+fn sheen_eval_local_g(a: f32, b: f32, local: vec3f) -> f32 {
+    let proj = a * local.x + b * local.z;
+    let len_sq = proj * proj + (a * local.y) * (a * local.y) + local.z * local.z;
+    if len_sq <= 0.0 {
+        return 0.0;
+    }
+    let ratio = a / len_sq;
+    return (1.0 / PI) * max(local.z, 0.0) * ratio * ratio;
+}
+fn gsheen_setup(normal: vec3f, view: vec3f, roughness: f32) -> GSheenLtc {
+    let rough = clamp(roughness, 1.0e-3, 1.0);
+    var basis = gmake_orthonormals(normal);
+    if length(cross(normal, view)) > 0.0 {
+        let bitangent = gsafe_normalize(cross(normal, view));
+        if dot(bitangent, bitangent) < 0.99 {
+            basis = gmake_orthonormals(normal);
+        } else {
+            basis = mat3x3f(cross(bitangent, normal), bitangent, normal);
+        }
+    }
+    let cos_ni = dot(normal, view);
+    let table = sheen_ltc(cos_ni, rough);
+    let valid = abs(table.x) >= 1.0e-5 && table.z >= 1.0e-5;
+    return GSheenLtc(table.x, table.y, table.z, normal, basis[0], basis[1], valid);
+}
+struct GOrenParam { roughness: f32, a: f32, b: f32, multiscatter: vec3f }
+fn oren_g_g(cos_theta: f32) -> f32 {
+    if cos_theta < 1.0e-6 {
+        return (0.5 * PI - 2.0 / 3.0) - cos_theta;
+    }
+    let sin_theta = gsafe_sqrt(1.0 - cos_theta * cos_theta);
+    let theta = acos(clamp(cos_theta, -1.0, 1.0));
+    return sin_theta * (theta - 2.0 / 3.0 - sin_theta * cos_theta)
+        + (2.0 / 3.0) * (sin_theta / cos_theta) * (1.0 - sin_theta * sin_theta * sin_theta);
+}
+fn goren_param(color: vec3f, nv: f32, roughness: f32) -> GOrenParam {
+    let sigma = gsaturate(roughness);
+    let a = 1.0 / (PI + sigma * (0.5 * PI - 2.0 / 3.0));
+    let b = sigma * a;
+    let albedo = clamp(color, vec3f(0.0), vec3f(1.0));
+    let eavg = a * PI + ((2.0 * PI - 5.6) / 3.0) * b;
+    let e_v = a * PI + b * oren_g_g(max(nv, 0.0));
+    var multiscatter = vec3f(0.0);
+    for (var c = 0u; c < 3u; c = c + 1u) {
+        let denominator = 1.0 - albedo[c] * (1.0 - eavg);
+        let e_ms = select(0.0, (1.0 / PI) * albedo[c] * (eavg / (1.0 - eavg)) / denominator, denominator > 0.0);
+        multiscatter[c] = e_ms * (1.0 - e_v);
+    }
+    return GOrenParam(roughness, a, b, multiscatter);
+}
+fn goren_intensity(param: GOrenParam, normal: vec3f, view: vec3f, light: vec3f) -> vec3f {
+    let nl = max(dot(normal, light), 0.0);
+    if param.b <= 0.0 {
+        return vec3f(nl / PI);
+    }
+    let nv = max(dot(normal, view), 0.0);
+    var t = dot(light, view) - nl * nv;
+    if t > 0.0 {
+        t = t / (max(nl, nv) + 1.1754944e-38);
+    }
+    let single = param.a + param.b * t;
+    let e_l = param.a * PI + param.b * oren_g_g(nl);
+    let multi = param.multiscatter * (1.0 - e_l);
+    return nl * (vec3f(single) + multi);
+}
+
+struct GMicroBsdf {
+    normal: vec3f,
+    tangent: vec3f,
+    has_tangent: bool,
+    alpha_x: f32,
+    alpha_y: f32,
+    ior: f32,
+    energy_scale: f32,
+    glass: bool,
+    fresnel_model: u32,
+    film_thickness: f32,
+    film_ior: f32,
+    tint_reflect: vec3f,
+    tint_trans: vec3f,
+    f0: vec3f,
+    f90: vec3f,
+    b: vec3f,
+};
+fn micro_make(
+    normal: vec3f, tangent: vec3f, has_tangent: bool, alpha_x: f32, alpha_y: f32,
+    ior: f32, glass: bool, model: u32
+) -> GMicroBsdf {
+    return GMicroBsdf(
+        normal, tangent, has_tangent, gsaturate(alpha_x), gsaturate(alpha_y), ior, 1.0,
+        glass, model, 0.0, 0.0, vec3f(1.0), vec3f(0.0), vec3f(0.0), vec3f(1.0), vec3f(0.0),
+    );
+}
+fn galpha_almost_specular(ax: f32, ay: f32) -> bool { return ax * ay <= 2.0e-10; }
+fn micro_roughness_index(bsdf: GMicroBsdf) -> f32 {
+    return sqrt(sqrt(max(bsdf.alpha_x * bsdf.alpha_y, 0.0)));
+}
+struct GMicroFresnel { coeff: GFresnelCoeff, has_cos_t: bool, cos_t: f32 }
+fn micro_fresnel(bsdf: GMicroBsdf, cos_i: f32) -> GMicroFresnel {
+    let flags = gfresnel_flags(true, bsdf.glass);
+    if bsdf.fresnel_model == 0u {
+        var coeff = flags;
+        if bsdf.glass && gfresnel_dielectric(cos_i, bsdf.ior) == 1.0 {
+            coeff.transmittance = vec3f(0.0);
+        }
+        return GMicroFresnel(coeff, false, 0.0);
+    }
+    if bsdf.fresnel_model == 1u {
+        let film = GThinFilm(bsdf.film_thickness, bsdf.film_ior);
+        if gthin_film_valid(film) {
+            var f = vec3f(0.0);
+            for (var c = 0u; c < 3u; c = c + 1u) {
+                f[c] = gthin_film_dielectric_channel(i32(c), 1.0, film, bsdf.ior, cos_i).value;
+            }
+            return GMicroFresnel(gfresnel_split(flags, f), false, 0.0);
+        }
+        let f = gfresnel_dielectric_cos_t(cos_i, bsdf.ior);
+        return GMicroFresnel(gfresnel_split(flags, vec3f(f.x)), bsdf.glass && f.y > 0.5, f.z);
+    }
+    if bsdf.fresnel_model == 2u {
+        let film = GThinFilm(bsdf.film_thickness, bsdf.film_ior);
+        let f = ggeneralized_schlick_rgb(cos_i, bsdf.ior, bsdf.f0, bsdf.f90, film);
+        let tint = gfresnel_split(GFresnelCoeff(bsdf.tint_reflect, bsdf.tint_trans), f.value);
+        return GMicroFresnel(gfresnel_multiply(flags, tint), bsdf.glass && f.has_cos_t, f.cos_t);
+    }
+    let film = GThinFilm(bsdf.film_thickness, bsdf.film_ior);
+    var f = vec3f(0.0);
+    if gthin_film_valid(film) {
+        let nk = gconductor_nk_from_f0_f82(bsdf.f0, bsdf.b);
+        for (var c = 0u; c < 3u; c = c + 1u) {
+            f[c] = gthin_film_conductor_channel(i32(c), 1.0, film, nk.n[c], nk.k[c], nk.g[c], cos_i);
+        }
+    } else {
+        f = gconductor_fresnel_f82(cos_i, bsdf.f0, bsdf.b);
+    }
+    return GMicroFresnel(gfresnel_split(flags, f), false, 0.0);
+}
+fn ggx_dist_g(alpha2: f32, cos_nh: f32) -> f32 {
+    let cos2 = min(cos_nh * cos_nh, 1.0);
+    let denominator = (1.0 - cos2) + alpha2 * cos2;
+    return alpha2 / (PI * denominator * denominator);
+}
+fn ggx_lambda_g(alpha2: f32, cos_n: f32) -> f32 {
+    if cos_n <= 0.0 {
+        return 1.0e30;
+    }
+    let tan2 = max(1.0 / (cos_n * cos_n) - 1.0, 0.0);
+    return 0.5 * (gsafe_sqrt(1.0 + alpha2 * tan2) - 1.0);
+}
+fn ggx_aniso_lambda_g(ax: f32, ay: f32, view: vec3f) -> f32 {
+    if view.z <= 0.0 {
+        return 1.0e30;
+    }
+    let sqr = ((ax * view.x) * (ax * view.x) + (ay * view.y) * (ay * view.y)) / (view.z * view.z);
+    return 0.5 * (gsafe_sqrt(1.0 + sqr) - 1.0);
+}
+fn ggx_aniso_dist_g(ax: f32, ay: f32, local_h: vec3f) -> f32 {
+    let h = vec3f(local_h.x / ax, local_h.y / ay, local_h.z);
+    let len_sq = dot(h, h);
+    return (1.0 / PI) / (ax * ay * len_sq * len_sq);
+}
+fn ggx_sample_vndf_g(wi: vec3f, ax: f32, ay: f32, rand: vec2f) -> vec3f {
+    let wi_p = normalize(vec3f(ax * wi.x, ay * wi.y, wi.z));
+    let lensq = wi_p.x * wi_p.x + wi_p.y * wi_p.y;
+    var t1 = vec3f(1.0, 0.0, 0.0);
+    var t2 = vec3f(0.0, 1.0, 0.0);
+    if lensq > 1.0e-7 {
+        t1 = vec3f(-wi_p.y, wi_p.x, 0.0) * (1.0 / sqrt(lensq));
+        t2 = cross(wi_p, t1);
+    }
+    var t = gsample_uniform_disk(rand);
+    let skew = 0.5 * (1.0 + wi_p.z);
+    let root = gsafe_sqrt(1.0 - t.x * t.x);
+    t.y = root + (t.y - root) * skew;
+    let h_local = vec3f(t.x, t.y, gsafe_sqrt(1.0 - (t.x * t.x + t.y * t.y)));
+    let h = t1 * h_local.x + t2 * h_local.y + wi_p * h_local.z;
+    return normalize(vec3f(ax * h.x, ay * h.y, max(h.z, 0.0)));
+}
+struct GMicroEval { eval: vec3f, pdf: f32 }
+fn micro_eval(bsdf: GMicroBsdf, wi: vec3f, wo: vec3f) -> GMicroEval {
+    let n = bsdf.normal;
+    let cos_ni = dot(n, wi);
+    let cos_no = dot(n, wo);
+    let is_trans = cos_no < 0.0;
+    if cos_ni <= 0.0 || galpha_almost_specular(bsdf.alpha_x, bsdf.alpha_y) || (is_trans && !bsdf.glass) {
+        return GMicroEval(vec3f(0.0), 0.0);
+    }
+    var h: vec3f;
+    if is_trans {
+        h = -(wo * bsdf.ior + wi);
+    } else {
+        h = wi + wo;
+    }
+    let hlen = length(h);
+    let inv_len_h = gsafe_divide(1.0, hlen);
+    h = h * inv_len_h;
+    let cos_hi = dot(h, wi);
+    let fres = micro_fresnel(bsdf, cos_hi);
+    if gfresnel_is_zero(fres.coeff) {
+        return GMicroEval(vec3f(0.0), 0.0);
+    }
+    let cos_nh = dot(n, h);
+    var distribution: f32;
+    var lambda_i: f32;
+    var lambda_o: f32;
+    if bsdf.alpha_x == bsdf.alpha_y {
+        let alpha2 = bsdf.alpha_x * bsdf.alpha_y;
+        distribution = ggx_dist_g(alpha2, cos_nh);
+        lambda_i = ggx_lambda_g(alpha2, cos_ni);
+        lambda_o = ggx_lambda_g(alpha2, cos_no);
+    } else {
+        let basis = gmake_orthonormals_tangent(n, select(gmake_orthonormals(n)[0], bsdf.tangent, bsdf.has_tangent));
+        let local_h = vec3f(dot(basis[0], h), dot(basis[1], h), cos_nh);
+        let local_i = vec3f(dot(basis[0], wi), dot(basis[1], wi), cos_ni);
+        let local_o = vec3f(dot(basis[0], wo), dot(basis[1], wo), cos_no);
+        distribution = ggx_aniso_dist_g(bsdf.alpha_x, bsdf.alpha_y, local_h);
+        lambda_i = ggx_aniso_lambda_g(bsdf.alpha_x, bsdf.alpha_y, local_i);
+        lambda_o = ggx_aniso_lambda_g(bsdf.alpha_x, bsdf.alpha_y, local_o);
+    }
+    var common_factor: f32;
+    if is_trans {
+        let eta_factor = bsdf.ior * inv_len_h;
+        common_factor = (distribution / cos_ni) * (eta_factor * eta_factor * abs(cos_hi * dot(h, wo)));
+    } else {
+        common_factor = distribution / cos_ni * 0.25;
+    }
+    let pdf_reflect = gsafe_divide(average3(fres.coeff.reflectance), average3(gfresnel_sum(fres.coeff)));
+    let lobe_pdf = select(pdf_reflect, 1.0 - pdf_reflect, is_trans);
+    let pdf = gsafe_divide(common_factor * lobe_pdf, 1.0 + lambda_i);
+    let base = select(fres.coeff.reflectance, fres.coeff.transmittance, is_trans);
+    let val = common_factor / (1.0 + lambda_o + lambda_i);
+    return GMicroEval(base * val * bsdf.energy_scale, pdf);
+}
+struct GMicroSample {
+    wo: vec3f,
+    eval: vec3f,
+    pdf: f32,
+    eta: f32,
+    transmitted: bool,
+    singular: bool,
+    valid: bool,
+};
+fn micro_sample(bsdf: GMicroBsdf, ng: vec3f, wi: vec3f, rand: vec3f) -> GMicroSample {
+    let n = bsdf.normal;
+    let cos_ni = dot(n, wi);
+    if cos_ni <= 0.0 {
+        return GMicroSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false);
+    }
+    let m_eta = bsdf.ior;
+    let inv_eta = gsafe_divide(1.0, m_eta);
+    let ax = bsdf.alpha_x;
+    let ay = bsdf.alpha_y;
+    var singular = galpha_almost_specular(ax, ay);
+    var x_axis = vec3f(0.0);
+    var y_axis = vec3f(0.0);
+    var local_i = vec3f(0.0);
+    var local_h = vec3f(0.0);
+    var half = n;
+    if !singular {
+        var basis: mat3x3f;
+        if ax == ay {
+            basis = gmake_orthonormals(n);
+        } else {
+            basis = gmake_orthonormals_tangent(n, select(gmake_orthonormals(n)[0], bsdf.tangent, bsdf.has_tangent));
+        }
+        x_axis = basis[0];
+        y_axis = basis[1];
+        local_i = vec3f(dot(x_axis, wi), dot(y_axis, wi), cos_ni);
+        local_h = ggx_sample_vndf_g(local_i, ax, ay, vec2f(rand.x, rand.y));
+        half = x_axis * local_h.x + y_axis * local_h.y + n * local_h.z;
+    }
+    let cos_hi = dot(half, wi);
+    let fres = micro_fresnel(bsdf, cos_hi);
+    if gfresnel_is_zero(fres.coeff) {
+        return GMicroSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false);
+    }
+    let pdf_reflect = gsafe_divide(average3(fres.coeff.reflectance), average3(gfresnel_sum(fres.coeff)));
+    let do_refract = rand.z >= pdf_reflect;
+    var wo: vec3f;
+    if do_refract {
+        let cos_ho = select(0.0, fres.cos_t, fres.has_cos_t);
+        wo = half * (inv_eta * dot(half, wi) + cos_ho) - wi * inv_eta;
+    } else {
+        wo = half * (2.0 * cos_hi) - wi;
+    }
+    let cos_no = dot(n, wo);
+    let cos_ngo = dot(ng, wo);
+    if ((cos_ngo < 0.0) != do_refract) || ((cos_no < 0.0) != do_refract) {
+        return GMicroSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false);
+    }
+    var eval = select(fres.coeff.reflectance, fres.coeff.transmittance, do_refract);
+    var pdf = select(pdf_reflect, 1.0 - pdf_reflect, do_refract);
+    if do_refract {
+        singular = singular || abs(m_eta - 1.0) < 1.0e-4;
+    }
+    if singular {
+        eval = eval * 1.0e6;
+        pdf = pdf * 1.0e6;
+    } else {
+        var distribution: f32;
+        var lambda_i: f32;
+        var lambda_o: f32;
+        if ax == ay {
+            let alpha2 = ax * ay;
+            let cos_nh = local_h.z;
+            distribution = ggx_dist_g(alpha2, cos_nh);
+            lambda_i = ggx_lambda_g(alpha2, cos_ni);
+            lambda_o = ggx_lambda_g(alpha2, cos_no);
+        } else {
+            let local_o = vec3f(dot(x_axis, wo), dot(y_axis, wo), cos_no);
+            distribution = ggx_aniso_dist_g(ax, ay, local_h);
+            lambda_i = ggx_aniso_lambda_g(ax, ay, local_i);
+            lambda_o = ggx_aniso_lambda_g(ax, ay, local_o);
+        }
+        var common_factor: f32;
+        if do_refract {
+            let cos_ho = select(0.0, fres.cos_t, fres.has_cos_t);
+            common_factor = (distribution / cos_ni) * abs(cos_hi * cos_ho) / ((cos_ho + cos_hi * inv_eta) * (cos_ho + cos_hi * inv_eta));
+        } else {
+            common_factor = distribution / cos_ni * 0.25;
+        }
+        pdf = pdf * gsafe_divide(common_factor, 1.0 + lambda_i);
+        eval = eval * (common_factor / (1.0 + lambda_i + lambda_o));
+    }
+    eval = eval * bsdf.energy_scale;
+    return GMicroSample(wo, eval, pdf, select(1.0, m_eta, do_refract), do_refract, singular, true);
+}
+fn micro_estimate_albedo(bsdf: GMicroBsdf, wi: vec3f, eval_reflection: bool, eval_transmission: bool) -> vec3f {
+    let cos_ni = dot(bsdf.normal, wi);
+    let coeff = gfresnel_flags(eval_reflection, eval_transmission);
+    let film = GThinFilm(bsdf.film_thickness, bsdf.film_ior);
+    if bsdf.fresnel_model == 2u && !gthin_film_valid(film) {
+        let s = ggx_dielectric_interpolation(micro_roughness_index(bsdf), cos_ni, bsdf.ior);
+        let f = bsdf.f0 + (bsdf.f90 - bsdf.f0) * s;
+        let fres = gfresnel_split(GFresnelCoeff(bsdf.tint_reflect, bsdf.tint_trans), f);
+        return gfresnel_sum(gfresnel_multiply(coeff, fres));
+    }
+    if bsdf.fresnel_model == 3u && !gthin_film_valid(film) {
+        let s = ggx_metal_interpolation(micro_roughness_index(bsdf), cos_ni);
+        let value = (bsdf.f0 + (vec3f(1.0) - bsdf.f0) * s) * select(0.0, 1.0, eval_reflection);
+        return value;
+    }
+    if bsdf.fresnel_model == 1u && !gthin_film_valid(film) && bsdf.ior > 1.0 {
+        let s = ggx_dielectric_interpolation(micro_roughness_index(bsdf), cos_ni, bsdf.ior);
+        let f0 = f0_from_ior(bsdf.ior);
+        let factor = vec3f(f0 + (1.0 - f0) * s);
+        let scaled = gfresnel_split(coeff, factor);
+        return select(scaled.reflectance, gfresnel_sum(scaled), bsdf.glass);
+    }
+    let fres = micro_fresnel(bsdf, cos_ni);
+    return gfresnel_sum(gfresnel_multiply(coeff, fres.coeff));
+}
+struct GPreserve { energy_scale: f32, darkening: vec3f, average: f32 }
+fn micro_preserve_terms(bsdf: GMicroBsdf, view_cosine: f32, fss: vec3f) -> GPreserve {
+    let rough = micro_roughness_index(bsdf);
+    var e: f32;
+    var e_avg: f32;
+    if bsdf.glass {
+        let energy = ggx_glass_energy(rough, view_cosine, bsdf.ior);
+        e = energy.x;
+        e_avg = energy.y;
+    } else {
+        e = ggx_directional_reflectance(rough, view_cosine);
+        e_avg = ggx_average_reflectance(rough);
+    }
+    let missing = select(0.0, (1.0 - e) / e, e > 0.0);
+    let energy_scale = 1.0 + missing;
+    var darkening = vec3f(1.0);
+    if !all(fss == vec3f(1.0)) {
+        for (var c = 0u; c < 3u; c = c + 1u) {
+            let fms = fss[c] * e_avg / (1.0 - fss[c] * (1.0 - e_avg));
+            darkening[c] = (1.0 + fms * missing) / energy_scale;
+        }
+    }
+    return GPreserve(energy_scale, darkening, average3(darkening));
+}
 
 /// A surface's sampled material inputs at a point.
 struct MaterialSample {
@@ -2548,6 +2985,176 @@ fn material_surface(
     return MaterialSample(base, clamp(metallic, 0.0, 1.0), roughness);
 }
 
+// ---- General Principled material sampling ----
+struct PrincipledSample {
+    base: vec3f,
+    metallic: f32,
+    roughness: f32,
+    specular_factor: f32,
+    specular_tint: vec3f,
+    emission_color: vec3f,
+    emission_strength: f32,
+    diffuse_roughness: f32,
+    anisotropic: f32,
+    anisotropic_rotation: f32,
+    transmission_weight: f32,
+    dispersion_scale: f32,
+    dispersion_abbe: f32,
+    thin_wall: bool,
+    subsurface_weight: f32,
+    subsurface_radius: vec3f,
+    subsurface_scale: f32,
+    subsurface_anisotropy: f32,
+    subsurface_ior: f32,
+    subsurface_method: u32,
+    coat_weight: f32,
+    coat_roughness: f32,
+    coat_ior: f32,
+    coat_tint: vec3f,
+    sheen_weight: f32,
+    sheen_roughness: f32,
+    sheen_tint: vec3f,
+    thin_film_thickness: f32,
+    thin_film_ior: f32,
+    normal_override: vec3f,
+    coat_normal_override: vec3f,
+    normal_valid: bool,
+    coat_normal_valid: bool,
+};
+fn slot_coordinate(uv: vec2f, slot_meta: vec4u, transform: vec4f, scale: vec4f) -> vec2f {
+    return texture_uv(uv, transform, scale);
+}
+fn slot_base(slot_meta: vec4u, transform: vec4f, scale: vec4f, uv: vec2f) -> vec4f {
+    if slot_meta.x == NO_TEXTURE {
+        return vec4f(1.0);
+    }
+    let rect = vec4f(0.0, 0.0, scale.z, scale.w);
+    return sample_base(slot_meta.y, slot_coordinate(uv, slot_meta, transform, scale), slot_meta.z, rect, i32(slot_meta.x));
+}
+fn slot_base_encoded(slot_meta: vec4u, transform: vec4f, scale: vec4f, uv: vec2f) -> vec4f {
+    if slot_meta.x == NO_TEXTURE {
+        return vec4f(1.0);
+    }
+    let rect = vec4f(0.0, 0.0, scale.z, scale.w);
+    return sample_base_encoded(slot_meta.y, slot_coordinate(uv, slot_meta, transform, scale), slot_meta.z, rect, i32(slot_meta.x));
+}
+fn slot_linear(slot_meta: vec4u, transform: vec4f, scale: vec4f, uv: vec2f) -> vec4f {
+    if slot_meta.x == NO_TEXTURE {
+        return vec4f(1.0);
+    }
+    let rect = vec4f(0.0, 0.0, scale.z, scale.w);
+    return sample_metallic(slot_meta.y, slot_coordinate(uv, slot_meta, transform, scale), slot_meta.z, rect, i32(slot_meta.x));
+}
+fn material_principled(material: Material, uv: vec2f, derivatives: UvDerivatives) -> PrincipledSample {
+    var base = material.base.rgb;
+    var metallic = material.base.a;
+    var roughness = material.params.x;
+    if material.texture.x != NO_TEXTURE {
+        let coordinate = texture_uv(uv, material.base_transform, material.base_scale);
+        let moved_derivatives = transform_derivatives(
+            material.base_transform,
+            material.base_scale,
+            derivatives,
+        );
+        base = base
+            * sample_base_filtered(
+                material.buckets.x,
+                coordinate,
+                material.texture.z,
+                material.base_rect,
+                i32(material.texture.x),
+                material.filter_mode.x,
+                moved_derivatives,
+            ).rgb;
+    }
+    if material.texture.y != NO_TEXTURE {
+        let coordinate = texture_uv(uv, material.metallic_transform, material.metallic_scale);
+        let moved_derivatives = transform_derivatives(
+            material.metallic_transform,
+            material.metallic_scale,
+            derivatives,
+        );
+        let sample = sample_metallic_filtered(
+            material.buckets.y,
+            coordinate,
+            material.texture.w,
+            material.metallic_rect,
+            i32(material.texture.y),
+            material.filter_mode.y,
+            moved_derivatives,
+        );
+        metallic = metallic * sample.b;
+        roughness = roughness * sample.g;
+    }
+    var specular_factor = bitcast<f32>(material.buckets.z);
+    if material.specular_meta.x != NO_TEXTURE {
+        specular_factor = specular_factor * slot_linear(material.specular_meta, material.specular_xform, material.specular_scale, uv).a;
+    }
+    var specular_tint = material.spec.rgb;
+    if material.specular_color_meta.x != NO_TEXTURE {
+        specular_tint = specular_tint * slot_base(material.specular_color_meta, material.specular_color_xform, material.specular_color_scale, uv).rgb;
+    }
+    var emission_color = material.params.yzw;
+    if material.emissive_meta.x != NO_TEXTURE {
+        emission_color = emission_color * slot_base(material.emissive_meta, material.emissive_xform, material.emissive_scale, uv).rgb;
+    }
+    var transmission_weight = material.general.z;
+    if material.transmission_meta.x != NO_TEXTURE {
+        transmission_weight = transmission_weight * slot_linear(material.transmission_meta, material.transmission_xform, material.transmission_scale, uv).r;
+    }
+    var coat_weight = material.subsurface_params.z;
+    if material.coat_weight_meta.x != NO_TEXTURE {
+        coat_weight = coat_weight * slot_linear(material.coat_weight_meta, material.coat_weight_xform, material.coat_weight_scale, uv).r;
+    }
+    var coat_roughness = material.subsurface_params.w;
+    if material.coat_roughness_meta.x != NO_TEXTURE {
+        coat_roughness = coat_roughness * slot_linear(material.coat_roughness_meta, material.coat_roughness_xform, material.coat_roughness_scale, uv).g;
+    }
+    var sheen_roughness = material.sheen.y;
+    if material.sheen_roughness_meta.x != NO_TEXTURE {
+        sheen_roughness = sheen_roughness * slot_linear(material.sheen_roughness_meta, material.sheen_roughness_xform, material.sheen_roughness_scale, uv).a;
+    }
+    var sheen_tint = vec3f(material.sheen.z, material.sheen.w, material.sheen2.x);
+    if material.sheen_color_meta.x != NO_TEXTURE {
+        sheen_tint = sheen_tint * slot_base(material.sheen_color_meta, material.sheen_color_xform, material.sheen_color_scale, uv).rgb;
+    }
+    return PrincipledSample(
+        base,
+        metallic,
+        roughness,
+        specular_factor,
+        specular_tint,
+        emission_color,
+        material.sheen2.w,
+        material.spec.w,
+        material.general.x,
+        material.general.y,
+        transmission_weight,
+        material.dispersion.x,
+        material.dispersion.y,
+        material.general.w > 0.5,
+        material.dispersion.z,
+        material.subsurface.rgb,
+        material.dispersion.w,
+        material.subsurface.w,
+        material.subsurface_params.x,
+        u32(round(material.subsurface_params.y)),
+        coat_weight,
+        coat_roughness,
+        material.coat.x,
+        material.coat.yzw,
+        material.sheen.x,
+        sheen_roughness,
+        sheen_tint,
+        material.sheen2.y,
+        material.sheen2.z,
+        material.normal.xyz,
+        material.coat_normal.xyz,
+        material.normal.w > 0.5,
+        material.coat_normal.w > 0.5,
+    );
+}
+
 /// The Smith masking term for one direction.
 fn smith_g1(cosine: f32, alpha_sq: f32) -> f32 {
     return 2.0 * cosine
@@ -2604,7 +3211,17 @@ const TABLE_GGX_E_OFFSET: u32 = 0u;
 const TABLE_GGX_E_AVG_OFFSET: u32 = 1024u;
 const TABLE_GGX_GEN_SCHLICK_IOR_S_OFFSET: u32 = 1056u;
 const TABLE_GGX_GEN_SCHLICK_S_OFFSET: u32 = 33824u;
+const TABLE_GGX_GLASS_E_OFFSET: u32 = 35872u;
+const TABLE_GGX_GLASS_E_AVG_OFFSET: u32 = 68640u;
+const TABLE_GGX_GLASS_INV_E_OFFSET: u32 = 69664u;
+const TABLE_GGX_GLASS_INV_E_AVG_OFFSET: u32 = 102432u;
+const TABLE_SHEEN_LTC_OFFSET: u32 = 103456u;
+const TABLE_THIN_FILM_CMF_OFFSET: u32 = 106528u;
+const SHEEN_RES: u32 = 32u;
+const THIN_FILM_TABLE_SIZE: u32 = 512u;
 const CLOSURE_WEIGHT_CUTOFF: f32 = 1.0e-5;
+const THINFILM_THICKNESS_CUTOFF: f32 = 0.1;
+const BSSRDF_MIN_RADIUS: f32 = 1.0e-8;
 
 /// A one-dimensional Cycles lookup-table read.
 fn closure_lookup_1d(x: f32, offset: u32, size: u32) -> f32 {
@@ -2693,6 +3310,387 @@ fn ggx_metal_interpolation(roughness: f32, view_cosine: f32) -> f32 {
         GGX_E_RES,
         2u,
     );
+}
+
+fn ggx_energy_terms(roughness: f32, view_cosine: f32) -> vec2f {
+    let e = ggx_directional_reflectance(roughness, view_cosine);
+    let missing = select(0.0, (1.0 - e) / e, e > 0.0);
+    return vec2f(1.0 + missing, missing);
+}
+
+fn ggx_glass_energy(roughness: f32, view_cosine: f32, ior: f32) -> vec2f {
+    let rough = clamp(roughness, 0.0, 1.0);
+    let y = sqrt(max(clamp(view_cosine, 0.0, 1.0), 0.0));
+    var eta = ior;
+    var inverted = false;
+    if ior < 1.0 {
+        eta = select(1.0, 1.0 / ior, ior > 0.0);
+        inverted = true;
+    }
+    let z = sqrt(abs((eta - 1.0) / (eta + 1.0)));
+    var e: f32;
+    var e_avg: f32;
+    if inverted {
+        e = closure_lookup_3d(rough, y, z, TABLE_GGX_GLASS_INV_E_OFFSET, GGX_E_RES, GGX_E_RES, GGX_GEN_SCHLICK_RES_IOR);
+        e_avg = closure_lookup_2d(rough, z, TABLE_GGX_GLASS_INV_E_AVG_OFFSET, GGX_E_RES, GGX_GEN_SCHLICK_RES_IOR);
+    } else {
+        e = closure_lookup_3d(rough, y, z, TABLE_GGX_GLASS_E_OFFSET, GGX_E_RES, GGX_E_RES, GGX_GEN_SCHLICK_RES_IOR);
+        e_avg = closure_lookup_2d(rough, z, TABLE_GGX_GLASS_E_AVG_OFFSET, GGX_E_RES, GGX_GEN_SCHLICK_RES_IOR);
+    }
+    return vec2f(e, e_avg);
+}
+
+fn sheen_ltc(view_cosine: f32, roughness: f32) -> vec3f {
+    let cos_ni = clamp(view_cosine, 0.0, 1.0);
+    let rough = clamp(roughness, 0.0, 1.0);
+    let plane = SHEEN_RES * SHEEN_RES;
+    let a = closure_lookup_2d(cos_ni, rough, TABLE_SHEEN_LTC_OFFSET, SHEEN_RES, SHEEN_RES);
+    let b = closure_lookup_2d(cos_ni, rough, TABLE_SHEEN_LTC_OFFSET + plane, SHEEN_RES, SHEEN_RES);
+    let albedo = closure_lookup_2d(cos_ni, rough, TABLE_SHEEN_LTC_OFFSET + 2u * plane, SHEEN_RES, SHEEN_RES);
+    return vec3f(a, b, albedo);
+}
+
+fn thin_film_sensitivity(channel: i32, opd: f32) -> vec2f {
+    let x = 2.0 * PI * opd / 60000.0;
+    let c = u32(channel);
+    let re = closure_lookup_1d(x, TABLE_THIN_FILM_CMF_OFFSET + c * THIN_FILM_TABLE_SIZE, THIN_FILM_TABLE_SIZE);
+    let im = closure_lookup_1d(x, TABLE_THIN_FILM_CMF_OFFSET + (c + 3u) * THIN_FILM_TABLE_SIZE, THIN_FILM_TABLE_SIZE);
+    return vec2f(re, im);
+}
+
+fn gsaturate(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
+fn gsafe_sqrt(x: f32) -> f32 { return sqrt(max(x, 0.0)); }
+fn gsafe_normalize(v: vec3f) -> vec3f {
+    let l = length(v);
+    return select(vec3f(0.0), v / l, l > 0.0 && l < 1.0e30);
+}
+fn gsafe_normalize_fallback(v: vec3f, fallback: vec3f) -> vec3f {
+    let l2 = dot(v, v);
+    return select(fallback, v / sqrt(l2), l2 > 1.0e-20 && l2 < 1.0e30);
+}
+fn gmake_orthonormals(n: vec3f) -> mat3x3f {
+    let a = select(
+        vec3f(n.z - n.y, n.x + n.z, -n.y - n.x),
+        vec3f(n.z - n.y, n.x - n.z, n.y - n.x),
+        n.x != n.y || n.x != n.z,
+    );
+    let ta = normalize(a);
+    let tb = cross(n, ta);
+    return mat3x3f(ta, tb, n);
+}
+fn gmake_orthonormals_tangent(n: vec3f, tangent: vec3f) -> mat3x3f {
+    let b = gsafe_normalize(cross(n, tangent));
+    if dot(b, b) < 0.99 {
+        return gmake_orthonormals(n);
+    }
+    let a = cross(b, n);
+    return mat3x3f(a, b, n);
+}
+fn gsmoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = gsaturate((x - edge0) / (edge1 - edge0));
+    return t * t * (3.0 - 2.0 * t);
+}
+fn gsample_uniform_disk(rand: vec2f) -> vec2f {
+    let a = 2.0 * rand.x - 1.0;
+    let b = 2.0 * rand.y - 1.0;
+    if a == 0.0 && b == 0.0 {
+        return vec2f(0.0);
+    }
+    var r: f32;
+    var phi: f32;
+    if a * a > b * b {
+        r = a;
+        phi = 0.25 * PI * (b / a);
+    } else {
+        r = b;
+        phi = 0.5 * PI - 0.25 * PI * (a / b);
+    }
+    return vec2f(r * cos(phi), r * sin(phi));
+}
+fn gsample_cos_hemisphere(normal: vec3f, rand: vec2f) -> vec3f {
+    let disk = gsample_uniform_disk(rand);
+    let costheta = gsafe_sqrt(1.0 - dot(disk, disk));
+    let basis = gmake_orthonormals(normal);
+    return normalize(basis[0] * disk.x + basis[1] * disk.y + normal * costheta);
+}
+fn greflect(incident: vec3f, normal: vec3f) -> vec3f {
+    return incident - 2.0 * dot(incident, normal) * normal;
+}
+fn grafsafe(x: f32) -> f32 { return select(x, 0.0, x != x); }
+fn gsafe_divide(a: f32, b: f32) -> f32 {
+    return select(a / b, 0.0, b == 0.0);
+}
+fn gpow_color(base: vec3f, exponent: f32) -> vec3f {
+    return vec3f(
+        select(0.0, pow(base.x, exponent), base.x > 0.0),
+        select(0.0, pow(base.y, exponent), base.y > 0.0),
+        select(0.0, pow(base.z, exponent), base.z > 0.0),
+    );
+}
+
+struct GThinFilm { thickness: f32, ior: f32 }
+fn gthin_film_valid(film: GThinFilm) -> bool { return film.thickness > THINFILM_THICKNESS_CUTOFF; }
+struct GFresnelCoeff { reflectance: vec3f, transmittance: vec3f }
+fn gfresnel_coeff(reflectance: vec3f, transmittance: vec3f) -> GFresnelCoeff {
+    return GFresnelCoeff(reflectance, transmittance);
+}
+fn gfresnel_flags(reflect: bool, transmit: bool) -> GFresnelCoeff {
+    return GFresnelCoeff(select(vec3f(0.0), vec3f(1.0), reflect), select(vec3f(0.0), vec3f(1.0), transmit));
+}
+fn gfresnel_split(coeff: GFresnelCoeff, f: vec3f) -> GFresnelCoeff {
+    return GFresnelCoeff(coeff.reflectance * f, coeff.transmittance * (vec3f(1.0) - f));
+}
+fn gfresnel_multiply(a: GFresnelCoeff, b: GFresnelCoeff) -> GFresnelCoeff {
+    return GFresnelCoeff(a.reflectance * b.reflectance, a.transmittance * b.transmittance);
+}
+fn gfresnel_sum(a: GFresnelCoeff) -> vec3f { return a.reflectance + a.transmittance; }
+fn gfresnel_is_zero(a: GFresnelCoeff) -> bool {
+    return dot(a.reflectance, vec3f(1.0)) == 0.0 && dot(a.transmittance, vec3f(1.0)) == 0.0;
+}
+
+struct GPolarized { r_s: f32, r_p: f32, has_cos_t: bool, cos_t: f32, phasor_s: f32, phasor_p: f32, tir: bool }
+fn gfresnel_dielectric_polarized(cos_i: f32, eta: f32) -> GPolarized {
+    let eta_sq = eta * eta - (1.0 - cos_i * cos_i);
+    if eta_sq <= 0.0 {
+        return GPolarized(1.0, 1.0, false, 0.0, 1.0, 1.0, true);
+    }
+    let cosine = abs(cos_i);
+    let cos_t = -gsafe_sqrt(eta_sq) / eta;
+    let rs = (cosine + eta * cos_t) / (cosine - eta * cos_t);
+    let rp = (cos_t + eta * cosine) / (eta * cosine - cos_t);
+    return GPolarized(rs * rs, rp * rp, true, cos_t, select(-1.0, 1.0, rs >= 0.0), select(-1.0, 1.0, rp >= 0.0), false);
+}
+fn gfresnel_dielectric(cosine: f32, eta: f32) -> f32 {
+    let p = gfresnel_dielectric_polarized(cosine, eta);
+    return 0.5 * (p.r_s + p.r_p);
+}
+fn gfresnel_dielectric_cos_t(cosine: f32, eta: f32) -> vec3f {
+    let p = gfresnel_dielectric_polarized(cosine, eta);
+    return vec3f(0.5 * (p.r_s + p.r_p), select(0.0, 1.0, p.has_cos_t), p.cos_t);
+}
+fn gfresnel_dielectric_fss(eta: f32) -> f32 {
+    if eta < 1.0 {
+        return 0.997118 + eta * (0.1014 - eta * (0.965241 + eta * 0.130607));
+    }
+    return (eta - 1.0) / (4.08567 + 1.00071 * eta);
+}
+
+fn gconductor_fresnel_f82(cosine: f32, f0: vec3f, b: vec3f) -> vec3f {
+    let s = clamp(1.0 - clamp(cosine, 0.0, 1.0), 0.0, 1.0);
+    let s2 = s * s;
+    let s5 = s2 * s2 * s;
+    let cosi = clamp(cosine, 0.0, 1.0);
+    let base = clamp(f0, vec3f(0.0), vec3f(1.0));
+    return clamp(base + (vec3f(1.0) - base) * s5 - b * cosi * s5 * s, vec3f(0.0), vec3f(1.0));
+}
+fn gfresnel_f82tint_b(f0: vec3f, tint: vec3f) -> vec3f {
+    let f = 6.0 / 7.0;
+    let f5 = f * f * f * f * f;
+    let factor = 7.0 / (f5 * f);
+    let base = clamp(f0, vec3f(0.0), vec3f(1.0));
+    let schlick = base + (vec3f(1.0) - base) * f5;
+    let result = schlick * factor * (vec3f(1.0) - clamp(tint, vec3f(0.0), vec3f(1.0)));
+    return select(vec3f(0.0), result, any(tint != vec3f(1.0)));
+}
+fn gfresnel_f82_fss(f0: vec3f, b: vec3f) -> vec3f {
+    let base = clamp(f0, vec3f(0.0), vec3f(1.0));
+    return base + (vec3f(1.0) - base) * (1.0 / 21.0) - b * (1.0 / 126.0);
+}
+
+fn gcmul(a: vec2f, b: vec2f) -> vec2f {
+    return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+fn gairy_summation(channel: i32, r12: f32, r23: f32, opd: f32, phasor: vec2f) -> f32 {
+    let t121 = 1.0 - r12;
+    let r123 = r12 * r23;
+    let r123_sqrt = gsafe_sqrt(r123);
+    let rs = t121 * t121 * r23 / (1.0 - r123);
+    var accumulator = phasor;
+    var result = rs + r12;
+    var cm = rs - t121;
+    for (var m = 1; m < 4; m = m + 1) {
+        cm = cm * r123_sqrt;
+        let sensitivity = thin_film_sensitivity(channel, f32(m) * opd);
+        result = result + cm * 2.0 * dot(accumulator, sensitivity);
+        accumulator = gcmul(accumulator, phasor);
+    }
+    return result;
+}
+struct GDielectricChannel { value: f32, has_cos_t: bool, cos_t: f32 }
+fn gthin_film_dielectric_channel(
+    channel: i32, ambient_ior: f32, film: GThinFilm, substrate_n: f32, cos_i: f32
+) -> GDielectricChannel {
+    let film_ior = select(film.ior, ambient_ior + (film.ior - ambient_ior) * gsmoothstep(0.0, 1.0, film.thickness), film.thickness < 1.0);
+    let top = gfresnel_dielectric_polarized(cos_i, film_ior / ambient_ior);
+    if top.tir {
+        return GDielectricChannel(1.0, false, 0.0);
+    }
+    let bottom = gfresnel_dielectric_polarized(-top.cos_t, substrate_n / film_ior);
+    if bottom.tir {
+        return GDielectricChannel(1.0, false, 0.0);
+    }
+    let opd = -2.0 * film_ior * film.thickness * top.cos_t;
+    let phasor_s = vec2f(bottom.phasor_s * -top.phasor_s, 0.0);
+    let phasor_p = vec2f(bottom.phasor_p * -top.phasor_p, 0.0);
+    let r_s = gairy_summation(channel, top.r_s, bottom.r_s, opd, phasor_s);
+    let r_p = gairy_summation(channel, top.r_p, bottom.r_p, opd, phasor_p);
+    return GDielectricChannel(gsaturate(0.5 * (r_s + r_p)), true, bottom.cos_t);
+}
+fn gfresnel_f82_b_scalar(f0: f32, f82: f32) -> f32 {
+    let f = 6.0 / 7.0;
+    let f5 = f * f * f * f * f;
+    let schlick = f0 + (1.0 - f0) * f5;
+    return (7.0 / (f5 * f)) * (schlick - f82);
+}
+fn gfresnel_f82_scalar(cosi: f32, f0: f32, b: f32) -> f32 {
+    let s = gsaturate(1.0 - cosi);
+    let s5 = s * s * s * s * s;
+    let schlick = f0 + (1.0 - f0) * s5;
+    return clamp(schlick - b * cosi * s5 * s, 0.0, 1.0);
+}
+struct GConductorPolarized { r_s: f32, r_p: f32, phasor_s: vec2f, phasor_p: vec2f }
+fn gfresnel_conductor_polarized(cosi: f32, ambient_ior: f32, eta2: f32, k2: f32, f82: f32) -> GConductorPolarized {
+    let eta1 = ambient_ior;
+    let eta1_sq = eta1 * eta1;
+    let eta2_sq = eta2 * eta2;
+    let k2_sq = k2 * k2;
+    let two_eta2_k2 = 2.0 * eta2 * k2;
+    let t1 = eta2_sq - k2_sq - eta1_sq * (1.0 - cosi * cosi);
+    let t2 = sqrt(t1 * t1 + two_eta2_k2 * two_eta2_k2);
+    let u_sq = max(0.5 * (t2 + t1), 0.0);
+    let v_sq = max(0.5 * (t2 - t1), 0.0);
+    let u = sqrt(u_sq);
+    let v = sqrt(v_sq);
+    var r_s: f32;
+    var r_p: f32;
+    if f82 >= 0.0 {
+        let n = eta2 / eta1;
+        let k_sq = (k2 / eta1) * (k2 / eta1);
+        let f0 = ((n - 1.0) * (n - 1.0) + k_sq) / ((n + 1.0) * (n + 1.0) + k_sq);
+        let b = gfresnel_f82_b_scalar(f0, f82);
+        let r = gfresnel_f82_scalar(cosi, f0, b);
+        r_s = r;
+        r_p = r;
+    } else {
+        r_s = gsafe_divide((eta1 * cosi - u) * (eta1 * cosi - u) + v_sq, (eta1 * cosi + u) * (eta1 * cosi + u) + v_sq);
+        let t3 = (eta2_sq - k2_sq) * cosi;
+        let t4 = two_eta2_k2 * cosi;
+        r_p = gsafe_divide((t3 - eta1 * u) * (t3 - eta1 * u) + (t4 - eta1 * v) * (t4 - eta1 * v), (t3 + eta1 * u) * (t3 + eta1 * u) + (t4 + eta1 * v) * (t4 + eta1 * v));
+    }
+    let re_s = -u_sq - v_sq + (eta1 * cosi) * (eta1 * cosi);
+    let im_s = -2.0 * eta1 * cosi * v;
+    let mag_s = sqrt(re_s * re_s + im_s * im_s);
+    let phasor_s = select(vec2f(1.0, 0.0), vec2f(re_s / mag_s, im_s / mag_s), mag_s != 0.0);
+    let re_p = ((eta2_sq + k2_sq) * cosi) * ((eta2_sq + k2_sq) * cosi) - eta1_sq * (u_sq + v_sq);
+    let im_p = 2.0 * eta1 * cosi * (two_eta2_k2 * u - (eta2_sq - k2_sq) * v);
+    let mag_p = sqrt(re_p * re_p + im_p * im_p);
+    let phasor_p = select(vec2f(1.0, 0.0), vec2f(re_p / mag_p, im_p / mag_p), mag_p != 0.0);
+    return GConductorPolarized(r_s, r_p, phasor_s, phasor_p);
+}
+fn gthin_film_conductor_channel(
+    channel: i32, ambient_ior: f32, film: GThinFilm, substrate_n: f32, substrate_k: f32, f82: f32, cos_i: f32
+) -> f32 {
+    let film_ior = select(film.ior, ambient_ior + (film.ior - ambient_ior) * gsmoothstep(0.0, 1.0, film.thickness), film.thickness < 1.0);
+    let top = gfresnel_dielectric_polarized(cos_i, film_ior / ambient_ior);
+    if top.tir {
+        return 1.0;
+    }
+    let bottom = gfresnel_conductor_polarized(-top.cos_t, film_ior, substrate_n, substrate_k, f82);
+    let opd = -2.0 * film_ior * film.thickness * top.cos_t;
+    let phasor_s = bottom.phasor_s * -top.phasor_s;
+    let phasor_p = bottom.phasor_p * -top.phasor_p;
+    let r_s = gairy_summation(channel, top.r_s, bottom.r_s, opd, phasor_s);
+    let r_p = gairy_summation(channel, top.r_p, bottom.r_p, opd, phasor_p);
+    return gsaturate(0.5 * (r_s + r_p));
+}
+struct GConductorNk { n: vec3f, k: vec3f, g: vec3f }
+fn gconductor_nk_from_f0_f82(f0: vec3f, b: vec3f) -> GConductorNk {
+    var n_out = vec3f(0.0);
+    var k_out = vec3f(0.0);
+    var g_out = vec3f(0.0);
+    for (var c = 0u; c < 3u; c = c + 1u) {
+        let base = gsaturate(f0[c]);
+        let s = gsaturate(1.0 - 1.0 / 7.0);
+        let s5 = s * s * s * s * s;
+        let schlick = base + (1.0 - base) * s5;
+        let g = gsaturate(schlick - b[c] * (1.0 / 7.0) * s5 * s);
+        let r = min(base, 0.999);
+        let sqrt_r = sqrt(r);
+        let n_bright = (1.0 + sqrt_r) / (1.0 - sqrt_r);
+        let n_dark = (1.0 - r) / (1.0 + r);
+        let n = n_bright + (n_dark - n_bright) * g;
+        let k_sq = (r * (n + 1.0) * (n + 1.0) - (n - 1.0) * (n - 1.0)) / (1.0 - r);
+        let k = gsafe_sqrt(k_sq);
+        n_out[c] = n;
+        k_out[c] = k;
+        g_out[c] = g;
+    }
+    return GConductorNk(n_out, k_out, g_out);
+}
+struct GFresnelRgb { value: vec3f, has_cos_t: bool, cos_t: f32 }
+fn ggeneralized_schlick_rgb(cosine: f32, ior: f32, f0: vec3f, f90: vec3f, film: GThinFilm) -> GFresnelRgb {
+    if gthin_film_valid(film) {
+        var result = vec3f(0.0);
+        var has_cos = false;
+        var cos_t = 0.0;
+        for (var c = 0u; c < 3u; c = c + 1u) {
+            let value = gthin_film_dielectric_channel(i32(c), 1.0, film, ior, cosine);
+            result[c] = value.value;
+            if value.has_cos_t {
+                has_cos = true;
+                cos_t = value.cos_t;
+            }
+        }
+        let f0_real = f0_from_ior(ior);
+        if f0_real > 1.0e-5 && any(result != vec3f(1.0)) {
+            for (var c = 0u; c < 3u; c = c + 1u) {
+                let s = gsaturate((result[c] - 1.0) / (f0_real - 1.0));
+                let factor = select(0.0, f0[c] / f0_real, f0_real > 0.0);
+                result[c] = result[c] * (1.0 + (factor - 1.0) * s);
+            }
+        }
+        return GFresnelRgb(result, has_cos, cos_t);
+    }
+    let f = gfresnel_dielectric_cos_t(cosine, ior);
+    let f0_real = f0_from_ior(ior);
+    let denominator = 1.0 - f0_real;
+    let s = select(0.0, gsaturate((f.x - f0_real) / denominator), denominator != 0.0);
+    return GFresnelRgb(f0 + (f90 - f0) * s, f.y > 0.5, f.z);
+}
+fn gslab_color_at_angle(color: vec3f, cos_theta_i: f32, ior: f32) -> vec3f {
+    let denominator = ior * ior - (1.0 - cos_theta_i * cos_theta_i);
+    let optical_depth = select(0.0, ior / sqrt(denominator), denominator > 0.0);
+    return gpow_color(color, optical_depth);
+}
+fn gthin_glass_transmission_alpha(alpha: f32, eta: f32) -> f32 {
+    return gsaturate(alpha * 3.4 * (eta - 1.0) * (eta - 0.5) * (eta - 0.5) / (eta * eta * eta));
+}
+fn gthin_glass_fresnel(ior: f32, specular_tint: vec3f, trans_tint: vec3f, film: GThinFilm, cos_i: f32) -> GFresnelCoeff {
+    let f0 = specular_tint * f0_from_ior(ior);
+    let front_f = ggeneralized_schlick_rgb(cos_i, ior, f0, vec3f(1.0), film);
+    let front = gfresnel_split(gfresnel_flags(true, true), front_f.value);
+    if gfresnel_is_zero(front) {
+        return front;
+    }
+    let cos_t = select(0.0, front_f.cos_t, front_f.has_cos_t);
+    let color = select(vec3f(0.0), gpow_color(trans_tint, -1.0 / cos_t), cos_t != 0.0);
+    var back = front;
+    if gthin_film_valid(film) {
+        var adjusted = film;
+        adjusted.ior = adjusted.ior * (1.0 / ior);
+        let back_f = ggeneralized_schlick_rgb(-cos_t, 1.0 / ior, f0, vec3f(1.0), adjusted);
+        back = gfresnel_split(gfresnel_flags(true, true), back_f.value);
+    }
+    let back_refl_color = back.reflectance * color;
+    let denominator = vec3f(1.0) - back_refl_color * back_refl_color;
+    let numerator = color * front.transmittance * back.transmittance;
+    let transmittance = vec3f(
+        gsafe_divide(numerator.x, denominator.x),
+        gsafe_divide(numerator.y, denominator.y),
+        gsafe_divide(numerator.z, denominator.z),
+    );
+    let reflectance = front.reflectance + transmittance * back.reflectance * color;
+    return GFresnelCoeff(reflectance, transmittance);
 }
 
 fn f0_from_ior(ior: f32) -> f32 {
@@ -2799,6 +3797,701 @@ fn dielectric_specular_params(ior_in: f32, specular_factor: f32) -> vec4f {
     let fss = f0_clamped + (1.0 - f0_clamped) * s;
     let present = select(0.0, 1.0, eta != 1.0);
     return vec4f(eta, f0_clamped, fss, present);
+}
+
+// ---- General Principled closure stack ----
+struct GeneralLobe {
+    kind: u32,
+    weight: vec3f,
+    sample_weight: f32,
+    normal: vec3f,
+    tangent: vec3f,
+    bitangent: vec3f,
+    transform_a: f32,
+    transform_b: f32,
+    oren: GOrenParam,
+    bsdf: GMicroBsdf,
+    stored_normal: vec3f,
+};
+fn empty_lobe() -> GeneralLobe {
+    return GeneralLobe(
+        0u, vec3f(0.0), 0.0, vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0, 0.0,
+        GOrenParam(0.0, 0.0, 0.0, vec3f(0.0)),
+        micro_make(vec3f(0.0), vec3f(0.0), false, 0.0, 0.0, 1.0, false, 0u),
+        vec3f(0.0),
+    );
+}
+fn lobe_base(kind: u32, weight: vec3f, sample_weight: f32, normal: vec3f) -> GeneralLobe {
+    var lobe = empty_lobe();
+    lobe.kind = kind;
+    lobe.weight = weight;
+    lobe.sample_weight = sample_weight;
+    lobe.normal = normal;
+    return lobe;
+}
+struct GeneralClosure {
+    layers: array<GeneralLobe, 12>,
+    layer_count: u32,
+    alpha: f32,
+    transparent: vec3f,
+    emission: vec3f,
+    diffuse_albedo: vec3f,
+    specular_energy: vec3f,
+    roughness: f32,
+    total_sample_weight: f32,
+    stack_weight: vec3f,
+    eta: f32,
+    f0: f32,
+    has_dielectric: bool,
+    dielectric_weight: f32,
+    dielectric_layer_albedo: f32,
+    metal_weight: vec3f,
+    metal_f0: vec3f,
+    metal_f82_b: vec3f,
+    transmission_ior: f32,
+    transmission_backfacing: bool,
+    dispersion_inv_abbe: f32,
+    diffuse_sample_weight: f32,
+    dielectric_sample_weight: f32,
+    metal_sample_weight: f32,
+};
+fn empty_closure() -> GeneralClosure {
+    var c: GeneralClosure;
+    c.layer_count = 0u;
+    c.alpha = 1.0;
+    c.transparent = vec3f(0.0);
+    c.emission = vec3f(0.0);
+    c.diffuse_albedo = vec3f(0.0);
+    c.specular_energy = vec3f(0.0);
+    c.roughness = 0.0;
+    c.total_sample_weight = 0.0;
+    c.stack_weight = vec3f(1.0);
+    c.eta = 1.0;
+    c.f0 = 0.0;
+    c.has_dielectric = false;
+    c.dielectric_weight = 0.0;
+    c.dielectric_layer_albedo = 0.0;
+    c.metal_weight = vec3f(0.0);
+    c.metal_f0 = vec3f(0.0);
+    c.metal_f82_b = vec3f(0.0);
+    c.transmission_ior = 1.0;
+    c.transmission_backfacing = false;
+    c.dispersion_inv_abbe = 0.0;
+    c.diffuse_sample_weight = 0.0;
+    c.dielectric_sample_weight = 0.0;
+    c.metal_sample_weight = 0.0;
+    return c;
+}
+fn gclamp_color(value: vec3f, upper: vec3f) -> vec3f {
+    return clamp(value, vec3f(0.0), max(upper, vec3f(0.0)));
+}
+fn grotate_around_axis(p: vec3f, axis: vec3f, angle: f32) -> vec3f {
+    let c = cos(angle);
+    let s = sin(angle);
+    let om = 1.0 - c;
+    return vec3f(
+        (c + om * axis.x * axis.x) * p.x
+            + (om * axis.x * axis.y - axis.z * s) * p.y
+            + (om * axis.x * axis.z + axis.y * s) * p.z,
+        (om * axis.x * axis.y + axis.z * s) * p.x
+            + (c + om * axis.y * axis.y) * p.y
+            + (om * axis.y * axis.z - axis.x * s) * p.z,
+        (om * axis.x * axis.z - axis.y * s) * p.x
+            + (om * axis.y * axis.z + axis.x * s) * p.y
+            + (c + om * axis.z * axis.z) * p.z,
+    );
+}
+fn gvalid_reflection_normal(geometric: vec3f, view: vec3f, n: vec3f) -> vec3f {
+    let diff = geometric - n;
+    if dot(diff, diff) < 1.0e-12 {
+        return n;
+    }
+    return ensure_valid_specular_reflection(geometric, view, n);
+}
+struct GSubsurfaceSetup {
+    weight: vec3f,
+    diffuse_weight: vec3f,
+    channels: u32,
+    sample_weight: f32,
+    normal: vec3f,
+    radius: vec3f,
+};
+fn gdipole_rd(alpha_prime: f32, fourthird_a: f32) -> f32 {
+    let s = sqrt(3.0 * (1.0 - alpha_prime));
+    return 0.5 * alpha_prime * (1.0 + exp(-fourthird_a * s)) * exp(-s);
+}
+fn gdipole_alpha_prime(rd: f32, fourthird_a: f32) -> f32 {
+    if rd < 1.0e-4 {
+        return 0.0;
+    }
+    if rd >= 0.995 {
+        return 0.999999;
+    }
+    var x0 = 0.0;
+    var x1 = 1.0;
+    var xmid = 0.5;
+    for (var i = 0u; i < 12u; i = i + 1u) {
+        xmid = 0.5 * (x0 + x1);
+        if gdipole_rd(xmid, fourthird_a) < rd {
+            x0 = xmid;
+        } else {
+            x1 = xmid;
+        }
+    }
+    return xmid;
+}
+fn gsubsurface_setup(
+    method: u32, closure_weight: vec3f, radius_in: vec3f, scale: f32,
+    clamped_base: vec3f, normal: vec3f, roughness: f32, ior_in: f32,
+    anisotropy_in: f32, diffuse_ancestor: bool
+) -> GSubsurfaceSetup {
+    var radius = max(radius_in * scale, vec3f(0.0));
+    let ior = clamp(ior_in, 1.01, 3.8);
+    var weight = closure_weight;
+    var diffuse_weight = vec3f(0.0);
+    var channels = 3u;
+    if method == 1u && diffuse_ancestor {
+        channels = 0u;
+        diffuse_weight = closure_weight;
+    } else {
+        for (var c = 0u; c < 3u; c = c + 1u) {
+            if radius[c] < BSSRDF_MIN_RADIUS {
+                diffuse_weight[c] = weight[c];
+                weight[c] = 0.0;
+                radius[c] = 0.0;
+                channels = channels - 1u;
+            }
+        }
+    }
+    var sample_weight = 0.0;
+    if channels > 0u {
+        sample_weight = average3(weight) * f32(channels);
+    }
+    if channels > 0u {
+        if method == 1u || method == 2u {
+            radius = radius * (0.25 / PI);
+        } else if method == 3u {
+            let inv_eta = 1.0 / ior;
+            let f_dr = inv_eta * (-1.44 * inv_eta + 0.710) + 0.668 + 0.0636 * ior;
+            let fourthird_a = (4.0 / 3.0) * (1.0 + f_dr) / (1.0 - f_dr);
+            for (var c = 0u; c < 3u; c = c + 1u) {
+                let alpha_prime = gdipole_alpha_prime(clamped_base[c], fourthird_a);
+                radius[c] = radius[c] * sqrt(3.0 * (1.0 - alpha_prime));
+            }
+        }
+    }
+    return GSubsurfaceSetup(weight, diffuse_weight, channels, sample_weight, normal, radius);
+}
+
+fn general_closure(
+    material: Material, sample: PrincipledSample, alpha: f32,
+    normal_in: vec3f, geometric_normal: vec3f, view_in: vec3f,
+    tangent_in: vec3f, has_tangent: bool, backfacing: bool, specular_transport: bool
+) -> GeneralClosure {
+    var c = empty_closure();
+    var normal = gsafe_normalize_fallback(normal_in, vec3f(0.0, 0.0, 1.0));
+    if sample.normal_valid {
+        normal = gsafe_normalize_fallback(sample.normal_override, normal);
+    }
+    let view = gsafe_normalize_fallback(view_in, vec3f(0.0, 0.0, 1.0));
+    let view_cosine = clamp(dot(normal, view), 0.0, 1.0);
+    let roughness = gsaturate(sample.roughness);
+    let base_color = max(sample.base, vec3f(0.0));
+    let clamped_base = min(base_color, vec3f(1.0));
+    let metal_f0 = clamped_base;
+    let specular_tint = max(sample.specular_tint, vec3f(0.0));
+    let legacy_energy = ggx_energy_terms(roughness, view_cosine);
+    let specular = dielectric_specular_params(max(material.alpha.w, 1.0e-5), sample.specular_factor);
+    c.alpha = alpha;
+    c.eta = specular.x;
+    c.f0 = specular.y;
+    c.metal_f0 = metal_f0;
+    c.roughness = roughness;
+    if alpha < 1.0 {
+        let transparent = 1.0 - alpha;
+        if transparent >= CLOSURE_WEIGHT_CUTOFF {
+            c.transparent = vec3f(transparent);
+        }
+    }
+    var weight = vec3f(alpha);
+    let coat_weight_raw = max(sample.coat_weight, 0.0);
+    let sheen_weight_raw = max(sample.sheen_weight, 0.0);
+    let coat_normal_raw = select(
+        normal,
+        gsafe_normalize_fallback(sample.coat_normal_override, normal),
+        sample.coat_normal_valid,
+    );
+    let valid_normal = gvalid_reflection_normal(geometric_normal, view, normal);
+
+    // First layer: sheen.
+    if specular_transport && sheen_weight_raw > CLOSURE_WEIGHT_CUTOFF {
+        let sheen_tint = max(sample.sheen_tint, vec3f(0.0));
+        let sheen_roughness = gsaturate(sample.sheen_roughness);
+        let sheen_normal = gsafe_normalize_fallback(
+            normal + (coat_normal_raw - normal) * gsaturate(coat_weight_raw), normal
+        );
+        let closure_weight = sheen_tint * sheen_weight_raw * weight;
+        if average3(closure_weight) >= CLOSURE_WEIGHT_CUTOFF {
+            let ltc = gsheen_setup(sheen_normal, view, sheen_roughness);
+            if ltc.valid {
+                let layer_weight = closure_weight * ltc.albedo;
+                let sample_weight = average3(layer_weight);
+                let layer_albedo = vec3f(max(layer_weight.x, max(layer_weight.y, layer_weight.z)));
+                weight = gclamp_color(weight - layer_albedo, weight);
+                var lobe = lobe_base(2u, layer_weight, sample_weight, ltc.normal);
+                lobe.tangent = ltc.tangent;
+                lobe.bitangent = ltc.bitangent;
+                lobe.transform_a = ltc.transform_a;
+                lobe.transform_b = ltc.transform_b;
+                c.layers[c.layer_count] = lobe;
+                c.layer_count = c.layer_count + 1u;
+            }
+        }
+    }
+
+    // Second layer: coat.
+    if specular_transport && coat_weight_raw > CLOSURE_WEIGHT_CUTOFF {
+        let coat_tint = max(sample.coat_tint, vec3f(0.0));
+        let coat_ior = max(sample.coat_ior, 1.0);
+        let coat_normal = gvalid_reflection_normal(geometric_normal, view, coat_normal_raw);
+        let coat_roughness = gsaturate(sample.coat_roughness);
+        let coat_weight_before = coat_weight_raw * weight;
+        var tint_at_view = coat_tint;
+        if any(coat_tint != vec3f(1.0)) {
+            let cos_ni = dot(view, coat_normal);
+            tint_at_view = gslab_color_at_angle(coat_tint, cos_ni, coat_ior);
+        }
+        var bsdf = micro_make(coat_normal, vec3f(0.0), false, coat_roughness * coat_roughness, coat_roughness * coat_roughness, coat_ior, false, 1u);
+        let cos_ni = dot(coat_normal, view);
+        var estimate = vec3f(0.0);
+        var closure_weight = vec3f(0.0);
+        var sample_weight = 0.0;
+        if average3(coat_weight_before) >= CLOSURE_WEIGHT_CUTOFF {
+            estimate = micro_estimate_albedo(bsdf, view, true, true);
+            let initial = average3(coat_weight_before);
+            let preserve = micro_preserve_terms(bsdf, cos_ni, vec3f(gfresnel_dielectric_fss(coat_ior)));
+            closure_weight = coat_weight_before * preserve.darkening;
+            sample_weight = initial * average3(estimate) * preserve.average;
+            bsdf.energy_scale = preserve.energy_scale;
+            let lobe = lobe_base(3u, closure_weight, sample_weight, coat_normal);
+            var with_bsdf = lobe;
+            with_bsdf.bsdf = bsdf;
+            c.layers[c.layer_count] = with_bsdf;
+            c.layer_count = c.layer_count + 1u;
+        }
+        let layer_albedo = (vec3f(1.0) - tint_at_view * (vec3f(1.0) - estimate)) * coat_weight_before;
+        weight = gclamp_color(weight - layer_albedo, weight);
+    }
+
+    // Emission is attenuated by alpha, sheen and coat.
+    let raw_emission = sample.emission_color * sample.emission_strength;
+    if any(raw_emission != vec3f(0.0)) {
+        c.emission = raw_emission * weight;
+    }
+
+    let anisotropic = gsaturate(sample.anisotropic);
+    let thinfilm_thickness = sample.thin_film_thickness;
+    let thinfilm_ior = select(0.0, max(sample.thin_film_ior, 1.0e-5), thinfilm_thickness > THINFILM_THICKNESS_CUTOFF);
+    let thinfilm = GThinFilm(thinfilm_thickness, thinfilm_ior);
+    var alpha_x = roughness * roughness;
+    var alpha_y = roughness * roughness;
+    var tangent = tangent_in;
+    var tangent_present = has_tangent;
+    if anisotropic > 0.0 {
+        if !tangent_present {
+            tangent = gmake_orthonormals(normal)[0];
+            tangent_present = true;
+        }
+        let aspect = sqrt(max(1.0 - anisotropic * 0.9, 0.0));
+        alpha_x = alpha_x / aspect;
+        alpha_y = alpha_y * aspect;
+        if sample.anisotropic_rotation != 0.0 {
+            tangent = grotate_around_axis(tangent, normal, sample.anisotropic_rotation * 2.0 * PI);
+        }
+    }
+    alpha_x = gsaturate(alpha_x);
+    alpha_y = gsaturate(alpha_y);
+
+    // Metallic component.
+    let metallic = gsaturate(sample.metallic);
+    var metal_estimate = vec3f(0.0);
+    if metallic > CLOSURE_WEIGHT_CUTOFF {
+        if specular_transport {
+            let metal_weight_before = metallic * weight;
+            if average3(metal_weight_before) >= CLOSURE_WEIGHT_CUTOFF {
+                let f82_tint = min(specular_tint, vec3f(1.0));
+                let b = gfresnel_f82tint_b(clamped_base, f82_tint);
+                c.metal_f82_b = b;
+                var bsdf = micro_make(valid_normal, tangent, tangent_present, alpha_x, alpha_y, 1.0, false, 3u);
+                bsdf.f0 = clamped_base;
+                bsdf.b = b;
+                let cos_ni = dot(valid_normal, view);
+                let estimate = micro_estimate_albedo(bsdf, view, true, false);
+                let initial = average3(metal_weight_before);
+                let preserve = micro_preserve_terms(bsdf, cos_ni, gfresnel_f82_fss(clamped_base, b));
+                let preserved_weight = metal_weight_before * preserve.darkening;
+                let sample_weight = initial * average3(estimate) * preserve.average;
+                bsdf.energy_scale = preserve.energy_scale;
+                var lobe = lobe_base(3u, preserved_weight, sample_weight, valid_normal);
+                lobe.bsdf = bsdf;
+                c.layers[c.layer_count] = lobe;
+                c.layer_count = c.layer_count + 1u;
+                c.metal_weight = preserved_weight;
+                c.metal_sample_weight = sample_weight;
+                c.metal_f0 = clamped_base;
+                metal_estimate = estimate;
+            }
+        }
+        weight = weight * (1.0 - metallic);
+    }
+
+    // Transmission component.
+    let transmission_weight = gsaturate(sample.transmission_weight);
+    if transmission_weight > CLOSURE_WEIGHT_CUTOFF {
+        if specular_transport {
+            let trans_weight_spectrum = transmission_weight * weight;
+            let cos_theta_i = dot(valid_normal, view);
+            let ior = max(material.alpha.w, 1.0e-5);
+            if sample.thin_wall {
+                let fresnel = gthin_glass_fresnel(ior, specular_tint, clamped_base, thinfilm, cos_theta_i);
+                let reflection_closure_weight = fresnel.reflectance * trans_weight_spectrum;
+                var reflected_weight = reflection_closure_weight;
+                if average3(reflection_closure_weight) >= CLOSURE_WEIGHT_CUTOFF {
+                    var bsdf = micro_make(valid_normal, vec3f(0.0), false, roughness * roughness, roughness * roughness, 1.0, false, 0u);
+                    let initial = average3(reflection_closure_weight);
+                    let preserve = micro_preserve_terms(bsdf, cos_theta_i, specular_tint);
+                    reflected_weight = reflection_closure_weight * preserve.darkening;
+                    bsdf.energy_scale = preserve.energy_scale;
+                    let sample_weight = initial * preserve.average;
+                    var lobe = lobe_base(3u, reflected_weight, sample_weight, valid_normal);
+                    lobe.bsdf = bsdf;
+                    c.layers[c.layer_count] = lobe;
+                    c.layer_count = c.layer_count + 1u;
+                }
+                let transmission_closure_weight = fresnel.transmittance * trans_weight_spectrum;
+                let transmission_alpha = gthin_glass_transmission_alpha(roughness * roughness, ior);
+                if galpha_almost_specular(transmission_alpha, transmission_alpha) {
+                    if average3(transmission_closure_weight) >= CLOSURE_WEIGHT_CUTOFF {
+                        c.transparent = c.transparent + transmission_closure_weight;
+                    }
+                } else if average3(transmission_closure_weight) >= CLOSURE_WEIGHT_CUTOFF {
+                    var bsdf = micro_make(-valid_normal, vec3f(0.0), false, transmission_alpha, transmission_alpha, 1.0, false, 0u);
+                    let preserve = micro_preserve_terms(bsdf, cos_theta_i, vec3f(1.0));
+                    bsdf.energy_scale = preserve.energy_scale;
+                    let sample_weight = average3(transmission_closure_weight);
+                    var lobe = lobe_base(4u, transmission_closure_weight, sample_weight, -valid_normal);
+                    lobe.bsdf = bsdf;
+                    c.layers[c.layer_count] = lobe;
+                    c.layer_count = c.layer_count + 1u;
+                }
+                c.transmission_ior = ior;
+                c.transmission_backfacing = false;
+            } else {
+                let dispersion_scale = gsaturate(sample.dispersion_scale);
+                let abbe = max(sample.dispersion_abbe, 0.0);
+                let inv_abbe = gsafe_divide(dispersion_scale, abbe);
+                let original_ior = ior;
+                let effective_ior = select(original_ior, 1.0 / original_ior, backfacing);
+                let glass_film_ior = select(thinfilm_ior, thinfilm_ior / original_ior, backfacing);
+                let glass_film = GThinFilm(thinfilm.thickness, glass_film_ior);
+                let f0 = specular_tint * f0_from_ior(original_ior);
+                let trans_tint = sqrt(max(clamped_base, vec3f(0.0)));
+                var bsdf = micro_make(valid_normal, tangent, tangent_present, alpha_x, alpha_y, effective_ior, true, 2u);
+                bsdf.film_thickness = glass_film.thickness;
+                bsdf.film_ior = glass_film.ior;
+                bsdf.tint_reflect = vec3f(1.0);
+                bsdf.tint_trans = trans_tint;
+                bsdf.f0 = f0;
+                bsdf.f90 = vec3f(1.0);
+                let initial = average3(trans_weight_spectrum);
+                if initial >= CLOSURE_WEIGHT_CUTOFF {
+                    let estimate = micro_estimate_albedo(bsdf, view, true, true);
+                    var fss = trans_tint;
+                    if all(trans_tint == vec3f(0.0)) {
+                        let f0_real = f0_from_ior(effective_ior);
+                        let s = gsaturate((gfresnel_dielectric_fss(effective_ior) - f0_real) / (1.0 - f0_real));
+                        fss = f0 + (vec3f(1.0) - f0) * s;
+                    }
+                    let preserve = micro_preserve_terms(bsdf, dot(valid_normal, view), fss);
+                    let preserved_weight = trans_weight_spectrum * preserve.darkening;
+                    let sample_weight = initial * average3(estimate) * preserve.average;
+                    bsdf.energy_scale = preserve.energy_scale;
+                    var lobe = lobe_base(3u, preserved_weight, sample_weight, valid_normal);
+                    lobe.bsdf = bsdf;
+                    c.layers[c.layer_count] = lobe;
+                    c.layer_count = c.layer_count + 1u;
+                }
+                c.transmission_ior = effective_ior;
+                c.transmission_backfacing = backfacing;
+                c.dispersion_inv_abbe = inv_abbe;
+            }
+        }
+        weight = weight * (1.0 - transmission_weight);
+    }
+
+    // Dielectric specular component.
+    let specular_level = max(0.5 * sample.specular_factor, 0.0);
+    var eta = max(material.alpha.w, 1.0e-5);
+    var f0_scalar = f0_from_ior(eta);
+    if specular_level != 0.5 {
+        f0_scalar = f0_scalar * (2.0 * specular_level);
+        eta = ior_from_f0(f0_scalar);
+        if material.alpha.w < 1.0 {
+            eta = 1.0 / eta;
+        }
+    }
+    let f0_tinted = specular_tint * f0_scalar;
+    c.eta = eta;
+    c.f0 = f0_scalar;
+    let active_dielectric = eta != 1.0 || thinfilm_thickness > THINFILM_THICKNESS_CUTOFF;
+    if specular_transport && active_dielectric {
+        if average3(weight) >= CLOSURE_WEIGHT_CUTOFF {
+            var bsdf = micro_make(valid_normal, tangent, tangent_present, alpha_x, alpha_y, eta, false, 2u);
+            bsdf.film_thickness = thinfilm.thickness;
+            bsdf.film_ior = thinfilm.ior;
+            bsdf.tint_reflect = vec3f(1.0);
+            bsdf.tint_trans = vec3f(0.0);
+            bsdf.f0 = f0_tinted;
+            bsdf.f90 = vec3f(1.0);
+            let estimate = micro_estimate_albedo(bsdf, view, true, false);
+            let initial = average3(weight);
+            let sample_before = initial * average3(estimate);
+            let f0_real = f0_from_ior(eta);
+            let denominator = 1.0 - f0_real;
+            let s = select(0.0, gsaturate((gfresnel_dielectric_fss(eta) - f0_real) / denominator), denominator != 0.0);
+            let fss = f0_tinted + (vec3f(1.0) - f0_tinted) * s;
+            let preserve = micro_preserve_terms(bsdf, dot(valid_normal, view), fss);
+            let closure_weight = weight * preserve.darkening;
+            let sample_weight = sample_before * preserve.average;
+            bsdf.energy_scale = preserve.energy_scale;
+            let layer_albedo = closure_weight * max(estimate.x, max(estimate.y, estimate.z));
+            c.has_dielectric = true;
+            c.dielectric_weight = average3(closure_weight);
+            c.dielectric_layer_albedo = average3(layer_albedo);
+            c.dielectric_sample_weight = sample_weight;
+            var lobe = lobe_base(3u, closure_weight, sample_weight, valid_normal);
+            lobe.bsdf = bsdf;
+            c.layers[c.layer_count] = lobe;
+            c.layer_count = c.layer_count + 1u;
+            weight = gclamp_color(weight - layer_albedo, weight);
+        }
+    }
+
+    // Subsurface component.
+    let subsurface_weight = gsaturate(sample.subsurface_weight);
+    if subsurface_weight > CLOSURE_WEIGHT_CUTOFF {
+        let anisotropy = sample.subsurface_anisotropy;
+        let closure_weight = clamped_base * (subsurface_weight * weight);
+        if sample.thin_wall {
+            let diffuse_roughness = gsaturate(sample.diffuse_roughness);
+            let reflection_weight = closure_weight * gsaturate(0.5 * (1.0 - anisotropy));
+            let transmission_weight_sub = closure_weight * gsaturate(0.5 * (1.0 + anisotropy));
+            if average3(reflection_weight) >= CLOSURE_WEIGHT_CUTOFF || average3(transmission_weight_sub) >= CLOSURE_WEIGHT_CUTOFF {
+                if diffuse_roughness < 1.0e-5 {
+                    if average3(reflection_weight) >= CLOSURE_WEIGHT_CUTOFF {
+                        let lobe = lobe_base(0u, reflection_weight, average3(reflection_weight), normal);
+                        c.layers[c.layer_count] = lobe;
+                        c.layer_count = c.layer_count + 1u;
+                    }
+                    if average3(transmission_weight_sub) >= CLOSURE_WEIGHT_CUTOFF {
+                        let lobe = lobe_base(5u, transmission_weight_sub, average3(transmission_weight_sub), normal);
+                        c.layers[c.layer_count] = lobe;
+                        c.layer_count = c.layer_count + 1u;
+                    }
+                } else {
+                    let param = goren_param(clamped_base, dot(normal, view), diffuse_roughness);
+                    if average3(reflection_weight) >= CLOSURE_WEIGHT_CUTOFF {
+                        var lobe = lobe_base(1u, reflection_weight, average3(reflection_weight), normal);
+                        lobe.oren = param;
+                        c.layers[c.layer_count] = lobe;
+                        c.layer_count = c.layer_count + 1u;
+                    }
+                    if average3(transmission_weight_sub) >= CLOSURE_WEIGHT_CUTOFF {
+                        var lobe = lobe_base(6u, transmission_weight_sub, average3(transmission_weight_sub), -normal);
+                        lobe.stored_normal = -normal;
+                        lobe.oren = param;
+                        c.layers[c.layer_count] = lobe;
+                        c.layer_count = c.layer_count + 1u;
+                    }
+                }
+            }
+        } else {
+            let ior_for_subsurface = select(eta, sample.subsurface_ior, sample.subsurface_method == 3u);
+            let setup = gsubsurface_setup(
+                sample.subsurface_method, closure_weight, sample.subsurface_radius, sample.subsurface_scale,
+                clamped_base, valid_normal, roughness, ior_for_subsurface, anisotropy, false
+            );
+            if setup.channels < 3u && average3(setup.diffuse_weight) >= CLOSURE_WEIGHT_CUTOFF {
+                let lobe = lobe_base(0u, setup.diffuse_weight, average3(setup.diffuse_weight), setup.normal);
+                c.layers[c.layer_count] = lobe;
+                c.layer_count = c.layer_count + 1u;
+            }
+            if setup.channels > 0u && setup.sample_weight >= CLOSURE_WEIGHT_CUTOFF {
+                var lobe = lobe_base(7u, setup.weight, setup.sample_weight, setup.normal);
+                lobe.stored_normal = setup.radius;
+                c.layers[c.layer_count] = lobe;
+                c.layer_count = c.layer_count + 1u;
+            }
+        }
+    }
+
+    // Diffuse component.
+    let diffuse_roughness = gsaturate(sample.diffuse_roughness);
+    let diffuse_weight = base_color * ((1.0 - subsurface_weight) * weight);
+    if diffuse_roughness < 1.0e-5 {
+        if average3(diffuse_weight) >= CLOSURE_WEIGHT_CUTOFF {
+            let lobe = lobe_base(0u, diffuse_weight, average3(diffuse_weight), normal);
+            c.layers[c.layer_count] = lobe;
+            c.layer_count = c.layer_count + 1u;
+        }
+    } else {
+        let param = goren_param(base_color, dot(normal, view), diffuse_roughness);
+        if average3(diffuse_weight) >= CLOSURE_WEIGHT_CUTOFF {
+            var lobe = lobe_base(1u, diffuse_weight, average3(diffuse_weight), normal);
+            lobe.oren = param;
+            c.layers[c.layer_count] = lobe;
+            c.layer_count = c.layer_count + 1u;
+        }
+    }
+    c.diffuse_albedo = diffuse_weight;
+    c.diffuse_sample_weight = average3(diffuse_weight);
+    c.stack_weight = weight;
+    c.specular_energy = vec3f(c.dielectric_layer_albedo) + c.metal_weight * metal_estimate;
+    var total = 0.0;
+    for (var i = 0u; i < c.layer_count; i = i + 1u) {
+        total = total + c.layers[i].sample_weight;
+    }
+    c.total_sample_weight = total;
+    return c;
+}
+
+fn material_is_general(material: Material) -> bool {
+    if any(material.spec.rgb != vec3f(1.0)) || material.spec.w >= 1.0e-5 {
+        return true;
+    }
+    if material.general.x != 0.0 || material.general.z >= CLOSURE_WEIGHT_CUTOFF {
+        return true;
+    }
+    if material.dispersion.z >= CLOSURE_WEIGHT_CUTOFF || material.subsurface_params.z >= CLOSURE_WEIGHT_CUTOFF {
+        return true;
+    }
+    if material.sheen.x >= CLOSURE_WEIGHT_CUTOFF || material.sheen2.y > THINFILM_THICKNESS_CUTOFF {
+        return true;
+    }
+    if any(material.params.yzw != vec3f(0.0)) {
+        return true;
+    }
+    if material.normal.w > 0.5 || material.coat_normal.w > 0.5 {
+        return true;
+    }
+    if material.emissive_meta.x != NO_TEXTURE || material.specular_meta.x != NO_TEXTURE || material.specular_color_meta.x != NO_TEXTURE || material.transmission_meta.x != NO_TEXTURE || material.coat_weight_meta.x != NO_TEXTURE || material.coat_roughness_meta.x != NO_TEXTURE || material.sheen_color_meta.x != NO_TEXTURE || material.sheen_roughness_meta.x != NO_TEXTURE {
+        return true;
+    }
+    return false;
+}
+
+struct GLayerEval { eval: vec3f, pdf: f32 }
+fn lobe_eval(lobe: GeneralLobe, wi: vec3f, wo: vec3f) -> GLayerEval {
+    if lobe.kind == 0u || lobe.kind == 7u {
+        let cos_no = dot(lobe.normal, wo);
+        if cos_no <= 0.0 { return GLayerEval(vec3f(0.0), 0.0); }
+        let value = cos_no / PI;
+        return GLayerEval(lobe.weight * value, value);
+    }
+    if lobe.kind == 1u {
+        let cos_no = dot(lobe.normal, wo);
+        if cos_no <= 0.0 { return GLayerEval(vec3f(0.0), 0.0); }
+        let pdf = cos_no / PI;
+        let intensity = goren_intensity(lobe.oren, lobe.normal, wi, wo);
+        return GLayerEval(lobe.weight * intensity, pdf);
+    }
+    if lobe.kind == 2u {
+        let local = vec3f(dot(lobe.tangent, wo), dot(lobe.bitangent, wo), dot(lobe.normal, wo));
+        let value = sheen_eval_local_g(lobe.transform_a, lobe.transform_b, local);
+        return GLayerEval(lobe.weight * value, value);
+    }
+    if lobe.kind == 3u {
+        let result = micro_eval(lobe.bsdf, wi, wo);
+        return GLayerEval(lobe.weight * result.eval, result.pdf);
+    }
+    if lobe.kind == 4u {
+        let reflected = greflect(wi, lobe.bsdf.normal);
+        let result = micro_eval(lobe.bsdf, reflected, wo);
+        return GLayerEval(lobe.weight * result.eval, result.pdf);
+    }
+    if lobe.kind == 5u {
+        let cos_no = max(-dot(lobe.normal, wo), 0.0);
+        let value = cos_no / PI;
+        if value <= 0.0 { return GLayerEval(vec3f(0.0), 0.0); }
+        return GLayerEval(lobe.weight * value, value);
+    }
+    let reflected = greflect(wi, lobe.stored_normal);
+    let cos_no = dot(lobe.stored_normal, wo);
+    if cos_no <= 0.0 { return GLayerEval(vec3f(0.0), 0.0); }
+    let pdf = cos_no / PI;
+    let intensity = goren_intensity(lobe.oren, lobe.stored_normal, reflected, wo);
+    return GLayerEval(lobe.weight * intensity, pdf);
+}
+struct GLayerSample {
+    wo: vec3f,
+    eval: vec3f,
+    pdf: f32,
+    eta: f32,
+    transmitted: bool,
+    singular: bool,
+    valid: bool,
+};
+fn lobe_sample(lobe: GeneralLobe, wi: vec3f, ng: vec3f, rand: vec3f) -> GLayerSample {
+    let rand2 = vec2f(rand.x, rand.y);
+    if lobe.kind == 0u || lobe.kind == 7u {
+        let wo = gsample_cos_hemisphere(lobe.normal, rand2);
+        if dot(ng, wo) <= 0.0 { return GLayerSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false); }
+        let pdf = dot(lobe.normal, wo) / PI;
+        return GLayerSample(wo, lobe.weight * pdf, pdf, 1.0, false, false, true);
+    }
+    if lobe.kind == 1u {
+        let wo = gsample_cos_hemisphere(lobe.normal, rand2);
+        if dot(ng, wo) <= 0.0 { return GLayerSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false); }
+        let pdf = dot(lobe.normal, wo) / PI;
+        let intensity = goren_intensity(lobe.oren, lobe.normal, wi, wo);
+        return GLayerSample(wo, lobe.weight * intensity, pdf, 1.0, false, false, true);
+    }
+    if lobe.kind == 2u {
+        let disk = gsample_uniform_disk(rand2);
+        let disk_z = gsafe_sqrt(1.0 - dot(disk, disk));
+        let local = normalize(vec3f(disk.x - disk_z * lobe.transform_b, disk.y, disk_z * lobe.transform_a));
+        let wo = lobe.tangent * local.x + lobe.bitangent * local.y + lobe.normal * local.z;
+        if dot(ng, wo) <= 0.0 { return GLayerSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false); }
+        let value = sheen_eval_local_g(lobe.transform_a, lobe.transform_b, local);
+        return GLayerSample(wo, lobe.weight * value, value, 1.0, false, false, true);
+    }
+    if lobe.kind == 3u {
+        let sample = micro_sample(lobe.bsdf, ng, wi, rand);
+        if !sample.valid { return GLayerSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false); }
+        return GLayerSample(sample.wo, lobe.weight * sample.eval, sample.pdf, sample.eta, sample.transmitted, sample.singular, true);
+    }
+    if lobe.kind == 4u {
+        if galpha_almost_specular(lobe.bsdf.alpha_x, lobe.bsdf.alpha_y) {
+            return GLayerSample(-wi, lobe.weight * 1.0e6, 1.0e6, 1.0, true, true, true);
+        }
+        let reflected = greflect(wi, lobe.bsdf.normal);
+        let sample = micro_sample(lobe.bsdf, -ng, reflected, rand);
+        if !sample.valid { return GLayerSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false); }
+        return GLayerSample(sample.wo, lobe.weight * sample.eval, sample.pdf, sample.eta, true, sample.singular, true);
+    }
+    if lobe.kind == 5u {
+        let wo = gsample_cos_hemisphere(-lobe.normal, rand2);
+        if dot(ng, wo) >= 0.0 { return GLayerSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false); }
+        let pdf = dot(-lobe.normal, wo) / PI;
+        return GLayerSample(wo, lobe.weight * pdf, pdf, 1.0, true, false, true);
+    }
+    let stored = lobe.stored_normal;
+    let reflected = greflect(wi, stored);
+    let wo = gsample_cos_hemisphere(stored, rand2);
+    if dot(-ng, wo) <= 0.0 { return GLayerSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false); }
+    let pdf = dot(stored, wo) / PI;
+    let intensity = goren_intensity(lobe.oren, stored, reflected, wo);
+    return GLayerSample(wo, lobe.weight * intensity, pdf, 1.0, true, false, true);
 }
 
 /// The Principled BSDF closure at a hit.
@@ -3064,6 +4757,21 @@ fn widen_dd(prev_d_d: f32, average_roughness_squared: f32) -> f32 {
 
 /// The sample-weighted roughness squared used to widen ray differentials.
 fn closure_average_roughness_squared(closure: PrincipledClosure) -> f32 {
+    let specular_weight = closure.dielectric_sample_weight + closure.metal_sample_weight;
+    let total = closure.diffuse_sample_weight + specular_weight;
+    if total <= 0.0 {
+        return 0.0;
+    }
+    let roughness = clamp(closure.roughness, 0.0, 1.0);
+    let alpha = roughness * roughness;
+    let specular_roughness_squared = alpha * alpha;
+    return (closure.diffuse_sample_weight + specular_weight * specular_roughness_squared)
+        / total;
+}
+
+/// The sample-weighted roughness squared of a general closure stack used to
+/// widen ray differentials, matching the core closure summary.
+fn general_closure_average_roughness_squared(closure: GeneralClosure) -> f32 {
     let specular_weight = closure.dielectric_sample_weight + closure.metal_sample_weight;
     let total = closure.diffuse_sample_weight + specular_weight;
     if total <= 0.0 {
@@ -3615,6 +5323,50 @@ fn ensure_valid_specular_reflection(ng: vec3f, i: vec3f, n: vec3f) -> vec3f {
 /// have no forward sample and always carry weight one. Every accepted path
 /// advances through the full-footprint sequence, so the estimate covers the
 /// whole texel square.
+/// The direct-light evaluation of the general closure stack (without the
+/// selection inverse and path throughput).
+fn general_nee(
+    closure: GeneralClosure,
+    point: vec3f,
+    view: vec3f,
+    light_index: u32,
+    emitter: vec3f,
+) -> vec3f {
+    let to_light = light_toward(light_index, point, emitter);
+    var sum = vec3f(0.0);
+    for (var i = 0u; i < closure.layer_count; i = i + 1u) {
+        let lobe = closure.layers[i];
+        var n = lobe.normal;
+        if lobe.kind == 5u {
+            n = -lobe.normal;
+        } else if lobe.kind == 6u {
+            n = lobe.stored_normal;
+        } else if lobe.kind == 3u {
+            if dot(lobe.bsdf.normal, to_light) < 0.0 {
+                n = -lobe.bsdf.normal;
+            } else {
+                n = lobe.bsdf.normal;
+            }
+        } else if lobe.kind == 4u {
+            n = lobe.bsdf.normal;
+        }
+        let cos_no = dot(n, to_light);
+        if cos_no <= 0.0 {
+            continue;
+        }
+        let evaluated = lobe_eval(lobe, view, to_light);
+        if all(evaluated.eval == vec3f(0.0)) {
+            continue;
+        }
+        let contribution = light_contribution(point, n, light_index, emitter);
+        if all(contribution <= vec3f(0.0)) {
+            continue;
+        }
+        sum = sum + PI * evaluated.eval * (contribution / max(cos_no, 1.0e-6));
+    }
+    return sum;
+}
+
 fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u32) -> vec3f {
     let root = uniforms.light_tree_root;
     if root == NO_TREE_ROOT || uniforms.light_count == 0u {
@@ -3826,6 +5578,156 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                     continue;
                 }
 
+                let view = -direction;
+                if material_is_general(material) {
+                    let dp1 = triangle.p1.xyz - triangle.p0.xyz;
+                    let dp2 = triangle.p2.xyz - triangle.p0.xyz;
+                    let duv1 = triangle.uv1.zw - triangle.uv0.zw;
+                    let duv2 = triangle.uv2.zw - triangle.uv0.zw;
+                    let determinant = duv1.x * duv2.y - duv1.y * duv2.x;
+                    var tangent = gmake_orthonormals(hit_normal)[0];
+                    var has_tangent = false;
+                    if abs(determinant) > 1.0e-12 {
+                        let candidate = (dp1 * duv2.y - dp2 * duv1.y) / determinant;
+                        if dot(candidate, candidate) > 1.0e-20 {
+                            tangent = normalize(candidate);
+                            has_tangent = true;
+                        }
+                    }
+                    let principled = material_principled(material, material_uv, hit_uv_derivatives);
+                    let closure = general_closure(
+                        material,
+                        principled,
+                        1.0,
+                        hit_normal,
+                        face_normal,
+                        view,
+                        tangent,
+                        has_tangent,
+                        hit.front_face == 0u,
+                        uniforms.specular_transport != 0u,
+                    );
+                    if uniforms.texture_mip_filtering != 0u {
+                        ray_dP = transferred_dP;
+                        ray_dD = widen_dd(ray_dD, general_closure_average_roughness_squared(closure));
+                    }
+                    let path_throughput = throughput;
+                    let emitted = path_throughput * closure.emission;
+                    let choice = choose_light_at_hit(
+                        kind,
+                        hit_point,
+                        hit_normal,
+                        view,
+                        closure.diffuse_albedo,
+                        closure.specular_energy,
+                        closure.roughness,
+                        random(&path_state),
+                    );
+                    var light_value = vec3f(0.0);
+                    if choice.index != NO_LIGHT {
+                        let emitter = sample_emitter(choice.index, random(&path_state), random(&path_state));
+                        light_value = path_throughput
+                            * (general_nee(closure, hit_point, view, choice.index, emitter) * choice.inverse);
+                        if lights[choice.index].params2.x > 0.5 && any(light_value > vec3f(0.0)) {
+                            light_value = light_value * shadow_transmission(
+                                hit_point,
+                                triangle,
+                                vec3f(h0, h1, h2),
+                                hit_normal,
+                                face_normal,
+                                hit.triangle,
+                                choice.index,
+                                emitter,
+                            );
+                        }
+                    }
+                    let sampled = clamp_contribution(light_value + emitted);
+                    if any(sampled > vec3f(0.0)) || choice.index != NO_LIGHT {
+                        if uniforms.batched != 0u {
+                            let batch_slot = array_index * 4u + kind;
+                            batch_sums[batch_slot] = batch_sums[batch_slot] + vec4f(sampled, 0.0);
+                        } else {
+                            sums[kind] = sums[kind] + sampled;
+                        }
+                    }
+
+                    let transparent_average = average3(closure.transparent);
+                    let total_weight = closure.total_sample_weight + transparent_average;
+                    if total_weight <= 0.0 {
+                        ended = true;
+                    } else {
+                        let selection = random(&path_state);
+                        let selection_target = clamp(selection, 0.0, 0.999999) * total_weight;
+                        if selection_target < transparent_average {
+                            if transparent_hits >= TRANSPARENT_HIT_LIMIT {
+                                ended = true;
+                            } else {
+                                transparent_hits = transparent_hits + 1u;
+                                let pick_probability = transparent_average / total_weight;
+                                throughput = path_throughput * closure.transparent / pick_probability;
+                                if uniforms.texture_mip_filtering != 0u {
+                                    ray_dP = transferred_dP;
+                                }
+                                origin = hit_point;
+                                source_triangle = hit.triangle;
+                                ray_geometric = select(face_normal, -face_normal, dot(face_normal, direction) >= 0.0);
+                                continue;
+                            }
+                        } else {
+                            var partial = transparent_average;
+                            var chosen = 0u;
+                            var found = false;
+                            for (var li = 0u; li < closure.layer_count; li = li + 1u) {
+                                partial = partial + closure.layers[li].sample_weight;
+                                if selection_target < partial {
+                                    chosen = li;
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if !found {
+                                ended = true;
+                            } else {
+                                let lobe = closure.layers[chosen];
+                                if lobe.kind == 3u || lobe.kind == 4u {
+                                    if specular_depth >= uniforms.glossy_bounces {
+                                        ended = true;
+                                    }
+                                } else if diffuse_depth >= uniforms.diffuse_bounces {
+                                    ended = true;
+                                }
+                                if !ended {
+                                    let selection_rand = vec3f(
+                                        random(&path_state),
+                                        random(&path_state),
+                                        random(&path_state),
+                                    );
+                                    let sample = lobe_sample(lobe, view, hit_normal, selection_rand);
+                                    let pick_probability = lobe.sample_weight / total_weight;
+                                    if !sample.valid || pick_probability <= 0.0 || sample.pdf <= 0.0 {
+                                        ended = true;
+                                    } else {
+                                        throughput = path_throughput * sample.eval / (pick_probability * sample.pdf);
+                                        direction = normalize(sample.wo);
+                                        origin = hit_point;
+                                        source_triangle = hit.triangle;
+                                        ray_geometric = select(-face_normal, face_normal, dot(face_normal, direction) >= 0.0);
+                                        if lobe.kind == 3u || lobe.kind == 4u {
+                                            specular_depth = specular_depth + 1u;
+                                            taken_specular = true;
+                                        } else {
+                                            diffuse_depth = diffuse_depth + 1u;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ended {
+                        break;
+                    }
+                    break;
+                } else {
                 let hit_surface = material_surface(material, material_uv, hit_uv_derivatives);
                 let view = -direction;
                 let spec_normal =
@@ -4092,6 +5994,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 prev_point = hit_point;
                 prev_normal = hit_normal;
                 break;
+                }
             }
             if ended {
                 break;

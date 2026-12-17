@@ -54,6 +54,8 @@ fn minimal() -> BakeDescription {
         direction: None,
         settings: Settings::default(),
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     }
 }
 

@@ -126,7 +126,8 @@ pub fn bake(
     let scene_hash = hash(&scene_path)?;
     let bake_hash = hash(&options.bake)?;
 
-    let mut scene = Scene::load(&scene_path, &page).map_err(BakeError::scene)?;
+    let mut scene = Scene::load_with_materials(&scene_path, &page, &description.materials)
+        .map_err(BakeError::scene)?;
     scene.scale(description.scene.unit_scale);
     let load_seconds = load_started.elapsed().as_secs_f64();
     let scene_summary = SceneSummary {
@@ -1777,6 +1778,8 @@ mod tests {
             ior: 1.5,
             base_color_texture: None,
             metallic_roughness_texture: None,
+
+            ..Material::default()
         });
         let warnings = target_material_warnings(&scene);
         assert_eq!(warnings.len(), 2, "{warnings:?}");

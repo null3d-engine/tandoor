@@ -70,6 +70,8 @@ fn white_material() -> Material {
         metallic_roughness_texture: None,
         specular_factor: 1.0,
         ior: 1.5,
+
+        ..Material::default()
     }
 }
 
@@ -171,6 +173,8 @@ fn textured_scene(
         metallic_roughness_texture: metallic_texture,
         specular_factor: 0.0,
         ior: 1.5,
+
+        ..Material::default()
     };
     Scene {
         meshes: vec![floor_mesh(), ceiling_mesh(1)],
@@ -224,6 +228,8 @@ fn furnace_bake(samples: u32, bounces: u32) -> BakeDescription {
             ..Settings::default()
         },
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     }
 }
 
@@ -242,6 +248,8 @@ fn continuation_material(name: &str, base_color: [f32; 3], specular_factor: f32)
         metallic_roughness_texture: None,
         specular_factor,
         ior: 1.5,
+
+        ..Material::default()
     }
 }
 
@@ -340,6 +348,8 @@ fn continuation_bake(samples: u32, bounces: u32) -> BakeDescription {
             ..Settings::default()
         },
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     }
 }
 
@@ -2508,6 +2518,8 @@ fn alpha_material(
         metallic_roughness_texture: None,
         specular_factor: 0.0,
         ior: 1.5,
+
+        ..Material::default()
     }
 }
 
@@ -2569,6 +2581,8 @@ fn direct_bake() -> BakeDescription {
             ..Settings::default()
         },
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     }
 }
 

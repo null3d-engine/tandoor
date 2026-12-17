@@ -572,6 +572,8 @@ fn bake_with(lights: Vec<Light>) -> BakeDescription {
         direction: None,
         settings: Settings::default(),
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     }
 }
 

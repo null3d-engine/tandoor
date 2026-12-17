@@ -90,11 +90,12 @@ pub struct MaterialTexture {
     pub uv_set: u32,
 }
 
-/// A material's diffuse response and its fixed colour.
+/// A material's Principled inputs, factors and sampled texture slots.
 ///
 /// A texture slot multiplies its factor; a slot with no texture leaves the
-/// factor in charge. Normals stay geometric and emission is not traced, so the
-/// bake reads only the base colour and the metallic-roughness images.
+/// factor in charge. The normal inputs stay geometric until a description
+/// supplies a normal override; the bake's reference path detaches material
+/// normal maps.
 #[derive(Debug, Clone)]
 pub struct Material {
     pub name: String,
@@ -105,23 +106,160 @@ pub struct Material {
     pub roughness: f32,
     /// The glTF KHR_materials_specular factor. The neutral value is 1.0,
     /// which maps to Blender's Specular IOR Level 0.5; a zero value removes
-    /// the dielectric specular closure. `specularColorFactor` and the
-    /// specular texture are not read, so the closure's specular tint is white.
+    /// the dielectric specular closure.
     pub specular_factor: f32,
+    /// The specular tint, KHR_materials_specular.specularColorFactor.
+    pub specular_tint: [f32; 3],
     /// The dielectric index of refraction, which sets the Fresnel F0.
     pub ior: f32,
     pub emissive: [f32; 3],
+    /// The emissive strength, from KHR_materials_emissive_strength.
+    pub emission_strength: f32,
     pub alpha_mode: AlphaMode,
     /// The coverage cutoff for [`AlphaMode::Mask`].
     pub alpha_cutoff: f32,
+    pub diffuse_roughness: f32,
+    pub anisotropic: f32,
+    /// The Blender Principled anisotropic rotation, in turns. glTF's radians
+    /// are converted by the importer.
+    pub anisotropic_rotation: f32,
+    pub transmission_weight: f32,
+    pub transmission_dispersion_scale: f32,
+    pub transmission_dispersion_abbe: f32,
+    pub thin_wall: bool,
+    pub subsurface_weight: f32,
+    pub subsurface_radius: [f32; 3],
+    pub subsurface_scale: f32,
+    pub subsurface_anisotropy: f32,
+    pub subsurface_ior: f32,
+    pub subsurface_method: crate::closure::SubsurfaceMethod,
+    pub coat_weight: f32,
+    pub coat_roughness: f32,
+    pub coat_ior: f32,
+    pub coat_tint: [f32; 3],
+    pub sheen_weight: f32,
+    pub sheen_roughness: f32,
+    pub sheen_tint: [f32; 3],
+    pub thin_film_thickness: f32,
+    pub thin_film_ior: f32,
+    /// An optional description-supplied shading normal override.
+    pub normal: Option<[f32; 3]>,
+    /// An optional description-supplied coat normal override.
+    pub coat_normal: Option<[f32; 3]>,
     pub base_color_texture: Option<MaterialTextureRef>,
     pub metallic_roughness_texture: Option<MaterialTextureRef>,
+    pub emissive_texture: Option<MaterialTextureRef>,
+    pub specular_texture: Option<MaterialTextureRef>,
+    pub specular_color_texture: Option<MaterialTextureRef>,
+    pub transmission_texture: Option<MaterialTextureRef>,
+    pub coat_weight_texture: Option<MaterialTextureRef>,
+    pub coat_roughness_texture: Option<MaterialTextureRef>,
+    pub sheen_color_texture: Option<MaterialTextureRef>,
+    pub sheen_roughness_texture: Option<MaterialTextureRef>,
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            base_color: [1.0; 3],
+            base_color_alpha: 1.0,
+            metallic: 1.0,
+            roughness: 1.0,
+            specular_factor: 1.0,
+            specular_tint: [1.0; 3],
+            ior: 1.5,
+            emissive: [0.0; 3],
+            emission_strength: 1.0,
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            diffuse_roughness: 0.0,
+            anisotropic: 0.0,
+            anisotropic_rotation: 0.0,
+            transmission_weight: 0.0,
+            transmission_dispersion_scale: 0.0,
+            transmission_dispersion_abbe: 20.0,
+            thin_wall: false,
+            subsurface_weight: 0.0,
+            subsurface_radius: [1.0, 0.2, 0.1],
+            subsurface_scale: 0.005,
+            subsurface_anisotropy: 0.0,
+            subsurface_ior: 1.4,
+            subsurface_method: crate::closure::SubsurfaceMethod::RandomWalk,
+            coat_weight: 0.0,
+            coat_roughness: 0.03,
+            coat_ior: 1.5,
+            coat_tint: [1.0; 3],
+            sheen_weight: 0.0,
+            sheen_roughness: 0.5,
+            sheen_tint: [1.0; 3],
+            thin_film_thickness: 0.0,
+            thin_film_ior: 1.33,
+            normal: None,
+            coat_normal: None,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            specular_texture: None,
+            specular_color_texture: None,
+            transmission_texture: None,
+            coat_weight_texture: None,
+            coat_roughness_texture: None,
+            sheen_color_texture: None,
+            sheen_roughness_texture: None,
+        }
+    }
 }
 
 impl Material {
+    /// Every sampled texture slot this material reads, with its kind.
+    pub fn sampled_textures(&self) -> Vec<(TextureKind, MaterialTextureRef)> {
+        let mut slots = Vec::new();
+        let mut push = |kind: TextureKind, texture: Option<MaterialTextureRef>| {
+            if let Some(texture) = texture {
+                slots.push((kind, texture));
+            }
+        };
+        push(TextureKind::BaseColor, self.base_color_texture);
+        push(
+            TextureKind::MetallicRoughness,
+            self.metallic_roughness_texture,
+        );
+        push(TextureKind::Emissive, self.emissive_texture);
+        push(
+            TextureKind::Extension("KHR_materials_specular.specularTexture".to_owned()),
+            self.specular_texture,
+        );
+        push(
+            TextureKind::Extension("KHR_materials_specular.specularColorTexture".to_owned()),
+            self.specular_color_texture,
+        );
+        push(
+            TextureKind::Extension("KHR_materials_transmission.transmissionTexture".to_owned()),
+            self.transmission_texture,
+        );
+        push(
+            TextureKind::Extension("KHR_materials_clearcoat.clearcoatTexture".to_owned()),
+            self.coat_weight_texture,
+        );
+        push(
+            TextureKind::Extension("KHR_materials_clearcoat.clearcoatRoughnessTexture".to_owned()),
+            self.coat_roughness_texture,
+        );
+        push(
+            TextureKind::Extension("KHR_materials_sheen.sheenColorTexture".to_owned()),
+            self.sheen_color_texture,
+        );
+        push(
+            TextureKind::Extension("KHR_materials_sheen.sheenRoughnessTexture".to_owned()),
+            self.sheen_roughness_texture,
+        );
+        slots
+    }
+
     /// True when the bake samples an image for this material.
     pub fn has_sampled_texture(&self) -> bool {
-        self.base_color_texture.is_some() || self.metallic_roughness_texture.is_some()
+        !self.sampled_textures().is_empty()
     }
 
     /// The surface's alpha at a point.
@@ -159,6 +297,132 @@ impl Material {
             if alpha >= self.alpha_cutoff { 1.0 } else { 0.0 }
         } else {
             alpha.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Sample the material's Principled inputs at a texture coordinate.
+    pub fn principled_at(
+        &self,
+        uv: [f32; 2],
+        images: &[TextureImage],
+    ) -> crate::closure::PrincipledMaterial {
+        use crate::closure::{PrincipledMaterial, SubsurfaceMethod};
+        let mut base_color = self.base_color;
+        if let Some(texture) = self.base_color_texture {
+            let sample =
+                images[texture.image as usize].sample_base(uv, texture.wrap, &texture.transform);
+            base_color = std::array::from_fn(|channel| base_color[channel] * sample[channel]);
+        }
+        let mut metallic = self.metallic;
+        let mut roughness = self.roughness;
+        if let Some(texture) = self.metallic_roughness_texture {
+            let sample =
+                images[texture.image as usize].sample_linear(uv, texture.wrap, &texture.transform);
+            roughness *= sample[0];
+            metallic *= sample[1];
+        }
+        let alpha = self.alpha_at(uv, images);
+        let mut specular_factor = self.specular_factor;
+        if let Some(texture) = self.specular_texture {
+            let value = images[texture.image as usize].sample_channel(
+                uv,
+                texture.wrap,
+                &texture.transform,
+                3,
+            );
+            specular_factor *= value;
+        }
+        let mut specular_tint = self.specular_tint;
+        if let Some(texture) = self.specular_color_texture {
+            let sample =
+                images[texture.image as usize].sample_base(uv, texture.wrap, &texture.transform);
+            specular_tint = std::array::from_fn(|channel| specular_tint[channel] * sample[channel]);
+        }
+        let mut emissive = self.emissive;
+        if let Some(texture) = self.emissive_texture {
+            let sample =
+                images[texture.image as usize].sample_base(uv, texture.wrap, &texture.transform);
+            emissive = std::array::from_fn(|channel| emissive[channel] * sample[channel]);
+        }
+        let mut transmission_weight = self.transmission_weight;
+        if let Some(texture) = self.transmission_texture {
+            transmission_weight *= images[texture.image as usize].sample_channel(
+                uv,
+                texture.wrap,
+                &texture.transform,
+                0,
+            );
+        }
+        let mut coat_weight = self.coat_weight;
+        if let Some(texture) = self.coat_weight_texture {
+            coat_weight *= images[texture.image as usize].sample_channel(
+                uv,
+                texture.wrap,
+                &texture.transform,
+                0,
+            );
+        }
+        let mut coat_roughness = self.coat_roughness;
+        if let Some(texture) = self.coat_roughness_texture {
+            coat_roughness *= images[texture.image as usize].sample_channel(
+                uv,
+                texture.wrap,
+                &texture.transform,
+                1,
+            );
+        }
+        let mut sheen_tint = self.sheen_tint;
+        if let Some(texture) = self.sheen_color_texture {
+            let sample =
+                images[texture.image as usize].sample_base(uv, texture.wrap, &texture.transform);
+            sheen_tint = std::array::from_fn(|channel| sheen_tint[channel] * sample[channel]);
+        }
+        let mut sheen_roughness = self.sheen_roughness;
+        if let Some(texture) = self.sheen_roughness_texture {
+            sheen_roughness *= images[texture.image as usize].sample_channel(
+                uv,
+                texture.wrap,
+                &texture.transform,
+                3,
+            );
+        }
+        PrincipledMaterial {
+            base_color,
+            alpha,
+            metallic,
+            roughness,
+            ior: self.ior,
+            specular_factor,
+            specular_tint,
+            diffuse_roughness: self.diffuse_roughness,
+            anisotropic: self.anisotropic,
+            anisotropic_rotation: self.anisotropic_rotation,
+            transmission_weight,
+            dispersion_scale: self.transmission_dispersion_scale,
+            dispersion_abbe: self.transmission_dispersion_abbe,
+            thin_wall: self.thin_wall,
+            subsurface_weight: self.subsurface_weight,
+            subsurface_radius: self.subsurface_radius,
+            subsurface_scale: self.subsurface_scale,
+            subsurface_anisotropy: self.subsurface_anisotropy,
+            subsurface_ior: self.subsurface_ior,
+            subsurface_method: match self.subsurface_method {
+                SubsurfaceMethod::Burley => SubsurfaceMethod::Burley,
+                SubsurfaceMethod::RandomWalk => SubsurfaceMethod::RandomWalk,
+                SubsurfaceMethod::RandomWalkLegacy => SubsurfaceMethod::RandomWalkLegacy,
+                SubsurfaceMethod::RandomWalkSkin => SubsurfaceMethod::RandomWalkSkin,
+            },
+            coat_weight,
+            coat_roughness,
+            coat_ior: self.coat_ior,
+            coat_tint: self.coat_tint,
+            sheen_weight: self.sheen_weight,
+            sheen_roughness,
+            sheen_tint,
+            thin_film_thickness: self.thin_film_thickness,
+            thin_film_ior: self.thin_film_ior,
+            emission_color: emissive,
+            emission_strength: self.emission_strength,
         }
     }
 }
@@ -251,6 +515,10 @@ pub enum SceneError {
     MissingImage { name: String, image: usize },
     #[error("texture {name} has no image source; the bake samples core glTF textures only")]
     TextureWithoutSource { name: String },
+    #[error("material override {name} does not name a material in the glTF")]
+    UnknownMaterialOverride { name: String },
+    #[error("texture index {index} in material {name} is not in the glTF")]
+    MissingTexture { name: String, index: usize },
 }
 
 impl Scene {
@@ -260,6 +528,15 @@ impl Scene {
     /// flattened meshes, and the page's texture coordinate set supplies the
     /// light-map coordinates.
     pub fn load(path: impl AsRef<Path>, page: &Page) -> Result<Self, SceneError> {
+        Self::load_with_materials(path, page, &BTreeMap::new())
+    }
+
+    /// Read a glTF and apply optional per-material Principled input overrides.
+    pub fn load_with_materials(
+        path: impl AsRef<Path>,
+        page: &Page,
+        material_overrides: &BTreeMap<String, crate::bake::MaterialOverride>,
+    ) -> Result<Self, SceneError> {
         let path = path.as_ref();
         let (document, buffers, mut image_data) =
             gltf::import(path).map_err(|source| SceneError::Gltf {
@@ -276,16 +553,95 @@ impl Scene {
         for material in document.materials() {
             let pbr = material.pbr_metallic_roughness();
             let extensions = material.extensions();
-            let specular_factor = extensions
-                .and_then(|extensions| extensions.get("KHR_materials_specular"))
-                .and_then(|extension| extension.get("specularFactor"))
-                .and_then(serde_json::Value::as_f64)
-                .map_or(1.0, |factor| factor as f32);
-            let ior = extensions
-                .and_then(|extensions| extensions.get("KHR_materials_ior"))
-                .and_then(|extension| extension.get("ior"))
-                .and_then(serde_json::Value::as_f64)
-                .map_or(1.5, |ior| ior as f32);
+            let extension_obj = |key: &str| -> Option<&Map<String, Value>> {
+                extensions
+                    .and_then(|extensions| extensions.get(key))
+                    .and_then(Value::as_object)
+            };
+            let field_f32 =
+                |value: Option<&Map<String, Value>>, field: &str, default: f32| -> f32 {
+                    value
+                        .and_then(|value| value.get(field))
+                        .and_then(Value::as_f64)
+                        .map_or(default, |value| value as f32)
+                };
+            let field_vec3 =
+                |value: Option<&Map<String, Value>>, field: &str, default: [f32; 3]| -> [f32; 3] {
+                    value
+                        .and_then(|value| value.get(field))
+                        .and_then(Value::as_array)
+                        .and_then(|array| {
+                            if array.len() == 3 {
+                                Some([
+                                    array[0].as_f64()? as f32,
+                                    array[1].as_f64()? as f32,
+                                    array[2].as_f64()? as f32,
+                                ])
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(default)
+                };
+            let material_name = material.name().unwrap_or("material");
+
+            let specular_ext = extension_obj("KHR_materials_specular");
+            let specular_factor = field_f32(specular_ext, "specularFactor", 1.0);
+            let specular_tint = field_vec3(specular_ext, "specularColorFactor", [1.0; 3]);
+            let ior = field_f32(extension_obj("KHR_materials_ior"), "ior", 1.5);
+            let clearcoat_ext = extension_obj("KHR_materials_clearcoat");
+            let coat_roughness_texture_present = clearcoat_ext
+                .and_then(|value| value.get("clearcoatRoughnessTexture"))
+                .is_some();
+            let coat_weight = field_f32(clearcoat_ext, "clearcoatFactor", 0.0);
+            let coat_roughness = if clearcoat_ext.is_some() {
+                field_f32(
+                    clearcoat_ext,
+                    "clearcoatRoughnessFactor",
+                    if coat_roughness_texture_present {
+                        0.0
+                    } else {
+                        0.03
+                    },
+                )
+            } else {
+                0.03
+            };
+            let sheen_ext = extension_obj("KHR_materials_sheen");
+            let (sheen_weight, sheen_tint, sheen_roughness) = if sheen_ext.is_some() {
+                (
+                    1.0,
+                    field_vec3(sheen_ext, "sheenColorFactor", [0.0; 3]),
+                    field_f32(sheen_ext, "sheenRoughnessFactor", 0.0),
+                )
+            } else {
+                (0.0, [1.0; 3], 0.5)
+            };
+            let transmission_ext = extension_obj("KHR_materials_transmission");
+            let transmission_weight = field_f32(transmission_ext, "transmissionFactor", 0.0);
+            let dispersion_ext = extension_obj("KHR_materials_dispersion");
+            let transmission_dispersion_scale =
+                field_f32(dispersion_ext, "dispersion", 0.0).clamp(0.0, 1.0);
+            let anisotropy_ext = extension_obj("KHR_materials_anisotropy");
+            let anisotropic = field_f32(anisotropy_ext, "anisotropyStrength", 0.0);
+            let anisotropic_rotation =
+                field_f32(anisotropy_ext, "anisotropyRotation", 0.0) / (2.0 * std::f32::consts::PI);
+            let iridescence_ext = extension_obj("KHR_materials_iridescence");
+            let (thin_film_thickness, thin_film_ior) = if let Some(ext) = iridescence_ext {
+                let factor = field_f32(Some(ext), "iridescenceFactor", 0.0);
+                let thickness = field_f32(Some(ext), "iridescenceThickness", 400.0);
+                (
+                    if factor > 1e-5 { thickness } else { 0.0 },
+                    field_f32(Some(ext), "iridescenceIor", 1.3),
+                )
+            } else {
+                (0.0, 1.33)
+            };
+            let emission_strength = field_f32(
+                extension_obj("KHR_materials_emissive_strength"),
+                "emissiveStrength",
+                1.0,
+            );
             materials.push(Material {
                 name: material.name().unwrap_or("material").to_owned(),
                 base_color: pbr.base_color_factor()[..3]
@@ -295,10 +651,36 @@ impl Scene {
                 metallic: pbr.metallic_factor(),
                 roughness: pbr.roughness_factor(),
                 specular_factor,
+                specular_tint,
                 ior,
                 emissive: material.emissive_factor(),
+                emission_strength,
                 alpha_mode: AlphaMode::from_gltf(material.alpha_mode()),
                 alpha_cutoff: material.alpha_cutoff().unwrap_or(0.5),
+                diffuse_roughness: 0.0,
+                anisotropic,
+                anisotropic_rotation,
+                transmission_weight,
+                transmission_dispersion_scale,
+                transmission_dispersion_abbe: 20.0,
+                thin_wall: false,
+                subsurface_weight: 0.0,
+                subsurface_radius: [1.0, 0.2, 0.1],
+                subsurface_scale: 0.005,
+                subsurface_anisotropy: 0.0,
+                subsurface_ior: 1.4,
+                subsurface_method: crate::closure::SubsurfaceMethod::RandomWalk,
+                coat_weight,
+                coat_roughness,
+                coat_ior: 1.5,
+                coat_tint: [1.0; 3],
+                sheen_weight,
+                sheen_roughness,
+                sheen_tint,
+                thin_film_thickness,
+                thin_film_ior,
+                normal: None,
+                coat_normal: None,
                 base_color_texture: load_texture_ref(
                     pbr.base_color_texture(),
                     page.filter,
@@ -313,7 +695,91 @@ impl Scene {
                     &mut images,
                     &mut image_layers,
                 )?,
+                emissive_texture: load_texture_ref(
+                    material.emissive_texture(),
+                    page.filter,
+                    &mut image_data,
+                    &mut images,
+                    &mut image_layers,
+                )?,
+                specular_texture: load_extension_texture(
+                    specular_ext,
+                    "specularTexture",
+                    material_name,
+                    &document,
+                    page.filter,
+                    &mut image_data,
+                    &mut images,
+                    &mut image_layers,
+                )?,
+                specular_color_texture: load_extension_texture(
+                    specular_ext,
+                    "specularColorTexture",
+                    material_name,
+                    &document,
+                    page.filter,
+                    &mut image_data,
+                    &mut images,
+                    &mut image_layers,
+                )?,
+                transmission_texture: load_extension_texture(
+                    transmission_ext,
+                    "transmissionTexture",
+                    material_name,
+                    &document,
+                    page.filter,
+                    &mut image_data,
+                    &mut images,
+                    &mut image_layers,
+                )?,
+                coat_weight_texture: load_extension_texture(
+                    clearcoat_ext,
+                    "clearcoatTexture",
+                    material_name,
+                    &document,
+                    page.filter,
+                    &mut image_data,
+                    &mut images,
+                    &mut image_layers,
+                )?,
+                coat_roughness_texture: load_extension_texture(
+                    clearcoat_ext,
+                    "clearcoatRoughnessTexture",
+                    material_name,
+                    &document,
+                    page.filter,
+                    &mut image_data,
+                    &mut images,
+                    &mut image_layers,
+                )?,
+                sheen_color_texture: load_extension_texture(
+                    sheen_ext,
+                    "sheenColorTexture",
+                    material_name,
+                    &document,
+                    page.filter,
+                    &mut image_data,
+                    &mut images,
+                    &mut image_layers,
+                )?,
+                sheen_roughness_texture: load_extension_texture(
+                    sheen_ext,
+                    "sheenRoughnessTexture",
+                    material_name,
+                    &document,
+                    page.filter,
+                    &mut image_data,
+                    &mut images,
+                    &mut image_layers,
+                )?,
             });
+        }
+        for (name, material_override) in material_overrides {
+            let Some(material) = materials.iter_mut().find(|material| &material.name == name)
+            else {
+                return Err(SceneError::UnknownMaterialOverride { name: name.clone() });
+            };
+            apply_material_override(material, material_override);
         }
         let material_textures: Vec<Vec<MaterialTexture>> = document
             .materials()
@@ -502,14 +968,7 @@ impl Scene {
         // material texture must read set 0 and every such mesh must carry it.
         for mesh in &meshes {
             let material = &materials[mesh.material];
-            for (kind, texture) in [
-                (TextureKind::BaseColor, material.base_color_texture),
-                (
-                    TextureKind::MetallicRoughness,
-                    material.metallic_roughness_texture,
-                ),
-            ] {
-                let Some(texture) = texture else { continue };
+            for (kind, texture) in material.sampled_textures() {
                 if texture.uv_set != 0 {
                     return Err(SceneError::UnsupportedTextureUvSet {
                         material: mesh.material as u32,
@@ -613,14 +1072,6 @@ fn load_texture_ref(
         return Ok(None);
     };
     let texture = info.texture();
-    let Some(image) = texture.source() else {
-        return Err(SceneError::TextureWithoutSource {
-            name: texture
-                .name()
-                .map_or_else(|| format!("texture-{}", texture.index()), str::to_owned),
-        });
-    };
-    let sampler = texture.sampler();
     let mut uv_set = info.tex_coord();
     let mut transform = TextureTransform::default();
     if let Some(extension) = info.texture_transform() {
@@ -633,12 +1084,40 @@ fn load_texture_ref(
             uv_set = set;
         }
     }
+    Ok(Some(texture_ref_for(
+        texture,
+        uv_set,
+        transform,
+        page_filter,
+        decoded,
+        images,
+        layers,
+    )?))
+}
+
+/// Build a texture reference from a glTF texture and its coordinate settings.
+fn texture_ref_for(
+    texture: gltf::Texture<'_>,
+    uv_set: u32,
+    transform: TextureTransform,
+    page_filter: TextureFilter,
+    decoded: &mut [gltf::image::Data],
+    images: &mut Vec<TextureImage>,
+    layers: &mut HashMap<usize, u32>,
+) -> Result<MaterialTextureRef, SceneError> {
+    let Some(image) = texture.source() else {
+        return Err(SceneError::TextureWithoutSource {
+            name: texture
+                .name()
+                .map_or_else(|| format!("texture-{}", texture.index()), str::to_owned),
+        });
+    };
+    let sampler = texture.sampler();
     let wrap = [
         WrapMode::from_gltf(sampler.wrap_s()),
         WrapMode::from_gltf(sampler.wrap_t()),
     ];
     let filter = sampled_filter(&sampler, page_filter);
-
     let index = image.index();
     let layer = match layers.get(&index) {
         Some(&layer) => layer,
@@ -657,14 +1136,201 @@ fn load_texture_ref(
             layer
         }
     };
-
-    Ok(Some(MaterialTextureRef {
+    Ok(MaterialTextureRef {
         image: layer,
         uv_set,
         wrap,
         transform,
         filter,
-    }))
+    })
+}
+
+/// Read one named texture slot from a material extension object.
+fn load_extension_texture(
+    extension: Option<&Map<String, Value>>,
+    slot: &str,
+    material_name: &str,
+    document: &gltf::Document,
+    page_filter: TextureFilter,
+    decoded: &mut [gltf::image::Data],
+    images: &mut Vec<TextureImage>,
+    layers: &mut HashMap<usize, u32>,
+) -> Result<Option<MaterialTextureRef>, SceneError> {
+    load_json_texture_ref(
+        extension.and_then(|extension| extension.get(slot)),
+        material_name,
+        document,
+        page_filter,
+        decoded,
+        images,
+        layers,
+    )
+}
+
+/// Read one material-extension texture slot from its glTF JSON object.
+fn load_json_texture_ref(
+    value: Option<&Value>,
+    material_name: &str,
+    document: &gltf::Document,
+    page_filter: TextureFilter,
+    decoded: &mut [gltf::image::Data],
+    images: &mut Vec<TextureImage>,
+    layers: &mut HashMap<usize, u32>,
+) -> Result<Option<MaterialTextureRef>, SceneError> {
+    let Some(Value::Object(map)) = value else {
+        return Ok(None);
+    };
+    let Some(index) = map.get("index").and_then(Value::as_u64) else {
+        return Ok(None);
+    };
+    let index = index as usize;
+    let Some(texture) = document.textures().nth(index) else {
+        return Err(SceneError::MissingTexture {
+            name: material_name.to_owned(),
+            index,
+        });
+    };
+    let mut uv_set = map.get("texCoord").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let mut transform = TextureTransform::default();
+    if let Some(tf) = map
+        .get("extensions")
+        .and_then(Value::as_object)
+        .and_then(|extensions| extensions.get("KHR_texture_transform"))
+        .and_then(Value::as_object)
+    {
+        let pair = |key: &str| -> Option<[f32; 2]> {
+            let array = tf.get(key)?.as_array()?;
+            if array.len() == 2 {
+                Some([array[0].as_f64()? as f32, array[1].as_f64()? as f32])
+            } else {
+                None
+            }
+        };
+        if let Some(offset) = pair("offset") {
+            transform.offset = offset;
+        }
+        if let Some(rotation) = tf.get("rotation").and_then(Value::as_f64) {
+            transform.rotation = rotation as f32;
+        }
+        if let Some(scale) = pair("scale") {
+            transform.scale = scale;
+        }
+        if let Some(set) = tf.get("texCoord").and_then(Value::as_u64) {
+            uv_set = set as u32;
+        }
+    }
+    Ok(Some(texture_ref_for(
+        texture,
+        uv_set,
+        transform,
+        page_filter,
+        decoded,
+        images,
+        layers,
+    )?))
+}
+
+/// Apply one description material override to a loaded material.
+fn apply_material_override(material: &mut Material, value: &crate::bake::MaterialOverride) {
+    if let Some(field) = value.base_color {
+        material.base_color = field;
+    }
+    if let Some(field) = value.base_color_alpha {
+        material.base_color_alpha = field;
+    }
+    if let Some(field) = value.metallic {
+        material.metallic = field;
+    }
+    if let Some(field) = value.roughness {
+        material.roughness = field;
+    }
+    if let Some(field) = value.ior {
+        material.ior = field;
+    }
+    if let Some(field) = value.specular_factor {
+        material.specular_factor = field;
+    }
+    if let Some(field) = value.specular_tint {
+        material.specular_tint = field;
+    }
+    if let Some(field) = value.emissive {
+        material.emissive = field;
+    }
+    if let Some(field) = value.emission_strength {
+        material.emission_strength = field;
+    }
+    if let Some(field) = value.diffuse_roughness {
+        material.diffuse_roughness = field;
+    }
+    if let Some(field) = value.anisotropic {
+        material.anisotropic = field;
+    }
+    if let Some(field) = value.anisotropic_rotation {
+        material.anisotropic_rotation = field;
+    }
+    if let Some(field) = value.transmission_weight {
+        material.transmission_weight = field;
+    }
+    if let Some(field) = value.transmission_dispersion_scale {
+        material.transmission_dispersion_scale = field;
+    }
+    if let Some(field) = value.transmission_dispersion_abbe {
+        material.transmission_dispersion_abbe = field;
+    }
+    if let Some(field) = value.thin_wall {
+        material.thin_wall = field;
+    }
+    if let Some(field) = value.subsurface_weight {
+        material.subsurface_weight = field;
+    }
+    if let Some(field) = value.subsurface_radius {
+        material.subsurface_radius = field;
+    }
+    if let Some(field) = value.subsurface_scale {
+        material.subsurface_scale = field;
+    }
+    if let Some(field) = value.subsurface_anisotropy {
+        material.subsurface_anisotropy = field;
+    }
+    if let Some(field) = value.subsurface_ior {
+        material.subsurface_ior = field;
+    }
+    if let Some(field) = value.subsurface_method {
+        material.subsurface_method = field;
+    }
+    if let Some(field) = value.coat_weight {
+        material.coat_weight = field;
+    }
+    if let Some(field) = value.coat_roughness {
+        material.coat_roughness = field;
+    }
+    if let Some(field) = value.coat_ior {
+        material.coat_ior = field;
+    }
+    if let Some(field) = value.coat_tint {
+        material.coat_tint = field;
+    }
+    if let Some(field) = value.coat_normal {
+        material.coat_normal = Some(field);
+    }
+    if let Some(field) = value.sheen_weight {
+        material.sheen_weight = field;
+    }
+    if let Some(field) = value.sheen_roughness {
+        material.sheen_roughness = field;
+    }
+    if let Some(field) = value.sheen_tint {
+        material.sheen_tint = field;
+    }
+    if let Some(field) = value.thin_film_thickness {
+        material.thin_film_thickness = field;
+    }
+    if let Some(field) = value.thin_film_ior {
+        material.thin_film_ior = field;
+    }
+    if let Some(field) = value.normal {
+        material.normal = Some(field);
+    }
 }
 
 /// Resolve a slot's filter mode: the page default, or nearest when the glTF
@@ -1520,6 +2186,89 @@ mod tests {
         assert_eq!(scene.meshes[3].group, 2);
         assert_eq!(scene.meshes[4].group, 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_general_principled_extensions_and_overrides_apply() {
+        let (dir, result) = texture_scene(1, |value| {
+            value["extensionsUsed"] = serde_json::json!([
+                "KHR_materials_specular",
+                "KHR_materials_clearcoat",
+                "KHR_materials_sheen",
+                "KHR_materials_transmission",
+                "KHR_materials_dispersion",
+                "KHR_materials_anisotropy",
+                "KHR_materials_iridescence",
+                "KHR_materials_emissive_strength"
+            ]);
+            value["materials"][0]["extensions"] = serde_json::json!({
+                "KHR_materials_specular": {
+                    "specularFactor": 0.7,
+                    "specularColorFactor": [0.8, 0.9, 1.0]
+                },
+                "KHR_materials_clearcoat": {
+                    "clearcoatFactor": 0.6,
+                    "clearcoatRoughnessFactor": 0.15
+                },
+                "KHR_materials_sheen": {
+                    "sheenColorFactor": [0.9, 0.8, 0.7],
+                    "sheenRoughnessFactor": 0.4
+                },
+                "KHR_materials_transmission": { "transmissionFactor": 0.8 },
+                "KHR_materials_dispersion": { "dispersion": 0.5 },
+                "KHR_materials_anisotropy": {
+                    "anisotropyStrength": 0.3,
+                    "anisotropyRotation": 0.5
+                },
+                "KHR_materials_iridescence": {
+                    "iridescenceFactor": 1.0,
+                    "iridescenceThickness": 350.0,
+                    "iridescenceIor": 1.4
+                },
+                "KHR_materials_emissive_strength": { "emissiveStrength": 3.0 }
+            });
+        });
+        let scene = result.expect("scene");
+        let material = &scene.materials[0];
+        assert!((material.specular_factor - 0.7).abs() < 1e-6);
+        assert!((material.specular_tint[0] - 0.8).abs() < 1e-6);
+        assert!((material.coat_weight - 0.6).abs() < 1e-6);
+        assert!((material.coat_roughness - 0.15).abs() < 1e-6);
+        assert!((material.sheen_weight - 1.0).abs() < 1e-6);
+        assert!((material.sheen_tint[2] - 0.7).abs() < 1e-6);
+        assert!((material.sheen_roughness - 0.4).abs() < 1e-6);
+        assert!((material.transmission_weight - 0.8).abs() < 1e-6);
+        assert!((material.transmission_dispersion_scale - 0.5).abs() < 1e-6);
+        assert!((material.anisotropic - 0.3).abs() < 1e-6);
+        assert!((material.anisotropic_rotation - 0.5 / (2.0 * std::f32::consts::PI)).abs() < 1e-6);
+        assert!((material.thin_film_thickness - 350.0).abs() < 1e-6);
+        assert!((material.thin_film_ior - 1.4).abs() < 1e-6);
+        assert!((material.emission_strength - 3.0).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut material = Material::default();
+        let override_value: crate::bake::MaterialOverride =
+            serde_json::from_value(serde_json::json!({
+                "diffuseRoughness": 0.7,
+                "subsurfaceWeight": 0.8,
+                "subsurfaceScale": 0.5,
+                "thinWall": true,
+                "coatWeight": 0.6,
+                "sheenWeight": 0.4,
+                "thinFilmThickness": 350.0,
+                "thinFilmIor": 1.4,
+                "normal": [0.0, 0.0, 1.0]
+            }))
+            .expect("overrides parse");
+        apply_material_override(&mut material, &override_value);
+        assert!((material.diffuse_roughness - 0.7).abs() < 1e-6);
+        assert!((material.subsurface_weight - 0.8).abs() < 1e-6);
+        assert!((material.subsurface_scale - 0.5).abs() < 1e-6);
+        assert!(material.thin_wall);
+        assert!((material.coat_weight - 0.6).abs() < 1e-6);
+        assert!((material.sheen_weight - 0.4).abs() < 1e-6);
+        assert!((material.thin_film_thickness - 350.0).abs() < 1e-6);
+        assert_eq!(material.normal, Some([0.0, 0.0, 1.0]));
     }
 
     #[test]

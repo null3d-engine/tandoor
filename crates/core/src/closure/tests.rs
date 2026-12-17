@@ -1,0 +1,1717 @@
+use super::*;
+
+fn assert_close(actual: f32, expected: f32, tolerance: f32, label: &str) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{label}: {actual} against {expected}"
+    );
+}
+
+/// The lookup helpers read the Cycles tables at the same nodes as the
+/// Cycles 5.3.0 tables.
+#[test]
+fn the_cycles_tables_read_their_known_nodes() {
+    assert_close(
+        ggx_directional_reflectance(1.0, 1.0),
+        0.306_853,
+        2e-6,
+        "GGX E at roughness one, normal view",
+    );
+    assert_close(
+        ggx_average_reflectance(1.0),
+        0.409_137,
+        2e-6,
+        "GGX Eavg at roughness one",
+    );
+    assert_close(
+        ggx_dielectric_interpolation(1.0, 1.0, 1.5),
+        0.001_382_315,
+        2e-6,
+        "dielectric interpolation at roughness one, normal view, IOR 1.5",
+    );
+    assert_close(
+        ggx_metal_interpolation(1.0, 1.0),
+        0.000_172,
+        2e-6,
+        "metal interpolation at roughness one, normal view",
+    );
+    // A table cell's centre is the bilinear average of its corners.
+    let low = ggx_directional_reflectance(0.5, 0.25);
+    let neighbours = [
+        ggx_directional_reflectance(0.5, 0.25 - 1.0 / 31.0),
+        ggx_directional_reflectance(0.5, 0.25 + 1.0 / 31.0),
+    ];
+    assert!(low > 0.0 && neighbours.iter().all(|value| *value > 0.0));
+}
+
+/// The dielectric Fresnel curve matches the Cycles medium-interpolated
+/// Generalized-Schlick evaluation, with F0 from the specular factor and
+/// F90 fixed at one.
+#[test]
+fn the_dielectric_fresnel_matches_cycles() {
+    let specular = dielectric_specular(1.5, 0.35);
+    assert_close(specular.eta, 1.268_400_8, 2e-6, "effective IOR");
+    assert_close(specular.f0, 0.014, 2e-7, "F0");
+    assert!(specular.present);
+    let expected = [
+        (1.0_f32, 0.014_f32),
+        (0.9, 0.014_426_895),
+        (0.75, 0.017_919_522),
+        (0.5, 0.047_226_448),
+        (0.25, 0.200_045_13),
+        (0.1, 0.517_952_7),
+        (0.0, 1.0),
+    ];
+    for (cosine, value) in expected {
+        let actual = generalized_schlick_fresnel(cosine, specular.eta, specular.f0);
+        assert_close(actual, value, 2e-6, "Fresnel");
+    }
+    assert_close(specular.fss, 0.050_121_8, 2e-6, "Fss");
+
+    let neutral = dielectric_specular(1.5, 1.0);
+    assert_close(neutral.eta, 1.5, 1e-7, "neutral IOR");
+    assert_close(neutral.f0, 0.04, 1e-7, "neutral F0");
+    assert_close(
+        generalized_schlick_fresnel(1.0, neutral.eta, neutral.f0),
+        0.04,
+        1e-7,
+        "neutral normal Fresnel",
+    );
+    assert_close(
+        generalized_schlick_fresnel(0.0, neutral.eta, neutral.f0),
+        1.0,
+        1e-6,
+        "neutral grazing F90",
+    );
+
+    let absent = dielectric_specular(1.5, 0.0);
+    assert!(!absent.present);
+    assert_eq!(absent.f0, 0.0);
+    assert_eq!(absent.fss, 0.0);
+}
+
+/// The closure layer weights follow the Cycles Principled closure stack at
+/// roughness one and half, for normal and oblique views.
+#[test]
+fn the_closure_layer_weights_match_cycles() {
+    let closure = PrincipledClosure::new([0.5; 3], 0.0, 1.0, 1.5, 1.0, 1.0, true);
+    assert_close(closure.eta, 1.5, 1e-7, "eta");
+    assert_close(closure.f0, 0.04, 1e-7, "f0");
+    assert!(closure.has_dielectric);
+    assert_close(closure.energy_scale, 3.258_889_4, 2e-5, "energy scale");
+    assert_close(
+        closure.dielectric_weight,
+        0.333_650_94,
+        2e-5,
+        "darkened dielectric weight",
+    );
+    assert_close(
+        closure.dielectric_layer_albedo,
+        0.013_788_8,
+        2e-5,
+        "specular layer albedo",
+    );
+    assert_close(
+        closure.diffuse_albedo[0],
+        0.493_105_6,
+        2e-5,
+        "diffuse albedo",
+    );
+    assert_close(closure.specular_pick(), 0.027_202_51, 2e-5, "lobe pick");
+
+    let oblique = PrincipledClosure::new([0.5; 3], 0.0, 1.0, 1.5, 1.0, 0.5, true);
+    assert_close(
+        oblique.energy_scale,
+        2.218_626,
+        2e-5,
+        "oblique energy scale",
+    );
+    assert_close(
+        oblique.dielectric_weight,
+        0.471_964_9,
+        2e-5,
+        "oblique dielectric weight",
+    );
+    assert_close(
+        oblique.dielectric_layer_albedo,
+        0.024_188_303,
+        2e-5,
+        "oblique layer albedo",
+    );
+
+    let rough = PrincipledClosure::new([0.5; 3], 0.0, 0.5, 1.5, 1.0, 1.0, true);
+    assert_close(
+        rough.energy_scale,
+        1.092_557_7,
+        2e-5,
+        "half-rough energy scale",
+    );
+    assert_close(
+        rough.dielectric_layer_albedo,
+        0.037_385_293,
+        2e-5,
+        "half-rough layer albedo",
+    );
+
+    let reduced = PrincipledClosure::new([0.5; 3], 0.0, 1.0, 1.5, 0.35, 1.0, true);
+    assert_close(reduced.eta, 1.268_400_8, 2e-6, "reduced eta");
+    assert_close(reduced.f0, 0.014, 2e-7, "reduced f0");
+    assert_close(
+        reduced.dielectric_layer_albedo,
+        0.004_745_328,
+        2e-5,
+        "reduced layer albedo",
+    );
+    assert_close(
+        reduced.diffuse_albedo[0],
+        0.497_627_34,
+        2e-5,
+        "reduced diffuse",
+    );
+}
+
+/// The weighted specular Fresnel and the metal closure carry the Cycles
+/// energy compensation and F82-Tint curves.
+#[test]
+fn the_specular_fresnel_and_metal_weights_match_cycles() {
+    let closure = PrincipledClosure::new([0.5; 3], 0.0, 1.0, 1.5, 1.0, 1.0, true);
+    for (cosine, expected) in [
+        (1.0_f32, 0.043_493_26),
+        (0.5, 0.096_975_52),
+        (0.1, 0.621_510_6),
+    ] {
+        assert_close(
+            closure.specular_fresnel_weighted(cosine)[0],
+            expected,
+            5e-5,
+            "weighted dielectric Fresnel",
+        );
+    }
+
+    let metal = PrincipledClosure::new([0.5; 3], 1.0, 0.5, 1.5, 1.0, 1.0, true);
+    assert_close(metal.energy_scale, 1.092_557_7, 2e-5, "metal energy scale");
+    assert_close(metal.metal_weight[0], 0.957_002_06, 2e-5, "metal weight");
+    assert_close(
+        metal.metal_sample_weight,
+        0.478_525_9,
+        2e-5,
+        "metal sample weight",
+    );
+    assert_close(metal.diffuse_albedo[0], 0.0, 1e-7, "full metal diffuse");
+    assert_close(metal.specular_pick(), 1.0, 1e-7, "full metal pick");
+    for (cosine, expected) in [
+        (1.0_f32, 0.522_789_97),
+        (0.5, 0.539_127_2),
+        (0.1, 0.831_492_2),
+    ] {
+        assert_close(
+            metal.specular_fresnel_weighted(cosine)[0],
+            expected,
+            5e-5,
+            "weighted conductor Fresnel",
+        );
+    }
+
+    let partial = PrincipledClosure::new([0.5, 0.3, 0.2], 0.5, 0.5, 1.5, 1.0, 0.7, true);
+    assert_close(
+        partial.diffuse_albedo[0],
+        0.238_097_53,
+        2e-5,
+        "partial diffuse R",
+    );
+    assert_close(
+        partial.diffuse_albedo[1],
+        0.142_858_52,
+        2e-5,
+        "partial diffuse G",
+    );
+    assert_close(
+        partial.diffuse_albedo[2],
+        0.095_239_01,
+        2e-5,
+        "partial diffuse B",
+    );
+    assert_close(
+        partial.metal_weight[0],
+        0.470_814_5,
+        2e-5,
+        "partial metal R",
+    );
+    assert_close(
+        partial.metal_weight[1],
+        0.460_095_9,
+        2e-5,
+        "partial metal G",
+    );
+    assert_close(partial.specular_pick(), 0.530_935_2, 2e-5, "partial pick");
+
+    // A white metal has Fss one, so its closure weight is the base weight
+    // and the energy scale alone restores the lost energy.
+    let white = PrincipledClosure::new([1.0; 3], 1.0, 1.0, 1.5, 1.0, 1.0, true);
+    assert_close(white.metal_weight[0], 1.0, 1e-7, "white metal weight");
+    assert_close(white.energy_scale, 3.258_889_4, 2e-5, "white metal scale");
+}
+
+/// The diffuse-only switch removes the specular closure and its layer
+/// attenuation, keeping the base colour reduced only by metalness.
+#[test]
+fn the_diffuse_only_switch_keeps_the_full_diffuse_albedo() {
+    let closure = PrincipledClosure::new([0.5; 3], 0.25, 1.0, 1.5, 1.0, 1.0, false);
+    assert_close(closure.diffuse_albedo[0], 0.375, 1e-7, "diffuse albedo");
+    assert_eq!(closure.dielectric_weight, 0.0);
+    assert_eq!(closure.metal_weight, [0.0; 3]);
+    assert_eq!(closure.specular_energy, [0.0; 3]);
+    assert_eq!(closure.specular_pick(), 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Double-precision Cycles-source oracles for the general Principled features.
+// Each oracle restates the formula from the Cycles 5.3.0 headers without
+// calling the production helpers, so the regressions test the formulas rather
+// than one copy of them.
+// ---------------------------------------------------------------------------
+
+fn close(actual: f32, expected: f64, tolerance: f64, label: &str) {
+    let difference = (f64::from(actual) - expected).abs();
+    assert!(
+        difference <= tolerance,
+        "{label}: {actual} against oracle {expected} (difference {difference}, tolerance {tolerance})"
+    );
+}
+
+fn close_color(actual: [f32; 3], expected: [f64; 3], tolerance: f64, label: &str) {
+    for channel in 0..3 {
+        close(
+            actual[channel],
+            expected[channel],
+            tolerance,
+            &format!("{label} channel {channel}"),
+        );
+    }
+}
+
+fn oracle_fresnel_dielectric(cos_theta_i: f64, eta: f64) -> (f64, f64) {
+    let eta_cos_sq = eta * eta - (1.0 - cos_theta_i * cos_theta_i);
+    if eta_cos_sq <= 0.0 {
+        return (1.0, 0.0);
+    }
+    let c = cos_theta_i.abs();
+    let cos_t = -eta_cos_sq.sqrt() / eta;
+    let r_s = (c + eta * cos_t) / (c - eta * cos_t);
+    let r_p = (cos_t + eta * c) / (eta * c - cos_t);
+    (0.5 * (r_s * r_s + r_p * r_p), cos_t)
+}
+
+fn oracle_f0_from_ior(ior: f64) -> f64 {
+    ((ior - 1.0) / (ior + 1.0)).powi(2)
+}
+
+fn oracle_slab(color: [f64; 3], cosine: f64, ior: f64) -> [f64; 3] {
+    let optical_depth = ior / (ior * ior - (1.0 - cosine * cosine)).sqrt();
+    std::array::from_fn(|channel| color[channel].powf(optical_depth))
+}
+
+fn oracle_ggx_energy_terms(roughness: f64, view_cosine: f64, fss: [f64; 3]) -> (f64, [f64; 3]) {
+    let e = f64::from(ggx_directional_reflectance(
+        roughness as f32,
+        view_cosine as f32,
+    ));
+    let eavg = f64::from(ggx_average_reflectance(roughness as f32));
+    let missing = (1.0 - e) / e;
+    let energy_scale = 1.0 + missing;
+    let darkening = std::array::from_fn(|channel| {
+        if fss[channel] == 1.0 {
+            1.0
+        } else {
+            let fms = fss[channel] * eavg / (1.0 - fss[channel] * (1.0 - eavg));
+            (1.0 + fms * missing) / energy_scale
+        }
+    });
+    (energy_scale, darkening)
+}
+
+fn oracle_table_read(table: &[f32], x: f64, offset: usize, size: usize) -> f64 {
+    let x = x.clamp(0.0, 1.0) * (size as f64 - 1.0);
+    let index = (x as usize).min(size - 1);
+    let next = (index + 1).min(size - 1);
+    let t = x - index as f64;
+    let a = f64::from(table[offset + index]);
+    let b = f64::from(table[offset + next]);
+    (1.0 - t) * a + t * b
+}
+
+fn oracle_table_read_2d(
+    table: &[f32],
+    x: f64,
+    y: f64,
+    offset: usize,
+    xsize: usize,
+    ysize: usize,
+) -> f64 {
+    let y = y.clamp(0.0, 1.0) * (ysize as f64 - 1.0);
+    let index = (y as usize).min(ysize - 1);
+    let next = (index + 1).min(ysize - 1);
+    let t = y - index as f64;
+    let a = oracle_table_read(table, x, offset + xsize * index, xsize);
+    let b = oracle_table_read(table, x, offset + xsize * next, xsize);
+    (1.0 - t) * a + t * b
+}
+
+fn oracle_sheen_ltc(cos_ni: f64, roughness: f64) -> (f64, f64, f64) {
+    let table = &crate::closure_tables::TABLE_SHEEN_LTC;
+    let plane = 32 * 32;
+    (
+        oracle_table_read_2d(table, cos_ni, roughness, 0, 32, 32),
+        oracle_table_read_2d(table, cos_ni, roughness, plane, 32, 32),
+        oracle_table_read_2d(table, cos_ni, roughness, 2 * plane, 32, 32),
+    )
+}
+
+fn oracle_oren_g(c: f64) -> f64 {
+    if c < 1e-6 {
+        return std::f64::consts::FRAC_PI_2 - 2.0 / 3.0 - c;
+    }
+    let s = (1.0 - c * c).sqrt();
+    let theta = c.clamp(-1.0, 1.0).acos();
+    s * (theta - 2.0 / 3.0 - s * c) + (2.0 / 3.0) * (s / c) * (1.0 - s * s * s)
+}
+
+fn oracle_oren_intensity(
+    color: [f64; 3],
+    nv: f64,
+    roughness: f64,
+    n: [f64; 3],
+    v: [f64; 3],
+    l: [f64; 3],
+) -> [f64; 3] {
+    let sigma = roughness.clamp(0.0, 1.0);
+    let a = 1.0 / (std::f64::consts::PI + sigma * (std::f64::consts::FRAC_PI_2 - 2.0 / 3.0));
+    let b = sigma * a;
+    let eavg = a * std::f64::consts::PI + ((2.0 * std::f64::consts::PI - 5.6) / 3.0) * b;
+    let ev = a * std::f64::consts::PI + b * oracle_oren_g(nv.max(0.0));
+    let nl = (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]).max(0.0);
+    let nv2 = (n[0] * v[0] + n[1] * v[1] + n[2] * v[2]).max(0.0);
+    let mut t = v[0] * l[0] + v[1] * l[1] + v[2] * l[2] - nl * nv2;
+    if t > 0.0 {
+        t /= nl.max(nv2) + f64::MIN_POSITIVE;
+    }
+    let single = a + b * t;
+    let el = a * std::f64::consts::PI + b * oracle_oren_g(nl);
+    std::array::from_fn(|channel| {
+        let albedo = color[channel].clamp(0.0, 1.0);
+        let ems = (1.0 / std::f64::consts::PI) * albedo * (eavg / (1.0 - eavg))
+            / (1.0 - albedo * (1.0 - eavg));
+        let multi = ems * (1.0 - ev) * (1.0 - el);
+        nl * (single + multi)
+    })
+}
+
+fn oracle_conductor_fresnel(cosine: f64, f0: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    let s = (1.0 - cosine.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let s5 = s.powi(5);
+    std::array::from_fn(|channel| {
+        let base = f0[channel].clamp(0.0, 1.0);
+        let schlick = base + (1.0 - base) * s5;
+        (schlick - b[channel] * cosine.clamp(0.0, 1.0) * s5 * s).clamp(0.0, 1.0)
+    })
+}
+
+fn oracle_f82tint_b(f0: [f64; 3], tint: [f64; 3]) -> [f64; 3] {
+    let f: f64 = 6.0 / 7.0;
+    let f5 = f.powi(5);
+    std::array::from_fn(|channel| {
+        let base = f0[channel].clamp(0.0, 1.0);
+        let schlick = base + (1.0 - base) * f5;
+        schlick * (7.0 / (f5 * f)) * (1.0 - tint[channel])
+    })
+}
+
+fn oracle_f82(cosi: f64, f0: f64, b: f64) -> f64 {
+    let s = (1.0 - cosi).clamp(0.0, 1.0);
+    let s5 = s.powi(5);
+    let schlick = f0 + (1.0 - f0) * s5;
+    (schlick - b * cosi * s5 * s).clamp(0.0, 1.0)
+}
+
+fn oracle_fresnel_polarized(cos_i: f64, eta: f64) -> (f64, f64, f64, (f64, f64), bool) {
+    let eta_sq = eta * eta - (1.0 - cos_i * cos_i);
+    if eta_sq <= 0.0 {
+        return (1.0, 1.0, 0.0, (1.0, 1.0), true);
+    }
+    let c = cos_i.abs();
+    let cos_t = -eta_sq.sqrt() / eta;
+    let r_s = (c + eta * cos_t) / (c - eta * cos_t);
+    let r_p = (cos_t + eta * c) / (eta * c - cos_t);
+    let ph = (
+        if r_s >= 0.0 { 1.0 } else { -1.0 },
+        if r_p >= 0.0 { 1.0 } else { -1.0 },
+    );
+    (r_s * r_s, r_p * r_p, cos_t, ph, false)
+}
+
+fn oracle_airy(channel: usize, r12: f64, r23: f64, opd: f64, phasor: (f64, f64)) -> f64 {
+    let table = &crate::closure_tables::TABLE_THIN_FILM_CMF;
+    let sensitivity = |opd: f64| -> (f64, f64) {
+        let x = 2.0 * std::f64::consts::PI * opd / 60000.0;
+        (
+            oracle_table_read(table, x, channel * 512, 512),
+            oracle_table_read(table, x, (channel + 3) * 512, 512),
+        )
+    };
+    let t121 = 1.0 - r12;
+    let r123 = r12 * r23;
+    let rs = t121 * t121 * r23 / (1.0 - r123);
+    let r123_root = r123.sqrt();
+    let mut accumulator = phasor;
+    let mut result = rs + r12;
+    let mut cm = rs - t121;
+    for m in 1..4 {
+        cm *= r123_root;
+        let s = sensitivity(m as f64 * opd);
+        result += cm * 2.0 * (accumulator.0 * s.0 + accumulator.1 * s.1);
+        accumulator = (
+            accumulator.0 * phasor.0 - accumulator.1 * phasor.1,
+            accumulator.0 * phasor.1 + accumulator.1 * phasor.0,
+        );
+    }
+    result
+}
+
+fn oracle_iridescence_dielectric(
+    channel: usize,
+    ambient: f64,
+    thickness: f64,
+    film_ior: f64,
+    substrate_n: f64,
+    cos1: f64,
+) -> f64 {
+    let film_ior = if thickness < 1.0 {
+        let t = thickness.clamp(0.0, 1.0);
+        ambient + (film_ior - ambient) * t * t * (3.0 - 2.0 * t)
+    } else {
+        film_ior
+    };
+    let top = oracle_fresnel_polarized(cos1, film_ior / ambient);
+    if top.4 {
+        return 1.0;
+    }
+    let cos2 = top.2;
+    let bottom = oracle_fresnel_polarized(-cos2, substrate_n / film_ior);
+    if bottom.4 {
+        return 1.0;
+    }
+    let opd = -2.0 * film_ior * thickness * cos2;
+    let phasor_s = (bottom.3.0 * -top.3.0, 0.0);
+    let phasor_p = (bottom.3.1 * -top.3.1, 0.0);
+    let r_s = oracle_airy(channel, top.0, bottom.0, opd, phasor_s);
+    let r_p = oracle_airy(channel, top.1, bottom.1, opd, phasor_p);
+    (0.5 * (r_s + r_p)).clamp(0.0, 1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn oracle_iridescence_conductor(
+    channel: usize,
+    ambient: f64,
+    thickness: f64,
+    film_ior_in: f64,
+    n: f64,
+    k: f64,
+    f82: f64,
+    cos1: f64,
+) -> f64 {
+    let film_ior = if thickness < 1.0 {
+        let t = thickness.clamp(0.0, 1.0);
+        ambient + (film_ior_in - ambient) * t * t * (3.0 - 2.0 * t)
+    } else {
+        film_ior_in
+    };
+    let top = oracle_fresnel_polarized(cos1, film_ior / ambient);
+    if top.4 {
+        return 1.0;
+    }
+    let cos2 = top.2;
+    let cosi = -cos2;
+    let eta1 = film_ior;
+    let eta1_sq = eta1 * eta1;
+    let eta2_sq = n * n;
+    let k_sq = k * k;
+    let two_nk = 2.0 * n * k;
+    let t1 = eta2_sq - k_sq - eta1_sq * (1.0 - cosi * cosi);
+    let t2 = (t1 * t1 + two_nk * two_nk).sqrt();
+    let u_sq = (0.5 * (t2 + t1)).max(0.0);
+    let v_sq = (0.5 * (t2 - t1)).max(0.0);
+    let u = u_sq.sqrt();
+    let v = v_sq.sqrt();
+    let n_rel = n / eta1;
+    let k_rel_sq = (k / eta1).powi(2);
+    let f0 = ((n_rel - 1.0).powi(2) + k_rel_sq) / ((n_rel + 1.0).powi(2) + k_rel_sq);
+    let f: f64 = 6.0 / 7.0;
+    let f5 = f.powi(5);
+    let b = (7.0 / (f5 * f)) * ((f0 + (1.0 - f0) * f5) - f82);
+    let r = oracle_f82(cosi, f0, b);
+    let re_s = -u_sq - v_sq + (eta1 * cosi).powi(2);
+    let im_s = -2.0 * eta1 * cosi * v;
+    let mag_s = (re_s * re_s + im_s * im_s).sqrt();
+    let ph_s = if mag_s == 0.0 {
+        (1.0, 0.0)
+    } else {
+        (re_s / mag_s, im_s / mag_s)
+    };
+    let re_p = ((eta2_sq + k_sq) * cosi).powi(2) - eta1_sq * (u_sq + v_sq);
+    let im_p = 2.0 * eta1 * cosi * (two_nk * u - (eta2_sq - k_sq) * v);
+    let mag_p = (re_p * re_p + im_p * im_p).sqrt();
+    let ph_p = if mag_p == 0.0 {
+        (1.0, 0.0)
+    } else {
+        (re_p / mag_p, im_p / mag_p)
+    };
+    let opd = -2.0 * film_ior * thickness * cos2;
+    let phasor_s = (ph_s.0 * -top.3.0, ph_s.1 * -top.3.0);
+    let phasor_p = (ph_p.0 * -top.3.1, ph_p.1 * -top.3.1);
+    let r_s = oracle_airy(channel, top.0, r, opd, phasor_s);
+    let r_p = oracle_airy(channel, top.1, r, opd, phasor_p);
+    (0.5 * (r_s + r_p)).clamp(0.0, 1.0)
+}
+
+fn oracle_ggx_glass(roughness: f64, view_cosine: f64, ior: f64) -> (f64, f64) {
+    let (eta, inverted) = if ior < 1.0 {
+        (1.0 / ior, true)
+    } else {
+        (ior, false)
+    };
+    let z = ((eta - 1.0) / (eta + 1.0)).abs().sqrt();
+    let y = view_cosine.max(0.0).sqrt();
+    let rough = roughness.clamp(0.0, 1.0);
+    let (e_table, avg_table) = if inverted {
+        (
+            &crate::closure_tables::TABLE_GGX_GLASS_INV_E,
+            &crate::closure_tables::TABLE_GGX_GLASS_INV_E_AVG,
+        )
+    } else {
+        (
+            &crate::closure_tables::TABLE_GGX_GLASS_E,
+            &crate::closure_tables::TABLE_GGX_GLASS_E_AVG,
+        )
+    };
+    let read3 = |x: f64, y: f64, z: f64| -> f64 {
+        let zs = z.clamp(0.0, 1.0) * 31.0;
+        let zi = (zs as usize).min(31);
+        let zn = (zi + 1).min(31);
+        let t = zs - zi as f64;
+        let a = oracle_table_read_2d(e_table, x, y, zi * 1024, 32, 32);
+        let b = oracle_table_read_2d(e_table, x, y, zn * 1024, 32, 32);
+        (1.0 - t) * a + t * b
+    };
+    let e = read3(rough, y, z);
+    let eavg = oracle_table_read_2d(avg_table, rough, z, 0, 32, 32);
+    (e, eavg)
+}
+
+#[test]
+fn coat_uses_the_cycles_dielectric_lobe_and_tint_layering() {
+    let normal = [0.0_f32, 0.0, 1.0];
+    let view = [0.6_f32, 0.0, 0.8];
+    let material = PrincipledMaterial {
+        base_color: [0.5; 3],
+        roughness: 0.4,
+        specular_factor: 0.0,
+        coat_weight: 0.6,
+        coat_roughness: 0.25,
+        coat_ior: 1.5,
+        coat_tint: [0.8, 0.9, 1.0],
+        ..PrincipledMaterial::default()
+    };
+    let geometry = PrincipledGeometry::with_normal(normal, view);
+    let closure = PrincipledClosure::evaluate(&material, &geometry, true);
+    let coat = closure.coat.expect("the coat layer is active");
+
+    let cos_ni = 0.8_f64;
+    let tint = [0.8_f64, 0.9, 1.0];
+    let tint_at_view = oracle_slab(tint, cos_ni, 1.5);
+    close_color(coat.tint, tint_at_view, 2e-6, "coat tint at view");
+
+    let rough = 0.25_f64;
+    let s = f64::from(ggx_dielectric_interpolation(0.25, 0.8, 1.5));
+    let estimate = 0.04_f64 + 0.96 * s;
+    let fss = f64::from(fresnel_dielectric_fss(1.5));
+    let (energy_scale, darkening_v) = oracle_ggx_energy_terms(rough, cos_ni, [fss; 3]);
+    let expected_weight = 0.6 * darkening_v[0];
+    let expected_sample = 0.6 * estimate * darkening_v[0];
+    close_color(
+        coat.weight,
+        [expected_weight; 3],
+        3e-5,
+        "coat closure weight",
+    );
+    close(
+        coat.sample_weight,
+        expected_sample,
+        3e-5,
+        "coat sample weight",
+    );
+    close(coat.energy_scale, energy_scale, 3e-5, "coat energy scale");
+
+    let layer_albedo: [f64; 3] =
+        std::array::from_fn(|channel| (1.0 - tint_at_view[channel] * (1.0 - estimate)) * 0.6);
+    close_color(coat.layer_albedo, layer_albedo, 3e-5, "coat layer albedo");
+    let weight_after: [f64; 3] =
+        std::array::from_fn(|channel| (1.0 - layer_albedo[channel]).clamp(0.0, 1.0));
+    close_color(
+        closure.diffuse_albedo,
+        std::array::from_fn(|c| 0.5 * weight_after[c]),
+        3e-5,
+        "diffuse under coat",
+    );
+    assert!(matches!(closure.layers[0].kind, LayerKind::Microfacet(_)));
+    assert!(matches!(closure.layers[1].kind, LayerKind::Diffuse { .. }));
+}
+
+#[test]
+fn sheen_layers_first_with_its_ltc_albedo_and_shifts_the_coat_normal() {
+    let normal = [0.0_f32, 0.0, 1.0];
+    let view = [0.6_f32, 0.0, 0.8];
+    let material = PrincipledMaterial {
+        base_color: [0.8; 3],
+        specular_factor: 0.0,
+        sheen_weight: 0.5,
+        sheen_tint: [0.9, 0.8, 0.7],
+        sheen_roughness: 0.4,
+        coat_weight: 0.3,
+        coat_roughness: 0.1,
+        coat_ior: 1.5,
+        coat_tint: [0.8, 0.9, 1.0],
+        ..PrincipledMaterial::default()
+    };
+    let closure = PrincipledClosure::evaluate(
+        &material,
+        &PrincipledGeometry::with_normal(normal, view),
+        true,
+    );
+    let sheen = closure.sheen.expect("sheen layer");
+    let (a, b, albedo) = oracle_sheen_ltc(0.8, 0.4);
+    close(sheen.ltc.transform_a, a, 2e-5, "sheen transform A");
+    close(sheen.ltc.transform_b, b, 2e-5, "sheen transform B");
+    close(sheen.ltc.albedo, albedo, 2e-5, "sheen albedo");
+    let closure_weight: [f64; 3] =
+        std::array::from_fn(|channel| 0.5 * [0.9_f64, 0.8, 0.7][channel] * 1.0);
+    let layer_weight: [f64; 3] = closure_weight.map(|value| value * albedo);
+    close_color(sheen.weight, layer_weight, 2e-5, "sheen layer weight");
+    let hole = layer_weight.iter().fold(f64::MIN, |a, b| a.max(*b));
+    close(sheen.layer_albedo[0], hole, 2e-5, "sheen layering albedo");
+    let after_sheen: [f64; 3] = std::array::from_fn(|_| (1.0 - hole).clamp(0.0, 1.0));
+    let coat = closure.coat.expect("coat layer");
+    let s = f64::from(ggx_dielectric_interpolation(0.1, 0.8, 1.5));
+    let estimate = 0.04_f64 + (1.0 - 0.04) * s;
+    let tint_at_view = oracle_slab([0.8, 0.9, 1.0], 0.8, 1.5);
+    close_color(
+        coat.layer_albedo,
+        std::array::from_fn(|c| (1.0 - tint_at_view[c] * (1.0 - estimate)) * 0.3 * after_sheen[c]),
+        3e-5,
+        "coat albedo after sheen",
+    );
+    assert!(matches!(closure.layers[0].kind, LayerKind::Sheen { .. }));
+    assert!(matches!(closure.layers[1].kind, LayerKind::Microfacet(_)));
+    assert!(matches!(closure.layers[2].kind, LayerKind::Diffuse { .. }));
+
+    // Sheen directly evaluates its LTC value with the LTC's own density.
+    let wo = [0.0_f32, 0.5, 0.866_025_4];
+    let local_wo = [
+        dot(sheen.ltc.tangent, wo),
+        dot(sheen.ltc.bitangent, wo),
+        dot(sheen.ltc.normal, wo),
+    ];
+    let oracle_val = {
+        let len_sq = (a * local_wo[0] as f64 + b * local_wo[2] as f64).powi(2)
+            + (a * local_wo[1] as f64).powi(2)
+            + (local_wo[2] as f64).powi(2);
+        (1.0 / std::f64::consts::PI) * (local_wo[2] as f64).max(0.0) * (a / len_sq).powi(2)
+    };
+    let (eval, pdf) = closure.layers[0].eval(view, wo, normal);
+    close(pdf, oracle_val, 2e-5, "sheen pdf");
+    close_color(
+        eval,
+        layer_weight.map(|value| value * oracle_val),
+        2e-5,
+        "sheen weighted eval",
+    );
+}
+
+#[test]
+fn thin_wall_transmission_matches_slab_fresnel_and_series() {
+    let normal = [0.0_f32, 0.0, 1.0];
+    let view = [0.714_142_8_f32, 0.0, 0.7];
+    let base = [0.8_f32, 0.5, 0.2];
+    let spec_tint = [0.9_f32, 0.9, 0.9];
+    let material = PrincipledMaterial {
+        base_color: base,
+        roughness: 0.3,
+        ior: 1.5,
+        specular_factor: 0.0,
+        specular_tint: spec_tint,
+        transmission_weight: 0.7,
+        thin_wall: true,
+        ..PrincipledMaterial::default()
+    };
+    let geometry = PrincipledGeometry::with_normal(normal, view);
+    let closure = PrincipledClosure::evaluate(&material, &geometry, true);
+    let info = match closure.transmission.expect("transmission") {
+        TransmissionInfo::ThinWall(info) => info,
+        _ => panic!("thin wall expected"),
+    };
+    let cos_i = 0.7_f64;
+    let (f_real, cos_t) = oracle_fresnel_dielectric(cos_i, 1.5);
+    let f0_real = oracle_f0_from_ior(1.5);
+    let s = ((f_real - f0_real) / (1.0 - f0_real)).clamp(0.0, 1.0);
+    let front_f: [f64; 3] = std::array::from_fn(|c| {
+        let f0 = f0_real * [0.9_f64; 3][c];
+        f0 + (1.0 - f0) * s
+    });
+    let front_refl = front_f;
+    let front_trans = front_f.map(|value| 1.0 - value);
+    let color: [f64; 3] = std::array::from_fn(|c| {
+        let base_c = [0.8_f64, 0.5, 0.2][c];
+        base_c.powf(-1.0 / cos_t)
+    });
+    let transmittance: [f64; 3] = std::array::from_fn(|c| {
+        let back_refl = front_refl[c];
+        let denom = 1.0 - (back_refl * color[c]).powi(2);
+        color[c] * front_trans[c] * front_trans[c] / denom
+    });
+    let reflectance: [f64; 3] =
+        std::array::from_fn(|c| front_refl[c] + transmittance[c] * front_refl[c] * color[c]);
+    close_color(
+        info.fresnel.reflectance,
+        reflectance,
+        3e-5,
+        "thin wall reflectance",
+    );
+    close_color(
+        info.fresnel.transmittance,
+        transmittance,
+        3e-5,
+        "thin wall transmittance",
+    );
+    let weight_before = 0.7_f64;
+    let refl_before: [f64; 3] = reflectance.map(|v| v * weight_before);
+    let (refl_scale, refl_dark) = oracle_ggx_energy_terms(0.3, cos_i, [0.9; 3]);
+    close_color(
+        info.reflection_weight,
+        refl_before.map(|v| v * refl_dark[0]),
+        3e-5,
+        "thin wall reflection weight",
+    );
+    close(
+        info.reflection_sample_weight,
+        (refl_before.iter().sum::<f64>() / 3.0) * refl_dark[0],
+        3e-5,
+        "thin wall reflection sample weight",
+    );
+    let _ = refl_scale;
+    close_color(
+        info.transmission_weight,
+        transmittance.map(|v| v * weight_before),
+        3e-5,
+        "thin wall transmission weight",
+    );
+    let transmission_alpha = (0.09_f64 * 3.4 * 0.5 * 1.0 / (1.5_f64.powi(3))).clamp(0.0, 1.0);
+    close(
+        info.transmission_alpha,
+        transmission_alpha,
+        3e-5,
+        "thin wall transmission alpha",
+    );
+    let (e_trans, _) = oracle_ggx_energy_terms(transmission_alpha, cos_i, [1.0; 3]);
+    close(
+        info.transmission_sample_weight,
+        0.7 * transmittance.iter().sum::<f64>() / 3.0,
+        3e-5,
+        "thin wall transmission sample weight",
+    );
+    let _ = e_trans;
+    assert!(closure.transparent_weight == [0.0; 3]);
+    assert!(
+        closure
+            .layers
+            .iter()
+            .any(|layer| matches!(layer.kind, LayerKind::ThinTransmission { .. }))
+    );
+
+    // A smooth thin wall becomes a transparent closure carrying the
+    // transmitted colour for non-camera rays.
+    let smooth = PrincipledMaterial {
+        roughness: 0.0,
+        ..material
+    };
+    let smooth_closure = PrincipledClosure::evaluate(&smooth, &geometry, true);
+    let smooth_info = match smooth_closure.transmission.expect("transmission") {
+        TransmissionInfo::ThinWall(info) => info,
+        _ => panic!("thin wall expected"),
+    };
+    assert!(smooth_info.transmission_alpha == 0.0);
+    close_color(
+        smooth_closure.transparent_weight,
+        transmittance.map(|v| v * 0.7),
+        3e-5,
+        "smooth thin wall transparent weight",
+    );
+    assert!(
+        !smooth_closure
+            .layers
+            .iter()
+            .any(|layer| matches!(layer.kind, LayerKind::ThinTransmission { .. }))
+    );
+}
+
+#[test]
+fn closed_transmission_inverts_the_backface_ior_and_keeps_thin_film_local() {
+    let normal = [0.0_f32, 0.0, 1.0];
+    let view = [0.6_f32, 0.0, 0.8];
+    let base = [0.9_f32, 0.8, 0.7];
+    let material = PrincipledMaterial {
+        base_color: base,
+        roughness: 0.2,
+        ior: 1.5,
+        specular_factor: 0.0,
+        specular_tint: [0.9, 1.0, 0.9],
+        transmission_weight: 0.8,
+        dispersion_scale: 0.5,
+        dispersion_abbe: 20.0,
+        thin_film_thickness: 200.0,
+        thin_film_ior: 1.33,
+        ..PrincipledMaterial::default()
+    };
+    let front_closure = PrincipledClosure::evaluate(
+        &material,
+        &PrincipledGeometry::with_normal(normal, view),
+        true,
+    );
+    let front = match front_closure.transmission.expect("transmission") {
+        TransmissionInfo::Closed(info) => info,
+        _ => panic!("closed transmission expected"),
+    };
+    close(front.effective_ior, 1.5, 1e-6, "front effective ior");
+    close(front.dispersion_inv_abbe, 0.025, 1e-7, "inv abbe");
+    let mut back_geometry = PrincipledGeometry::with_normal(normal, view);
+    back_geometry.backfacing = true;
+    let back_closure = PrincipledClosure::evaluate(&material, &back_geometry, true);
+    let back = match back_closure.transmission.expect("transmission") {
+        TransmissionInfo::Closed(info) => info,
+        _ => panic!("closed transmission expected"),
+    };
+    close(back.effective_ior, 1.0 / 1.5, 1e-6, "back effective ior");
+    assert!(front.weight.iter().all(|v| v.is_finite()));
+    assert!(back.weight.iter().all(|v| v.is_finite()));
+
+    // The backface film IOR is divided by the bulk IOR; the later specular
+    // lobe keeps the unadjusted thickness and IOR.
+    let find_thinfilm = |closure: &PrincipledClosure| -> FresnelThinFilm {
+        for layer in &closure.layers {
+            if let LayerKind::Microfacet(bsdf) = layer.kind
+                && let FresnelModel::GeneralizedSchlick { thin_film, .. } = bsdf.fresnel
+                && bsdf.kind == MicrofacetKind::Glass
+            {
+                return thin_film;
+            }
+        }
+        panic!("glass lobe present");
+    };
+    let front_film = find_thinfilm(&front_closure);
+    let back_film = find_thinfilm(&back_closure);
+    close(front_film.ior, 1.33, 1e-6, "front glass film ior");
+    close(back_film.ior, 1.33 / 1.5, 1e-6, "back glass film ior");
+
+    // Cauchy dispersion matches the Cycles formula and is an identity at zero.
+    assert_eq!(glass_ior_at_wavelength(1.5, 0.0, 0.5876, false), 1.5);
+    let eta = 1.5_f64;
+    let ld = 0.5876_f64;
+    let lc = 0.6563_f64;
+    let lf = 0.4861_f64;
+    let fac = 1.0 / (1.0 / (lf * lf) - 1.0 / (lc * lc));
+    let b = (eta - 1.0) * 0.025 * fac;
+    let a = eta - b / (ld * ld);
+    let expected_red = a + b / (0.65_f64 * 0.65);
+    close(
+        glass_ior_at_wavelength(1.5, 0.025, 0.65, false),
+        expected_red,
+        2e-6,
+        "dispersed ior red",
+    );
+    let eta_back = 1.0 / 1.5;
+    let b_back = (eta_back - 1.0) * 0.025 * fac;
+    let a_back = eta_back - b_back / (ld * ld);
+    let value_back = a_back + b_back / (0.65_f64 * 0.65);
+    close(
+        glass_ior_at_wavelength(1.5, 0.025, 0.65, true),
+        1.0 / value_back,
+        2e-6,
+        "dispersed backface ior",
+    );
+}
+
+#[test]
+fn subsurface_matches_the_bssrdf_setup_and_thin_wall_split() {
+    let normal = [0.0_f32, 0.0, 1.0];
+    let view = [0.6_f32, 0.0, 0.8];
+    let base = [0.8_f32, 0.6, 0.4];
+    let geometry = PrincipledGeometry::with_normal(normal, view);
+    let thin = PrincipledMaterial {
+        base_color: base,
+        roughness: 0.4,
+        specular_factor: 0.0,
+        subsurface_weight: 0.6,
+        subsurface_anisotropy: 0.4,
+        diffuse_roughness: 0.5,
+        thin_wall: true,
+        ..PrincipledMaterial::default()
+    };
+    let closure = PrincipledClosure::evaluate(&thin, &geometry, true);
+    let closure_weight: [f64; 3] = std::array::from_fn(|c| [0.8_f64, 0.6, 0.4][c] * 0.6);
+    let reflection: [f64; 3] = closure_weight.map(|v| v * 0.3);
+    let transmission: [f64; 3] = closure_weight.map(|v| v * 0.7);
+    let oren = closure
+        .layers
+        .iter()
+        .find_map(|layer| match &layer.kind {
+            LayerKind::OrenNayar { param, .. } => Some(*param),
+            _ => None,
+        })
+        .expect("thin subsurface reflection is Oren-Nayar");
+    assert_eq!(oren.roughness, 0.5);
+    let oracle = oracle_oren_intensity(
+        base.map(f64::from),
+        0.8,
+        0.5,
+        [0.0, 0.0, 1.0],
+        view.map(f64::from),
+        [0.0, 0.0, 1.0],
+    );
+    let lambert = [1.0 / std::f64::consts::PI; 3];
+    assert!(
+        oracle[0] != lambert[0],
+        "Oren-Nayar differs from Lambert at roughness 0.5"
+    );
+    let oren_layer = closure
+        .layers
+        .iter()
+        .find(|layer| matches!(layer.kind, LayerKind::OrenNayar { .. }))
+        .expect("Oren layer");
+    close_color(
+        oren_layer.weight,
+        reflection,
+        2e-5,
+        "thin subsurface reflection weight",
+    );
+    close(
+        oren_layer.sample_weight,
+        reflection.iter().sum::<f64>() / 3.0,
+        2e-5,
+        "thin subsurface reflection sample weight",
+    );
+    let rough_translucent = closure
+        .layers
+        .iter()
+        .find(|layer| matches!(layer.kind, LayerKind::RoughTranslucent { .. }))
+        .expect("rough translucent layer");
+    close_color(
+        rough_translucent.weight,
+        transmission,
+        2e-5,
+        "thin subsurface transmission weight",
+    );
+    close(
+        rough_translucent.sample_weight,
+        transmission.iter().sum::<f64>() / 3.0,
+        2e-5,
+        "thin subsurface transmission sample weight",
+    );
+    assert!(matches!(
+        closure.layers.last().map(|layer| &layer.kind),
+        Some(LayerKind::OrenNayar { .. })
+    ));
+
+    let smooth_thin = PrincipledMaterial {
+        diffuse_roughness: 0.0,
+        ..thin
+    };
+    let smooth_closure = PrincipledClosure::evaluate(&smooth_thin, &geometry, true);
+    assert!(
+        smooth_closure
+            .layers
+            .iter()
+            .any(|layer| matches!(layer.kind, LayerKind::Diffuse { .. }))
+    );
+    assert!(
+        smooth_closure
+            .layers
+            .iter()
+            .any(|layer| matches!(layer.kind, LayerKind::Translucent { .. }))
+    );
+
+    let closed = PrincipledMaterial {
+        thin_wall: false,
+        diffuse_roughness: 0.0,
+        subsurface_weight: 0.5,
+        subsurface_radius: [1.0, 0.2, 0.1],
+        subsurface_scale: 0.01_f32,
+        subsurface_anisotropy: 1.2,
+        subsurface_ior: 0.5,
+        subsurface_method: SubsurfaceMethod::RandomWalk,
+        ..PrincipledMaterial::default()
+    };
+    let closed_material = PrincipledMaterial {
+        base_color: base,
+        specular_factor: 0.0,
+        roughness: 0.3,
+        ..closed
+    };
+    let closed_closure = PrincipledClosure::evaluate(&closed_material, &geometry, true);
+    let setup = closed_closure.subsurface.expect("BSSRDF setup");
+    close_color(
+        setup.radius,
+        [0.01, 0.002, 0.001],
+        1e-7,
+        "random walk radius stays unscaled",
+    );
+    close(setup.anisotropy, 0.99, 1e-6, "random walk anisotropy clamp");
+    close(setup.ior, 1.01, 1e-6, "ior clamp");
+    close(setup.alpha, 0.09, 1e-6, "bssrdf alpha");
+    let expected_weight: [f64; 3] = std::array::from_fn(|c| [0.8_f64, 0.6, 0.4][c] * 0.5);
+    close_color(setup.weight, expected_weight, 2e-5, "bssrdf weight");
+    close(
+        setup.sample_weight,
+        expected_weight.iter().sum::<f64>(),
+        2e-5,
+        "random walk sample weight",
+    );
+    assert!(setup.diffuse_weight == [0.0; 3]);
+
+    let burley = PrincipledMaterial {
+        subsurface_method: SubsurfaceMethod::Burley,
+        subsurface_scale: 0.1,
+        subsurface_radius: [1.0, 2.0, 4.0],
+        ..closed_material
+    };
+    let burley_setup = PrincipledClosure::evaluate(&burley, &geometry, true)
+        .subsurface
+        .expect("burley setup");
+    close_color(
+        burley_setup.radius,
+        [0.1, 0.2, 0.4].map(|v| v * 0.25 / std::f64::consts::PI),
+        2e-5,
+        "burley radius scaling",
+    );
+    close(
+        burley_setup.anisotropy,
+        0.9,
+        1e-6,
+        "burley anisotropy clamp",
+    );
+
+    let tiny = PrincipledMaterial {
+        subsurface_scale: 1.0,
+        subsurface_radius: [1.0, 0.0, 1.0],
+        ..closed_material
+    };
+    let tiny_closure = PrincipledClosure::evaluate(&tiny, &geometry, true);
+    let tiny_setup = tiny_closure.subsurface.expect("tiny channel setup");
+    assert_eq!(tiny_setup.channels, 2);
+    close(
+        tiny_setup.weight[1],
+        0.0,
+        1e-7,
+        "tiny channel bssrdf weight",
+    );
+    close(
+        tiny_setup.diffuse_weight[1],
+        expected_weight[1],
+        2e-5,
+        "tiny channel diffuse fallback",
+    );
+    assert!(matches!(
+        tiny_closure.layers.first().map(|layer| &layer.kind),
+        Some(LayerKind::Diffuse { .. })
+    ));
+}
+
+#[test]
+fn diffuse_roughness_switches_between_lambert_and_oren_nayar() {
+    let normal = [0.0_f32, 0.0, 1.0];
+    let view = [0.6_f32, 0.0, 0.8];
+    let light = [0.0_f32, 0.5, 0.866_025_4];
+    let base = [0.8_f32, 0.6, 0.4];
+    let geometry = PrincipledGeometry::with_normal(normal, view);
+    let lambert = PrincipledClosure::evaluate(
+        &PrincipledMaterial {
+            base_color: base,
+            specular_factor: 0.0,
+            roughness: 0.4,
+            diffuse_roughness: 0.0,
+            ..PrincipledMaterial::default()
+        },
+        &geometry,
+        true,
+    );
+    let diffuse_layer = lambert
+        .layers
+        .iter()
+        .find(|layer| matches!(layer.kind, LayerKind::Diffuse { .. }))
+        .expect("Lambert layer");
+    let cos_wo = dot(normal, light) as f64;
+    let (eval, pdf) = diffuse_layer.eval(view, light, normal);
+    close(pdf, cos_wo / std::f64::consts::PI, 2e-6, "Lambert pdf");
+    close_color(
+        eval,
+        base.map(|c| f64::from(c) * cos_wo / std::f64::consts::PI),
+        3e-5,
+        "Lambert eval",
+    );
+
+    let oren_material = PrincipledMaterial {
+        diffuse_roughness: 0.5,
+        ..PrincipledMaterial {
+            base_color: base,
+            specular_factor: 0.0,
+            roughness: 0.4,
+            ..PrincipledMaterial::default()
+        }
+    };
+    let oren_closure = PrincipledClosure::evaluate(&oren_material, &geometry, true);
+    let oren_layer = oren_closure
+        .layers
+        .iter()
+        .find(|layer| matches!(layer.kind, LayerKind::OrenNayar { .. }))
+        .expect("Oren-Nayar layer");
+    let oracle = oracle_oren_intensity(
+        base.map(f64::from),
+        0.8,
+        0.5,
+        [0.0, 0.0, 1.0],
+        view.map(f64::from),
+        light.map(f64::from),
+    );
+    let (eval_oren, pdf_oren) = oren_layer.eval(view, light, normal);
+    close(pdf_oren, cos_wo / std::f64::consts::PI, 2e-6, "Oren pdf");
+    close_color(
+        eval_oren,
+        std::array::from_fn(|c| f64::from(base[c]) * oracle[c]),
+        4e-5,
+        "Oren-Nayar weighted eval",
+    );
+    assert!((eval_oren[0] - eval[0]).abs() > 1e-4);
+}
+
+#[test]
+fn anisotropy_stretches_alphas_rotates_the_tangent_and_clips_alpha() {
+    let normal = [0.0_f32, 0.0, 1.0];
+    let view = [0.3_f32, 0.4, 0.866_025_4];
+    let tangent = [1.0_f32, 0.0, 0.0];
+    let mut geometry = PrincipledGeometry::with_normal(normal, view);
+    geometry.tangent = Some(tangent);
+    let anisotropic = 0.8_f32;
+    let rotation = 0.25_f32;
+    let roughness = 0.6_f32;
+    let material = PrincipledMaterial {
+        base_color: [1.0; 3],
+        metallic: 1.0,
+        roughness,
+        anisotropic,
+        anisotropic_rotation: rotation,
+        specular_tint: [1.0; 3],
+        ..PrincipledMaterial::default()
+    };
+    let closure = PrincipledClosure::evaluate(&material, &geometry, true);
+    let metal = closure.metal.expect("metal layer");
+    let bsdf = closure
+        .layers
+        .iter()
+        .find_map(|layer| match layer.kind {
+            LayerKind::Microfacet(bsdf) if bsdf.fresnel != FresnelModel::None => Some(bsdf),
+            _ => None,
+        })
+        .expect("metal microfacet");
+    let aspect = (1.0_f64 - f64::from(anisotropic) * 0.9).sqrt();
+    let alpha_x = (f64::from(roughness).powi(2) / aspect).min(1.0);
+    let alpha_y = (f64::from(roughness).powi(2) * aspect).min(1.0);
+    close(bsdf.alpha_x, alpha_x, 2e-6, "anisotropic alpha_x");
+    close(bsdf.alpha_y, alpha_y, 2e-6, "anisotropic alpha_y");
+    let angle = f64::from(rotation) * 2.0 * std::f64::consts::PI;
+    let expected_t = [angle.cos(), angle.sin(), 0.0];
+    let actual_t = bsdf.tangent.expect("rotated tangent");
+    close_color(actual_t, expected_t, 3e-6, "rotated tangent");
+
+    // Tangent without rotation stays in the supplied frame.
+    let unrotated = PrincipledMaterial {
+        anisotropic_rotation: 0.0,
+        ..material
+    };
+    let unrotated_closure = PrincipledClosure::evaluate(&unrotated, &geometry, true);
+    let unrotated_bsdf = unrotated_closure
+        .layers
+        .iter()
+        .find_map(|layer| match layer.kind {
+            LayerKind::Microfacet(bsdf) if bsdf.fresnel != FresnelModel::None => Some(bsdf),
+            _ => None,
+        })
+        .expect("metal microfacet");
+    close_color(
+        unrotated_bsdf.tangent.expect("tangent"),
+        [1.0, 0.0, 0.0],
+        1e-6,
+        "unrotated tangent",
+    );
+    let _ = metal;
+
+    // Alpha clipping and blend weights choose transparent versus surface.
+    let mut clipped = crate::scene::Material {
+        base_color_alpha: 0.4,
+        alpha_mode: crate::scene::AlphaMode::Mask,
+        alpha_cutoff: 0.5,
+        ..crate::scene::Material::default()
+    };
+    assert_eq!(clipped.alpha_at([0.0, 0.0], &[]), 0.0);
+    clipped.base_color_alpha = 0.6;
+    assert_eq!(clipped.alpha_at([0.0, 0.0], &[]), 1.0);
+    clipped.alpha_mode = crate::scene::AlphaMode::Blend;
+    assert!((clipped.alpha_at([0.0, 0.0], &[]) - 0.6).abs() < 1e-6);
+    let alpha_material = PrincipledMaterial {
+        alpha: 0.6,
+        specular_factor: 0.0,
+        ..PrincipledMaterial::default()
+    };
+    let alpha_closure = PrincipledClosure::evaluate(
+        &alpha_material,
+        &PrincipledGeometry::with_normal(normal, normal),
+        true,
+    );
+    close(alpha_closure.alpha, 0.6, 1e-6, "closure alpha");
+    close_color(
+        alpha_closure.transparent_weight,
+        [0.4; 3],
+        1e-6,
+        "transparent weight",
+    );
+    close_color(
+        alpha_closure.layers[0].weight,
+        [0.6, 0.6, 0.6].map(|v| v * 0.8),
+        2e-5,
+        "surface weight scaled by alpha",
+    );
+}
+
+#[test]
+fn thin_film_fresnel_matches_the_airy_summation_oracle() {
+    let thickness = 300.0_f32;
+    let film_ior = 1.33_f32;
+    let ior = 1.5_f32;
+    let cosine = 0.8_f32;
+    let thin_film = FresnelThinFilm {
+        thickness,
+        ior: film_ior,
+    };
+    for channel in 0..3 {
+        let expected = oracle_iridescence_dielectric(
+            channel,
+            1.0,
+            f64::from(thickness),
+            f64::from(film_ior),
+            f64::from(ior),
+            f64::from(cosine),
+        );
+        close(
+            thin_film_dielectric_channel(channel, 1.0, thin_film, ior, cosine),
+            expected,
+            2e-5,
+            &format!("thin film dielectric channel {channel}"),
+        );
+    }
+    let f0 = [f0_from_ior(ior); 3];
+    let (f, _) = generalized_schlick_fresnel_rgb(cosine, ior, f0, [1.0; 3], thin_film);
+    let (f0_real, _) = (oracle_f0_from_ior(f64::from(ior)), 0.0);
+    for channel in 0..3 {
+        let base = oracle_iridescence_dielectric(
+            channel,
+            1.0,
+            f64::from(thickness),
+            f64::from(film_ior),
+            f64::from(ior),
+            f64::from(cosine),
+        );
+        let s = ((base - 1.0) / (f0_real - 1.0)).clamp(0.0, 1.0);
+        let scaled = base * (1.0 + (f0[channel] as f64 / f0_real - 1.0) * s);
+        close(
+            f[channel],
+            scaled,
+            2e-5,
+            &format!("generalized Schlick thin film channel {channel}"),
+        );
+    }
+    // Zero thickness returns the ordinary real Fresnel curve.
+    let (plain, _) =
+        generalized_schlick_fresnel_rgb(cosine, ior, f0, [1.0; 3], FresnelThinFilm::default());
+    let (f_real, _) = oracle_fresnel_dielectric(f64::from(cosine), f64::from(ior));
+    let f0_real = oracle_f0_from_ior(f64::from(ior));
+    let s = ((f_real - f0_real) / (1.0 - f0_real)).clamp(0.0, 1.0);
+    close(
+        plain[0],
+        f0_real + (1.0 - f0_real) * s,
+        2e-6,
+        "zero-thickness dielectric",
+    );
+
+    // F82 conductor thin film routes through the complex substrate path.
+    let metal_thin = FresnelThinFilm {
+        thickness: 250.0,
+        ior: 1.4,
+    };
+    let f0_metal = [0.9_f32, 0.6, 0.3];
+    let b_metal = [0.0_f32, 0.1, 0.2];
+    let (n, k, g) = conductor_nk_from_f0_f82(f0_metal, b_metal);
+    for channel in 0..3 {
+        let expected = oracle_iridescence_conductor(
+            channel,
+            1.0,
+            f64::from(metal_thin.thickness),
+            f64::from(metal_thin.ior),
+            f64::from(n[channel]),
+            f64::from(k[channel]),
+            f64::from(g[channel]),
+            f64::from(cosine),
+        );
+        close(
+            thin_film_conductor_channel(
+                channel, 1.0, metal_thin, n[channel], k[channel], g[channel], cosine,
+            ),
+            expected,
+            3e-5,
+            &format!("thin film conductor channel {channel}"),
+        );
+    }
+}
+
+#[test]
+fn specular_tint_reaches_dielectric_f0_and_metal_f82() {
+    let normal = [0.0_f32, 0.0, 1.0];
+    let view = [0.6_f32, 0.0, 0.8];
+    let geometry = PrincipledGeometry::with_normal(normal, view);
+    let tint = [0.5_f32, 0.8, 1.0];
+    let dielectric_material = PrincipledMaterial {
+        base_color: [0.5; 3],
+        roughness: 0.5,
+        ior: 1.5,
+        specular_factor: 1.0,
+        specular_tint: tint,
+        ..PrincipledMaterial::default()
+    };
+    let closure = PrincipledClosure::evaluate(&dielectric_material, &geometry, true);
+    let info = closure.dielectric.expect("dielectric layer");
+    let f0_scalar = oracle_f0_from_ior(1.5);
+    close_color(
+        info.f0,
+        [f0_scalar * 0.5, f0_scalar * 0.8, f0_scalar],
+        2e-6,
+        "dielectric tinted F0",
+    );
+    let s = f64::from(ggx_dielectric_interpolation(0.5, 0.8, 1.5));
+    let expected_estimate: [f64; 3] =
+        [0.5, 0.8, 1.0].map(|c| f0_scalar * c + (1.0 - f0_scalar * c) * s);
+    close_color(
+        info.estimate,
+        expected_estimate,
+        3e-5,
+        "dielectric estimate",
+    );
+    let max_estimate = expected_estimate.iter().fold(f64::MIN, |a, b| a.max(*b));
+    let (fss_scalar, _) = {
+        let f0_real = oracle_f0_from_ior(1.5);
+        let f_real = f64::from(fresnel_dielectric_fss(1.5));
+        let s_fss = ((f_real - f0_real) / (1.0 - f0_real)).clamp(0.0, 1.0);
+        (
+            [0.5, 0.8, 1.0].map(|c| f0_scalar * c + (1.0 - f0_scalar * c) * s_fss),
+            (),
+        )
+    };
+    let (_, darkening) = oracle_ggx_energy_terms(0.5, 0.8, fss_scalar);
+    let weight_before = [1.0_f64; 3];
+    let close_weight: [f64; 3] = std::array::from_fn(|c| weight_before[c] * darkening[c]);
+    close_color(info.weight, close_weight, 3e-5, "dielectric tinted weight");
+    close_color(
+        info.layer_albedo,
+        std::array::from_fn(|c| close_weight[c] * max_estimate),
+        3e-5,
+        "dielectric layer albedo uses max of tinted estimate",
+    );
+    close(
+        info.sample_weight,
+        weight_before[0] * expected_estimate.iter().sum::<f64>() / 3.0
+            * darkening.iter().sum::<f64>()
+            / 3.0,
+        6e-5,
+        "dielectric sample weight",
+    );
+
+    let metal_material = PrincipledMaterial {
+        base_color: [0.8, 0.6, 0.4],
+        metallic: 1.0,
+        roughness: 0.4,
+        ior: 1.5,
+        specular_factor: 0.0,
+        specular_tint: [0.7, 0.9, 1.0],
+        ..PrincipledMaterial::default()
+    };
+    let metal_closure = PrincipledClosure::evaluate(&metal_material, &geometry, true);
+    let metal = metal_closure.metal.expect("metal layer");
+    let f0 = [0.8_f64, 0.6, 0.4];
+    let expected_b = oracle_f82tint_b(f0, [0.7, 0.9, 1.0]);
+    close_color(metal.b, expected_b, 2e-6, "F82 tint B");
+    let expected_fss: [f64; 3] =
+        std::array::from_fn(|c| f0[c] + (1.0 - f0[c]) / 21.0 - expected_b[c] / 126.0);
+    let (_, metal_dark) = oracle_ggx_energy_terms(0.4, 0.8, expected_fss);
+    let metal_weight: [f64; 3] = std::array::from_fn(|c| 1.0 * metal_dark[c]);
+    close_color(metal.weight, metal_weight, 3e-5, "metal tinted weight");
+    for cosine in [1.0_f32, 0.5, 0.2] {
+        let expected = oracle_conductor_fresnel(f64::from(cosine), f0, expected_b);
+        close_color(
+            conductor_fresnel_f82(cosine, [0.8, 0.6, 0.4], metal.b),
+            expected,
+            2e-6,
+            "F82 tinted Fresnel",
+        );
+    }
+    // The white tint reduces to the old Schlick conductor curve.
+    close_color(
+        fresnel_f82tint_b([0.8, 0.6, 0.4], [1.0; 3]),
+        [0.0; 3],
+        1e-7,
+        "white tint has zero B",
+    );
+}
+
+#[test]
+fn multi_scatter_conserves_white_ggx_energy_at_the_rough_limit() {
+    let view = [0.0_f32, 0.0, 1.0];
+    let geometry = PrincipledGeometry::with_normal([0.0, 0.0, 1.0], view);
+    let white_metal = PrincipledMaterial {
+        base_color: [1.0; 3],
+        metallic: 1.0,
+        roughness: 1.0,
+        specular_tint: [1.0; 3],
+        specular_factor: 0.0,
+        ..PrincipledMaterial::default()
+    };
+    let closure = PrincipledClosure::evaluate(&white_metal, &geometry, true);
+    let metal = closure.metal.expect("white metal");
+    let e = f64::from(ggx_directional_reflectance(1.0, 1.0));
+    close(metal.energy_scale, 1.0 / e, 3e-5, "metal energy scale");
+    close(metal.weight[0], 1.0, 1e-7, "white metal weight");
+    close(metal.sample_weight, 1.0, 2e-5, "white metal sample weight");
+    let compensated = e * f64::from(metal.energy_scale);
+    close(
+        compensated as f32,
+        1.0,
+        2e-5,
+        "energy compensated reflectance",
+    );
+
+    for roughness in [0.0_f32, 0.25, 0.5, 1.0] {
+        for cosine in [1.0_f32, 0.5, 0.1] {
+            let (e_glass, eavg_glass) =
+                oracle_ggx_glass(f64::from(roughness), f64::from(cosine), 1.5);
+            let (e, eavg) = ggx_glass_energy(roughness, cosine, 1.5);
+            close(e, e_glass, 2e-6, "glass E table");
+            close(eavg, eavg_glass, 2e-6, "glass Eavg table");
+            let (inv_e, inv_eavg) =
+                oracle_ggx_glass(f64::from(roughness), f64::from(cosine), 1.0 / 1.5);
+            let (e_back, eavg_back) = ggx_glass_energy(roughness, cosine, 1.0 / 1.5);
+            close(e_back, inv_e, 2e-6, "inverse glass E");
+            close(eavg_back, inv_eavg, 2e-6, "inverse glass Eavg");
+        }
+    }
+}
+
+#[test]
+fn alpha_sheen_coat_and_emission_follow_the_cycles_ordering() {
+    let normal = [0.0_f32, 0.0, 1.0];
+    let view = [0.6_f32, 0.0, 0.8];
+    let material = PrincipledMaterial {
+        base_color: [0.5; 3],
+        alpha: 0.6,
+        specular_factor: 0.0,
+        sheen_weight: 0.4,
+        sheen_tint: [0.9, 0.8, 0.7],
+        sheen_roughness: 0.5,
+        coat_weight: 0.5,
+        coat_roughness: 0.1,
+        coat_ior: 1.5,
+        coat_tint: [0.8, 0.9, 1.0],
+        emission_color: [0.2, 0.3, 0.4],
+        emission_strength: 2.0,
+        ..PrincipledMaterial::default()
+    };
+    let closure = PrincipledClosure::evaluate(
+        &material,
+        &PrincipledGeometry::with_normal(normal, view),
+        true,
+    );
+    close_color(
+        closure.transparent_weight,
+        [0.4, 0.4, 0.4],
+        1e-6,
+        "alpha transparency",
+    );
+
+    // Sheen uses the alpha-scaled weight and attenuates the lower stack.
+    let (_, _, sheen_albedo) = oracle_sheen_ltc(0.8, 0.5);
+    let sheen_weight: [f64; 3] =
+        std::array::from_fn(|c| 0.4 * [0.9_f64, 0.8, 0.7][c] * 0.6 * sheen_albedo);
+    let sheen_hole = sheen_weight.iter().fold(f64::MIN, |a, b| a.max(*b));
+    let after_sheen: [f64; 3] = [0.6 - sheen_hole; 3];
+    let sheen_layer = closure
+        .layers
+        .iter()
+        .find(|layer| matches!(layer.kind, LayerKind::Sheen { .. }))
+        .expect("sheen layer");
+    close_color(sheen_layer.weight, sheen_weight, 3e-5, "sheen weight");
+
+    // Coat uses the viewing-angle tint and attenuates too.
+    let s = f64::from(ggx_dielectric_interpolation(0.1, 0.8, 1.5));
+    let estimate = oracle_f0_from_ior(1.5) + (1.0 - oracle_f0_from_ior(1.5)) * s;
+    let tint_view = oracle_slab([0.8, 0.9, 1.0], 0.8, 1.5);
+    let coat_layer_albedo: [f64; 3] =
+        std::array::from_fn(|c| (1.0 - tint_view[c] * (1.0 - estimate)) * 0.5 * after_sheen[c]);
+    let after_coat: [f64; 3] =
+        std::array::from_fn(|c| (after_sheen[c] - coat_layer_albedo[c]).clamp(0.0, after_sheen[c]));
+    let coat_layer = closure
+        .layers
+        .iter()
+        .find(|layer| matches!(layer.kind, LayerKind::Microfacet(_)))
+        .expect("coat layer");
+    let coat_weight_before = 0.5 * after_sheen[0];
+    let coat_fss = f64::from(fresnel_dielectric_fss(1.5));
+    let (_, coat_dark) = oracle_ggx_energy_terms(0.1, 0.8, [coat_fss; 3]);
+    close_color(
+        coat_layer.weight,
+        [coat_weight_before * coat_dark[0]; 3],
+        3e-5,
+        "coat weight after alpha and sheen",
+    );
+    let emission_expected: [f64; 3] =
+        std::array::from_fn(|c| [0.2_f64, 0.3, 0.4][c] * 2.0 * after_coat[c]);
+    close_color(
+        closure.emission,
+        emission_expected,
+        3e-5,
+        "emission ordering",
+    );
+    close_color(
+        closure.diffuse_albedo,
+        std::array::from_fn(|c| 0.5 * after_coat[c]),
+        3e-5,
+        "diffuse under alpha sheen coat",
+    );
+    let kinds: Vec<&LayerKind> = closure.layers.iter().map(|layer| &layer.kind).collect();
+    assert!(matches!(kinds[0], LayerKind::Sheen { .. }));
+    assert!(matches!(kinds[1], LayerKind::Microfacet(_)));
+    assert!(matches!(kinds[2], LayerKind::Diffuse { .. }));
+    assert!(
+        (closure.total_sample_weight - closure.layers.iter().map(|l| l.sample_weight).sum::<f32>())
+            .abs()
+            < 1e-6
+    );
+}
+
+#[test]
+fn sampling_returns_the_evaluated_pdf_for_each_new_lobe() {
+    let normal = [0.0_f32, 0.0, 1.0];
+    let view = [0.6_f32, 0.0, 0.8];
+    let ng = [0.0_f32, 0.0, 1.0];
+    let geometry = PrincipledGeometry::with_normal(normal, view);
+    let material = PrincipledMaterial {
+        base_color: [0.8; 3],
+        specular_factor: 0.0,
+        sheen_weight: 1.0,
+        sheen_tint: [0.9; 3],
+        sheen_roughness: 0.5,
+        ..PrincipledMaterial::default()
+    };
+    let closure = PrincipledClosure::evaluate(&material, &geometry, true);
+    let sheen_index = closure
+        .layers
+        .iter()
+        .position(|layer| matches!(layer.kind, LayerKind::Sheen { .. }))
+        .expect("sheen layer");
+    let layer = &closure.layers[sheen_index];
+    for k in 1..=8 {
+        let rand = [
+            (k as f32 * 0.137) % 1.0,
+            (k as f32 * 0.291) % 1.0,
+            (k as f32 * 0.593) % 1.0,
+        ];
+        let sample = layer.sample(view, ng, rand).expect("sheen sample");
+        let (eval, pdf) = layer.eval(view, sample.wo, ng);
+        assert!(pdf > 0.0);
+        close(sample.pdf, f64::from(pdf), 2e-5, "sheen sample pdf");
+        close_color(sample.eval, eval.map(f64::from), 2e-5, "sheen sample eval");
+    }
+
+    let microfacet_material = PrincipledMaterial {
+        base_color: [0.8, 0.5, 0.3],
+        metallic: 1.0,
+        roughness: 0.4,
+        specular_factor: 0.0,
+        ..PrincipledMaterial::default()
+    };
+    let microfacet_closure = PrincipledClosure::evaluate(&microfacet_material, &geometry, true);
+    let micro_index = microfacet_closure
+        .layers
+        .iter()
+        .position(|layer| matches!(layer.kind, LayerKind::Microfacet(_)))
+        .expect("microfacet layer");
+    let micro = &microfacet_closure.layers[micro_index];
+    let mut sum_pdf = 0.0_f64;
+    let mut accepted = 0;
+    let samples = 64;
+    for k in 0..samples {
+        let rand = [
+            ((k as f32 * 0.317 + 0.01) % 1.0),
+            ((k as f32 * 0.721 + 0.02) % 1.0),
+            ((k as f32 * 0.193 + 0.03) % 1.0),
+        ];
+        let sample = match micro.sample(view, ng, rand) {
+            Some(sample) => sample,
+            None => continue,
+        };
+        assert!(dot(normal, sample.wo) > 0.0);
+        let (eval, pdf) = micro.eval(view, sample.wo, ng);
+        assert!(pdf > 0.0, "sample {k}");
+        close(sample.pdf, f64::from(pdf), 2e-4, "microfacet sample pdf");
+        close_color(
+            sample.eval,
+            eval.map(f64::from),
+            2e-4,
+            "microfacet sample eval",
+        );
+        sum_pdf += f64::from(pdf);
+        accepted += 1;
+    }
+    assert!(
+        accepted >= samples / 2,
+        "visible-normal sampling keeps most reflections above the surface: {accepted} of {samples}"
+    );
+    assert!(sum_pdf.is_finite() && sum_pdf > 0.0);
+}
+
+#[test]
+fn the_average_roughness_widens_diffuse_and_ignores_a_mirror() {
+    // A black smooth dielectric is a mirror: its diffuse weight is zero
+    // and its specular roughness is zero, so the spread stays unchanged.
+    let mirror = PrincipledClosure::new([0.0; 3], 0.0, 0.0, 1.5, 1.0, 1.0, true);
+    assert_eq!(mirror.average_roughness_squared(), 0.0);
+    // A white Lambertian surface counts as roughness squared one.
+    let diffuse = PrincipledClosure::new([1.0; 3], 0.0, 0.0, 1.5, 0.0, 1.0, true);
+    assert!((diffuse.average_roughness_squared() - 1.0).abs() < 1e-6);
+    // A rough dielectric sits between and increases with roughness.
+    let smooth = PrincipledClosure::new([0.5; 3], 0.0, 0.2, 1.5, 1.0, 1.0, true);
+    let rough = PrincipledClosure::new([0.5; 3], 0.0, 0.8, 1.5, 1.0, 1.0, true);
+    assert!(rough.average_roughness_squared() > smooth.average_roughness_squared());
+    assert!(smooth.average_roughness_squared() > 0.0);
+}

@@ -30,7 +30,32 @@ Schema version 0 is a draft.
 | `pages[].placement` | Optional row-major 4x4 matrix that maps the page's GLB frame to the consumer's world. The translation is the last column and the bottom row is `[0, 0, 0, 1]`. It rotates the direction map only; radiance is independent of the frame. Omitted means the identity. |
 | `direction` | The lights that build the direction map (`lights`), the weighting (`luminance`), the map's side (`size`, from 1 to 4096, default half the page side) and `rangeCut` (default true). An empty `lights` list uses the page's selected rig; a named list is deliberate and independent of the page's light groups. The bake writes the map when asked; see [direction maps](../concepts/direction-maps.md). |
 | `settings` | Samples, bounces, diffuse bounces, glossy continuation bounces, the specular transport switch, the indirect clamp, seed, gain, denoise and the footprint rule. `glossyBounces` is the depth a path may follow the specular lobe, defaults to 0 and is at most `bounces`; the direct light at each hit carries one specular reflection whatever that depth, so the value caps only the continuation. The default 0 is the one-specular mode, the caustics-on component a diffuse-indirect reference carries; a full-look bake sets an explicit depth. `specularTransport` defaults to true and carries that reflection; false traces diffuse transport only as a diagnostic, and true with an explicit `glossyBounces` above zero is the full-look mode. The clamp scales a light contribution's RGB as a whole, so the sum of its channel magnitudes is at most the limit; zero disables it. `indirectClamp` is the Blender scene value for the clamp, and the effective L1 limit is three times it. `footprintRingTexels` is the loader's padding ring, in texels at the `footprintLoadedSize` map side, and defaults to 8 at 2048. `footprintEpsilon` is the share of the page's checked secondary hits allowed beyond that ring, and defaults to 0.000002. The page check runs only when at least two targets contribute and the page's checked hits reach `16 / footprintEpsilon`; otherwise the target bands decide. A zero epsilon is exact: it allows no beyond hit and needs no floor. `footprintTargetEpsilon` is the share of one target's own checked hits, above the 16-hit floor, and defaults to 0.001. `maxOutsideChartShare` is a diagnostic threshold; the banded rule decides the bake. |
+| `materials` | Optional Principled input overrides keyed by glTF material name. Each entry may set base colour and alpha, metallic, roughness, IOR, specular factor and tint, emissive colour and strength, diffuse roughness, anisotropy and rotation, transmission weight, dispersion scale and Abbe number, thin wall, subsurface weight, radius, scale, anisotropy, IOR and method, coat weight, roughness, IOR, tint and normal, sheen weight, roughness and tint, thin-film thickness and IOR, and the shading normal. Omitted fields keep the glTF values. An unknown material name is an error. |
 | `sources` | Hashes of the inputs, for a pipeline to check. |
+
+## Materials
+
+glTF extensions carry the standard PBR, clearcoat, sheen, transmission,
+dispersion, anisotropy, iridescence and emissive-strength inputs. The optional
+top-level `materials` object carries inputs that glTF has no extension for,
+keyed by the glTF material's name:
+
+```json
+"materials": {
+  "satin": {
+    "diffuseRoughness": 0.6,
+    "subsurfaceWeight": 0.4,
+    "coatIor": 1.5,
+    "coatTint": [0.9, 0.95, 1.0],
+    "thinFilmThickness": 350,
+    "normal": [0, 0, 1]
+  }
+}
+```
+
+The normal overrides use the scene frame. Each numeric value must be finite and
+inside its Principled range. An entry whose name matches no glTF material is a
+named error.
 
 ## Example
 

@@ -676,6 +676,8 @@ mod tests {
             direction,
             settings: Settings::default(),
             sources: BTreeMap::new(),
+
+            materials: BTreeMap::new(),
         }
     }
 

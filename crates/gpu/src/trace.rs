@@ -324,6 +324,53 @@ struct GpuMaterial {
     buckets: [u32; 4],
     /// The base and metallic-roughness filter codes, then two spare words.
     filter_mode: [u32; 4],
+    /// The specular tint's rgb and the diffuse roughness.
+    spec: [f32; 4],
+    /// The anisotropy amount and rotation, the transmission weight and the
+    /// thin-wall flag.
+    general: [f32; 4],
+    /// The dispersion scale and Abbe number, the subsurface weight and scale.
+    dispersion: [f32; 4],
+    /// The subsurface radius's rgb and the subsurface anisotropy.
+    subsurface: [f32; 4],
+    /// The subsurface IOR, its method code, the coat weight and roughness.
+    subsurface_params: [f32; 4],
+    /// The coat IOR and the coat tint's rgb.
+    coat: [f32; 4],
+    /// The sheen weight and roughness and the sheen tint's red and green.
+    sheen: [f32; 4],
+    /// The sheen tint's blue, the thin-film thickness and IOR and the emission
+    /// strength.
+    sheen2: [f32; 4],
+    /// The shading normal override's xyz and a valid flag.
+    normal: [f32; 4],
+    /// The coat normal override's xyz and a valid flag.
+    coat_normal: [f32; 4],
+    /// Each extra texture slot's layer, bucket, wrap packing and spare word.
+    emissive_meta: [u32; 4],
+    emissive_xform: [f32; 4],
+    emissive_scale: [f32; 4],
+    specular_meta: [u32; 4],
+    specular_xform: [f32; 4],
+    specular_scale: [f32; 4],
+    specular_color_meta: [u32; 4],
+    specular_color_xform: [f32; 4],
+    specular_color_scale: [f32; 4],
+    transmission_meta: [u32; 4],
+    transmission_xform: [f32; 4],
+    transmission_scale: [f32; 4],
+    coat_weight_meta: [u32; 4],
+    coat_weight_xform: [f32; 4],
+    coat_weight_scale: [f32; 4],
+    coat_roughness_meta: [u32; 4],
+    coat_roughness_xform: [f32; 4],
+    coat_roughness_scale: [f32; 4],
+    sheen_color_meta: [u32; 4],
+    sheen_color_xform: [f32; 4],
+    sheen_color_scale: [f32; 4],
+    sheen_roughness_meta: [u32; 4],
+    sheen_roughness_xform: [f32; 4],
+    sheen_roughness_scale: [f32; 4],
 }
 
 #[repr(C)]
@@ -3575,20 +3622,17 @@ impl RolePlan {
 /// image side in the class, so a class of small images stays small. Each image
 /// keeps its native resolution: the bucket never resamples, so an image above
 /// the ladder's top rung is a named error rather than a larger array.
-fn plan_role(
-    scene: &Scene,
-    slot: impl Fn(&Material) -> Option<MaterialTextureRef>,
-    label: &str,
-) -> Result<RolePlan> {
+fn plan_role(scene: &Scene, base: bool, label: &str) -> Result<RolePlan> {
     let mip_filtering = scene
         .materials
         .iter()
-        .filter_map(&slot)
+        .flat_map(|material| role_textures(material, base))
+        .flatten()
         .any(|texture| texture.filter.uses_mips());
     let mut placements = vec![None; scene.images.len()];
     let mut referenced = vec![false; scene.images.len()];
     for material in &scene.materials {
-        if let Some(texture) = slot(material) {
+        for texture in role_textures(material, base).into_iter().flatten() {
             referenced[texture.image as usize] = true;
         }
     }
@@ -3685,10 +3729,10 @@ fn mip_chain_bytes(side: u32, mip_levels: u32, layers: u32) -> u64 {
 /// True when any material slot selects a mip-filtering mode.
 fn scene_uses_mip_filtering(scene: &Scene) -> bool {
     scene.materials.iter().any(|material| {
-        material
-            .base_color_texture
+        role_textures(material, true)
             .into_iter()
-            .chain(material.metallic_roughness_texture)
+            .chain(role_textures(material, false))
+            .flatten()
             .any(|texture| texture.filter.uses_mips())
     })
 }
@@ -3721,14 +3765,31 @@ impl TextureMemory {
 /// The material texture arrays that a scene would upload.
 pub fn texture_memory(scene: &Scene) -> Result<TextureMemory> {
     Ok(TextureMemory {
-        base: plan_role(scene, |material| material.base_color_texture, "base colour")?.memory(),
-        metallic: plan_role(
-            scene,
-            |material| material.metallic_roughness_texture,
-            "metallic-roughness",
-        )?
-        .memory(),
+        base: plan_role(scene, true, "base colour")?.memory(),
+        metallic: plan_role(scene, false, "metallic-roughness")?.memory(),
     })
+}
+
+/// The texture references a colour role carries. The base role carries every
+/// sRGB colour map; the metallic role carries every linear data map.
+fn role_textures(material: &Material, base: bool) -> Vec<Option<MaterialTextureRef>> {
+    if base {
+        vec![
+            material.base_color_texture,
+            material.specular_color_texture,
+            material.sheen_color_texture,
+            material.emissive_texture,
+        ]
+    } else {
+        vec![
+            material.metallic_roughness_texture,
+            material.specular_texture,
+            material.transmission_texture,
+            material.coat_weight_texture,
+            material.coat_roughness_texture,
+            material.sheen_roughness_texture,
+        ]
+    }
 }
 
 /// One built texture array.
@@ -3762,22 +3823,8 @@ struct UploadedTextures {
 /// image is resampled: a source texel keeps its value and its centre.
 fn upload_textures(device: &Device, queue: &Queue, scene: &Scene) -> Result<UploadedTextures> {
     let limits = device.limits();
-    let base = upload_role(
-        device,
-        queue,
-        scene,
-        |material| material.base_color_texture,
-        TextureRole::Base,
-        &limits,
-    )?;
-    let metallic = upload_role(
-        device,
-        queue,
-        scene,
-        |material| material.metallic_roughness_texture,
-        TextureRole::Metallic,
-        &limits,
-    )?;
+    let base = upload_role(device, queue, scene, true, TextureRole::Base, &limits)?;
+    let metallic = upload_role(device, queue, scene, false, TextureRole::Metallic, &limits)?;
     // Wrapping happens in the shader, so the sampler only clamps. Filtering is
     // bilinear at level zero: the reference samplers are mag LINEAR with min
     // LINEAR_MIPMAP_LINEAR, but a bake never reads a mip, and a point shade has
@@ -3805,12 +3852,12 @@ fn upload_role(
     device: &Device,
     queue: &Queue,
     scene: &Scene,
-    slot: impl Fn(&Material) -> Option<MaterialTextureRef>,
+    base_role: bool,
     role: TextureRole,
     limits: &wgpu::Limits,
 ) -> Result<UploadedRole> {
     let label = role.label();
-    let plan = plan_role(scene, slot, label)?;
+    let plan = plan_role(scene, base_role, label)?;
     let format = role.format();
     let mut buckets = Vec::with_capacity(plan.buckets.len());
     for planned in &plan.buckets {
@@ -3997,6 +4044,24 @@ fn material_records(scene: &Scene, textures: &UploadedTextures) -> Vec<GpuMateri
                 &textures.metallic,
                 material.metallic_roughness_texture,
             );
+            let (emissive_meta, emissive_xform, emissive_scale) =
+                slot_record(scene, &textures.base, material.emissive_texture);
+            let (specular_color_meta, specular_color_xform, specular_color_scale) =
+                slot_record(scene, &textures.base, material.specular_color_texture);
+            let (specular_meta, specular_xform, specular_scale) =
+                slot_record(scene, &textures.metallic, material.specular_texture);
+            let (transmission_meta, transmission_xform, transmission_scale) =
+                slot_record(scene, &textures.metallic, material.transmission_texture);
+            let (coat_weight_meta, coat_weight_xform, coat_weight_scale) =
+                slot_record(scene, &textures.metallic, material.coat_weight_texture);
+            let (coat_roughness_meta, coat_roughness_xform, coat_roughness_scale) =
+                slot_record(scene, &textures.metallic, material.coat_roughness_texture);
+            let (sheen_color_meta, sheen_color_xform, sheen_color_scale) =
+                slot_record(scene, &textures.base, material.sheen_color_texture);
+            let (sheen_roughness_meta, sheen_roughness_xform, sheen_roughness_scale) =
+                slot_record(scene, &textures.metallic, material.sheen_roughness_texture);
+            let normal = material.normal.unwrap_or([0.0; 3]);
+            let coat_normal = material.coat_normal.unwrap_or([0.0; 3]);
             GpuMaterial {
                 base: [
                     material.base_color[0],
@@ -4048,9 +4113,125 @@ fn material_records(scene: &Scene, textures: &UploadedTextures) -> Vec<GpuMateri
                     0,
                     0,
                 ],
+                spec: [
+                    material.specular_tint[0],
+                    material.specular_tint[1],
+                    material.specular_tint[2],
+                    material.diffuse_roughness,
+                ],
+                general: [
+                    material.anisotropic,
+                    material.anisotropic_rotation,
+                    material.transmission_weight,
+                    if material.thin_wall { 1.0 } else { 0.0 },
+                ],
+                dispersion: [
+                    material.transmission_dispersion_scale,
+                    material.transmission_dispersion_abbe,
+                    material.subsurface_weight,
+                    material.subsurface_scale,
+                ],
+                subsurface: [
+                    material.subsurface_radius[0],
+                    material.subsurface_radius[1],
+                    material.subsurface_radius[2],
+                    material.subsurface_anisotropy,
+                ],
+                subsurface_params: [
+                    material.subsurface_ior,
+                    subsurface_method_code(material.subsurface_method),
+                    material.coat_weight,
+                    material.coat_roughness,
+                ],
+                coat: [
+                    material.coat_ior,
+                    material.coat_tint[0],
+                    material.coat_tint[1],
+                    material.coat_tint[2],
+                ],
+                sheen: [
+                    material.sheen_weight,
+                    material.sheen_roughness,
+                    material.sheen_tint[0],
+                    material.sheen_tint[1],
+                ],
+                sheen2: [
+                    material.sheen_tint[2],
+                    material.thin_film_thickness,
+                    material.thin_film_ior,
+                    material.emission_strength,
+                ],
+                normal: [normal[0], normal[1], normal[2], md(normal)],
+                coat_normal: [
+                    coat_normal[0],
+                    coat_normal[1],
+                    coat_normal[2],
+                    md(coat_normal),
+                ],
+                emissive_meta,
+                emissive_xform,
+                emissive_scale,
+                specular_meta,
+                specular_xform,
+                specular_scale,
+                specular_color_meta,
+                specular_color_xform,
+                specular_color_scale,
+                transmission_meta,
+                transmission_xform,
+                transmission_scale,
+                coat_weight_meta,
+                coat_weight_xform,
+                coat_weight_scale,
+                coat_roughness_meta,
+                coat_roughness_xform,
+                coat_roughness_scale,
+                sheen_color_meta,
+                sheen_color_xform,
+                sheen_color_scale,
+                sheen_roughness_meta,
+                sheen_roughness_xform,
+                sheen_roughness_scale,
             }
         })
         .collect()
+}
+
+/// The numerical code of a subsurface method.
+fn subsurface_method_code(method: tandoor_core::closure::SubsurfaceMethod) -> f32 {
+    use tandoor_core::closure::SubsurfaceMethod;
+    match method {
+        SubsurfaceMethod::RandomWalk => 0.0,
+        SubsurfaceMethod::Burley => 1.0,
+        SubsurfaceMethod::RandomWalkLegacy => 2.0,
+        SubsurfaceMethod::RandomWalkSkin => 3.0,
+    }
+}
+
+/// A normal override's valid flag.
+fn md(normal: [f32; 3]) -> f32 {
+    if length3(normal) > 0.0 { 1.0 } else { 0.0 }
+}
+
+/// The length of a three-component vector.
+fn length3(v: [f32; 3]) -> f32 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+/// One extra texture slot's metadata, transform and scale with rectangle size.
+fn slot_record(
+    scene: &Scene,
+    role: &UploadedRole,
+    texture: Option<MaterialTextureRef>,
+) -> ([u32; 4], [f32; 4], [f32; 4]) {
+    let (layer, bucket, rect) = texture_record(scene, role, texture);
+    let xform = transform_record(texture);
+    let scale = scale_record(texture);
+    (
+        [layer, bucket, pack_wrap(texture), 0],
+        xform,
+        [scale[0], scale[1], rect[2], rect[3]],
+    )
 }
 
 /// One material texture's layer, bucket and rectangle.
@@ -4357,6 +4538,118 @@ mod tests {
             (
                 "filter_mode",
                 std::mem::offset_of!(GpuMaterial, filter_mode),
+            ),
+            ("spec", std::mem::offset_of!(GpuMaterial, spec)),
+            ("general", std::mem::offset_of!(GpuMaterial, general)),
+            ("dispersion", std::mem::offset_of!(GpuMaterial, dispersion)),
+            ("subsurface", std::mem::offset_of!(GpuMaterial, subsurface)),
+            (
+                "subsurface_params",
+                std::mem::offset_of!(GpuMaterial, subsurface_params),
+            ),
+            ("coat", std::mem::offset_of!(GpuMaterial, coat)),
+            ("sheen", std::mem::offset_of!(GpuMaterial, sheen)),
+            ("sheen2", std::mem::offset_of!(GpuMaterial, sheen2)),
+            ("normal", std::mem::offset_of!(GpuMaterial, normal)),
+            (
+                "coat_normal",
+                std::mem::offset_of!(GpuMaterial, coat_normal),
+            ),
+            (
+                "emissive_meta",
+                std::mem::offset_of!(GpuMaterial, emissive_meta),
+            ),
+            (
+                "emissive_xform",
+                std::mem::offset_of!(GpuMaterial, emissive_xform),
+            ),
+            (
+                "emissive_scale",
+                std::mem::offset_of!(GpuMaterial, emissive_scale),
+            ),
+            (
+                "specular_meta",
+                std::mem::offset_of!(GpuMaterial, specular_meta),
+            ),
+            (
+                "specular_xform",
+                std::mem::offset_of!(GpuMaterial, specular_xform),
+            ),
+            (
+                "specular_scale",
+                std::mem::offset_of!(GpuMaterial, specular_scale),
+            ),
+            (
+                "specular_color_meta",
+                std::mem::offset_of!(GpuMaterial, specular_color_meta),
+            ),
+            (
+                "specular_color_xform",
+                std::mem::offset_of!(GpuMaterial, specular_color_xform),
+            ),
+            (
+                "specular_color_scale",
+                std::mem::offset_of!(GpuMaterial, specular_color_scale),
+            ),
+            (
+                "transmission_meta",
+                std::mem::offset_of!(GpuMaterial, transmission_meta),
+            ),
+            (
+                "transmission_xform",
+                std::mem::offset_of!(GpuMaterial, transmission_xform),
+            ),
+            (
+                "transmission_scale",
+                std::mem::offset_of!(GpuMaterial, transmission_scale),
+            ),
+            (
+                "coat_weight_meta",
+                std::mem::offset_of!(GpuMaterial, coat_weight_meta),
+            ),
+            (
+                "coat_weight_xform",
+                std::mem::offset_of!(GpuMaterial, coat_weight_xform),
+            ),
+            (
+                "coat_weight_scale",
+                std::mem::offset_of!(GpuMaterial, coat_weight_scale),
+            ),
+            (
+                "coat_roughness_meta",
+                std::mem::offset_of!(GpuMaterial, coat_roughness_meta),
+            ),
+            (
+                "coat_roughness_xform",
+                std::mem::offset_of!(GpuMaterial, coat_roughness_xform),
+            ),
+            (
+                "coat_roughness_scale",
+                std::mem::offset_of!(GpuMaterial, coat_roughness_scale),
+            ),
+            (
+                "sheen_color_meta",
+                std::mem::offset_of!(GpuMaterial, sheen_color_meta),
+            ),
+            (
+                "sheen_color_xform",
+                std::mem::offset_of!(GpuMaterial, sheen_color_xform),
+            ),
+            (
+                "sheen_color_scale",
+                std::mem::offset_of!(GpuMaterial, sheen_color_scale),
+            ),
+            (
+                "sheen_roughness_meta",
+                std::mem::offset_of!(GpuMaterial, sheen_roughness_meta),
+            ),
+            (
+                "sheen_roughness_xform",
+                std::mem::offset_of!(GpuMaterial, sheen_roughness_xform),
+            ),
+            (
+                "sheen_roughness_scale",
+                std::mem::offset_of!(GpuMaterial, sheen_roughness_scale),
             ),
         ];
         assert_eq!(
@@ -4815,6 +5108,8 @@ mod tests {
                 metallic_roughness_texture: None,
                 specular_factor: 1.0,
                 ior: 1.5,
+
+                ..Material::default()
             })
             .collect();
         Scene {
@@ -4828,12 +5123,7 @@ mod tests {
     #[test]
     fn a_shared_image_holds_one_layer() {
         let scene = scene_with_base_images(vec![striped(4, 2), striped(8, 4)], &[0, 0, 1]);
-        let plan = plan_role(
-            &scene,
-            |material| material.base_color_texture,
-            "base colour",
-        )
-        .expect("the images sit on the ladder");
+        let plan = plan_role(&scene, true, "base colour").expect("the images sit on the ladder");
         assert_eq!(
             plan.placements,
             vec![Some((0, 0)), Some((0, 1))],
@@ -4857,13 +5147,9 @@ mod tests {
             rgba: vec![0; 4],
         };
         let scene = scene_with_base_images(vec![huge], &[0]);
-        let error = plan_role(
-            &scene,
-            |material| material.base_color_texture,
-            "base colour",
-        )
-        .expect_err("no ladder class can hold the image without resampling")
-        .to_string();
+        let error = plan_role(&scene, true, "base colour")
+            .expect_err("no ladder class can hold the image without resampling")
+            .to_string();
         assert!(error.contains("huge"), "{error}");
         assert!(error.contains("20000"), "{error}");
         assert!(error.contains("16384"), "{error}");

@@ -211,6 +211,30 @@ impl TextureImage {
         total
     }
 
+    /// Sample one linear channel with bilinear filtering.
+    ///
+    /// Extension scalar textures read their channel as linear data without the
+    /// sRGB transfer.
+    pub fn sample_channel(
+        &self,
+        uv: [f32; 2],
+        wrap: [WrapMode; 2],
+        transform: &TextureTransform,
+        channel: usize,
+    ) -> f32 {
+        let (x0, x1, y0, y1, fx, fy) = taps(self.width, self.height, transform.apply(uv), wrap);
+        let mut total = 0.0_f32;
+        for (x, y, weight) in [
+            (x0, y0, (1.0 - fx) * (1.0 - fy)),
+            (x1, y0, fx * (1.0 - fy)),
+            (x0, y1, (1.0 - fx) * fy),
+            (x1, y1, fx * fy),
+        ] {
+            total += f32::from(self.texel(x, y)[channel]) / 255.0 * weight;
+        }
+        total
+    }
+
     /// One texel's RGBA bytes, with the coordinates already in range.
     fn texel(&self, x: u32, y: u32) -> [u8; 4] {
         let at = ((y * self.width + x) * 4) as usize;

@@ -763,6 +763,8 @@ fn scene_with_barrier_mesh(
         }),
         settings: Settings::default(),
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     };
     description.settings.samples = 1;
     description.settings.bounces = 0;

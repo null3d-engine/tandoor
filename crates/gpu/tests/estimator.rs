@@ -56,6 +56,8 @@ fn white_material() -> Material {
         metallic_roughness_texture: None,
         specular_factor: 1.0,
         ior: 1.5,
+
+        ..Material::default()
     }
 }
 
@@ -420,6 +422,8 @@ fn fixture_bake(radius: f32, samples: u32, bounces: u32, cast_shadows: bool) -> 
             ..Settings::default()
         },
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     }
 }
 
