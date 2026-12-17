@@ -1380,9 +1380,9 @@ fn half_vector(incoming: [f32; 3], outgoing: [f32; 3]) -> [f32; 3] {
 
 /// The exact unpolarised dielectric Fresnel at one cosine.
 ///
-/// The specular factor scales the whole curve; the IOR is recovered from the
-/// ratio of F0 to that factor. The curve averages the two polarisations and
-/// meets F0 at normal incidence and the factor at grazing.
+/// The specular factor scales F0 while F90 stays one; the IOR is recovered
+/// from the ratio of F0 to F90. The curve averages the two polarisations and
+/// meets F0 at normal incidence and F90 at grazing.
 fn dielectric_fresnel(cosine: f32, f0: f32, f90: f32) -> f32 {
     let factor = f90.clamp(0.0, 1.0);
     if factor <= 0.0 {
@@ -1424,7 +1424,7 @@ fn dielectric_specular(
     let distribution = ggx_distribution(n_dot_h, alpha_sq);
     let geometry = smith_g2(n_dot_i, n_dot_o, alpha_sq);
     let f0 = (0.04 * material.specular_share_scale()).clamp(0.0, 1.0);
-    let f90 = material.specular_factor.clamp(0.0, 1.0);
+    let f90 = 1.0_f32;
     let fresnel_cosine = dot(half, outgoing).clamp(0.0, 1.0);
     let fresnel = dielectric_fresnel(fresnel_cosine, f0, f90);
     // The scaled denominator mirrors the shader's flush-safe form.
@@ -1436,6 +1436,40 @@ fn dielectric_specular(
     let multiple_fresnel = average_fresnel * average_energy
         / (1.0 - average_fresnel * (1.0 - average_energy)).max(1e-4);
     single * (1.0 + multiple_fresnel * (1.0 - energy) / energy)
+}
+
+/// The specular factor scales F0 and leaves the grazing limit at one.
+///
+/// Cycles maps KHR_materials_specular.specularFactor 0.35 to Specular IOR
+/// Level 0.175, which scales F0 to 0.014 and keeps F90 white. The Fresnel
+/// curve is therefore the exact dielectric curve at the effective IOR from
+/// 0.014, not the curve scaled to F90 0.35.
+#[test]
+fn the_specular_factor_keeps_the_grazing_fresnel_limit() {
+    let factor = 0.35_f32;
+    let f0 = 0.04 * factor;
+    let expected = [
+        (1.0_f32, 0.014_f32),
+        (0.9, 0.014_426_895),
+        (0.75, 0.017_919_522),
+        (0.5, 0.047_226_448),
+        (0.25, 0.200_045_13),
+        (0.1, 0.517_952_7),
+        (0.0, 1.0),
+    ];
+    for (cosine, value) in expected {
+        let actual = dielectric_fresnel(cosine, f0, 1.0);
+        assert!(
+            (actual - value).abs() <= 2e-6,
+            "cosine {cosine}: Fresnel {actual} against expected {value}"
+        );
+    }
+    let grazing = dielectric_fresnel(0.1, f0, 1.0);
+    let scaled = dielectric_fresnel(0.1, f0, factor);
+    assert!(
+        grazing > scaled * 2.5,
+        "the grazing limit must stay near one: {grazing} against {scaled}"
+    );
 }
 
 fn white_single(
@@ -1780,6 +1814,8 @@ fn the_directional_specular_matches_the_mirror() {
         (0.35, 0.0, 1.0),
         (0.35, 1.0, 1.0),
         (1.0, 0.0, 0.0),
+        (0.35, 0.0, 0.35),
+        (1.0, 0.0, 0.35),
     ] {
         let scene = roughness_furnace(roughness, metallic, 0.5, specular);
         let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
