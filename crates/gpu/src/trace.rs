@@ -2534,6 +2534,29 @@ fn clip_polygon(polygon: &[[f32; 2]], a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]>
 /// The smallest coplanar overlap area, in square metres, treated as a shared
 /// patch rather than float clipping noise.
 const COPLANAR_OVERLAP_FLOOR: f32 = 1e-14;
+/// The smallest shared area as a fraction of each triangle that counts as an
+/// overlap for the shadow tie rule rather than a seam sliver.
+const COPLANAR_OVERLAP_SHARE: f32 = 0.25;
+
+/// The area of one triangle.
+fn triangle_area(positions: [[f32; 3]; 3]) -> f32 {
+    let first = [
+        positions[1][0] - positions[0][0],
+        positions[1][1] - positions[0][1],
+        positions[1][2] - positions[0][2],
+    ];
+    let second = [
+        positions[2][0] - positions[0][0],
+        positions[2][1] - positions[0][1],
+        positions[2][2] - positions[0][2],
+    ];
+    let cross = [
+        first[1] * second[2] - first[2] * second[1],
+        first[2] * second[0] - first[0] * second[2],
+        first[0] * second[1] - first[1] * second[0],
+    ];
+    0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt()
+}
 
 /// The area that two coplanar triangles share.
 ///
@@ -2856,6 +2879,7 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
         .map(|axis| scene_max[axis] - scene_min[axis])
         .fold(0.0_f32, f32::max);
     let tolerance = (extent * 1e-4).max(1e-6);
+    let coincident_tolerance = (extent * 1e-6).max(1e-6);
 
     let node_overlaps = |first: usize, second: usize| -> bool {
         let a = &bvh.nodes()[first];
@@ -2994,16 +3018,41 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
         // a corner share no area, and the edge check in the shader covers a
         // ray that lands there. Overlap at or below the roundoff floor is
         // float clipping noise, not a shared patch.
-        if coplanar_overlap_area(
+        let overlap = coplanar_overlap_area(
             normal,
             triangles[index].positions,
             triangles[other].positions,
-        ) > COPLANAR_OVERLAP_FLOOR
-        {
+        );
+        if overlap > COPLANAR_OVERLAP_FLOOR {
             flagged[index] = true;
             flagged[other] = true;
-            coplanar_overlap[index] = true;
-            coplanar_overlap[other] = true;
+            let coincident = triangle_coplanar(
+                triangles[other].positions,
+                triangles[index].positions[0],
+                normal,
+                coincident_tolerance,
+            ) && triangle_coplanar(
+                triangles[index].positions,
+                triangles[other].positions[0],
+                other_normal,
+                coincident_tolerance,
+            );
+            // A shared corner or edge is ordinary mesh adjacency, not a
+            // shadow tie, and a tiny shared sliver is clipping noise. Only a
+            // real overlapping patch marks the pair for the shadow rule.
+            let shares_vertex = triangles[index].positions.iter().any(|first| {
+                triangles[other].positions.iter().any(|second| {
+                    distance_squared(*first, *second) <= coincident_tolerance * coincident_tolerance
+                })
+            });
+            if coincident && !shares_vertex {
+                let larger = triangle_area(triangles[index].positions)
+                    .max(triangle_area(triangles[other].positions));
+                if overlap > larger * COPLANAR_OVERLAP_SHARE {
+                    coplanar_overlap[index] = true;
+                    coplanar_overlap[other] = true;
+                }
+            }
         }
     };
     while let Some((first, second)) = stack.pop() {
@@ -4836,6 +4885,34 @@ mod tests {
 
     #[test]
     fn coincident_coplanar_sheets_are_flagged_for_shadow_ties() {
+        let inner = [
+            [-1.2_f32, 1.0, 1.2],
+            [1.2, 1.0, 1.2],
+            [-1.2, 1.0, -1.2],
+            [1.2, 1.0, -1.2],
+        ];
+        let outer = [
+            [-1.3_f32, 1.0, 1.3],
+            [1.3, 1.0, 1.3],
+            [-1.3, 1.0, -1.3],
+            [1.3, 1.0, -1.3],
+        ];
+        let triangle = |corners: &[[f32; 3]; 4], ids: [usize; 3]| {
+            raster_triangle(0, [corners[ids[0]], corners[ids[1]], corners[ids[2]]])
+        };
+        let (ambiguous, coplanar, duplicate) = tie_sets(vec![
+            triangle(&inner, [0, 2, 1]),
+            triangle(&inner, [1, 2, 3]),
+            triangle(&outer, [0, 2, 3]),
+            triangle(&outer, [0, 3, 1]),
+        ]);
+        assert_eq!(ambiguous, vec![true; 4]);
+        assert_eq!(coplanar, vec![true; 4]);
+        assert_eq!(duplicate, vec![false; 4]);
+    }
+
+    #[test]
+    fn shared_vertex_coplanar_neighbours_are_not_shadow_ties() {
         let corners = [
             [-1.2_f32, 1.0, 1.2],
             [1.2, 1.0, 1.2],
@@ -4852,7 +4929,7 @@ mod tests {
             triangle([0, 3, 1]),
         ]);
         assert_eq!(ambiguous, vec![true; 4]);
-        assert_eq!(coplanar, vec![true; 4]);
+        assert_eq!(coplanar, vec![false; 4]);
         assert_eq!(duplicate, vec![false; 4]);
     }
 
