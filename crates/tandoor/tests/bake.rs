@@ -1071,8 +1071,8 @@ fn a_one_target_page_relies_on_its_target_band() {
     // cross-target aggregate. The target band decides, so the page's diluted
     // share never fails the bake.
     //
-    // The one-target vase page self-shades: three of its 2,040 checked hits
-    // (1.47e-3) lie beyond the band, above the shipped target epsilon. The
+    // The one-target vase page self-shades: seven of its 2,062 checked hits
+    // (3.40e-3) lie beyond the band, above the shipped target epsilon. The
     // test raises the target epsilon to 5e-3 so the residual demonstrates the
     // page/target split; a larger residual then fails the target.
     let base = BakeDescription::load(description_path()).expect("bake");
@@ -1101,13 +1101,15 @@ fn a_one_target_page_relies_on_its_target_band() {
     // residuals.
     //
     // The full page passes: the page check stays below its resolution floor,
-    // and its one beyond hit, on the plinth, is diluted under the target
-    // epsilon.
+    // and its beyond hits spread over targets under the default target
+    // epsilon. Sixty-four samples give each target enough checked hits for a
+    // single beyond hit to read at the residual's own share, below the
+    // one-per-thousand allowance.
     let mut full = base.clone();
     full.scene.file = demo_dir().join("demo-room.glb").display().to_string();
     full.pages[0].width = 256;
     full.pages[0].height = 256;
-    full.settings.samples = 16;
+    full.settings.samples = 64;
     full.settings.bounces = 1;
     full.settings.diffuse_bounces = 1;
     full.settings.glossy_bounces = 1;
@@ -1116,6 +1118,7 @@ fn a_one_target_page_relies_on_its_target_band() {
     full.settings.seed = 5;
     let path = write_description(&full, "subset-full");
     options.bake = path.clone();
+    options.samples = Some(64);
     let report = bake(&options, &CancellationToken::new(), |_| {}).expect("the full page");
     assert_eq!(report.footprint.page_check, PageCheck::BelowResolutionFloor);
     assert_eq!(report.footprint.status, FootprintStatus::NotChecked);
@@ -1128,6 +1131,7 @@ fn a_one_target_page_relies_on_its_target_band() {
             .all(|target| target.status != FootprintStatus::Failed)
     );
     let _ = std::fs::remove_file(&path);
+    options.samples = Some(16);
 
     let path = subset(8, 5e-3, "subset-pass");
     options.bake = path.clone();
