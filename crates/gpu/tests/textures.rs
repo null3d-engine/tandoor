@@ -543,6 +543,7 @@ fn primary_weights(
 struct Mirror<'a> {
     scene: &'a Scene,
     triangles: Vec<[[f32; 3]; 3]>,
+    normals: Vec<[[f32; 3]; 3]>,
     masks: Vec<u32>,
     material_uvs: Vec<[[f32; 2]; 3]>,
     triangle_materials: Vec<u32>,
@@ -558,6 +559,11 @@ impl<'a> Mirror<'a> {
             .triangles
             .iter()
             .map(|triangle| triangle.positions)
+            .collect();
+        let normals: Vec<[[f32; 3]; 3]> = raster
+            .triangles
+            .iter()
+            .map(|triangle| triangle.normals)
             .collect();
         let masks: Vec<u32> = raster
             .triangles
@@ -588,6 +594,7 @@ impl<'a> Mirror<'a> {
         Self {
             scene,
             triangles,
+            normals,
             masks,
             material_uvs,
             triangle_materials,
@@ -891,7 +898,15 @@ impl<'a> Mirror<'a> {
                         if light.cast_shadows && value.iter().any(|channel| *channel > 0.0) {
                             value = mul(
                                 value,
-                                self.shadow_transmission(hit_point, hit_normal, light, emitter),
+                                self.shadow_transmission(
+                                    hit_point,
+                                    hit.triangle,
+                                    [h0, h1, h2],
+                                    hit_normal,
+                                    face_normal,
+                                    light,
+                                    emitter,
+                                ),
                             );
                         }
                         let sums = &mut sums[kind as usize];
@@ -1003,34 +1018,127 @@ impl<'a> Mirror<'a> {
         mul(total, primary_alpha)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn shadow_ray_start(
+        &self,
+        point: [f32; 3],
+        triangle: u32,
+        weights: [f32; 3],
+        normal: [f32; 3],
+        geometric: [f32; 3],
+        light: &LightRecord,
+        emitter: [f32; 3],
+    ) -> ([f32; 3], bool) {
+        let toward_light = if light.kind == LightKind::Sun {
+            light.direction
+        } else {
+            normalize(sub(emitter, point))
+        };
+        let nl = dot(normal, toward_light);
+        let transmit = nl < 0.0;
+        let nl_abs = nl.abs();
+        let ng = if transmit {
+            mul(geometric, -1.0)
+        } else {
+            geometric
+        };
+        let ngl = dot(ng, toward_light);
+        let cutoff = 0.1_f32;
+        let offset_amount = if nl_abs < cutoff {
+            (2.0 - (ngl + nl_abs) / cutoff).clamp(0.0, 1.0)
+        } else {
+            (1.0 - ngl / cutoff).clamp(0.0, 1.0)
+        };
+        if offset_amount > 0.0 {
+            let positions = &self.triangles[triangle as usize];
+            let normals = &self.normals[triangle as usize];
+            let u = weights[0];
+            let v = weights[1];
+            let w = weights[2];
+            let p = add(
+                add(mul(positions[0], u), mul(positions[1], v)),
+                mul(positions[2], w),
+            );
+            let n = add(
+                add(mul(normals[0], u), mul(normals[1], v)),
+                mul(normals[2], w),
+            );
+            let a = dot(sub(normals[2], normals[0]), sub(positions[0], positions[2]));
+            let b = dot(sub(normals[2], normals[1]), sub(positions[1], positions[2]));
+            let c = dot(sub(normals[1], normals[0]), sub(positions[1], positions[0]));
+            let mut h = a * u * (u - 1.0) + (a + b + c) * u * v + b * v * (v - 1.0);
+            if dot(n, ng) > 0.0 {
+                let h0_edge = dot(sub(positions[1], positions[0]), normals[0])
+                    .max(dot(sub(positions[2], positions[0]), normals[0]))
+                    .max(0.0);
+                let h1_edge = dot(sub(positions[0], positions[1]), normals[1])
+                    .max(dot(sub(positions[2], positions[1]), normals[1]))
+                    .max(0.0);
+                let h2_edge = dot(sub(positions[0], positions[2]), normals[2])
+                    .max(dot(sub(positions[1], positions[2]), normals[2]))
+                    .max(0.0);
+                let h0 = (dot(sub(positions[0], p), normals[0]) + h0_edge).max(0.0);
+                let h1 = (dot(sub(positions[1], p), normals[1]) + h1_edge).max(0.0);
+                let h2 = (dot(sub(positions[2], p), normals[2]) + h2_edge).max(0.0);
+                h = h0.min(h1).min(h2).max(h * 0.5);
+            } else {
+                let h0_edge = dot(sub(positions[0], positions[1]), normals[0])
+                    .max(dot(sub(positions[0], positions[2]), normals[0]))
+                    .max(0.0);
+                let h1_edge = dot(sub(positions[1], positions[0]), normals[1])
+                    .max(dot(sub(positions[1], positions[2]), normals[1]))
+                    .max(0.0);
+                let h2_edge = dot(sub(positions[2], positions[0]), normals[2])
+                    .max(dot(sub(positions[2], positions[1]), normals[2]))
+                    .max(0.0);
+                let h0 = (dot(sub(p, positions[0]), normals[0]) + h0_edge).max(0.0);
+                let h1 = (dot(sub(p, positions[1]), normals[1]) + h1_edge).max(0.0);
+                let h2 = (dot(sub(p, positions[2]), normals[2]) + h2_edge).max(0.0);
+                let envelope = -h0.min(h1).min(h2);
+                h = envelope.min(h * 0.5);
+            }
+            return (add(point, mul(mul(n, h), offset_amount)), ngl > 0.0);
+        }
+        (point, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn shadow_transmission(
         &self,
         point: [f32; 3],
+        triangle: u32,
+        weights: [f32; 3],
         normal: [f32; 3],
+        geometric: [f32; 3],
         light: &LightRecord,
         emitter: [f32; 3],
     ) -> f32 {
+        let (mut origin, skip_self) =
+            self.shadow_ray_start(point, triangle, weights, normal, geometric, light, emitter);
+        let excluded = if skip_self { Some(triangle) } else { None };
         let (mut direction, mut t_max) = if light.kind == LightKind::Sun {
             (light.direction, 1e30)
         } else {
-            let delta = sub(emitter, point);
+            let delta = sub(emitter, origin);
             let distance = length(delta);
-            (div(delta, distance), distance - 1e-4)
+            (div(delta, distance), distance)
         };
-        let mut origin = add(point, mul(normal, 1e-4));
         let mut transmission = 1.0_f32;
         let mut transparent_hits = 0_u32;
         loop {
             let ray = Ray {
                 origin,
                 direction,
-                t_min: 1e-4,
+                t_min: 0.0,
                 t_max,
             };
-            let Some(hit) = self
-                .bvh
-                .intersect(&self.triangles, &self.masks, &ray, SHADOW_CULL)
-            else {
+            let Some(hit) = self.bvh.intersect_excluding(
+                &self.triangles,
+                &self.masks,
+                &ray,
+                SHADOW_CULL,
+                excluded,
+            ) else {
                 return transmission;
             };
             let triangle = &self.triangles[hit.triangle as usize];
@@ -3550,6 +3658,168 @@ fn the_indirect_transparent_cap_bounds_a_stack() {
             eprintln!("{planes} planes hardware: worst texel {worst:.3e}, mean {mean_error:.3e}");
         }
     }
+}
+
+/// A floor with tilted smooth normals under a grazing emitter, with an
+/// optional vertical transparent screen between the points and the light.
+fn reaim_scene(with_screen: bool) -> Scene {
+    let floor = Mesh {
+        name: "floor".to_owned(),
+        positions: vec![[-1.0, 0.0, -1.0], [-1.0, 0.0, 1.0], [1.0, 0.0, -1.0]],
+        normals: vec![[0.6, 0.8, 0.0]; 3],
+        light_uvs: vec![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
+        material_uvs: vec![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
+        indices: vec![0, 1, 2],
+        material: 0,
+        target: true,
+        blocker: false,
+        casts_shadow: true,
+        group: 0,
+    };
+    let mut meshes = vec![floor];
+    if with_screen {
+        meshes.push(Mesh {
+            name: "screen".to_owned(),
+            positions: vec![
+                [1.5, -1.0, -2.0],
+                [1.5, -1.0, 2.0],
+                [1.5, 2.0, -2.0],
+                [1.5, 2.0, 2.0],
+            ],
+            normals: vec![[-1.0, 0.0, 0.0]; 4],
+            light_uvs: Vec::new(),
+            material_uvs: Vec::new(),
+            indices: vec![0, 1, 3, 0, 3, 2],
+            material: 1,
+            target: false,
+            blocker: true,
+            casts_shadow: true,
+            group: 0,
+        });
+    }
+    Scene {
+        meshes,
+        materials: vec![
+            white_material(),
+            alpha_material("screen", AlphaMode::Blend, 0.3, None),
+        ],
+        images: Vec::new(),
+        triangle_count: 1 + 2 * u64::from(with_screen),
+    }
+}
+
+fn reaim_bake() -> BakeDescription {
+    let mut bake = direct_bake();
+    bake.pages[0].width = 8;
+    bake.pages[0].height = 8;
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["screen".to_owned()];
+    bake.lights[0].position = Some([2.0, 0.1, -0.2]);
+    bake.lights[0].cast_shadows = true;
+    bake
+}
+
+#[test]
+fn a_transparent_hit_reaims_from_the_offset_point_without_self_shadow() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = reaim_bake();
+    let base_scene = reaim_scene(false);
+    let screen_scene = reaim_scene(true);
+    let base_raster = rasterise(&base_scene, &bake.pages[0]).expect("base raster");
+    let screen_raster = rasterise(&screen_scene, &bake.pages[0]).expect("screen raster");
+    let samples = 4;
+    let base = trace(
+        &device,
+        &queue,
+        &bake,
+        &base_scene,
+        &base_raster,
+        samples,
+        true,
+        None,
+    );
+    let software = trace(
+        &device,
+        &queue,
+        &bake,
+        &screen_scene,
+        &screen_raster,
+        samples,
+        true,
+        None,
+    );
+    let pages: Vec<u32> = base_raster.texels.iter().map(|texel| texel.page).collect();
+    assert_scaled(
+        &base,
+        &software,
+        pages.iter().copied(),
+        0.7,
+        "reaim software",
+    );
+    if let Some(hardware) = hardware_report(&screen_scene, &bake, samples, &screen_raster) {
+        assert_scaled(
+            &base,
+            &hardware,
+            pages.iter().copied(),
+            0.7,
+            "reaim hardware",
+        );
+    }
+
+    // The CPU mirror reaims from the first transparent hit with the same
+    // source-triangle exclusion. The screen sits behind the lifted start and
+    // in front of the emitter, so one crossing gives exactly one minus alpha.
+    let mut mirror_bake = bake.clone();
+    mirror_bake.groups[0].mode = LightMode::Indirect;
+    let mirror = Mirror::new(&screen_scene, &screen_raster, &mirror_bake);
+    let source = screen_raster
+        .triangles
+        .iter()
+        .position(|triangle| {
+            triangle
+                .positions
+                .iter()
+                .all(|vertex| vertex[1].abs() < 1e-6)
+        })
+        .expect("floor triangle") as u32;
+    let light = &mirror.set.lights[0];
+    let point = [-0.4_f32, 0.0, -0.2];
+    let weights = [0.3_f32, 0.4, 0.3];
+    let normal = [0.6_f32, 0.8, 0.0];
+    let geometric = [0.0_f32, 1.0, 0.0];
+    let (origin, skip_self) = mirror.shadow_ray_start(
+        point,
+        source,
+        weights,
+        normal,
+        geometric,
+        light,
+        light.position,
+    );
+    assert!(
+        skip_self,
+        "the grazing smooth-normal start skips its source"
+    );
+    assert!(
+        length(sub(origin, point)) > 0.1,
+        "the smooth-normal offset moves the start"
+    );
+    let transmission = mirror.shadow_transmission(
+        point,
+        source,
+        weights,
+        normal,
+        geometric,
+        light,
+        light.position,
+    );
+    assert!(
+        (transmission - 0.7).abs() < 1e-5,
+        "one transparent crossing gives {}, expected 0.7",
+        transmission
+    );
 }
 
 #[test]

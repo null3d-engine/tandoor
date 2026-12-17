@@ -2304,28 +2304,126 @@ impl CpuWorld {
         }
     }
 
+    /// The Cycles shadow-ray start and self-skip flag for one primary sample.
+    fn shadow_ray_start(
+        &self,
+        point: [f32; 3],
+        triangle: u32,
+        weights: [f32; 3],
+        normal: [f32; 3],
+        light: &LightRecord,
+        emitter: [f32; 3],
+    ) -> ([f32; 3], bool) {
+        let positions = &self.triangles[triangle as usize];
+        let normals = &self.normals[triangle as usize];
+        let geometric = normalize(cross(
+            sub(positions[1], positions[0]),
+            sub(positions[2], positions[0]),
+        ));
+        let geometric = if dot(geometric, normal) < 0.0 {
+            mul(geometric, -1.0)
+        } else {
+            geometric
+        };
+        let toward_light = if light.kind == LightKind::Sun {
+            light.direction
+        } else {
+            normalize(sub(emitter, point))
+        };
+        let nl = dot(normal, toward_light);
+        let transmit = nl < 0.0;
+        let nl_abs = nl.abs();
+        let ng = if transmit {
+            mul(geometric, -1.0)
+        } else {
+            geometric
+        };
+        let ngl = dot(ng, toward_light);
+        let cutoff = 0.1_f32;
+        let offset_amount = if nl_abs < cutoff {
+            (2.0 - (ngl + nl_abs) / cutoff).clamp(0.0, 1.0)
+        } else {
+            (1.0 - ngl / cutoff).clamp(0.0, 1.0)
+        };
+        if offset_amount > 0.0 {
+            let u = weights[0];
+            let v = weights[1];
+            let w = weights[2];
+            let p = add(
+                add(mul(positions[0], u), mul(positions[1], v)),
+                mul(positions[2], w),
+            );
+            let n = add(
+                add(mul(normals[0], u), mul(normals[1], v)),
+                mul(normals[2], w),
+            );
+            let a = dot(sub(normals[2], normals[0]), sub(positions[0], positions[2]));
+            let b = dot(sub(normals[2], normals[1]), sub(positions[1], positions[2]));
+            let c = dot(sub(normals[1], normals[0]), sub(positions[1], positions[0]));
+            let mut h = a * u * (u - 1.0) + (a + b + c) * u * v + b * v * (v - 1.0);
+            if dot(n, ng) > 0.0 {
+                let h0_edge = dot(sub(positions[1], positions[0]), normals[0])
+                    .max(dot(sub(positions[2], positions[0]), normals[0]))
+                    .max(0.0);
+                let h1_edge = dot(sub(positions[0], positions[1]), normals[1])
+                    .max(dot(sub(positions[2], positions[1]), normals[1]))
+                    .max(0.0);
+                let h2_edge = dot(sub(positions[0], positions[2]), normals[2])
+                    .max(dot(sub(positions[1], positions[2]), normals[2]))
+                    .max(0.0);
+                let h0 = (dot(sub(positions[0], p), normals[0]) + h0_edge).max(0.0);
+                let h1 = (dot(sub(positions[1], p), normals[1]) + h1_edge).max(0.0);
+                let h2 = (dot(sub(positions[2], p), normals[2]) + h2_edge).max(0.0);
+                h = h0.min(h1).min(h2).max(h * 0.5);
+            } else {
+                let h0_edge = dot(sub(positions[0], positions[1]), normals[0])
+                    .max(dot(sub(positions[0], positions[2]), normals[0]))
+                    .max(0.0);
+                let h1_edge = dot(sub(positions[1], positions[0]), normals[1])
+                    .max(dot(sub(positions[1], positions[2]), normals[1]))
+                    .max(0.0);
+                let h2_edge = dot(sub(positions[2], positions[0]), normals[2])
+                    .max(dot(sub(positions[2], positions[1]), normals[2]))
+                    .max(0.0);
+                let h0 = (dot(sub(p, positions[0]), normals[0]) + h0_edge).max(0.0);
+                let h1 = (dot(sub(p, positions[1]), normals[1]) + h1_edge).max(0.0);
+                let h2 = (dot(sub(p, positions[2]), normals[2]) + h2_edge).max(0.0);
+                let envelope = -h0.min(h1).min(h2);
+                h = envelope.min(h * 0.5);
+            }
+            return (add(point, mul(mul(n, h), offset_amount)), ngl > 0.0);
+        }
+        (point, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn shadowed(
         &self,
         point: [f32; 3],
+        triangle: u32,
+        weights: [f32; 3],
         normal: [f32; 3],
         light: &LightRecord,
         emitter: [f32; 3],
     ) -> bool {
+        let (origin, skip_self) =
+            self.shadow_ray_start(point, triangle, weights, normal, light, emitter);
+        let excluded = if skip_self { Some(triangle) } else { None };
         let (direction, t_max) = if light.kind == LightKind::Sun {
             (light.direction, 1e30)
         } else {
-            let delta = sub(emitter, point);
+            let delta = sub(emitter, origin);
             let distance = length(delta);
-            (div(delta, distance), distance - 1e-4)
+            (div(delta, distance), distance)
         };
         let ray = Ray {
-            origin: add(point, mul(normal, 1e-4)),
+            origin,
             direction,
-            t_min: 1e-4,
+            t_min: 0.0,
             t_max,
         };
         self.bvh
-            .intersect(&self.triangles, &self.masks, &ray, SHADOW_CULL)
+            .intersect_excluding(&self.triangles, &self.masks, &ray, SHADOW_CULL, excluded)
             .is_some()
     }
 
@@ -2383,7 +2481,7 @@ impl CpuWorld {
                 let mut value = light.contribution_over_pi(point, normal, emitter);
                 if light.cast_shadows
                     && value.iter().any(|channel| *channel > 0.0)
-                    && self.shadowed(point, normal, light, emitter)
+                    && self.shadowed(point, triangle, weights, normal, light, emitter)
                 {
                     value = [0.0; 3];
                 }
@@ -2398,6 +2496,436 @@ impl CpuWorld {
         }
         total
     }
+}
+
+/// A mesh with a floor triangle and an adjacent wall triangle sharing one
+/// edge. Both triangles are on the same mesh and target page.
+fn adjacent_mesh_scene() -> Scene {
+    let a = [-1.0_f32, 0.0, -1.0];
+    let b = [0.0_f32, 0.0, 1.0];
+    let c = [1.0_f32, 0.0, -1.0];
+    let d = [0.5_f32, 2.0, 0.0];
+    let wall_normal = normalize([-4.0, 0.0, -2.0]);
+    let mut normals = vec![[0.0, 1.0, 0.0]; 3];
+    normals.extend([wall_normal; 3]);
+    let light_uvs = vec![
+        [0.0, 0.0],
+        [0.0, 0.5],
+        [0.5, 0.0],
+        [0.5, 0.0],
+        [1.0, 0.5],
+        [0.75, 0.5],
+    ];
+    let mesh = Mesh {
+        name: "wall".to_owned(),
+        positions: vec![a, b, c, b, d, c],
+        normals,
+        light_uvs: light_uvs.clone(),
+        material_uvs: light_uvs,
+        indices: vec![0, 1, 2, 3, 4, 5],
+        material: 0,
+        target: true,
+        blocker: false,
+        casts_shadow: true,
+        group: 0,
+    };
+    Scene {
+        meshes: vec![mesh],
+        materials: vec![white_material()],
+        images: Vec::new(),
+        triangle_count: 2,
+    }
+}
+
+/// A one-triangle floor with a smooth normal tilted from the geometric normal,
+/// plus an optional upright blocker across the grazing shadow ray.
+fn terminator_scene(with_blocker: bool) -> Scene {
+    let floor = Mesh {
+        name: "floor".to_owned(),
+        positions: vec![[-1.0, 0.0, -1.0], [-1.0, 0.0, 1.0], [1.0, 0.0, -1.0]],
+        normals: vec![[0.6, 0.8, 0.0]; 3],
+        light_uvs: vec![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
+        material_uvs: vec![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
+        indices: vec![0, 1, 2],
+        material: 0,
+        target: true,
+        blocker: false,
+        casts_shadow: true,
+        group: 0,
+    };
+    let mut meshes = vec![floor];
+    if with_blocker {
+        let blocker = Mesh {
+            name: "wall_near".to_owned(),
+            positions: vec![[0.2, 0.0, -0.5], [0.2, 0.0, 0.1], [0.2, 0.2, -0.2]],
+            normals: vec![[-1.0, 0.0, 0.0]; 3],
+            light_uvs: Vec::new(),
+            material_uvs: Vec::new(),
+            indices: vec![0, 1, 2],
+            material: 0,
+            target: false,
+            blocker: true,
+            casts_shadow: true,
+            group: 0,
+        };
+        meshes.push(blocker);
+    }
+    Scene {
+        meshes,
+        materials: vec![white_material()],
+        images: Vec::new(),
+        triangle_count: 1 + u64::from(with_blocker),
+    }
+}
+
+/// The floor triangle of each shadow regression scene lies in the plane y = 0.
+fn source_triangle(raster: &Rasterised) -> u32 {
+    raster
+        .triangles
+        .iter()
+        .position(|triangle| {
+            triangle
+                .positions
+                .iter()
+                .all(|vertex| vertex[1].abs() < 1e-6)
+        })
+        .expect("source triangle") as u32
+}
+
+fn single_point_bake(mut bake: BakeDescription, position: [f32; 3]) -> BakeDescription {
+    bake.lights[0].kind = LightKind::Point;
+    bake.lights[0].position = Some(position);
+    bake.lights[0].cast_shadows = true;
+    bake
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_direct_matches_cpu(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &Scene,
+    bake: &BakeDescription,
+    raster: &Rasterised,
+    world: &CpuWorld,
+    source: u32,
+    label: &str,
+) -> usize {
+    let samples = bake.settings.samples.max(1);
+    let software = trace(device, queue, bake, scene, raster, samples, true, None);
+    let hardware = open_device(true).ok().map(|(_adapter, device, queue)| {
+        let uploaded = tandoor_gpu::upload_scene(&device, &queue, scene).expect("structures");
+        trace(
+            &device,
+            &queue,
+            bake,
+            scene,
+            raster,
+            samples,
+            false,
+            Some(&uploaded),
+        )
+    });
+    let seed = bake.settings.seed;
+    let mut checked = 0;
+    for texel in &raster.texels {
+        if texel.triangle != source {
+            continue;
+        }
+        let expected = world.direct(texel.page, texel.triangle, samples, seed);
+        for (name, report) in [
+            ("software", Some(&software)),
+            ("hardware", hardware.as_ref()),
+        ] {
+            let Some(report) = report else {
+                continue;
+            };
+            let actual = report.radiance[texel.page as usize];
+            for channel in 0..3 {
+                let tolerance = 1e-4_f32.max(expected[channel].abs() * 1e-3);
+                assert!(
+                    (actual[channel] - expected[channel]).abs() <= tolerance,
+                    "{label} {name} texel {} channel {channel}: {} against {}",
+                    texel.page,
+                    actual[channel],
+                    expected[channel]
+                );
+            }
+        }
+        checked += 1;
+    }
+    assert!(checked > 0, "{label}: no source texels were checked");
+    checked
+}
+
+#[test]
+fn a_shadow_ray_skips_its_source_triangle_but_not_its_mesh_neighbour() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter(
+            "the source-triangle shadow test: no GPU adapter is available",
+        );
+        return;
+    };
+    let scene = adjacent_mesh_scene();
+    let mut bake = direct_bake_for_scene();
+    bake.settings.samples = 4;
+    bake.settings.bounces = 0;
+    bake.pages[0].targets = vec!["wall".to_owned()];
+    bake.pages[0].blockers = Vec::new();
+    let raster = raster(&bake, &scene);
+    let source = source_triangle(&raster);
+    let weights = [0.125_f32, 0.5, 0.375];
+    let point = [0.25_f32, 0.0, 0.0];
+    let normal = [0.0_f32, 1.0, 0.0];
+
+    // An overhead light sees the source triangle itself at t = 0. Ignoring the
+    // source triangle passes light; excluding it must not shadow the point.
+    let overhead_bake = single_point_bake(bake.clone(), [0.25, 1.0, 0.0]);
+    let overhead_world = CpuWorld::new(&scene, &raster, &overhead_bake);
+    let overhead_light = &overhead_world.lights.lights[0];
+    let (overhead_origin, overhead_skip) = overhead_world.shadow_ray_start(
+        point,
+        source,
+        weights,
+        normal,
+        overhead_light,
+        overhead_light.position,
+    );
+    assert!(overhead_skip);
+    assert_eq!(
+        overhead_origin, point,
+        "away from the terminator the shadow ray starts at the exact surface point"
+    );
+    assert!(
+        !overhead_world.shadowed(
+            point,
+            source,
+            weights,
+            normal,
+            overhead_light,
+            overhead_light.position,
+        ),
+        "the source triangle must not shadow itself"
+    );
+    let checked = assert_direct_matches_cpu(
+        &device,
+        &queue,
+        &scene,
+        &overhead_bake,
+        &raster,
+        &overhead_world,
+        source,
+        "overhead source-triangle shadow",
+    );
+    assert!(checked > 0);
+
+    // A light behind the adjacent wall triangle on the same mesh is blocked by
+    // that neighbour, not by the source triangle.
+    let blocked_bake = single_point_bake(bake, [1.5, 1.0, 0.0]);
+    let blocked_world = CpuWorld::new(&scene, &raster, &blocked_bake);
+    let blocked_light = &blocked_world.lights.lights[0];
+    assert!(
+        blocked_world.shadowed(
+            point,
+            source,
+            weights,
+            normal,
+            blocked_light,
+            blocked_light.position,
+        ),
+        "the adjacent triangle on the same mesh must still cast its shadow"
+    );
+    let blocked = trace(
+        &device,
+        &queue,
+        &blocked_bake,
+        &scene,
+        &raster,
+        blocked_bake.settings.samples,
+        true,
+        None,
+    );
+    let mut shadowed = 0;
+    for texel in &raster.texels {
+        if texel.triangle != source {
+            continue;
+        }
+        let expected = blocked_world.direct(
+            texel.page,
+            texel.triangle,
+            blocked_bake.settings.samples,
+            blocked_bake.settings.seed,
+        );
+        if expected[0] == 0.0 {
+            shadowed += 1;
+        }
+        let actual = blocked.radiance[texel.page as usize];
+        for channel in 0..3 {
+            assert!(
+                (actual[channel] - expected[channel]).abs()
+                    <= 1e-4_f32.max(expected[channel].abs() * 1e-3),
+                "blocked shadow texel {} channel {channel}: {} against {}",
+                texel.page,
+                actual[channel],
+                expected[channel]
+            );
+        }
+    }
+    assert!(
+        shadowed > 0,
+        "the adjacent triangle blocks the behind-wall light"
+    );
+}
+
+#[test]
+fn a_grazing_wall_patch_uses_the_cycles_smooth_shadow_offset() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter(
+            "the grazing terminator test: no GPU adapter is available",
+        );
+        return;
+    };
+    let scene = terminator_scene(true);
+    let mut bake = direct_bake_for_scene();
+    bake.settings.samples = 4;
+    bake.settings.bounces = 0;
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["wall_near".to_owned()];
+    let bake = single_point_bake(bake, [2.0, 0.05, -0.2]);
+    let raster = raster(&bake, &scene);
+    let source = source_triangle(&raster);
+    let world = CpuWorld::new(&scene, &raster, &bake);
+    let light = &world.lights.lights[0];
+    let emitter = light.position;
+    let weights = [0.3_f32, 0.4, 0.3];
+    let point = [-0.4_f32, 0.0, -0.2];
+    let normal = [0.6_f32, 0.8, 0.0];
+
+    let (origin, skip_self) =
+        world.shadow_ray_start(point, source, weights, normal, light, emitter);
+    assert!(skip_self, "a light over the geometric face keeps self-skip");
+    let lift = length(sub(origin, point));
+    assert!(
+        lift > 0.1,
+        "the grazing smooth-normal offset lifts the point, lift = {lift}"
+    );
+    assert!(
+        !world.shadowed(point, source, weights, normal, light, emitter),
+        "the lifted ray clears the upright wall"
+    );
+
+    // The unlifted ray from the exact surface point meets the wall triangle,
+    // so a ray without the smooth offset would be shadowed.
+    let direction = normalize(sub(emitter, point));
+    let distance = length(sub(emitter, point));
+    let ray = Ray {
+        origin: point,
+        direction,
+        t_min: 0.0,
+        t_max: distance,
+    };
+    let unlifted = world
+        .bvh
+        .intersect_excluding(
+            &world.triangles,
+            &world.masks,
+            &ray,
+            SHADOW_CULL,
+            Some(source),
+        )
+        .expect("the unlifted grazing ray meets the wall");
+    assert_ne!(
+        unlifted.triangle, source,
+        "the excluded source triangle cannot be the blocker"
+    );
+
+    // The reversed smooth normal turns the ray toward the back of the
+    // geometric face. Cycles then does not skip the source triangle.
+    let reversed = [-0.6_f32, 0.8, 0.0];
+    let (back_origin, back_skip) =
+        world.shadow_ray_start(point, source, weights, reversed, light, emitter);
+    assert!(
+        !back_skip,
+        "a light behind the face must not skip the source"
+    );
+    assert!(
+        length(sub(back_origin, point)) > 0.1,
+        "the reversed normal also lifts the point"
+    );
+    assert!(
+        back_origin[1] < point[1],
+        "the reversed smooth normal puts the ray start behind the geometric face"
+    );
+
+    let checked = assert_direct_matches_cpu(
+        &device,
+        &queue,
+        &scene,
+        &bake,
+        &raster,
+        &world,
+        source,
+        "grazing terminator",
+    );
+    assert!(checked > 0);
+    let seed = bake.settings.seed;
+    let mut saw_lifted_lit = false;
+    for (index, texel) in raster.texels.iter().enumerate() {
+        if texel.triangle != source {
+            continue;
+        }
+        let triangle = raster.triangles[source as usize];
+        let Some(sample_weights) = primary_weights(
+            seed,
+            raster.width,
+            raster.height,
+            texel.page,
+            triangle.uvs,
+            0,
+            0,
+        ) else {
+            continue;
+        };
+        let Some((sample_point, sample_normal)) = primary_surface(&raster, seed, index, 0) else {
+            continue;
+        };
+        let unlifted_ray = Ray {
+            origin: sample_point,
+            direction: normalize(sub(emitter, sample_point)),
+            t_min: 0.0,
+            t_max: length(sub(emitter, sample_point)),
+        };
+        let blocked = world
+            .bvh
+            .intersect_excluding(
+                &world.triangles,
+                &world.masks,
+                &unlifted_ray,
+                SHADOW_CULL,
+                Some(source),
+            )
+            .is_some();
+        if blocked
+            && !world.shadowed(
+                sample_point,
+                source,
+                sample_weights,
+                sample_normal,
+                light,
+                emitter,
+            )
+        {
+            saw_lifted_lit = true;
+            break;
+        }
+    }
+    assert!(
+        saw_lifted_lit,
+        "some source texel must distinguish the lifted ray from the unlifted ray"
+    );
+}
+
+fn direct_bake_for_scene() -> BakeDescription {
+    fixture_bake(0.0, 1, 0, true)
 }
 
 fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -2418,6 +2946,27 @@ fn div(value: [f32; 3], divisor: f32) -> [f32; 3] {
 
 fn length(value: [f32; 3]) -> f32 {
     (value[0] * value[0] + value[1] * value[1] + value[2] * value[2]).sqrt()
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize(value: [f32; 3]) -> [f32; 3] {
+    let magnitude = length(value);
+    if magnitude < 1e-12 {
+        [0.0, 0.0, 1.0]
+    } else {
+        div(value, magnitude)
+    }
 }
 
 fn add_assign(target: &mut [f32; 3], value: [f32; 3]) {
