@@ -306,85 +306,98 @@ impl Material {
         uv: [f32; 2],
         images: &[TextureImage],
     ) -> crate::closure::PrincipledMaterial {
+        self.principled_at_with(uv, images, &UvDerivatives::ZERO)
+    }
+
+    /// Sample the material's Principled inputs at a texture coordinate with UV
+    /// derivatives for mip selection.
+    ///
+    /// Each slot uses its own resolved filter mode, so the sampled values
+    /// match the GPU's surface shading.
+    pub fn principled_at_with(
+        &self,
+        uv: [f32; 2],
+        images: &[TextureImage],
+        derivatives: &UvDerivatives,
+    ) -> crate::closure::PrincipledMaterial {
         use crate::closure::{PrincipledMaterial, SubsurfaceMethod};
+        let sample_base_filtered = |texture: MaterialTextureRef| {
+            images[texture.image as usize].sample_base_filtered(
+                uv,
+                texture.wrap,
+                &texture.transform,
+                derivatives,
+                texture.filter,
+                0.0,
+            )
+        };
+        let sample_linear_filtered = |texture: MaterialTextureRef| {
+            images[texture.image as usize].sample_linear_filtered(
+                uv,
+                texture.wrap,
+                &texture.transform,
+                derivatives,
+                texture.filter,
+                0.0,
+            )
+        };
+        let sample_channel_filtered = |texture: MaterialTextureRef, channel: usize| {
+            images[texture.image as usize].sample_encoded_filtered(
+                uv,
+                texture.wrap,
+                &texture.transform,
+                derivatives,
+                texture.filter,
+                0.0,
+            )[channel]
+        };
         let mut base_color = self.base_color;
         if let Some(texture) = self.base_color_texture {
-            let sample =
-                images[texture.image as usize].sample_base(uv, texture.wrap, &texture.transform);
+            let sample = sample_base_filtered(texture);
             base_color = std::array::from_fn(|channel| base_color[channel] * sample[channel]);
         }
         let mut metallic = self.metallic;
         let mut roughness = self.roughness;
         if let Some(texture) = self.metallic_roughness_texture {
-            let sample =
-                images[texture.image as usize].sample_linear(uv, texture.wrap, &texture.transform);
+            let sample = sample_linear_filtered(texture);
             roughness *= sample[0];
             metallic *= sample[1];
         }
-        let alpha = self.alpha_at(uv, images);
+        let alpha = self.alpha_at_with(uv, images, derivatives);
         let mut specular_factor = self.specular_factor;
         if let Some(texture) = self.specular_texture {
-            let value = images[texture.image as usize].sample_channel(
-                uv,
-                texture.wrap,
-                &texture.transform,
-                3,
-            );
-            specular_factor *= value;
+            specular_factor *= sample_channel_filtered(texture, 3);
         }
         let mut specular_tint = self.specular_tint;
         if let Some(texture) = self.specular_color_texture {
-            let sample =
-                images[texture.image as usize].sample_base(uv, texture.wrap, &texture.transform);
+            let sample = sample_base_filtered(texture);
             specular_tint = std::array::from_fn(|channel| specular_tint[channel] * sample[channel]);
         }
         let mut emissive = self.emissive;
         if let Some(texture) = self.emissive_texture {
-            let sample =
-                images[texture.image as usize].sample_base(uv, texture.wrap, &texture.transform);
+            let sample = sample_base_filtered(texture);
             emissive = std::array::from_fn(|channel| emissive[channel] * sample[channel]);
         }
         let mut transmission_weight = self.transmission_weight;
         if let Some(texture) = self.transmission_texture {
-            transmission_weight *= images[texture.image as usize].sample_channel(
-                uv,
-                texture.wrap,
-                &texture.transform,
-                0,
-            );
+            transmission_weight *= sample_channel_filtered(texture, 0);
         }
         let mut coat_weight = self.coat_weight;
         if let Some(texture) = self.coat_weight_texture {
-            coat_weight *= images[texture.image as usize].sample_channel(
-                uv,
-                texture.wrap,
-                &texture.transform,
-                0,
-            );
+            coat_weight *= sample_channel_filtered(texture, 0);
         }
         let mut coat_roughness = self.coat_roughness;
         if let Some(texture) = self.coat_roughness_texture {
-            coat_roughness *= images[texture.image as usize].sample_channel(
-                uv,
-                texture.wrap,
-                &texture.transform,
-                1,
-            );
+            coat_roughness *= sample_channel_filtered(texture, 1);
         }
         let mut sheen_tint = self.sheen_tint;
         if let Some(texture) = self.sheen_color_texture {
-            let sample =
-                images[texture.image as usize].sample_base(uv, texture.wrap, &texture.transform);
+            let sample = sample_base_filtered(texture);
             sheen_tint = std::array::from_fn(|channel| sheen_tint[channel] * sample[channel]);
         }
         let mut sheen_roughness = self.sheen_roughness;
         if let Some(texture) = self.sheen_roughness_texture {
-            sheen_roughness *= images[texture.image as usize].sample_channel(
-                uv,
-                texture.wrap,
-                &texture.transform,
-                3,
-            );
+            sheen_roughness *= sample_channel_filtered(texture, 3);
         }
         PrincipledMaterial {
             base_color,
@@ -2037,6 +2050,19 @@ mod tests {
         uv_set: u32,
         edit: impl FnOnce(&mut serde_json::Value),
     ) -> (PathBuf, Result<Scene, SceneError>) {
+        texture_scene_filtered(
+            uv_set,
+            crate::texture::TextureFilter::Level0EncodedBilinear,
+            edit,
+        )
+    }
+
+    /// The same scene loaded against a page with an explicit filter mode.
+    fn texture_scene_filtered(
+        uv_set: u32,
+        filter: crate::texture::TextureFilter,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> (PathBuf, Result<Scene, SceneError>) {
         static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir =
@@ -2077,7 +2103,7 @@ mod tests {
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
             placement: None,
-            filter: crate::texture::TextureFilter::Level0EncodedBilinear,
+            filter,
         };
         let result = Scene::load(dir.join("scene.gltf"), &page);
         (dir, result)
@@ -2331,6 +2357,14 @@ mod tests {
                 for texture in [
                     material.base_color_texture,
                     material.metallic_roughness_texture,
+                    material.emissive_texture,
+                    material.specular_texture,
+                    material.specular_color_texture,
+                    material.transmission_texture,
+                    material.coat_weight_texture,
+                    material.coat_roughness_texture,
+                    material.sheen_color_texture,
+                    material.sheen_roughness_texture,
                 ]
                 .into_iter()
                 .flatten()
@@ -2342,6 +2376,54 @@ mod tests {
                     );
                 }
             }
+
+            // A material with every extension texture slot present resolves
+            // the page filter into each one.
+            let (dir, result) = texture_scene_filtered(1, filter, |value| {
+                value["extensionsUsed"] = serde_json::json!([
+                    "KHR_materials_specular",
+                    "KHR_materials_transmission",
+                    "KHR_materials_clearcoat",
+                    "KHR_materials_sheen"
+                ]);
+                value["materials"][0]["emissiveTexture"] = serde_json::json!({ "index": 0 });
+                value["materials"][0]["extensions"] = serde_json::json!({
+                    "KHR_materials_specular": {
+                        "specularTexture": { "index": 0 },
+                        "specularColorTexture": { "index": 0 }
+                    },
+                    "KHR_materials_transmission": {
+                        "transmissionTexture": { "index": 0 }
+                    },
+                    "KHR_materials_clearcoat": {
+                        "clearcoatTexture": { "index": 0 },
+                        "clearcoatRoughnessTexture": { "index": 0 }
+                    },
+                    "KHR_materials_sheen": {
+                        "sheenColorTexture": { "index": 0 },
+                        "sheenRoughnessTexture": { "index": 0 }
+                    }
+                });
+            });
+            let scene = result.expect("the extension texture scene loads");
+            let material = &scene.materials[0];
+            for (name, texture) in [
+                ("emissive", material.emissive_texture),
+                ("specular", material.specular_texture),
+                ("specular color", material.specular_color_texture),
+                ("transmission", material.transmission_texture),
+                ("coat weight", material.coat_weight_texture),
+                ("coat roughness", material.coat_roughness_texture),
+                ("sheen color", material.sheen_color_texture),
+                ("sheen roughness", material.sheen_roughness_texture),
+            ] {
+                assert_eq!(
+                    texture.expect("the extension slot is present").filter,
+                    filter,
+                    "the {name} slot resolved to a different filter"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         // An explicit glTF nearest sampler overrides the page default; the
@@ -2363,5 +2445,144 @@ mod tests {
             TextureFilter::Nearest
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn principled_at_with_uses_each_slots_filter_mode() {
+        use crate::texture::TextureFilter;
+        // One white corner texel on black, so nearest reads one, level-zero
+        // bilinear reads the corner weight and trilinear reads the mip average.
+        let mut rgba = vec![0_u8; 2 * 2 * 4];
+        rgba[0..4].copy_from_slice(&[255, 255, 255, 255]);
+        let image = TextureImage {
+            name: "corner".to_owned(),
+            width: 2,
+            height: 2,
+            rgba,
+        };
+        // Distinct green and alpha channels exercise the scalar extension
+        // slots, whose channel mappings differ from the base colour slots.
+        let mut channels = vec![0_u8; 2 * 2 * 4];
+        channels[0..4].copy_from_slice(&[10, 120, 200, 64]);
+        let channel_image = TextureImage {
+            name: "channels".to_owned(),
+            width: 2,
+            height: 2,
+            rgba: channels,
+        };
+        let images = [image.clone(), channel_image.clone()];
+        let texture_for = |image: u32, filter| MaterialTextureRef {
+            image,
+            uv_set: 0,
+            wrap: [WrapMode::Repeat; 2],
+            transform: TextureTransform::default(),
+            filter,
+        };
+        let texture = |filter| texture_for(0, filter);
+        let material_with = |filter| Material {
+            metallic: 0.0,
+            roughness: 1.0,
+            specular_factor: 1.0,
+            emissive: [1.0; 3],
+            alpha_mode: AlphaMode::Blend,
+            base_color_texture: Some(texture(filter)),
+            metallic_roughness_texture: Some(texture(filter)),
+            specular_texture: Some(texture(filter)),
+            emissive_texture: Some(texture(filter)),
+            ..Material::default()
+        };
+        let uv = [0.3, 0.3];
+        let derivatives = UvDerivatives {
+            du: [1.0, 0.0],
+            dv: [0.0, 1.0],
+        };
+
+        // Nearest selects the corner texel itself.
+        let nearest =
+            material_with(TextureFilter::Nearest).principled_at_with(uv, &images, &derivatives);
+        assert!((nearest.base_color[0] - 1.0).abs() < 1e-6);
+        assert!((nearest.emission_color[0] - 1.0).abs() < 1e-6);
+        assert!((nearest.alpha - 1.0).abs() < 1e-6);
+        assert!((nearest.specular_factor - 1.0).abs() < 1e-6);
+        assert!((nearest.roughness - 1.0).abs() < 1e-6);
+
+        // Trilinear with pixel-sized derivatives reads the mip average, which
+        // differs from the level-zero bilinear sample.
+        let trilinear_material = material_with(TextureFilter::Trilinear);
+        let trilinear = trilinear_material.principled_at_with(uv, &images, &derivatives);
+        let level_zero = trilinear_material.principled_at(uv, &images);
+        let transform = TextureTransform::default();
+        let wrap = [WrapMode::Repeat; 2];
+        let expected_base = image.sample_base_filtered(
+            uv,
+            wrap,
+            &transform,
+            &derivatives,
+            TextureFilter::Trilinear,
+            0.0,
+        );
+        let expected_scalar = image.sample_encoded_filtered(
+            uv,
+            wrap,
+            &transform,
+            &derivatives,
+            TextureFilter::Trilinear,
+            0.0,
+        )[3];
+        assert!((trilinear.base_color[0] - expected_base[0]).abs() < 1e-6);
+        assert!((trilinear.emission_color[0] - expected_base[0]).abs() < 1e-6);
+        assert!((trilinear.specular_factor - expected_scalar).abs() < 1e-6);
+        assert!((trilinear.alpha - expected_scalar).abs() < 1e-6);
+        assert!((trilinear.roughness - expected_scalar).abs() < 1e-6);
+        assert!(
+            (trilinear.base_color[0] - level_zero.base_color[0]).abs() > 0.01,
+            "trilinear must differ from the level-zero bilinear sample"
+        );
+        assert!(
+            (trilinear.alpha - level_zero.alpha).abs() > 0.1,
+            "the filtered alpha must differ from the level-zero sample"
+        );
+
+        // Scalar extension slots: coat roughness reads green and sheen
+        // roughness reads alpha.
+        let scalar_material = |filter| Material {
+            metallic: 0.0,
+            roughness: 1.0,
+            coat_weight: 1.0,
+            coat_roughness: 1.0,
+            sheen_weight: 1.0,
+            sheen_roughness: 1.0,
+            coat_roughness_texture: Some(texture_for(1, filter)),
+            sheen_roughness_texture: Some(texture_for(1, filter)),
+            ..Material::default()
+        };
+        let nearest_scalar =
+            scalar_material(TextureFilter::Nearest).principled_at_with(uv, &images, &derivatives);
+        assert!((nearest_scalar.coat_roughness - 120.0 / 255.0).abs() < 1e-6);
+        assert!((nearest_scalar.sheen_roughness - 64.0 / 255.0).abs() < 1e-6);
+        let trilinear_material = scalar_material(TextureFilter::Trilinear);
+        let trilinear_scalar = trilinear_material.principled_at_with(uv, &images, &derivatives);
+        let transform = TextureTransform::default();
+        let wrap = [WrapMode::Repeat; 2];
+        let expected_channels = channel_image.sample_encoded_filtered(
+            uv,
+            wrap,
+            &transform,
+            &derivatives,
+            TextureFilter::Trilinear,
+            0.0,
+        );
+        assert!(
+            (trilinear_scalar.coat_roughness - expected_channels[1]).abs() < 1e-6,
+            "coat roughness must use the filtered green channel"
+        );
+        assert!(
+            (trilinear_scalar.sheen_roughness - expected_channels[3]).abs() < 1e-6,
+            "sheen roughness must use the filtered alpha channel"
+        );
+        assert!(
+            (trilinear_scalar.coat_roughness - nearest_scalar.coat_roughness).abs() > 0.01,
+            "the coat roughness slot must honor its filter"
+        );
     }
 }

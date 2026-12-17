@@ -598,6 +598,12 @@ impl MicrofacetBsdf {
         {
             return ([0.0; 3], 0.0);
         }
+        // A refraction whose IOR is effectively one continues straight
+        // through independent of the microfacets, so it is a delta with no
+        // finite density.
+        if is_transmission && (self.ior - 1.0).abs() < 1e-4 {
+            return ([0.0; 3], 0.0);
+        }
         let mut h = if is_transmission {
             scale(add(scale(wo, self.ior), wi), -1.0)
         } else {

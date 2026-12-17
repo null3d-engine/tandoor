@@ -1736,6 +1736,222 @@ fn the_average_roughness_widens_diffuse_and_ignores_a_mirror() {
     let rough = PrincipledClosure::new([0.5; 3], 0.0, 0.8, 1.5, 1.0, 1.0, true);
     assert!(rough.average_roughness_squared() > smooth.average_roughness_squared());
     assert!(smooth.average_roughness_squared() > 0.0);
+
+    let geometry = PrincipledGeometry::with_normal([0.0, 0.0, 1.0], [0.6, 0.0, 0.8]);
+    // A rough pure transmission has only microfacet layers with alpha equal to
+    // roughness squared, so the average is roughness squared squared.
+    let transmission = PrincipledMaterial {
+        base_color: [1.0; 3],
+        roughness: 0.5,
+        ior: 1.5,
+        specular_factor: 1.0,
+        transmission_weight: 1.0,
+        ..PrincipledMaterial::default()
+    };
+    let transmission = PrincipledClosure::evaluate(&transmission, &geometry, true);
+    assert!(
+        transmission
+            .layers
+            .iter()
+            .all(|layer| matches!(layer.kind, LayerKind::Microfacet(_))),
+        "the transmissive stack holds only microfacet lobes"
+    );
+    let expected = 0.5_f32.powi(4);
+    assert!((transmission.average_roughness_squared() - expected).abs() < 1e-5);
+
+    // A coat-only material uses its coat roughness rather than collapsing.
+    let coat = PrincipledMaterial {
+        base_color: [0.0; 3],
+        specular_factor: 0.0,
+        coat_weight: 1.0,
+        coat_roughness: 0.4,
+        coat_ior: 1.5,
+        ..PrincipledMaterial::default()
+    };
+    let coat = PrincipledClosure::evaluate(&coat, &geometry, true);
+    assert_eq!(coat.layers.len(), 1, "only the coat layer is active");
+    let expected = 0.4_f32.powi(4);
+    assert!((coat.average_roughness_squared() - expected).abs() < 1e-5);
+
+    // A sheen-only material counts as roughness squared one, as Cycles does
+    // for non-microfacet closures.
+    let sheen = PrincipledMaterial {
+        base_color: [0.0; 3],
+        specular_factor: 0.0,
+        sheen_weight: 1.0,
+        sheen_roughness: 0.4,
+        ..PrincipledMaterial::default()
+    };
+    let sheen = PrincipledClosure::evaluate(&sheen, &geometry, true);
+    assert_eq!(sheen.layers.len(), 1, "only the sheen layer is active");
+    assert!((sheen.average_roughness_squared() - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_sub_cutoff_legacy_diffuse_layer_has_zero_roughness() {
+    // A very dark legacy diffuse material drops below the weight cutoff, so
+    // its only possible layer is absent and the average stays at zero.
+    let dark = PrincipledClosure::new([1.0e-6; 3], 0.0, 0.8, 1.5, 0.0, 0.8, true);
+    assert!(
+        dark.layers.is_empty(),
+        "the dark diffuse layer is below cutoff"
+    );
+    assert_eq!(dark.average_roughness_squared(), 0.0);
+
+    // Next to a bright specular lobe the sub-cutoff diffuse layer is still
+    // excluded from both the numerator and the total weight.
+    let mixed = PrincipledClosure::new([1.0e-6; 3], 0.0, 0.8, 1.5, 1.0, 0.8, true);
+    assert!(mixed.diffuse_sample_weight < CLOSURE_WEIGHT_CUTOFF);
+    assert!(
+        mixed
+            .layers
+            .iter()
+            .all(|layer| !matches!(layer.kind, LayerKind::Diffuse { .. })),
+        "the sub-cutoff diffuse layer must not be emitted"
+    );
+    let expected = 0.8_f32.powi(4);
+    assert_close(
+        mixed.average_roughness_squared(),
+        expected,
+        1e-5,
+        "sub-cutoff legacy diffuse excluded from the average",
+    );
+}
+
+#[test]
+fn the_average_roughness_covers_thin_transmission_and_mixed_layers() {
+    let geometry = PrincipledGeometry::with_normal([0.0, 0.0, 1.0], [0.6, 0.0, 0.8]);
+    let layer_roughness_squared = |kind: &LayerKind| match kind {
+        LayerKind::Microfacet(bsdf) => bsdf.alpha_x * bsdf.alpha_y,
+        LayerKind::ThinTransmission { bsdf } => bsdf.alpha_x * bsdf.alpha_y,
+        _ => 1.0,
+    };
+
+    // A rough thin-wall glass emits a ThinTransmission layer whose alpha is
+    // the transmission roughness mapping, not the surface roughness squared.
+    let thin = PrincipledMaterial {
+        base_color: [1.0; 3],
+        roughness: 0.5,
+        ior: 1.5,
+        specular_factor: 1.0,
+        transmission_weight: 1.0,
+        thin_wall: true,
+        ..PrincipledMaterial::default()
+    };
+    let thin_closure = PrincipledClosure::evaluate(&thin, &geometry, true);
+    let thin_bsdf = thin_closure
+        .layers
+        .iter()
+        .find_map(|layer| match &layer.kind {
+            LayerKind::ThinTransmission { bsdf } => Some(bsdf),
+            _ => None,
+        })
+        .expect("rough thin-wall transmission layer");
+    let transmission_alpha = thin_glass_transmission_alpha(0.5_f32 * 0.5, 1.5);
+    assert!(
+        transmission_alpha * transmission_alpha > 2e-10,
+        "the thin transmission alpha must stay above almost-specular"
+    );
+    assert_close(
+        thin_bsdf.alpha_x,
+        transmission_alpha,
+        1e-6,
+        "thin transmission alpha x",
+    );
+    assert_close(
+        thin_bsdf.alpha_y,
+        transmission_alpha,
+        1e-6,
+        "thin transmission alpha y",
+    );
+    let mut weighted = 0.0_f32;
+    let mut total = 0.0_f32;
+    for layer in &thin_closure.layers {
+        weighted += layer.sample_weight * layer_roughness_squared(&layer.kind);
+        total += layer.sample_weight;
+    }
+    let expected = weighted / total;
+    assert!(
+        expected < 1.0 && expected > 0.0,
+        "the thin transmission arm must lower the average below one"
+    );
+    assert_close(
+        thin_closure.average_roughness_squared(),
+        expected,
+        1e-5,
+        "thin transmission roughness average",
+    );
+
+    // A mixed rough dielectric and diffuse stack averages the microfacet alpha
+    // product with the unit diffuse contribution by their sample weights.
+    let mixed = PrincipledMaterial {
+        base_color: [0.5; 3],
+        roughness: 0.6,
+        ior: 1.5,
+        specular_factor: 1.0,
+        ..PrincipledMaterial::default()
+    };
+    let mixed_closure = PrincipledClosure::evaluate(&mixed, &geometry, true);
+    assert!(
+        mixed_closure
+            .layers
+            .iter()
+            .any(|layer| matches!(layer.kind, LayerKind::Microfacet(_))),
+        "the mixed stack holds a dielectric layer"
+    );
+    assert!(
+        mixed_closure
+            .layers
+            .iter()
+            .any(|layer| matches!(layer.kind, LayerKind::Diffuse { .. })),
+        "the mixed stack holds a diffuse layer"
+    );
+    let mut weighted = 0.0_f32;
+    let mut total = 0.0_f32;
+    for layer in &mixed_closure.layers {
+        weighted += layer.sample_weight * layer_roughness_squared(&layer.kind);
+        total += layer.sample_weight;
+    }
+    let expected = weighted / total;
+    assert!(
+        expected > 0.6_f32.powi(4) && expected < 1.0,
+        "the diffuse weight lifts the average above the pure dielectric value"
+    );
+    assert_close(
+        mixed_closure.average_roughness_squared(),
+        expected,
+        1e-5,
+        "mixed dielectric and diffuse roughness average",
+    );
+}
+
+#[test]
+fn an_infinite_or_overflowing_roughness_total_returns_zero() {
+    // An infinite single layer weight makes the total infinite; the guard
+    // must return zero rather than NaN from the division.
+    let mut infinite = PrincipledClosure::new([1.0; 3], 0.0, 0.0, 1.5, 0.0, 1.0, true);
+    assert_eq!(infinite.layers.len(), 1);
+    infinite.layers[0].sample_weight = f32::INFINITY;
+    assert_eq!(infinite.average_roughness_squared(), 0.0);
+
+    // Two large finite weights whose sum overflows to infinity also return
+    // zero; the shader guard matches this behavior.
+    let mut overflowing = PrincipledClosure::new([1.0; 3], 0.0, 0.0, 1.5, 0.0, 1.0, true);
+    let layer = overflowing.layers[0].clone();
+    overflowing.layers[0].sample_weight = f32::MAX * 0.75;
+    overflowing.layers.push(Layer {
+        sample_weight: f32::MAX * 0.75,
+        ..layer
+    });
+    assert!(
+        overflowing
+            .layers
+            .iter()
+            .map(|layer| layer.sample_weight)
+            .sum::<f32>()
+            .is_infinite()
+    );
+    assert_eq!(overflowing.average_roughness_squared(), 0.0);
 }
 
 #[test]

@@ -4828,3 +4828,181 @@ fn filtered_mips_propagate_across_secondary_bounces() {
         );
     }
 }
+
+/// A sixteen-by-sixteen image with strong differences in every channel, for
+/// testing extension-slot filtering in both encoded and scalar roles.
+fn extension_channels_image() -> TextureImage {
+    let mut rgba = Vec::new();
+    for y in 0..16_u32 {
+        for x in 0..16_u32 {
+            if (x + y) % 2 == 0 {
+                rgba.extend([230, 120, 40, 200]);
+            } else {
+                rgba.extend([20, 200, 240, 60]);
+            }
+        }
+    }
+    TextureImage {
+        name: "extension-channels".to_owned(),
+        width: 16,
+        height: 16,
+        rgba,
+    }
+}
+
+/// An extension material whose emissive slot (encoded) and coat weight slot
+/// (scalar) read the given filter mode.
+fn extension_filtered_scene(
+    image: &TextureImage,
+    filter: TextureFilter,
+    emissive: bool,
+    coat_weight: bool,
+) -> (Scene, Material) {
+    let transform = TextureTransform {
+        offset: [0.17, 0.31],
+        rotation: 0.35,
+        scale: [6000.0, 1500.0],
+    };
+    let wrap = [WrapMode::Repeat; 2];
+    let slot = |enabled: bool| {
+        enabled.then_some(MaterialTextureRef {
+            image: 0,
+            uv_set: 0,
+            wrap,
+            transform,
+            filter,
+        })
+    };
+    let material = Material {
+        name: "extension".to_owned(),
+        base_color: [0.0; 3],
+        metallic: 0.0,
+        roughness: 1.0,
+        specular_factor: 0.0,
+        emissive: [1.0; 3],
+        emission_strength: 1.0,
+        coat_weight: 1.0,
+        coat_roughness: 0.2,
+        emissive_texture: slot(emissive),
+        coat_weight_texture: slot(coat_weight),
+        ..Material::default()
+    };
+    let mut scene = textured_scene(None, None, 0.0, transform, wrap);
+    scene.images = vec![image.clone()];
+    scene.materials[1] = material.clone();
+    (scene, material)
+}
+
+/// Extension texture slots respect their own filter modes on the GPU, and
+/// the CPU sampler produces the same per-slot values.
+#[test]
+fn extension_slot_filters_drive_the_traced_emission_and_match_the_cpu_samples() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = small_furnace_bake(64, 1);
+    let image = extension_channels_image();
+    let derivatives = UvDerivatives {
+        du: [1.0 / 16.0, 0.0],
+        dv: [0.0, 1.0 / 16.0],
+    };
+    let uv = [0.3, 0.3];
+
+    let mut emitted = Vec::new();
+    let mut coated = Vec::new();
+    for filter in [
+        TextureFilter::Nearest,
+        TextureFilter::Trilinear,
+        TextureFilter::Anisotropic,
+    ] {
+        let (emissive_scene, emissive_material) =
+            extension_filtered_scene(&image, filter, true, false);
+        emitted.push(trace_radiance(&device, &queue, &emissive_scene, &bake, 64));
+        let cpu =
+            emissive_material.principled_at_with(uv, std::slice::from_ref(&image), &derivatives);
+        assert!(cpu.emission_color.iter().all(|value| value.is_finite()));
+        assert!(
+            cpu.emission_color.iter().any(|value| *value > 0.0),
+            "the sRGB extension slot must produce an emission sample for {filter}"
+        );
+
+        let (scalar_scene, scalar_material) = extension_filtered_scene(&image, filter, false, true);
+        coated.push(trace_radiance(&device, &queue, &scalar_scene, &bake, 64));
+        let cpu =
+            scalar_material.principled_at_with(uv, std::slice::from_ref(&image), &derivatives);
+        assert!(cpu.coat_weight.is_finite());
+        assert!(
+            cpu.coat_weight > 0.0 && cpu.coat_weight <= 1.0,
+            "the scalar extension slot must produce a bounded coat weight for {filter}"
+        );
+    }
+
+    let max_relative = |a: &[[f32; 4]], b: &[[f32; 4]]| -> f32 {
+        a.iter()
+            .zip(b)
+            .filter(|(first, second)| first[0] > 1e-6 || second[0] > 1e-6)
+            .map(|(first, second)| relative_error(&first[..3], &second[..3]))
+            .fold(0.0_f32, f32::max)
+    };
+    let nearest = &emitted[0];
+    let trilinear = &emitted[1];
+    let anisotropic = &emitted[2];
+    for values in [nearest, trilinear, anisotropic] {
+        assert!(
+            values
+                .iter()
+                .all(|value| value[..3].iter().all(|channel| channel.is_finite())),
+            "the traced extension emission must be finite"
+        );
+        assert!(
+            values.iter().any(|value| value[0] > 0.0),
+            "the emissive extension slot must contribute radiance"
+        );
+    }
+    assert!(
+        max_relative(nearest, trilinear) > 0.01,
+        "the sRGB extension slot must follow its nearest and trilinear filters"
+    );
+    let nearest_scalar = &coated[0];
+    let trilinear_scalar = &coated[1];
+    assert!(
+        max_relative(nearest_scalar, trilinear_scalar) > 1e-3,
+        "the scalar extension slot must follow its nearest and trilinear filters"
+    );
+}
+
+/// A very dark legacy diffuse material has no active closure layer, so both
+/// the GPU and the mirror keep the mip footprint unwidened.
+#[test]
+fn a_dark_legacy_diffuse_material_agrees_with_the_mirror_under_mip_filtering() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = small_furnace_bake(64, 2);
+    let transform = TextureTransform {
+        offset: [0.1, 0.2],
+        rotation: 0.25,
+        scale: [6000.0, 1500.0],
+    };
+    for specular_factor in [0.0, 0.5] {
+        let mut scene = textured_scene(
+            Some(checker_image()),
+            None,
+            0.0,
+            transform,
+            [WrapMode::Repeat; 2],
+        );
+        let ceiling = &mut scene.materials[1];
+        ceiling.base_color = [1.0e-6; 3];
+        ceiling.specular_factor = specular_factor;
+        set_texture_filter(&mut scene, TextureFilter::Trilinear);
+        assert_matches_mirror(
+            &device,
+            &queue,
+            &scene,
+            &bake,
+            64,
+            &format!("dark legacy diffuse specular {specular_factor}"),
+        );
+    }
+}

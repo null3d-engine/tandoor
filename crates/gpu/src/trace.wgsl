@@ -80,7 +80,7 @@ struct Material {
     normal: vec4f,
     // xyz coat normal override, w valid flag.
     coat_normal: vec4f,
-    // Extra texture slots: layer, bucket, packed wrap and spare word.
+    // Extra texture slots: x layer, y bucket, z packed wrap, w filter mode code.
     emissive_meta: vec4u,
     // Emissive map transform.
     emissive_xform: vec4f,
@@ -762,12 +762,55 @@ fn sample_cosine_hemisphere(normal: vec3f, u1: f32, u2: f32) -> DirectionPdf {
     return DirectionPdf(direction, z / PI);
 }
 
+fn gis_nan(value: f32) -> bool {
+    return (bitcast<u32>(value) & 0x7fffffffu) > 0x7f800000u;
+}
+
+fn gis_inf(value: f32) -> bool {
+    return (bitcast<u32>(value) & 0x7fffffffu) == 0x7f800000u;
+}
+
 fn power_heuristic(primary: f32, secondary: f32) -> f32 {
     let primary_sq = primary * primary;
     let secondary_sq = secondary * secondary;
     let total = primary_sq + secondary_sq;
-    if total > 0.0 {
-        return primary_sq / total;
+    let finite_squares = !gis_nan(primary_sq)
+        && !gis_inf(primary_sq)
+        && !gis_nan(secondary_sq)
+        && !gis_inf(secondary_sq)
+        && !gis_inf(total);
+    if finite_squares {
+        if total > 0.0 {
+            return primary_sq / total;
+        }
+        return 0.0;
+    }
+    // A square overflowed or an input is not finite. Treat NaN as zero and
+    // let an infinite input dominate; two infinities share the weight.
+    if gis_nan(primary) || gis_nan(secondary) {
+        return 0.0;
+    }
+    let primary_inf = gis_inf(primary);
+    let secondary_inf = gis_inf(secondary);
+    if primary_inf && secondary_inf {
+        return 0.5;
+    }
+    if primary_inf {
+        return 1.0;
+    }
+    if secondary_inf {
+        return 0.0;
+    }
+    let scale = max(abs(primary), abs(secondary));
+    if scale > 0.0 {
+        let p = primary / scale;
+        let s = secondary / scale;
+        let p_sq = p * p;
+        let s_sq = s * s;
+        let sum = p_sq + s_sq;
+        if sum > 0.0 {
+            return p_sq / sum;
+        }
     }
     return 0.0;
 }
@@ -2738,6 +2781,11 @@ fn micro_eval(bsdf: GMicroBsdf, wi: vec3f, wo: vec3f) -> GMicroEval {
     if cos_ni <= 0.0 || galpha_almost_specular(bsdf.alpha_x, bsdf.alpha_y) || (is_trans && !bsdf.glass) {
         return GMicroEval(vec3f(0.0), 0.0);
     }
+    // A refraction whose IOR is effectively one continues straight through,
+    // independent of the microfacets, so it is a delta with no finite density.
+    if is_trans && abs(bsdf.ior - 1.0) < 1.0e-4 {
+        return GMicroEval(vec3f(0.0), 0.0);
+    }
     var h: vec3f;
     if is_trans {
         h = -(wo * bsdf.ior + wi);
@@ -3024,26 +3072,71 @@ struct PrincipledSample {
 fn slot_coordinate(uv: vec2f, slot_meta: vec4u, transform: vec4f, scale: vec4f) -> vec2f {
     return texture_uv(uv, transform, scale);
 }
-fn slot_base(slot_meta: vec4u, transform: vec4f, scale: vec4f, uv: vec2f) -> vec4f {
+fn slot_base(
+    slot_meta: vec4u,
+    transform: vec4f,
+    scale: vec4f,
+    uv: vec2f,
+    derivatives: UvDerivatives,
+) -> vec4f {
     if slot_meta.x == NO_TEXTURE {
         return vec4f(1.0);
     }
     let rect = vec4f(0.0, 0.0, scale.z, scale.w);
-    return sample_base(slot_meta.y, slot_coordinate(uv, slot_meta, transform, scale), slot_meta.z, rect, i32(slot_meta.x));
+    let moved_derivatives = transform_derivatives(transform, scale, derivatives);
+    return sample_base_filtered(
+        slot_meta.y,
+        slot_coordinate(uv, slot_meta, transform, scale),
+        slot_meta.z,
+        rect,
+        i32(slot_meta.x),
+        slot_meta.w,
+        moved_derivatives,
+    );
 }
-fn slot_base_encoded(slot_meta: vec4u, transform: vec4f, scale: vec4f, uv: vec2f) -> vec4f {
+fn slot_base_encoded(
+    slot_meta: vec4u,
+    transform: vec4f,
+    scale: vec4f,
+    uv: vec2f,
+    derivatives: UvDerivatives,
+) -> vec4f {
     if slot_meta.x == NO_TEXTURE {
         return vec4f(1.0);
     }
     let rect = vec4f(0.0, 0.0, scale.z, scale.w);
-    return sample_base_encoded(slot_meta.y, slot_coordinate(uv, slot_meta, transform, scale), slot_meta.z, rect, i32(slot_meta.x));
+    let moved_derivatives = transform_derivatives(transform, scale, derivatives);
+    return sample_base_encoded_filtered(
+        slot_meta.y,
+        slot_coordinate(uv, slot_meta, transform, scale),
+        slot_meta.z,
+        rect,
+        i32(slot_meta.x),
+        slot_meta.w,
+        moved_derivatives,
+    );
 }
-fn slot_linear(slot_meta: vec4u, transform: vec4f, scale: vec4f, uv: vec2f) -> vec4f {
+fn slot_linear(
+    slot_meta: vec4u,
+    transform: vec4f,
+    scale: vec4f,
+    uv: vec2f,
+    derivatives: UvDerivatives,
+) -> vec4f {
     if slot_meta.x == NO_TEXTURE {
         return vec4f(1.0);
     }
     let rect = vec4f(0.0, 0.0, scale.z, scale.w);
-    return sample_metallic(slot_meta.y, slot_coordinate(uv, slot_meta, transform, scale), slot_meta.z, rect, i32(slot_meta.x));
+    let moved_derivatives = transform_derivatives(transform, scale, derivatives);
+    return sample_metallic_filtered(
+        slot_meta.y,
+        slot_coordinate(uv, slot_meta, transform, scale),
+        slot_meta.z,
+        rect,
+        i32(slot_meta.x),
+        slot_meta.w,
+        moved_derivatives,
+    );
 }
 fn material_principled(material: Material, uv: vec2f, derivatives: UvDerivatives) -> PrincipledSample {
     var base = material.base.rgb;
@@ -3088,35 +3181,35 @@ fn material_principled(material: Material, uv: vec2f, derivatives: UvDerivatives
     }
     var specular_factor = bitcast<f32>(material.buckets.z);
     if material.specular_meta.x != NO_TEXTURE {
-        specular_factor = specular_factor * slot_linear(material.specular_meta, material.specular_xform, material.specular_scale, uv).a;
+        specular_factor = specular_factor * slot_linear(material.specular_meta, material.specular_xform, material.specular_scale, uv, derivatives).a;
     }
     var specular_tint = material.spec.rgb;
     if material.specular_color_meta.x != NO_TEXTURE {
-        specular_tint = specular_tint * slot_base(material.specular_color_meta, material.specular_color_xform, material.specular_color_scale, uv).rgb;
+        specular_tint = specular_tint * slot_base(material.specular_color_meta, material.specular_color_xform, material.specular_color_scale, uv, derivatives).rgb;
     }
     var emission_color = material.params.yzw;
     if material.emissive_meta.x != NO_TEXTURE {
-        emission_color = emission_color * slot_base(material.emissive_meta, material.emissive_xform, material.emissive_scale, uv).rgb;
+        emission_color = emission_color * slot_base(material.emissive_meta, material.emissive_xform, material.emissive_scale, uv, derivatives).rgb;
     }
     var transmission_weight = material.general.z;
     if material.transmission_meta.x != NO_TEXTURE {
-        transmission_weight = transmission_weight * slot_linear(material.transmission_meta, material.transmission_xform, material.transmission_scale, uv).r;
+        transmission_weight = transmission_weight * slot_linear(material.transmission_meta, material.transmission_xform, material.transmission_scale, uv, derivatives).r;
     }
     var coat_weight = material.subsurface_params.z;
     if material.coat_weight_meta.x != NO_TEXTURE {
-        coat_weight = coat_weight * slot_linear(material.coat_weight_meta, material.coat_weight_xform, material.coat_weight_scale, uv).r;
+        coat_weight = coat_weight * slot_linear(material.coat_weight_meta, material.coat_weight_xform, material.coat_weight_scale, uv, derivatives).r;
     }
     var coat_roughness = material.subsurface_params.w;
     if material.coat_roughness_meta.x != NO_TEXTURE {
-        coat_roughness = coat_roughness * slot_linear(material.coat_roughness_meta, material.coat_roughness_xform, material.coat_roughness_scale, uv).g;
+        coat_roughness = coat_roughness * slot_linear(material.coat_roughness_meta, material.coat_roughness_xform, material.coat_roughness_scale, uv, derivatives).g;
     }
     var sheen_roughness = material.sheen.y;
     if material.sheen_roughness_meta.x != NO_TEXTURE {
-        sheen_roughness = sheen_roughness * slot_linear(material.sheen_roughness_meta, material.sheen_roughness_xform, material.sheen_roughness_scale, uv).a;
+        sheen_roughness = sheen_roughness * slot_linear(material.sheen_roughness_meta, material.sheen_roughness_xform, material.sheen_roughness_scale, uv, derivatives).a;
     }
     var sheen_tint = vec3f(material.sheen.z, material.sheen.w, material.sheen2.x);
     if material.sheen_color_meta.x != NO_TEXTURE {
-        sheen_tint = sheen_tint * slot_base(material.sheen_color_meta, material.sheen_color_xform, material.sheen_color_scale, uv).rgb;
+        sheen_tint = sheen_tint * slot_base(material.sheen_color_meta, material.sheen_color_xform, material.sheen_color_scale, uv, derivatives).rgb;
     }
     return PrincipledSample(
         base,
@@ -3222,6 +3315,10 @@ const TABLE_CIE_D65_SPD_OFFSET: u32 = 109843u;
 const SHEEN_RES: u32 = 32u;
 const THIN_FILM_TABLE_SIZE: u32 = 512u;
 const CLOSURE_WEIGHT_CUTOFF: f32 = 1.0e-5;
+// A directional density that dominates any light pdf in the power heuristic.
+// The heuristic squares its inputs, so the value stays below the square root
+// of the f32 maximum.
+const GENERAL_DELTA_MIS_PDF: f32 = 1.0e18;
 const THINFILM_THICKNESS_CUTOFF: f32 = 0.1;
 const BSSRDF_MIN_RADIUS: f32 = 1.0e-8;
 
@@ -3837,6 +3934,8 @@ struct PrincipledClosure {
     diffuse_sample_weight: f32,
     dielectric_sample_weight: f32,
     metal_sample_weight: f32,
+    dielectric_layer: f32,
+    metal_layer: f32,
 }
 
 /// The dielectric specular parameters: eta, F0, Fss and presence.
@@ -4621,6 +4720,8 @@ fn principled_closure(
             average3(diffuse_off),
             0.0,
             0.0,
+            0.0,
+            0.0,
         );
     }
     let metal_present = metallic > CLOSURE_WEIGHT_CUTOFF;
@@ -4632,6 +4733,8 @@ fn principled_closure(
     let specular_factor = bitcast<f32>(material.buckets.z);
     let specular = dielectric_specular_params(max(material.alpha.w, 1.0e-5), specular_factor);
     let has_dielectric = specular.w > 0.5 && weight_after_metal > 0.0;
+    let dielectric_layer = has_dielectric && weight_after_metal >= CLOSURE_WEIGHT_CUTOFF;
+    let metal_layer = metal_present;
     var dielectric_weight = 0.0;
     var dielectric_layer_albedo = 0.0;
     var remaining = weight_after_metal;
@@ -4676,6 +4779,8 @@ fn principled_closure(
         diffuse_sample_weight,
         dielectric_layer_albedo,
         metal_sample_weight,
+        select(0.0, 1.0, dielectric_layer),
+        select(0.0, 1.0, metal_layer),
     );
 }
 
@@ -4856,31 +4961,98 @@ fn widen_dd(prev_d_d: f32, average_roughness_squared: f32) -> f32 {
 
 /// The sample-weighted roughness squared used to widen ray differentials.
 fn closure_average_roughness_squared(closure: PrincipledClosure) -> f32 {
-    let specular_weight = closure.dielectric_sample_weight + closure.metal_sample_weight;
-    let total = closure.diffuse_sample_weight + specular_weight;
-    if total <= 0.0 {
+    // Match the core layer cutoffs: a closure below the weight cutoff has no
+    // layer and must not contribute to the average.
+    let diffuse_weight = select(
+        0.0,
+        closure.diffuse_sample_weight,
+        closure.diffuse_sample_weight >= CLOSURE_WEIGHT_CUTOFF,
+    );
+    let dielectric_weight = select(
+        0.0,
+        closure.dielectric_sample_weight,
+        closure.dielectric_layer > 0.5,
+    );
+    let metal_weight = select(0.0, closure.metal_sample_weight, closure.metal_layer > 0.5);
+    let specular_weight = dielectric_weight + metal_weight;
+    let total = diffuse_weight + specular_weight;
+    if gis_nan(total) || gis_inf(total) || total <= 0.0 {
         return 0.0;
     }
     let roughness = clamp(closure.roughness, 0.0, 1.0);
     let alpha = roughness * roughness;
     let specular_roughness_squared = alpha * alpha;
-    return (closure.diffuse_sample_weight + specular_weight * specular_roughness_squared)
-        / total;
+    return (diffuse_weight + specular_weight * specular_roughness_squared) / total;
 }
 
 /// The sample-weighted roughness squared of a general closure stack used to
-/// widen ray differentials, matching the core closure summary.
+/// widen ray differentials, matching Cycles' `bsdf_get_specular_roughness_squared`.
 fn general_closure_average_roughness_squared(closure: GeneralClosure) -> f32 {
-    let specular_weight = closure.dielectric_sample_weight + closure.metal_sample_weight;
-    let total = closure.diffuse_sample_weight + specular_weight;
+    var weighted = 0.0;
+    var total = 0.0;
+    for (var i = 0u; i < closure.layer_count; i = i + 1u) {
+        let lobe = closure.layers[i];
+        if lobe.sample_weight <= 0.0 {
+            continue;
+        }
+        var roughness_squared = 1.0;
+        if lobe.kind == 3u || lobe.kind == 4u {
+            roughness_squared = lobe.bsdf.alpha_x * lobe.bsdf.alpha_y;
+        }
+        weighted = weighted + lobe.sample_weight * roughness_squared;
+        total = total + lobe.sample_weight;
+    }
+    if gis_nan(total) || gis_inf(total) || total <= 0.0 {
+        return 0.0;
+    }
+    return weighted / total;
+}
+
+/// Whether light from behind the surface can reach a general closure.
+fn general_closure_has_transmission(
+    closure: GeneralClosure,
+    transmission_weight: f32,
+) -> bool {
+    if transmission_weight > CLOSURE_WEIGHT_CUTOFF {
+        return true;
+    }
+    for (var i = 0u; i < closure.layer_count; i = i + 1u) {
+        let lobe = closure.layers[i];
+        if (lobe.kind == 3u && lobe.bsdf.glass) {
+            return true;
+        }
+        if lobe.kind == 4u || lobe.kind == 5u || lobe.kind == 6u {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The directional density of a general closure's layered BSDF mixture.
+///
+/// The transparent delta branch contributes no finite density, so it is omitted.
+/// Layers whose evaluation reports no density, including closed subsurface
+/// transport, add zero.
+fn general_closure_direction_pdf(
+    closure: GeneralClosure,
+    view: vec3f,
+    direction: vec3f,
+) -> f32 {
+    let total = closure.total_sample_weight;
     if total <= 0.0 {
         return 0.0;
     }
-    let roughness = clamp(closure.roughness, 0.0, 1.0);
-    let alpha = roughness * roughness;
-    let specular_roughness_squared = alpha * alpha;
-    return (closure.diffuse_sample_weight + specular_weight * specular_roughness_squared)
-        / total;
+    var pdf = 0.0;
+    for (var i = 0u; i < closure.layer_count; i = i + 1u) {
+        let lobe = closure.layers[i];
+        if lobe.sample_weight <= 0.0 {
+            continue;
+        }
+        pdf = pdf
+            + (lobe.sample_weight / total)
+            * lobe_eval(lobe, view, direction).pdf;
+    }
+    return pdf;
 }
 
 /// The white GGX geometry factor D * G2 / (4 n_i n_o), with the
@@ -6158,6 +6330,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
         var prev_point = primary.point;
         var prev_normal = shading_normal;
         var mis_ray_pdf = 0.0;
+        var mis_has_transmission = false;
         let raw_geometric = normalize(cross(
             triangle.p1.xyz - triangle.p0.xyz,
             triangle.p2.xyz - triangle.p0.xyz,
@@ -6238,7 +6411,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                             root,
                             prev_point,
                             prev_normal,
-                            false,
+                            mis_has_transmission,
                             emitter_index,
                         );
                         let emitter_pdf = emitter_pdf_solid(
@@ -6246,7 +6419,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                             prev_point,
                             prev_normal,
                             lamp.point,
-                            false,
+                            mis_has_transmission,
                         );
                         let mis_weight = power_heuristic(mis_ray_pdf, selection_pdf * emitter_pdf);
                         let forward = clamp_contribution(throughput * emitted * mis_weight);
@@ -6398,6 +6571,15 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                         ray_dP = transferred_dP;
                         ray_dD = widen_dd(ray_dD, general_closure_average_roughness_squared(closure));
                     }
+                    var light_normal = gsafe_normalize_fallback(hit_normal, vec3f(0.0, 0.0, 1.0));
+                    if principled.normal_valid {
+                        light_normal = gsafe_normalize_fallback(principled.normal_override, light_normal);
+                    }
+                    let has_transmission = general_closure_has_transmission(
+                        closure,
+                        principled.transmission_weight,
+                    );
+                    mis_has_transmission = has_transmission;
                     var dispersion_multiplier = vec3f(1.0);
                     if closure.has_dispersion && !spectral {
                         spectral = true;
@@ -6421,8 +6603,8 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                         root,
                         u_selection,
                         hit_point,
-                        hit_normal,
-                        false,
+                        light_normal,
+                        has_transmission,
                     );
                     var light_value = vec3f(0.0);
                     if selection.valid != 0u && selection.pdf > 0.0 {
@@ -6430,15 +6612,31 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                         let emitter = sample_emitter(
                             index,
                             hit_point,
-                            hit_normal,
+                            light_normal,
                             u_emitter_x,
                             u_emitter_y,
-                            false,
+                            has_transmission,
                         );
                         if emitter.valid != 0u {
                             light_value = path_throughput
                                 * (general_nee(closure, hit_point, view, index, emitter)
                                     / selection.pdf);
+                            if u32(lights[index].params3.z) != 0u {
+                                let nee_pdf = selection.pdf
+                                    * emitter_pdf_solid(
+                                        index,
+                                        hit_point,
+                                        light_normal,
+                                        emitter.position,
+                                        has_transmission,
+                                    );
+                                let bsdf_pdf = general_closure_direction_pdf(
+                                    closure,
+                                    view,
+                                    emitter.direction,
+                                );
+                                light_value = light_value * power_heuristic(nee_pdf, bsdf_pdf);
+                            }
                             if lights[index].params2.x > 0.5 && any(light_value > vec3f(0.0)) {
                                 light_value = light_value * shadow_transmission(
                                     hit_point,
@@ -6482,6 +6680,10 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                 origin = hit_point;
                                 source_triangle = hit.triangle;
                                 ray_geometric = select(face_normal, -face_normal, dot(face_normal, direction) >= 0.0);
+                                mis_ray_pdf = GENERAL_DELTA_MIS_PDF;
+                                prev_point = hit_point;
+                                prev_normal = light_normal;
+                                mis_has_transmission = has_transmission;
                                 continue;
                             }
                         } else {
@@ -6587,6 +6789,28 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                                                 exit_emitter,
                                                             )
                                                             / exit_selection.pdf;
+                                                        if u32(lights[exit_index].params3.z) != 0u {
+                                                            let exit_nee_pdf = exit_selection.pdf
+                                                                * emitter_pdf_solid(
+                                                                    exit_index,
+                                                                    exit_state.point,
+                                                                    exit_state.normal,
+                                                                    exit_emitter.position,
+                                                                    false,
+                                                                );
+                                                            let exit_bsdf_pdf = max(
+                                                                dot(
+                                                                    exit_state.normal,
+                                                                    exit_emitter.direction,
+                                                                ),
+                                                                0.0,
+                                                            ) / PI;
+                                                            exit_value = exit_value
+                                                                * power_heuristic(
+                                                                    exit_nee_pdf,
+                                                                    exit_bsdf_pdf,
+                                                                );
+                                                        }
                                                         if lights[exit_index].params2.x > 0.5
                                                             && any(exit_value > vec3f(0.0))
                                                         {
@@ -6628,7 +6852,27 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                                     source_triangle = exit_state.triangle_id;
                                                     ray_geometric = exit_state.geometric;
                                                     diffuse_depth = diffuse_depth + 1u;
-                                                    mis_ray_pdf = 0.0;
+                                                    mis_ray_pdf = max(
+                                                        dot(exit_state.normal, direction),
+                                                        0.0,
+                                                    ) / PI;
+                                                    prev_point = exit_state.point;
+                                                    prev_normal = exit_state.normal;
+                                                    mis_has_transmission = false;
+                                                    if uniforms.texture_mip_filtering != 0u {
+                                                        // The exit samples a cosine hemisphere,
+                                                        // so the direction differential starts
+                                                        // at the diffuse spread while the
+                                                        // position differential keeps the
+                                                        // subsurface entry radius.
+                                                        let spread = average3(lobe.ss_radius);
+                                                        ray_dP = select(
+                                                            0.0,
+                                                            spread,
+                                                            spread > 0.0 && spread < 1.0e30,
+                                                        );
+                                                        ray_dD = widen_dd(0.0, 1.0);
+                                                    }
                                                 }
                                             }
                                         }
@@ -6647,7 +6891,24 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                             origin = hit_point;
                                             source_triangle = hit.triangle;
                                             ray_geometric = select(-face_normal, face_normal, dot(face_normal, direction) >= 0.0);
-                                            mis_ray_pdf = 0.0;
+                                            let lobe_pdf = lobe_eval(
+                                                lobe,
+                                                view,
+                                                direction,
+                                            ).pdf;
+                                            if !(lobe_pdf > 0.0) {
+                                                mis_ray_pdf = GENERAL_DELTA_MIS_PDF;
+                                            } else {
+                                                let sampled_pdf = general_closure_direction_pdf(
+                                                    closure,
+                                                    view,
+                                                    direction,
+                                                );
+                                                mis_ray_pdf = select(0.0, sampled_pdf, sampled_pdf > 0.0);
+                                            }
+                                            prev_point = hit_point;
+                                            prev_normal = light_normal;
+                                            mis_has_transmission = has_transmission;
                                             if lobe.kind == 3u || lobe.kind == 4u {
                                                 specular_depth = specular_depth + 1u;
                                                 taken_specular = true;
@@ -6666,7 +6927,6 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                     break;
                 } else {
                 let hit_surface = material_surface(material, material_uv, hit_uv_derivatives);
-                let view = -direction;
                 let spec_normal =
                     ensure_valid_specular_reflection(face_normal, view, hit_normal);
                 let view_cosine_spec = clamp(dot(spec_normal, view), 0.0, 1.0);
@@ -6930,6 +7190,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 ray_geometric = face_normal;
                 prev_point = hit_point;
                 prev_normal = hit_normal;
+                mis_has_transmission = false;
                 break;
                 }
             }

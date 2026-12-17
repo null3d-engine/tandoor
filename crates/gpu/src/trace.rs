@@ -346,7 +346,8 @@ struct GpuMaterial {
     normal: [f32; 4],
     /// The coat normal override's xyz and a valid flag.
     coat_normal: [f32; 4],
-    /// Each extra texture slot's layer, bucket, wrap packing and spare word.
+    /// Each extra texture slot's layer, bucket, wrap packing and filter mode
+    /// code.
     emissive_meta: [u32; 4],
     emissive_xform: [f32; 4],
     emissive_scale: [f32; 4],
@@ -4031,35 +4032,62 @@ fn write_mip(
     );
 }
 
+/// One material texture role's image placements and bucket sides, as the
+/// material record builder reads them.
+struct RoleLayout {
+    placements: Vec<Option<(u32, u32)>>,
+    bucket_sides: Vec<u32>,
+}
+
+impl RoleLayout {
+    /// The layout of an uploaded role.
+    fn from_uploaded(role: &UploadedRole) -> Self {
+        Self {
+            placements: role.placements.clone(),
+            bucket_sides: role.buckets.iter().map(|bucket| bucket.side).collect(),
+        }
+    }
+}
+
 /// Build the GPU's material records from the shared material model.
 fn material_records(scene: &Scene, textures: &UploadedTextures) -> Vec<GpuMaterial> {
+    material_records_for(
+        scene,
+        &RoleLayout::from_uploaded(&textures.base),
+        &RoleLayout::from_uploaded(&textures.metallic),
+    )
+}
+
+/// Build the GPU's material records from the two roles' layouts.
+fn material_records_for(
+    scene: &Scene,
+    base_role: &RoleLayout,
+    metallic_role: &RoleLayout,
+) -> Vec<GpuMaterial> {
     scene
         .materials
         .iter()
         .map(|material| {
             let (base_layer, base_bucket, base_rect) =
-                texture_record(scene, &textures.base, material.base_color_texture);
-            let (metallic_layer, metallic_bucket, metallic_rect) = texture_record(
-                scene,
-                &textures.metallic,
-                material.metallic_roughness_texture,
-            );
+                texture_record(scene, base_role, material.base_color_texture);
+            let (metallic_layer, metallic_bucket, metallic_rect) =
+                texture_record(scene, metallic_role, material.metallic_roughness_texture);
             let (emissive_meta, emissive_xform, emissive_scale) =
-                slot_record(scene, &textures.base, material.emissive_texture);
+                slot_record(scene, base_role, material.emissive_texture);
             let (specular_color_meta, specular_color_xform, specular_color_scale) =
-                slot_record(scene, &textures.base, material.specular_color_texture);
+                slot_record(scene, base_role, material.specular_color_texture);
             let (specular_meta, specular_xform, specular_scale) =
-                slot_record(scene, &textures.metallic, material.specular_texture);
+                slot_record(scene, metallic_role, material.specular_texture);
             let (transmission_meta, transmission_xform, transmission_scale) =
-                slot_record(scene, &textures.metallic, material.transmission_texture);
+                slot_record(scene, metallic_role, material.transmission_texture);
             let (coat_weight_meta, coat_weight_xform, coat_weight_scale) =
-                slot_record(scene, &textures.metallic, material.coat_weight_texture);
+                slot_record(scene, metallic_role, material.coat_weight_texture);
             let (coat_roughness_meta, coat_roughness_xform, coat_roughness_scale) =
-                slot_record(scene, &textures.metallic, material.coat_roughness_texture);
+                slot_record(scene, metallic_role, material.coat_roughness_texture);
             let (sheen_color_meta, sheen_color_xform, sheen_color_scale) =
-                slot_record(scene, &textures.base, material.sheen_color_texture);
+                slot_record(scene, base_role, material.sheen_color_texture);
             let (sheen_roughness_meta, sheen_roughness_xform, sheen_roughness_scale) =
-                slot_record(scene, &textures.metallic, material.sheen_roughness_texture);
+                slot_record(scene, metallic_role, material.sheen_roughness_texture);
             let normal = material.normal.unwrap_or([0.0; 3]);
             let coat_normal = material.coat_normal.unwrap_or([0.0; 3]);
             GpuMaterial {
@@ -4221,14 +4249,17 @@ fn length3(v: [f32; 3]) -> f32 {
 /// One extra texture slot's metadata, transform and scale with rectangle size.
 fn slot_record(
     scene: &Scene,
-    role: &UploadedRole,
+    role: &RoleLayout,
     texture: Option<MaterialTextureRef>,
 ) -> ([u32; 4], [f32; 4], [f32; 4]) {
     let (layer, bucket, rect) = texture_record(scene, role, texture);
     let xform = transform_record(texture);
     let scale = scale_record(texture);
+    let filter = texture.map_or(TextureFilter::Level0EncodedBilinear.code(), |texture| {
+        texture.filter.code()
+    });
     (
-        [layer, bucket, pack_wrap(texture), 0],
+        [layer, bucket, pack_wrap(texture), filter],
         xform,
         [scale[0], scale[1], rect[2], rect[3]],
     )
@@ -4237,7 +4268,7 @@ fn slot_record(
 /// One material texture's layer, bucket and rectangle.
 fn texture_record(
     scene: &Scene,
-    role: &UploadedRole,
+    role: &RoleLayout,
     texture: Option<MaterialTextureRef>,
 ) -> (u32, u32, [f32; 4]) {
     let Some(texture) = texture else {
@@ -4246,7 +4277,7 @@ fn texture_record(
     let Some((bucket, layer)) = role.placements[texture.image as usize] else {
         return (NO_TEXTURE, 0, [0.0, 0.0, 1.0, 1.0]);
     };
-    let side = role.buckets[bucket as usize].side;
+    let side = role.bucket_sides[bucket as usize];
     (
         layer,
         bucket,
@@ -5668,5 +5699,98 @@ mod tests {
         assert_eq!(bucket.side, 8);
         assert_eq!(bucket.mip_levels, 4);
         assert_eq!(bucket.bytes, (64 + 16 + 4 + 1) * 4);
+    }
+
+    #[test]
+    fn each_extra_texture_slot_carries_its_filter_code() {
+        let image = TextureImage {
+            name: "slot".to_owned(),
+            width: 4,
+            height: 4,
+            rgba: vec![255; 4 * 4 * 4],
+        };
+        let texture = |filter| MaterialTextureRef {
+            image: 0,
+            uv_set: 0,
+            wrap: [WrapMode::Repeat; 2],
+            transform: TextureTransform::default(),
+            filter,
+        };
+        let filters = [
+            TextureFilter::Level0EncodedBilinear,
+            TextureFilter::Trilinear,
+            TextureFilter::Anisotropic,
+            TextureFilter::Nearest,
+            TextureFilter::Trilinear,
+            TextureFilter::Nearest,
+            TextureFilter::Anisotropic,
+            TextureFilter::Nearest,
+            TextureFilter::Trilinear,
+            TextureFilter::Anisotropic,
+        ];
+        let material = Material {
+            name: "filtered-slots".to_owned(),
+            base_color_texture: Some(texture(filters[0])),
+            metallic_roughness_texture: Some(texture(filters[1])),
+            emissive_texture: Some(texture(filters[2])),
+            specular_color_texture: Some(texture(filters[3])),
+            specular_texture: Some(texture(filters[4])),
+            transmission_texture: Some(texture(filters[5])),
+            coat_weight_texture: Some(texture(filters[6])),
+            coat_roughness_texture: Some(texture(filters[7])),
+            sheen_color_texture: Some(texture(filters[8])),
+            sheen_roughness_texture: Some(texture(filters[9])),
+            ..Material::default()
+        };
+        let scene = Scene {
+            meshes: Vec::new(),
+            materials: vec![material, Material::default()],
+            images: vec![image],
+            triangle_count: 0,
+        };
+        let layout = |base: bool| {
+            let plan = plan_role(&scene, base, "test").expect("the image plans");
+            RoleLayout {
+                placements: plan.placements,
+                bucket_sides: plan.buckets.iter().map(|bucket| bucket.side).collect(),
+            }
+        };
+        let records = material_records_for(&scene, &layout(true), &layout(false));
+        let record = &records[0];
+        assert_eq!(record.filter_mode[0], filters[0].code());
+        assert_eq!(record.filter_mode[1], filters[1].code());
+        for (name, meta, filter) in [
+            ("emissive", record.emissive_meta, filters[2]),
+            ("specular color", record.specular_color_meta, filters[3]),
+            ("specular", record.specular_meta, filters[4]),
+            ("transmission", record.transmission_meta, filters[5]),
+            ("coat weight", record.coat_weight_meta, filters[6]),
+            ("coat roughness", record.coat_roughness_meta, filters[7]),
+            ("sheen color", record.sheen_color_meta, filters[8]),
+            ("sheen roughness", record.sheen_roughness_meta, filters[9]),
+        ] {
+            assert_ne!(meta[0], NO_TEXTURE, "the {name} slot has a layer");
+            assert_eq!(meta[3], filter.code(), "the {name} slot's filter code");
+        }
+        // A material without extra slots writes the reference filter code.
+        let empty = &records[1];
+        assert_eq!(empty.filter_mode, [0, 0, 0, 0]);
+        for (name, meta) in [
+            ("emissive", empty.emissive_meta),
+            ("specular color", empty.specular_color_meta),
+            ("specular", empty.specular_meta),
+            ("transmission", empty.transmission_meta),
+            ("coat weight", empty.coat_weight_meta),
+            ("coat roughness", empty.coat_roughness_meta),
+            ("sheen color", empty.sheen_color_meta),
+            ("sheen roughness", empty.sheen_roughness_meta),
+        ] {
+            assert_eq!(meta[0], NO_TEXTURE, "the {name} slot has no layer");
+            assert_eq!(
+                meta[3],
+                TextureFilter::Level0EncodedBilinear.code(),
+                "the absent {name} slot writes the reference filter code"
+            );
+        }
     }
 }

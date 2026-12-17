@@ -1005,21 +1005,28 @@ impl PrincipledClosure {
 
     /// The sample-weighted roughness squared used to widen ray differentials.
     ///
-    /// A diffuse closure counts as one, as in Cycles; a microfacet closure
-    /// counts its alpha product, roughness squared squared. The weights are
-    /// the closure sample weights, so a mirror or smooth specular surface
-    /// leaves the direction spread unchanged while a rough or diffuse surface
-    /// widens it.
+    /// Each active closure layer contributes its sample weight times its
+    /// roughness squared: the alpha product for the microfacet and thin-wall
+    /// transmission layers, and one for every other kind, matching Cycles'
+    /// `bsdf_get_specular_roughness_squared`. A mirror or smooth specular
+    /// surface therefore leaves the direction spread unchanged while a rough
+    /// or diffuse surface widens it.
     pub fn average_roughness_squared(&self) -> f32 {
-        let specular_weight = self.dielectric_sample_weight + self.metal_sample_weight;
-        let total = self.diffuse_sample_weight + specular_weight;
-        if total.is_nan() || total <= 0.0 {
+        let mut sum = 0.0_f32;
+        let mut total = 0.0_f32;
+        for layer in &self.layers {
+            let roughness_squared = match &layer.kind {
+                LayerKind::Microfacet(bsdf) => bsdf.alpha_x * bsdf.alpha_y,
+                LayerKind::ThinTransmission { bsdf } => bsdf.alpha_x * bsdf.alpha_y,
+                _ => 1.0,
+            };
+            sum += layer.sample_weight * roughness_squared;
+            total += layer.sample_weight;
+        }
+        if !total.is_finite() || total <= 0.0 {
             return 0.0;
         }
-        let roughness = self.roughness.clamp(0.0, 1.0);
-        let alpha = roughness * roughness;
-        let specular_roughness_squared = alpha * alpha;
-        (self.diffuse_sample_weight + specular_weight * specular_roughness_squared) / total
+        sum / total
     }
 
     /// Evaluate every active BSDF closure at `wo` and return the weighted,
