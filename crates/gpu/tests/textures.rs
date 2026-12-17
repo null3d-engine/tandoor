@@ -534,6 +534,54 @@ fn primary_weights(
     chart_weights(point, uvs)
 }
 
+/// The minimum distance for a gather ray in the mirror.
+const PATH_T_MIN: f32 = 1e-5;
+
+/// Whether a ray leaving a surface point meets its own source triangle, using
+/// the edge half-spaces and ignoring the hit distance.
+fn ray_hits_self(origin: [f32; 3], direction: [f32; 3], positions: [[f32; 3]; 3]) -> bool {
+    let v0 = sub(positions[0], origin);
+    let v1 = sub(positions[1], origin);
+    let v2 = sub(positions[2], origin);
+    let e0 = sub(v2, v0);
+    let e1 = sub(v0, v1);
+    let e2 = sub(v1, v2);
+    let u = dot(cross(add(v2, v0), e0), direction);
+    let v = dot(cross(add(v0, v1), e1), direction);
+    let w = dot(cross(add(v1, v2), e2), direction);
+    let eps = f32::EPSILON * (u + v + w).abs();
+    u.min(v).min(w) >= eps || u.max(v).max(w) <= -eps
+}
+
+/// The integer-bit offset along a geometric normal, from Cycles `ray_offset`.
+fn ray_offset_bits(point: [f32; 3], normal: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|axis| {
+        let of = (256.0 * normal[axis]) as i32;
+        let step = if point[axis] < 0.0 { -of } else { of };
+        let bits = (point[axis].to_bits() as i32).wrapping_add(step);
+        let shifted = f32::from_bits(bits as u32);
+        if point[axis].abs() < 1.0 / 32.0 {
+            point[axis] + (1.0 / 65536.0) * normal[axis]
+        } else {
+            shifted
+        }
+    })
+}
+
+/// The start of a gather ray, following Cycles `integrate_surface_ray_offset`.
+fn path_ray_origin(
+    point: [f32; 3],
+    direction: [f32; 3],
+    geometric: [f32; 3],
+    positions: [[f32; 3]; 3],
+) -> [f32; 3] {
+    if ray_hits_self(point, direction, positions) {
+        point
+    } else {
+        ray_offset_bits(point, geometric)
+    }
+}
+
 /// The CPU mirror of the kernel's indirect path.
 ///
 /// It walks the same hierarchy with the same random sequence, samples the same
@@ -754,26 +802,45 @@ impl<'a> Mirror<'a> {
             let mut rng = Random::new(sample_state(seed, path));
             let kind = used[slot];
             let mut origin = point;
-            let mut shading_normal = normal;
+            let shading_normal = normal;
+            let primary_positions = self.triangles[texel.triangle as usize];
+            let primary_geometric = normalize(cross(
+                sub(primary_positions[1], primary_positions[0]),
+                sub(primary_positions[2], primary_positions[0]),
+            ));
+            let mut ray_geometric = if dot(primary_geometric, normal) < 0.0 {
+                mul(primary_geometric, -1.0)
+            } else {
+                primary_geometric
+            };
+            let mut source_triangle = texel.triangle;
             let mut throughput = [1.0_f32; 3];
             // The primary surface's own BSDF is excluded, so the first
             // direction is cosine-weighted.
             let mut direction = cosine_hemisphere(shading_normal, rng.uniform(), rng.uniform());
             let mut ended = false;
             for _ in 0..bounces {
-                let mut ray_origin = add(origin, mul(shading_normal, 1e-4));
+                let mut ray_origin = path_ray_origin(
+                    origin,
+                    direction,
+                    ray_geometric,
+                    self.triangles[source_triangle as usize],
+                );
                 let mut transparent_hits = 0_u32;
                 loop {
                     let ray = Ray {
                         origin: ray_origin,
                         direction,
-                        t_min: 1e-4,
+                        t_min: PATH_T_MIN,
                         t_max: 1e30,
                     };
-                    let Some(hit) =
-                        self.bvh
-                            .intersect(&self.triangles, &self.masks, &ray, GATHER_CULL)
-                    else {
+                    let Some(hit) = self.bvh.intersect_excluding(
+                        &self.triangles,
+                        &self.masks,
+                        &ray,
+                        GATHER_CULL,
+                        Some(source_triangle),
+                    ) else {
                         ended = true;
                         break;
                     };
@@ -820,6 +887,8 @@ impl<'a> Mirror<'a> {
                             break;
                         }
                         transparent_hits += 1;
+                        source_triangle = hit.triangle;
+                        ray_geometric = face_normal;
                         ray_origin = add(hit_point, mul(direction, 1e-4));
                         continue;
                     }
@@ -998,7 +1067,8 @@ impl<'a> Mirror<'a> {
                     }
 
                     origin = hit_point;
-                    shading_normal = hit_normal;
+                    source_triangle = hit.triangle;
+                    ray_geometric = face_normal;
                     break;
                 }
                 if ended {
@@ -1915,6 +1985,17 @@ fn the_secondary_specular_normal_follows_cycles_bump_correction() {
         256,
         "the tilted glossy ceiling",
     );
+}
+
+#[test]
+fn a_tilted_smooth_surface_gather_path_matches_the_mirror() {
+    // The tilted ceiling's smooth normal differs from its geometric normal,
+    // so its gather rays take the explicit Cycles path-ray offset rule.
+    let material = continuation_material("ceiling", [0.8; 3], 0.0);
+    let scene = tilted_secondary_scene(material);
+    let mut bake = tilted_secondary_bake(64, 1);
+    bake.groups[0].mode = LightMode::Indirect;
+    compare_with_mirror(&scene, &bake, 64, "the tilted diffuse secondary");
 }
 
 /// Trace a furnace scene on both paths and compare a sample of texels with the
@@ -3658,6 +3739,104 @@ fn the_indirect_transparent_cap_bounds_a_stack() {
             eprintln!("{planes} planes hardware: worst texel {worst:.3e}, mean {mean_error:.3e}");
         }
     }
+}
+
+#[test]
+fn a_gather_ray_uses_the_cycles_offset_and_ignores_zero_distance_overlaps() {
+    // A vertical triangle with geometric normal +x and a smooth normal tilted
+    // away from it. A path ray from a point on the triangle meets its own
+    // source triangle, so it starts at the exact point and skips that source.
+    let positions = [[1.0_f32, -1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 0.0, 1.0]];
+    let geometric = normalize(cross(
+        sub(positions[1], positions[0]),
+        sub(positions[2], positions[0]),
+    ));
+    assert!(dot(geometric, [1.0, 0.0, 0.0]) > 0.999);
+    let smooth = normalize([0.6, 0.8, 0.0]);
+    let inside = [1.0_f32, 0.0, 0.0];
+    let direction = normalize([1.0, 0.2, 0.1]);
+    assert!(
+        ray_hits_self(inside, direction, positions),
+        "a ray from an interior point meets its own triangle"
+    );
+    assert_eq!(
+        path_ray_origin(inside, direction, geometric, positions),
+        inside,
+        "the self-hit branch keeps the exact point"
+    );
+
+    // A point a float step outside the triangle misses it, so the branch that
+    // offsets the ray uses the integer-bit offset along the geometric normal.
+    let outside = [1.0_f32, -1.0 - 1e-5, 0.0];
+    assert!(
+        !ray_hits_self(outside, direction, positions),
+        "a point outside the triangle does not meet it"
+    );
+    let offset = path_ray_origin(outside, direction, geometric, positions);
+    assert_eq!(
+        offset,
+        ray_offset_bits(outside, geometric),
+        "the miss branch uses the geometric-normal bit offset"
+    );
+    assert!(
+        offset[0] > outside[0],
+        "the bit offset moves along the geometric normal"
+    );
+    let old_offset = add(outside, mul(smooth, 1e-4));
+    assert!(
+        offset != old_offset,
+        "the path ray must not use the old shading-normal offset"
+    );
+
+    // The source triangle is skipped and the path minimum ignores a zero
+    // distance hit on the source. The same ray does meet it without either.
+    let source_masks = [SHADOW_MASK; 1];
+    let source_bvh = Bvh::build(&[positions]);
+    let path_ray = Ray {
+        origin: inside,
+        direction,
+        t_min: PATH_T_MIN,
+        t_max: 1e30,
+    };
+    assert!(
+        source_bvh
+            .intersect_excluding(&[positions], &source_masks, &path_ray, GATHER_CULL, Some(0))
+            .is_none(),
+        "the skipped source triangle does not hit the path ray"
+    );
+    let zero_ray = Ray {
+        t_min: 0.0,
+        ..path_ray
+    };
+    assert!(
+        source_bvh
+            .intersect(&[positions], &source_masks, &zero_ray, GATHER_CULL)
+            .is_some(),
+        "without the path minimum and skip the source is a hit"
+    );
+
+    // A second coplanar triangle covers the same point. Both are at zero
+    // distance, so the positive path minimum must ignore both.
+    let overlap = [[1.0_f32, -2.0, 2.0], [1.0, 0.0, -2.0], [1.0, 2.0, 2.0]];
+    let triangles = [positions, overlap];
+    let masks = [SHADOW_MASK; 2];
+    let overlap_bvh = Bvh::build(&triangles);
+    assert!(
+        overlap_bvh
+            .intersect(&triangles, &masks, &path_ray, GATHER_CULL)
+            .is_none(),
+        "the coplanar zero-distance overlap must stay ignored"
+    );
+    let zero_overlap_ray = Ray {
+        t_min: 0.0,
+        ..path_ray
+    };
+    assert!(
+        overlap_bvh
+            .intersect(&triangles, &masks, &zero_overlap_ray, GATHER_CULL)
+            .is_some(),
+        "the guard is what ignores the zero-distance overlap"
+    );
 }
 
 /// A floor with tilted smooth normals under a grazing emitter, with an

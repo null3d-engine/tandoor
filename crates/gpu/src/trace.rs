@@ -167,6 +167,65 @@ fn trace_shadow_ray(
     }
     return Hit(1u, triangle, recomputed.bary, recomputed.front);
 }
+
+/// A gather ray skips its source triangle and uses the small positive path
+/// minimum. The opaque query is the fast path; only a committed source hit
+/// falls back to a candidate walk that ignores it.
+fn trace_path_ray(
+    origin: vec3f,
+    direction: vec3f,
+    t_max: f32,
+    mask: u32,
+    excluded_triangle: u32,
+) -> Hit {
+    var query: ray_query;
+    rayQueryInitialize(
+        &query,
+        accel,
+        RayDesc(0u, mask, PATH_T_MIN, t_max, origin, direction),
+    );
+    while rayQueryProceed(&query) {}
+    var intersection = rayQueryGetCommittedIntersection(&query);
+    if intersection.kind == RAY_QUERY_INTERSECTION_NONE {
+        return miss();
+    }
+    var triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
+    if triangle == excluded_triangle {
+        var walk: ray_query;
+        rayQueryInitialize(
+            &walk,
+            accel,
+            RayDesc(RAY_FLAG_FORCE_NO_OPAQUE, mask, PATH_T_MIN, t_max, origin, direction),
+        );
+        while rayQueryProceed(&walk) {
+            let candidate = rayQueryGetCandidateIntersection(&walk);
+            if candidate.kind == RAY_QUERY_INTERSECTION_TRIANGLE {
+                let id = triangle_starts[candidate.instance_index] + candidate.primitive_index;
+                if id != excluded_triangle {
+                    rayQueryConfirmIntersection(&walk);
+                }
+            }
+        }
+        intersection = rayQueryGetCommittedIntersection(&walk);
+        if intersection.kind == RAY_QUERY_INTERSECTION_NONE {
+            return miss();
+        }
+        triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
+    }
+    if triangle == excluded_triangle
+        || (triangles[triangle].info.z & AMBIGUOUS_FLAG) != 0u
+    {
+        return software_trace_path(origin, direction, t_max, mask, excluded_triangle);
+    }
+    let recomputed = intersect_triangle_from(origin, direction, triangles[triangle], PATH_T_MIN);
+    if recomputed.hit == 0u {
+        return software_trace_path(origin, direction, t_max, mask, excluded_triangle);
+    }
+    if near_edge_tie(triangles[triangle], recomputed.bary, recomputed.t) {
+        return software_trace_path(origin, direction, t_max, mask, excluded_triangle);
+    }
+    return Hit(1u, triangle, recomputed.bary, recomputed.front);
+}
 "#;
 
 /// The software variant walks the binary hierarchy in the shared source.
@@ -183,6 +242,16 @@ fn trace_shadow_ray(
     excluded_triangle: u32,
 ) -> Hit {
     return software_trace_shadow(origin, direction, t_max, cull_mask, excluded_triangle);
+}
+
+fn trace_path_ray(
+    origin: vec3f,
+    direction: vec3f,
+    t_max: f32,
+    cull_mask: u32,
+    excluded_triangle: u32,
+) -> Hit {
+    return software_trace_path(origin, direction, t_max, cull_mask, excluded_triangle);
 }
 "#;
 
