@@ -25,6 +25,7 @@ use tandoor_core::bake::{BakeDescription, LightMode, PageLights};
 use tandoor_core::bvh::{Bvh, LEAF_FLAG};
 use tandoor_core::direction::DirectionLight;
 use tandoor_core::light::{Extent, LightSet, kind_index};
+use tandoor_core::light_tree::{LightTree, TreeNodeKind};
 use tandoor_core::raster::Rasterised;
 use tandoor_core::scene::{Material, Scene};
 use tandoor_core::texture::{MaterialTextureRef, TextureImage, WrapMode};
@@ -337,10 +338,35 @@ struct GpuLight {
     /// The shadow flag, a spare word (the range is not applied), and the
     /// area's width and height.
     params2: [f32; 4],
-    /// The selection weight, a spare word, the emitter extent and a spare
-    /// word. The direct/indirect split lives in the direct table and the kind
-    /// order, not in this record.
+    /// The indirect tree emitter index, a spare word, the emitter extent and
+    /// a spare word.
     params3: [f32; 4],
+}
+
+/// The packed Cycles light tree node, matching the shader's `LightTreeNode`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+struct GpuLightTreeNode {
+    /// xyz bounding minimum, w energy.
+    bbox_min: [f32; 4],
+    /// xyz bounding maximum, w theta_o.
+    bbox_max: [f32; 4],
+    /// xyz cone axis, w theta_e.
+    bcone_axis: [f32; 4],
+    /// x node type (0 inner, 1 leaf, 2 distant), y left or first emitter, z
+    /// right or emitter count, w bit trail.
+    link: [u32; 4],
+}
+
+/// The packed Cycles light tree emitter, matching the shader's
+/// `LightTreeEmitter`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+struct GpuLightTreeEmitter {
+    /// x energy, y theta_o, z theta_e.
+    cone_energy: [f32; 4],
+    /// x light index, y bit trail.
+    info: [u32; 4],
 }
 
 #[repr(C)]
@@ -385,8 +411,13 @@ struct Uniforms {
     debug_record_limit: u32,
     /// One when a path may carry specular transport.
     specular_transport: u32,
+    /// Root index of the indirect light tree, or u32::MAX when empty.
+    light_tree_root: u32,
+    /// Root index of the direct light tree, or u32::MAX when empty.
+    direct_tree_root: u32,
+    /// The number of selected finite lights that can be forward-hit.
+    finite_light_count: u32,
     padding0: u32,
-    padding1: u32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -440,8 +471,8 @@ pub struct ProbeHit {
 
 /// The floats in one per-path diagnostic record.
 ///
-/// The slots are the page, path, bounce, light kind, choice index and choice
-/// inverse (0 to 5), the sampled light contribution RGB (6 to 8), the diffuse
+/// The slots are the page, path, bounce, a spare, the chosen light and its
+/// selection inverse (0 to 5), the sampled light contribution RGB (6 to 8), the diffuse
 /// albedo RGB (9 to 11), the specular lobe RGB (12 to 14), the path throughput
 /// RGB (15 to 17), the value entering the shadow and clamp step RGB (18 to 20),
 /// the sampled RGB (21 to 23), the hit point xyz (24 to 26), the hit normal xyz
@@ -1068,8 +1099,10 @@ fn trace_page_batched(
                     debug_path_limit: trace.debug_path_limit,
                     debug_record_limit: trace.debug_record_limit,
                     specular_transport: u32::from(inputs.bake.settings.specular_transport),
+                    light_tree_root: trace.light_tree_root,
+                    direct_tree_root: trace.direct_tree_root,
+                    finite_light_count: trace.finite_light_count,
                     padding0: 0,
-                    padding1: 0,
                 };
 
                 gpu_scope(device, "a trace dispatch", || {
@@ -1488,8 +1521,10 @@ fn trace_direction(
                 debug_path_limit: 0,
                 debug_record_limit: 0,
                 specular_transport: 0,
+                light_tree_root: NO_TREE_ROOT,
+                direct_tree_root: NO_TREE_ROOT,
+                finite_light_count: 0,
                 padding0: 0,
-                padding1: 0,
             };
             expected += (chunk_end - chunk_start) as u64;
 
@@ -1784,10 +1819,16 @@ struct GpuTrace {
     /// The Cycles Principled closure lookup tables.
     closure_tables: Buffer,
     lights: Buffer,
-    /// For each kind, the first index in the order and its count.
-    kind_info: Buffer,
-    /// The light indices grouped by kind, then the direct-pass light indices.
-    kind_order: Buffer,
+    /// The flatten light tree nodes for the indirect and direct trees.
+    tree_nodes: Buffer,
+    /// The flattened light tree emitters for the indirect and direct trees.
+    tree_emitters: Buffer,
+    /// The indirect tree's root index, or u32::MAX when it is empty.
+    light_tree_root: u32,
+    /// The direct tree's root index, or u32::MAX when it is empty.
+    direct_tree_root: u32,
+    /// The number of selected finite lights that can be forward-hit.
+    finite_light_count: u32,
     /// The direction page's valid texels, or an empty placeholder.
     direction_texels: Buffer,
     /// The direction lights, or an empty placeholder.
@@ -1894,16 +1935,31 @@ impl GpuTrace {
             bytemuck::cast_slice(&tandoor_core::closure::closure_table_values()),
         );
         let light_buffer = create_storage(device, "lights", bytemuck::cast_slice(&tables.records));
-        let kind_info_buffer =
-            create_storage(device, "kind info", bytemuck::cast_slice(&tables.kind_info));
-        let mut light_order =
-            Vec::with_capacity(tables.kind_order.len() + tables.direct_lights.len());
-        light_order.extend_from_slice(&tables.kind_order);
-        light_order.extend_from_slice(&tables.direct_lights);
-        let kind_order_buffer = if light_order.is_empty() {
-            empty_storage(device, "kind order")
+        let tree_nodes_buffer = if tables.nodes.is_empty() {
+            create_storage(
+                device,
+                "light tree nodes placeholder",
+                &vec![0_u8; std::mem::size_of::<GpuLightTreeNode>()],
+            )
         } else {
-            create_storage(device, "light order", bytemuck::cast_slice(&light_order))
+            create_storage(
+                device,
+                "light tree nodes",
+                bytemuck::cast_slice(&tables.nodes),
+            )
+        };
+        let tree_emitters_buffer = if tables.emitters.is_empty() {
+            create_storage(
+                device,
+                "light tree emitters placeholder",
+                &vec![0_u8; std::mem::size_of::<GpuLightTreeEmitter>()],
+            )
+        } else {
+            create_storage(
+                device,
+                "light tree emitters",
+                bytemuck::cast_slice(&tables.emitters),
+            )
         };
         let direction_records = inputs
             .direction
@@ -2091,8 +2147,19 @@ impl GpuTrace {
             materials: material_buffer,
             closure_tables,
             lights: light_buffer,
-            kind_info: kind_info_buffer,
-            kind_order: kind_order_buffer,
+            tree_nodes: tree_nodes_buffer,
+            tree_emitters: tree_emitters_buffer,
+            light_tree_root: tables.indirect_root,
+            direct_tree_root: tables.direct_root,
+            finite_light_count: tables
+                .records
+                .iter()
+                .filter(|light| {
+                    light.params[3] > 0.0
+                        && (light.params3[2] == 1.0 || light.params3[2] == 2.0)
+                        && (light.color[0] != 0.0 || light.color[1] != 0.0 || light.color[2] != 0.0)
+                })
+                .count() as u32,
             direction_texels,
             direction_lights,
             direction_count: direction_records.len() as u32,
@@ -2103,7 +2170,7 @@ impl GpuTrace {
             bvh,
             bvh_seconds,
             light_count: tables.records.len() as u32,
-            direct_count: tables.direct_lights.len() as u32,
+            direct_count: tables.direct_count,
             software,
             debug_texels,
             debug_records,
@@ -2172,11 +2239,11 @@ impl GpuTrace {
                 },
                 BindGroupEntry {
                     binding: 13,
-                    resource: self.kind_info.as_entire_binding(),
+                    resource: self.tree_nodes.as_entire_binding(),
                 },
                 BindGroupEntry {
                     binding: 14,
-                    resource: self.kind_order.as_entire_binding(),
+                    resource: self.tree_emitters.as_entire_binding(),
                 },
                 BindGroupEntry {
                     binding: 20,
@@ -3254,24 +3321,88 @@ fn create_pipeline(
     })
 }
 
-/// The light records and the small index tables that selection reads.
+/// The light records and the flattened light trees the kernel reads.
 struct LightTables {
     records: Vec<GpuLight>,
-    /// For each kind, its first index in `order` and then its count.
-    kind_info: [u32; 8],
-    /// The light indices grouped by kind.
-    kind_order: Vec<u32>,
-    /// The indices of the lights that the direct pass samples.
-    direct_lights: Vec<u32>,
+    nodes: Vec<GpuLightTreeNode>,
+    emitters: Vec<GpuLightTreeEmitter>,
+    indirect_root: u32,
+    direct_root: u32,
+    direct_count: u32,
 }
 
-/// Build the GPU's light records from the page's resolved lights.
+const NO_TREE_ROOT: u32 = u32::MAX;
+
+fn append_tree(
+    tree: &LightTree,
+    node_offset: u32,
+    emitter_offset: u32,
+    nodes: &mut Vec<GpuLightTreeNode>,
+    emitters: &mut Vec<GpuLightTreeEmitter>,
+) -> u32 {
+    let Some(root) = tree.root else {
+        return NO_TREE_ROOT;
+    };
+    for node in &tree.nodes {
+        let (node_type, a, b) = match node.kind {
+            TreeNodeKind::Inner { left, right } => {
+                (0_u32, left as u32 + node_offset, right as u32 + node_offset)
+            }
+            TreeNodeKind::Leaf { first, count } => {
+                (1_u32, first as u32 + emitter_offset, count as u32)
+            }
+            TreeNodeKind::Distant { first, count } => {
+                (2_u32, first as u32 + emitter_offset, count as u32)
+            }
+        };
+        nodes.push(GpuLightTreeNode {
+            bbox_min: [
+                node.measure.bbox.min[0],
+                node.measure.bbox.min[1],
+                node.measure.bbox.min[2],
+                node.measure.energy,
+            ],
+            bbox_max: [
+                node.measure.bbox.max[0],
+                node.measure.bbox.max[1],
+                node.measure.bbox.max[2],
+                node.measure.bcone.theta_o,
+            ],
+            bcone_axis: [
+                node.measure.bcone.axis[0],
+                node.measure.bcone.axis[1],
+                node.measure.bcone.axis[2],
+                node.measure.bcone.theta_e,
+            ],
+            link: [node_type, a, b, node.bit_trail],
+        });
+    }
+    for emitter in &tree.emitters {
+        emitters.push(GpuLightTreeEmitter {
+            cone_energy: [emitter.energy, emitter.theta_o, emitter.theta_e, 0.0],
+            info: [emitter.light_index as u32, emitter.bit_trail, 0, 0],
+        });
+    }
+    root as u32 + node_offset
+}
+
+/// Build the GPU's light records and both trees from the page's resolved
+/// lights.
 fn light_records(selection: &PageLights<'_>, gain: f32, reference: [f32; 3]) -> LightTables {
     let set = LightSet::build_selected(selection, gain, reference);
+    let indirect_tree = &set.tree;
+    let direct_items: Vec<(usize, &tandoor_core::light::LightRecord)> = set
+        .lights
+        .iter()
+        .enumerate()
+        .filter(|(_, light)| light.mode == LightMode::DirectIndirect && light.watts > 0.0)
+        .collect();
+    let direct_tree = LightTree::build_subset(&direct_items);
     let records: Vec<GpuLight> = set
         .lights
         .iter()
-        .map(|light| GpuLight {
+        .enumerate()
+        .map(|(index, light)| GpuLight {
             position: [
                 light.position[0],
                 light.position[1],
@@ -3293,14 +3424,13 @@ fn light_records(selection: &PageLights<'_>, gain: f32, reference: [f32; 3]) -> 
             ],
             params2: [
                 if light.cast_shadows { 1.0 } else { 0.0 },
-                // The reference renderer treats every light as unbounded, so
-                // the custom distance is not applied to the radiance.
+                // Cycles ignores the custom light range.
                 0.0,
                 light.area[0],
                 light.area[1],
             ],
             params3: [
-                light.selection,
+                indirect_tree.emitter_for_light(index).unwrap_or(0) as f32,
                 0.0,
                 match light.extent {
                     Extent::Delta => 0.0,
@@ -3311,36 +3441,25 @@ fn light_records(selection: &PageLights<'_>, gain: f32, reference: [f32; 3]) -> 
             ],
         })
         .collect();
-
-    let mut kind_info = [0_u32; 8];
-    let mut kind_order = Vec::with_capacity(records.len());
-    for kind in 0..4_usize {
-        let start = kind_order.len() as u32;
-        for (index, light) in set.lights.iter().enumerate() {
-            if kind_index(light.kind) == kind {
-                kind_order.push(index as u32);
-            }
-        }
-        kind_info[2 * kind] = start;
-        kind_info[2 * kind + 1] = kind_order.len() as u32 - start;
-    }
-    // A direct-mode light with no power contributes nothing, so the kernel
-    // skips it. [`PageLights::direct_indices`] still names it: it reports the
-    // mode, not the power. A test that compares the two must apply the same
-    // power filter.
-    let direct_lights = set
-        .lights
-        .iter()
-        .enumerate()
-        .filter(|(_, light)| light.mode == LightMode::DirectIndirect && light.watts > 0.0)
-        .map(|(index, _)| index as u32)
-        .collect();
-
+    let mut nodes = Vec::new();
+    let mut emitters = Vec::new();
+    let indirect_root = append_tree(indirect_tree, 0, 0, &mut nodes, &mut emitters);
+    let direct_node_offset = nodes.len() as u32;
+    let direct_emitter_offset = emitters.len() as u32;
+    let direct_root = append_tree(
+        &direct_tree,
+        direct_node_offset,
+        direct_emitter_offset,
+        &mut nodes,
+        &mut emitters,
+    );
     LightTables {
         records,
-        kind_info,
-        kind_order,
-        direct_lights,
+        nodes,
+        emitters,
+        indirect_root,
+        direct_root,
+        direct_count: direct_tree.emitters.len() as u32,
     }
 }
 

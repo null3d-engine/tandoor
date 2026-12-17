@@ -13,6 +13,7 @@ pub mod exr;
 pub mod footprint;
 pub mod hash;
 pub mod light;
+pub mod light_tree;
 pub mod manifest;
 pub mod placement;
 pub mod raster;

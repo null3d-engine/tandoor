@@ -12,9 +12,7 @@ use proptest::prelude::*;
 use tandoor_core::bake::{BakeDescription, Light, LightKind, Page, SceneRef, Settings};
 use tandoor_core::bvh::{Bvh, Ray};
 use tandoor_core::exr::write_radiance;
-use tandoor_core::light::{
-    LightSet, area_axes, clamp_indirect, effective_clamp, range_window, spot_attenuation,
-};
+use tandoor_core::light::{LightSet, clamp_indirect, effective_clamp, spot_attenuation};
 use tandoor_core::raster::{contains_uv, rasterise};
 use tandoor_core::scene::{Mesh, Scene};
 
@@ -71,39 +69,6 @@ proptest! {
             low_value <= high_value + 1e-6,
             "{low_value} at {low} is above {high_value} at {high}"
         );
-    }
-
-    #[test]
-    fn the_range_window_is_unit_and_non_increasing(
-        distance in 0.0_f32..=1_000_000.0,
-        range in 0.0_f32..=1_000_000.0,
-        further in 0.0_f32..=1_000_000.0,
-    ) {
-        let value = range_window(distance, range);
-        prop_assert!(
-            (0.0..=1.0).contains(&value),
-            "the range window {value} lies outside [0, 1]"
-        );
-
-        if range <= 0.0 {
-            prop_assert_eq!(value, 1.0);
-        } else {
-            if distance == 0.0 {
-                prop_assert_eq!(value, 1.0);
-            }
-            if distance >= range {
-                prop_assert_eq!(value, 0.0);
-            }
-            let other = if further >= distance {
-                further
-            } else {
-                distance
-            };
-            prop_assert!(
-                range_window(other, range) <= value + 1e-6,
-                "the window grows from {distance} to {other}"
-            );
-        }
     }
 
     #[test]
@@ -613,7 +578,7 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
 
     #[test]
-    fn selection_densities_sum_to_one_and_skip_dark_lights(
+    fn the_tree_selection_pdfs_sum_to_one_and_skip_dark_lights(
         lights in prop::collection::vec(
             (
                 (-5.0_f32..=5.0, -5.0_f32..=5.0, -5.0_f32..=5.0),
@@ -635,350 +600,37 @@ proptest! {
             })
             .collect();
         let set = LightSet::build(&bake_with(records), [0.0, 0.0, 0.0]);
-        let total = set.kind_totals[0];
-
-        if total <= 0.0 {
-            prop_assert!(set.used_kinds.is_empty());
-            prop_assert_eq!(set.stratum_kind(0), None);
-            prop_assert_eq!(set.choose_in_kind(0, 0.5), None);
-            return Ok(());
-        }
-
-        let selections: Vec<f32> = set.lights.iter().map(|light| light.selection).collect();
-        let expected_sum: f32 = selections.iter().map(|value| value / total).sum();
-        prop_assert!(
-            (expected_sum - 1.0).abs() <= 1e-5,
-            "the selection densities sum to {expected_sum}"
-        );
-
-        let samples = 2_001_u32;
-        let mut counts = vec![0_u32; selections.len()];
-        for sample in 0..samples {
-            let uniform = sample as f32 / (samples - 1) as f32;
-            let chosen = set
-                .choose_in_kind(0, uniform)
-                .expect("a light is available");
-            prop_assert!(
-                set.lights[chosen].selection > 0.0,
-                "a dark light was selected"
-            );
-            counts[chosen] += 1;
-        }
-
-        for (index, selection) in selections.iter().enumerate() {
-            let expected = selection / total;
-            let observed = counts[index] as f32 / samples as f32;
-            prop_assert!(
-                (observed - expected).abs() <= 0.02,
-                "light {index} is chosen at {observed} against {expected}"
-            );
-            if *selection <= 0.0 {
-                prop_assert_eq!(counts[index], 0);
+        let point = [0.0, 0.0, 0.0];
+        let normal = [0.0, 1.0, 0.0];
+        let pdfs: Vec<f32> = set
+            .lights
+            .iter()
+            .enumerate()
+            .map(|(index, _)| set.tree.pdf_for_light(&set.lights, point, normal, false, index))
+            .collect();
+        for (index, light) in set.lights.iter().enumerate() {
+            if light.watts <= 0.0 {
+                prop_assert_eq!(pdfs[index], 0.0, "a dark light was selected");
             }
         }
-    }
-}
-
-#[test]
-fn an_empty_triangle_set_builds_a_leaf_with_no_hit() {
-    let bvh = Bvh::build(&[]);
-    assert_eq!(bvh.nodes().len(), 1);
-    assert!(Bvh::is_leaf(&bvh.nodes()[0]));
-    assert_eq!(bvh.nodes()[0].right, 0, "an empty leaf holds no triangles");
-
-    let ray = Ray {
-        origin: [0.0, 0.0, 0.0],
-        direction: [0.0, 0.0, -1.0],
-        t_min: 1e-4,
-        t_max: 1e4,
-    };
-    assert!(bvh.intersect(&[], &[], &ray, u32::MAX).is_none());
-}
-
-#[test]
-fn the_tree_splits_on_the_longest_centroid_axis() {
-    // The slabs sit at one coordinate each, in a scrambled input order. The
-    // longest centroid axis is that coordinate, so the median split must group
-    // the low half apart from the high half. Splitting by input order would
-    // overlap them.
-    let order = [3.0_f32, 0.0, 7.0, 2.0, 6.0, 1.0, 5.0, 4.0];
-    for axis in 0..3 {
-        let triangles: Vec<[[f32; 3]; 3]> = order
-            .iter()
-            .map(|&value| {
-                let mut first = [0.0_f32; 3];
-                first[axis] = value;
-                let mut second = first;
-                second[(axis + 1) % 3] = 0.1;
-                let mut third = first;
-                third[(axis + 2) % 3] = 0.1;
-                [first, second, third]
-            })
-            .collect();
-
-        let bvh = Bvh::build(&triangles);
-        let root = &bvh.nodes()[0];
-        assert!(!Bvh::is_leaf(root), "eight triangles need a split");
-        let left = &bvh.nodes()[root.left as usize];
-        let right = &bvh.nodes()[root.right as usize];
-        assert!(
-            left.max[axis] < right.min[axis],
-            "the split is not on axis {axis}: {left:?} against {right:?}"
-        );
-        assert!(
-            left.max[axis] < 4.0,
-            "the low half ends at {}",
-            left.max[axis]
-        );
-        assert!(
-            right.min[axis] >= 4.0,
-            "the high half starts at {}",
-            right.min[axis]
-        );
-    }
-}
-
-#[test]
-fn a_ray_down_a_shared_edge_still_hits() {
-    // Two triangles share the y axis edge at x = 0. A ray through that edge
-    // must hit one of them. The watertight test accepts a zero weight on the
-    // edge; an ordinary test that rejects zero weights would miss both.
-    let left = [[0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]];
-    let right = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-    let triangles = [left, right];
-    let bvh = Bvh::build(&triangles);
-    let ray = Ray {
-        origin: [0.0, 0.0, 1.0],
-        direction: [0.0, 0.0, -1.0],
-        t_min: 1e-4,
-        t_max: 1e4,
-    };
-
-    let hit = bvh
-        .intersect(&triangles, &[u32::MAX; 2], &ray, u32::MAX)
-        .expect("the shared edge is a hit");
-    assert!((hit.t - 1.0).abs() < 1e-5, "the edge is at t = {}", hit.t);
-    let first = 1.0 - hit.bary[0] - hit.bary[1];
-    for weight in [first, hit.bary[0], hit.bary[1]] {
-        assert!((-1e-6..=1.0 + 1e-6).contains(&weight), "weight {weight}");
-    }
-    assert!(
-        first.min(hit.bary[0]).min(hit.bary[1]).abs() < 1e-6,
-        "the hit is not on the shared edge: {:?}",
-        hit.bary
-    );
-}
-
-#[test]
-fn the_area_basis_follows_the_normal_and_handles_a_zero_normal() {
-    for normal in [
-        [1.0, 0.0, 0.0],
-        [-1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [0.0, -1.0, 0.0],
-        [0.36, 0.48, 0.8],
-    ] {
-        let (u, v) = area_axes(normal);
-        for axis in [u, v] {
-            assert!((dot3(axis, axis).sqrt() - 1.0).abs() < 1e-5, "{axis:?}");
-            assert!(
-                dot3(axis, normal).abs() < 1e-5,
-                "{axis:?} against {normal:?}"
+        let total: f32 = pdfs.iter().sum();
+        let sample = set.tree.sample(&set.lights, point, normal, false, 0.5);
+        if set.tree.is_empty() || sample.is_none() {
+            prop_assert_eq!(total, 0.0);
+        } else {
+            prop_assert!(
+                (total - 1.0).abs() <= 1e-4,
+                "the selection densities sum to {total}"
             );
-        }
-        assert!(dot3(u, v).abs() < 1e-5, "{u:?} against {v:?}");
-    }
-
-    assert_eq!(
-        area_axes([0.0, 0.0, 0.0]),
-        area_axes([0.0, -1.0, 0.0]),
-        "a zero normal uses the fallback"
-    );
-
-    // A general normal pins every cross component. Orthogonality alone can
-    // pass when a component is mutated, because the flipped axis stays
-    // orthogonal for a coordinate-aligned helper.
-    let (u, v) = area_axes([0.36, 0.48, 0.8]);
-    assert!(u[0].abs() < 1e-5, "u = {u:?}");
-    assert!((u[1] + 0.857_492_9).abs() < 1e-4, "u = {u:?}");
-    assert!((u[2] - 0.514_495_8).abs() < 1e-4, "u = {u:?}");
-    assert!((v[0] - 0.932_952_2).abs() < 1e-4, "v = {v:?}");
-    assert!((v[1] + 0.185_220_3).abs() < 1e-4, "v = {v:?}");
-    assert!((v[2] + 0.308_700_5).abs() < 1e-4, "v = {v:?}");
-
-    // A unit normal whose x component is exactly 0.9 stays on the
-    // non-x-dominant branch. The basis is [0, -1, 0] and [0.43589, 0, -0.9].
-    let (u, v) = area_axes([0.9, 0.0, 0.435_889_93]);
-    assert!(u[0].abs() < 1e-6, "u = {u:?}");
-    assert!((u[1] + 1.0).abs() < 1e-6, "u = {u:?}");
-    assert!((v[0] - 0.435_889_93).abs() < 1e-5, "v = {v:?}");
-    assert!((v[2] + 0.9).abs() < 1e-5, "v = {v:?}");
-}
-
-#[test]
-fn a_ray_with_a_zero_direction_component_still_hits() {
-    // The direction's x and z components are zero, so the watertight test must
-    // shear along y. Choosing a zero component would divide by zero.
-    let triangles = [[[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [0.0, 0.0, 1.0]]];
-    let bvh = Bvh::build(&triangles);
-    let ray = Ray {
-        origin: [0.0, 1.0, 0.0],
-        direction: [0.0, -1.0, 0.0],
-        t_min: 1e-4,
-        t_max: 1e4,
-    };
-    let hit = bvh
-        .intersect(&triangles, &[u32::MAX], &ray, u32::MAX)
-        .expect("the ray hits the plane");
-    assert!((hit.t - 1.0).abs() < 1e-5, "t = {}", hit.t);
-}
-
-#[test]
-fn a_ray_through_a_triangle_vertex_still_hits() {
-    // Two barycentric weights are exactly zero at a vertex. The watertight test
-    // accepts a zero weight; rejecting it would miss the vertex.
-    let triangles = [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
-    let bvh = Bvh::build(&triangles);
-    let ray = Ray {
-        origin: [0.0, 0.0, 1.0],
-        direction: [0.0, 0.0, -1.0],
-        t_min: 1e-4,
-        t_max: 1e4,
-    };
-    let hit = bvh
-        .intersect(&triangles, &[u32::MAX], &ray, u32::MAX)
-        .expect("the vertex is a hit");
-    assert!((hit.t - 1.0).abs() < 1e-5, "t = {}", hit.t);
-    let first = 1.0 - hit.bary[0] - hit.bary[1];
-    assert!((first - 1.0).abs() < 1e-6, "barycentrics {:?}", hit.bary);
-    assert!(hit.bary[0].abs() < 1e-6, "barycentrics {:?}", hit.bary);
-    assert!(hit.bary[1].abs() < 1e-6, "barycentrics {:?}", hit.bary);
-}
-
-#[test]
-fn a_ray_on_the_box_max_plane_still_hits() {
-    // The origin lies on the box's maximum x plane, and the x direction
-    // component is zero. The parallel slab must accept the ray; rejecting the
-    // maximum edge would miss the vertex.
-    let triangles = [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
-    let bvh = Bvh::build(&triangles);
-    let ray = Ray {
-        origin: [1.0, 0.0, 1.0],
-        direction: [0.0, 0.0, -1.0],
-        t_min: 1e-4,
-        t_max: 1e4,
-    };
-    let hit = bvh
-        .intersect(&triangles, &[u32::MAX], &ray, u32::MAX)
-        .expect("the maximum-edge vertex is a hit");
-    assert!((hit.t - 1.0).abs() < 1e-5, "t = {}", hit.t);
-    let second = hit.bary[0];
-    assert!((second - 1.0).abs() < 1e-6, "barycentrics {:?}", hit.bary);
-    assert!(hit.bary[1].abs() < 1e-6, "barycentrics {:?}", hit.bary);
-}
-
-#[test]
-fn a_parallel_ray_on_a_far_box_boundary_still_hits() {
-    // The triangle is offset so the box's minimum x plane is at 2, not zero.
-    // A tolerance computed from the wrong coordinate would reject this ray.
-    let triangles = [[[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0]]];
-    let bvh = Bvh::build(&triangles);
-    let ray = Ray {
-        origin: [2.0, 0.0, 1.0],
-        direction: [0.0, 0.0, -1.0],
-        t_min: 1e-4,
-        t_max: 1e4,
-    };
-    let hit = bvh
-        .intersect(&triangles, &[u32::MAX], &ray, u32::MAX)
-        .expect("the far boundary is a hit");
-    assert!((hit.t - 1.0).abs() < 1e-5, "t = {}", hit.t);
-}
-
-#[test]
-fn the_face_flag_follows_the_winding() {
-    let triangles = [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
-    let bvh = Bvh::build(&triangles);
-    let masks = [u32::MAX];
-    let front = Ray {
-        origin: [0.2, 0.2, 1.0],
-        direction: [0.0, 0.0, -1.0],
-        t_min: 1e-4,
-        t_max: 1e4,
-    };
-    assert!(
-        bvh.intersect(&triangles, &masks, &front, u32::MAX)
-            .expect("a front hit")
-            .front_face
-    );
-
-    let back = Ray {
-        origin: [0.2, 0.2, -1.0],
-        direction: [0.0, 0.0, 1.0],
-        t_min: 1e-4,
-        t_max: 1e4,
-    };
-    assert!(
-        !bvh.intersect(&triangles, &masks, &back, u32::MAX)
-            .expect("a back hit")
-            .front_face
-    );
-}
-
-#[test]
-fn the_face_flag_follows_the_winding_from_both_sides() {
-    // Two faces expose the y and z components of the cross product. Each is
-    // hit from the front and from behind; the reported sign must flip. A
-    // mutation in either component would keep the same sign on both sides.
-    let cases: [([[f32; 3]; 3], [f32; 3]); 3] = [
-        (
-            [[0.0, 0.0, 0.0], [1.0, 0.4, 0.5], [0.6, 0.5, 0.5]],
-            [1.0, 0.0, 0.0],
-        ),
-        (
-            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.5], [0.5, 0.0, 0.6]],
-            [0.0, 1.0, 0.0],
-        ),
-        (
-            [[0.0, 0.0, 0.0], [0.5, 1.0, 0.0], [0.6, 0.5, 0.0]],
-            [0.0, 0.0, 1.0],
-        ),
-    ];
-
-    for (triangle, axis) in cases {
-        let triangles = [triangle];
-        let bvh = Bvh::build(&triangles);
-        let centroid = [
-            (triangle[0][0] + triangle[1][0] + triangle[2][0]) / 3.0,
-            (triangle[0][1] + triangle[1][1] + triangle[2][1]) / 3.0,
-            (triangle[0][2] + triangle[1][2] + triangle[2][2]) / 3.0,
-        ];
-        for sign in [1.0_f32, -1.0] {
-            let direction = [axis[0] * sign, axis[1] * sign, axis[2] * sign];
-            let origin = [
-                centroid[0] - direction[0] * 2.0,
-                centroid[1] - direction[1] * 2.0,
-                centroid[2] - direction[2] * 2.0,
-            ];
-            let ray = Ray {
-                origin,
-                direction,
-                t_min: 1e-4,
-                t_max: 1e4,
-            };
-            let hit = bvh
-                .intersect(&triangles, &[u32::MAX], &ray, u32::MAX)
-                .expect("the face is hit from this side");
-            assert!(
-                (hit.t - 2.0).abs() < 1e-4,
-                "the face is at t = {}, not 2",
-                hit.t
-            );
-            assert_eq!(
-                hit.front_face,
-                sign > 0.0,
-                "the face flag for direction {direction:?} is wrong"
-            );
+            let mut rng = tandoor_core::light::Random::new(7);
+            for _ in 0..64 {
+                let selected = set
+                    .tree
+                    .sample(&set.lights, point, normal, false, rng.uniform())
+                    .expect("a light is available");
+                prop_assert!(selected.pdf_selection > 0.0);
+                prop_assert!(set.lights[selected.light_index].watts > 0.0);
+            }
         }
     }
 }

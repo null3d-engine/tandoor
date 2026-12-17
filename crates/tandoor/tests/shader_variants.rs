@@ -24,7 +24,7 @@ fn assert_one_copy(source: &str) {
         "one shared light estimator"
     );
     assert_eq!(
-        source.matches("fn choose_light_at_hit(").count(),
+        source.matches("fn light_tree_sample(").count(),
         1,
         "one shared light selection"
     );

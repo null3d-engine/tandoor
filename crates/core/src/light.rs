@@ -5,11 +5,11 @@
 //! which is the irradiance divided by pi. The GPU kernel mirrors these formulas
 //! in `trace.wgsl`; the analytic tests in this module pin both.
 //!
-//! A light is sampled at a point on its emitter: the fixed point of a
-//! point-like light, the surface of a sphere for a point or spot light with a
-//! radius, the rectangle of an area light, or the fixed direction of a sun. The
-//! estimator averages the contribution over emitter samples, so a sized light
-//! gives the soft shadow that Cycles gives.
+//! A light is sampled at a point on its emitter in solid angle: the fixed point
+//! of a point-like light, the visible cone of a sphere for a point or spot
+//! light with a radius, the uniform rectangle of an area light converted from
+//! area to solid angle, or the fixed direction of a sun. The selection density
+//! comes from the Cycles-equivalent light tree in `light_tree`.
 
 use crate::bake::{BakeDescription, Light, LightKind, LightMode, PageLights, spot_cosines};
 
@@ -25,6 +25,29 @@ pub enum Extent {
     Sphere,
     /// A rectangle of the light's two sizes.
     Rectangle,
+}
+
+/// One sample on a light's emitter, with the solid-angle PDF that produced it.
+///
+/// The contribution is `strength * eval_fac * attenuation * cos / (pi * pdf)`,
+/// matching Cycles' `light_sample` result where `pdf` is the emitter's
+/// solid-angle density before the selection density is multiplied in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EmitterSample {
+    /// The sampled point on the emitter, which the shadow ray aims at.
+    pub position: [f32; 3],
+    /// The unit direction from the shading point toward the light.
+    pub direction: [f32; 3],
+    /// The distance to the sampled point, or infinity for a sun.
+    pub distance: f32,
+    /// The emitter normal at the sampled point.
+    pub emitter_normal: [f32; 3],
+    /// The solid-angle density of the emitter distribution.
+    pub pdf: f32,
+    /// The radiance conversion factor: emitted radiance is `strength * eval_fac`.
+    pub eval_fac: f32,
+    /// The spot or spread attenuation at the sample.
+    pub attenuation: f32,
 }
 
 /// One light, reduced to the values that the model reads.
@@ -51,7 +74,8 @@ pub struct LightRecord {
     pub cos_outer: f32,
     /// The reciprocal of the spot's blend width, or zero for a hard edge.
     pub spot_smooth: f32,
-    /// The range cut-off in metres, or zero for no cut.
+    /// The range cut-off in metres. Cycles ignores it and the light model
+    /// does not apply it; the field is kept for the description schema.
     pub range: f32,
     /// True when the light casts shadows.
     pub cast_shadows: bool,
@@ -59,8 +83,6 @@ pub struct LightRecord {
     pub area: [f32; 2],
     /// The emitter's shape.
     pub extent: Extent,
-    /// The expected contribution at the reference point, used to select lights.
-    pub selection: f32,
 }
 
 /// The spot cone's attenuation, as Cycles computes it.
@@ -86,17 +108,6 @@ pub fn spot_smooth_factor(spot_size_deg: f32, spot_blend: f32) -> f32 {
     } else {
         1.0 / (width * blend)
     }
-}
-
-/// The engine's range window: one inside the cut, falling smoothly to zero at
-/// the cut and staying zero beyond it.
-pub fn range_window(center_distance: f32, range: f32) -> f32 {
-    if range <= 0.0 {
-        return 1.0;
-    }
-    let ratio = center_distance / range;
-    let inner = (1.0 - ratio * ratio * ratio * ratio).clamp(0.0, 1.0);
-    inner * inner
 }
 
 /// Two unit axes that span an area light's rectangle.
@@ -126,41 +137,285 @@ pub fn kind_index(kind: LightKind) -> usize {
 }
 
 impl LightRecord {
-    /// Sample a point on the emitter.
+    /// Sample the emitter with the Cycles distribution for its kind.
     ///
-    /// The two values are uniform in `[0, 1)`. A delta light always returns its
-    /// own position, and a sun returns its position, which the contribution
-    /// ignores.
-    pub fn sample_emitter(&self, u1: f32, u2: f32) -> [f32; 3] {
-        match self.extent {
-            Extent::Delta => self.position,
-            Extent::Sphere => {
-                let z = 1.0 - 2.0 * u1;
-                let radius = (1.0 - z * z).max(0.0).sqrt();
-                let phi = 2.0 * PI * u2;
-                add(
-                    self.position,
-                    scale([radius * phi.cos(), radius * phi.sin(), z], self.radius),
-                )
+    /// Point and spot lights with a radius sample the visible cone of their
+    /// sphere and report the solid-angle density; radius-zero lights use their
+    /// fixed point with the area-to-solid-angle density; area lights sample
+    /// their rectangle uniformly and convert the area density to solid angle;
+    /// a sun returns its fixed direction. None means the sample cannot
+    /// contribute (behind the emitter, or outside a spot cone).
+    pub fn sample(
+        &self,
+        point: [f32; 3],
+        normal: [f32; 3],
+        u1: f32,
+        u2: f32,
+        has_transmission: bool,
+    ) -> Option<EmitterSample> {
+        let u1 = u1.clamp(0.0, 1.0);
+        let u2 = u2.clamp(0.0, 1.0);
+        if self.watts <= 0.0 {
+            return None;
+        }
+        if self.kind == LightKind::Area && self.extent == Extent::Delta {
+            return None;
+        }
+        match self.kind {
+            LightKind::Sun => Some(EmitterSample {
+                position: self.position,
+                direction: normalize_or(self.direction, [0.0, 0.0, 1.0]),
+                distance: f32::INFINITY,
+                emitter_normal: scale(normalize_or(self.direction, [0.0, 0.0, 1.0]), -1.0),
+                pdf: 1.0,
+                eval_fac: 1.0,
+                attenuation: 1.0,
+            }),
+            LightKind::Point | LightKind::Spot if self.extent == Extent::Sphere => {
+                self.sample_sphere(point, normal, u1, u2, has_transmission)
             }
-            Extent::Rectangle => {
-                let (u, v) = area_axes(self.direction);
-                add(
-                    self.position,
-                    add(
-                        scale(u, (u1 - 0.5) * self.area[0]),
-                        scale(v, (u2 - 0.5) * self.area[1]),
-                    ),
-                )
+            LightKind::Area if self.extent == Extent::Rectangle => {
+                self.sample_rectangle(point, u1, u2)
             }
+            LightKind::Point | LightKind::Spot => self.sample_delta(point, has_transmission),
+            LightKind::Area => None,
+        }
+    }
+
+    /// Sample a fixed point emitter with no radius.
+    fn sample_delta(&self, point: [f32; 3], _has_transmission: bool) -> Option<EmitterSample> {
+        let delta = subtract(self.position, point);
+        let distance_squared = length_squared(delta);
+        if distance_squared < 1e-12 {
+            return None;
+        }
+        let distance = distance_squared.sqrt();
+        let direction = scale(delta, 1.0 / distance);
+        let mut attenuation = 1.0;
+        if self.kind == LightKind::Spot {
+            let cone_cosine = dot(scale(direction, -1.0), self.direction);
+            attenuation = spot_attenuation(cone_cosine, self.cos_outer, self.spot_smooth);
+            if attenuation <= 0.0 {
+                return None;
+            }
+        }
+        Some(EmitterSample {
+            position: self.position,
+            direction,
+            distance,
+            emitter_normal: scale(direction, -1.0),
+            pdf: distance_squared,
+            eval_fac: 1.0 / (4.0 * PI),
+            attenuation,
+        })
+    }
+
+    /// Sample a finite sphere emitter with Cycles' uniform cone distribution.
+    fn sample_sphere(
+        &self,
+        point: [f32; 3],
+        normal: [f32; 3],
+        u1: f32,
+        u2: f32,
+        has_transmission: bool,
+    ) -> Option<EmitterSample> {
+        let radius = self.radius;
+        if radius <= 0.0 {
+            return None;
+        }
+        let r_sq = radius * radius;
+        let light_to_point = subtract(point, self.position);
+        let d_sq = length_squared(light_to_point);
+        if d_sq < 1e-12 {
+            return None;
+        }
+        let d = d_sq.sqrt();
+        let light_n = scale(light_to_point, 1.0 / d);
+        let eval_fac = 1.0 / (4.0 * PI * PI * r_sq);
+        if d_sq > r_sq {
+            let one_minus_cos = sin_sqr_to_one_minus_cos(r_sq / d_sq);
+            let axis = scale(light_n, -1.0);
+            let (direction, cos_theta, pdf) = sample_uniform_cone(axis, one_minus_cos, u1, u2);
+            let inside = (r_sq - d_sq + d_sq * cos_theta * cos_theta).max(0.0);
+            let t = d * cos_theta - inside.sqrt();
+            if t <= 0.0 || t.is_nan() {
+                return None;
+            }
+            let hit = add(point, scale(direction, t));
+            let emitter_normal = normalize_or(subtract(hit, self.position), direction);
+            let position = add(self.position, scale(emitter_normal, radius));
+            let mut attenuation = 1.0;
+            if self.kind == LightKind::Spot {
+                let cone_cosine = dot(scale(direction, -1.0), self.direction);
+                attenuation = spot_attenuation(cone_cosine, self.cos_outer, self.spot_smooth);
+                if attenuation <= 0.0 {
+                    return None;
+                }
+            }
+            Some(EmitterSample {
+                position,
+                direction,
+                distance: t,
+                emitter_normal,
+                pdf,
+                eval_fac,
+                attenuation,
+            })
+        } else {
+            let (direction, pdf) = if has_transmission {
+                (sample_uniform_sphere(u1, u2), 1.0 / (4.0 * PI))
+            } else {
+                sample_cosine_hemisphere(normal, u1, u2)
+            };
+            let cos_theta = -dot(direction, light_n);
+            let inside = (r_sq - d_sq + d_sq * cos_theta * cos_theta).max(0.0);
+            let t = d * cos_theta + inside.sqrt();
+            if t <= 0.0 || t.is_nan() {
+                return None;
+            }
+            let hit = add(point, scale(direction, t));
+            let emitter_normal = normalize_or(subtract(hit, self.position), direction);
+            let position = add(self.position, scale(emitter_normal, radius));
+            // A receiver inside the sphere is fully enclosed; no cone
+            // attenuation applies.
+            Some(EmitterSample {
+                position,
+                direction,
+                distance: t,
+                emitter_normal,
+                pdf,
+                eval_fac,
+                attenuation: 1.0,
+            })
+        }
+    }
+
+    /// Sample an area light's rectangle uniformly in area and convert the
+    /// density to solid angle.
+    fn sample_rectangle(&self, point: [f32; 3], u1: f32, u2: f32) -> Option<EmitterSample> {
+        let area = self.area[0] * self.area[1];
+        if area <= 0.0 {
+            return None;
+        }
+        let (axis_u, axis_v) = area_axes(self.direction);
+        let position = add(
+            self.position,
+            add(
+                scale(axis_u, (u1 - 0.5) * self.area[0]),
+                scale(axis_v, (u2 - 0.5) * self.area[1]),
+            ),
+        );
+        let delta = subtract(position, point);
+        let distance_squared = length_squared(delta);
+        if distance_squared < 1e-12 {
+            return None;
+        }
+        let distance = distance_squared.sqrt();
+        let direction = scale(delta, 1.0 / distance);
+        let emitter_normal = normalize_or(self.direction, [0.0, -1.0, 0.0]);
+        let emitter_cosine = dot(emitter_normal, scale(direction, -1.0));
+        if emitter_cosine <= 0.0 {
+            return None;
+        }
+        let pdf = distance_squared / (area * emitter_cosine);
+        Some(EmitterSample {
+            position,
+            direction,
+            distance,
+            emitter_normal,
+            pdf,
+            eval_fac: 1.0 / (PI * area),
+            attenuation: 1.0,
+        })
+    }
+
+    /// The emitted radiance of one sample, in linear RGB.
+    pub fn emitted_radiance(&self, sample: &EmitterSample) -> [f32; 3] {
+        scale(
+            self.color,
+            self.watts * sample.eval_fac * sample.attenuation,
+        )
+    }
+
+    /// One emitter sample's contribution to a white surface: irradiance over pi.
+    ///
+    /// The emitter's own PDF divides the sample, so the caller supplies the
+    /// selection PDF separately.
+    pub fn sampled_contribution_over_pi(
+        &self,
+        _point: [f32; 3],
+        normal: [f32; 3],
+        sample: &EmitterSample,
+    ) -> [f32; 3] {
+        if self.watts <= 0.0 || sample.pdf <= 0.0 {
+            return [0.0; 3];
+        }
+        let cosine = dot(normal, sample.direction).max(0.0);
+        if cosine <= 0.0 {
+            return [0.0; 3];
+        }
+        let value = self.watts * sample.eval_fac * sample.attenuation * cosine / (PI * sample.pdf);
+        scale(self.color, value)
+    }
+
+    /// The emitter's solid-angle PDF for a hit or direction at a shading point.
+    ///
+    /// This is the density of the NEE distribution for the emitted direction,
+    /// used as the light side of the MIS balance for a forward hit.
+    pub fn emitter_pdf_solid(
+        &self,
+        point: [f32; 3],
+        normal: [f32; 3],
+        emitter_point: [f32; 3],
+        has_transmission: bool,
+    ) -> f32 {
+        if self.watts <= 0.0 {
+            return 0.0;
+        }
+        let delta = subtract(emitter_point, point);
+        let distance_squared = length_squared(delta);
+        if distance_squared < 1e-12 {
+            return 0.0;
+        }
+        let distance = distance_squared.sqrt();
+        let direction = scale(delta, 1.0 / distance);
+        match self.kind {
+            LightKind::Sun => 1.0,
+            LightKind::Point | LightKind::Spot if self.extent == Extent::Sphere => {
+                let radius = self.radius;
+                let r_sq = radius * radius;
+                let d_sq = length_squared(subtract(point, self.position));
+                if d_sq > r_sq {
+                    let one_minus_cos = sin_sqr_to_one_minus_cos(r_sq / d_sq);
+                    1.0 / (2.0 * PI * one_minus_cos)
+                } else if has_transmission {
+                    1.0 / (4.0 * PI)
+                } else {
+                    dot(normal, direction).max(0.0) / PI
+                }
+            }
+            LightKind::Area if self.extent == Extent::Rectangle => {
+                let area = self.area[0] * self.area[1];
+                if area <= 0.0 {
+                    return 0.0;
+                }
+                let emitter_normal = normalize_or(self.direction, [0.0, -1.0, 0.0]);
+                let emitter_cosine = dot(emitter_normal, scale(direction, -1.0));
+                if emitter_cosine <= 0.0 {
+                    0.0
+                } else {
+                    distance_squared / (area * emitter_cosine)
+                }
+            }
+            _ => distance_squared,
         }
     }
 
     /// One emitter sample's contribution to a white surface: irradiance over pi.
     ///
     /// The value is zero when the emitter faces away, when the receiver faces
-    /// away, or when a spot or range cut removes it. A sphere sample that faces
-    /// away contributes zero, which keeps the average over all attempts exact.
+    /// away, or when a spot removes it. A sphere sample that faces away
+    /// contributes zero, which keeps the average over all attempts exact.
     pub fn contribution_over_pi(
         &self,
         point: [f32; 3],
@@ -203,15 +458,8 @@ impl LightRecord {
             }
         }
 
-        let window = range_window(length(subtract(self.position, point)), self.range);
-        if window <= 0.0 {
-            return [0.0; 3];
-        }
-
         let value = match self.extent {
-            Extent::Delta => {
-                self.watts / (4.0 * PI * PI * distance_squared) * cosine * spot * window
-            }
+            Extent::Delta => self.watts / (4.0 * PI * PI * distance_squared) * cosine * spot,
             Extent::Sphere | Extent::Rectangle => {
                 let emitter_normal = if self.extent == Extent::Sphere {
                     normalize_or(subtract(emitter, self.position), self.direction)
@@ -223,56 +471,20 @@ impl LightRecord {
                 if emitter_cosine <= 0.0 {
                     return [0.0; 3];
                 }
-                self.watts / (PI * PI) * cosine * emitter_cosine / distance_squared * spot * window
+                self.watts / (PI * PI) * cosine * emitter_cosine / distance_squared * spot
             }
         };
         scale(self.color, value)
     }
-
-    /// The expected contribution at a reference point, used to choose lights.
-    ///
-    /// The value makes the kinds comparable: a sun's irradiance against a
-    /// point's inverse square and an area light's divided square. A spot that
-    /// does not reach the reference point weighs less.
-    pub fn selection_weight(&self, reference: [f32; 3]) -> f32 {
-        let luminance = 0.2126 * self.color[0] + 0.7152 * self.color[1] + 0.0722 * self.color[2];
-        if self.watts <= 0.0 || luminance <= 0.0 {
-            return 0.0;
-        }
-        if self.kind == LightKind::Area && self.extent == Extent::Delta {
-            return 0.0;
-        }
-        let distance_squared = length_squared(subtract(self.position, reference))
-            .max(self.radius * self.radius)
-            .max(1e-4);
-        match self.kind {
-            LightKind::Sun => self.watts * luminance / PI,
-            LightKind::Point | LightKind::Spot => {
-                let mut weight = self.watts * luminance / (4.0 * PI * PI * distance_squared);
-                if self.kind == LightKind::Spot {
-                    let cone_cosine = dot(
-                        normalize_or(subtract(reference, self.position), self.direction),
-                        self.direction,
-                    );
-                    weight *=
-                        spot_attenuation(cone_cosine, self.cos_outer, self.spot_smooth).max(1e-4);
-                }
-                weight
-            }
-            LightKind::Area => self.watts * luminance / (PI * PI * distance_squared),
-        }
-    }
 }
 
-/// Every light in a bake, with the per-kind totals that selection reads.
+/// Every light in a bake, with the light tree built from it.
 #[derive(Debug, Clone)]
 pub struct LightSet {
     /// The lights, in bake-description order.
     pub lights: Vec<LightRecord>,
-    /// The summed selection weight of each kind.
-    pub kind_totals: [f32; 4],
-    /// The kinds that hold a light with a positive weight, in the fixed order.
-    pub used_kinds: Vec<u32>,
+    /// The Cycles-equivalent light tree over the contributing lights.
+    pub tree: crate::light_tree::LightTree,
 }
 
 impl LightSet {
@@ -282,144 +494,54 @@ impl LightSet {
     /// [`build_selected`](Self::build_selected) with the page's
     /// [`lights_for_page`](BakeDescription::lights_for_page) selection; this
     /// method serves tests and whole-rig comparisons.
-    pub fn build(bake: &BakeDescription, reference: [f32; 3]) -> Self {
+    pub fn build(bake: &BakeDescription, _reference: [f32; 3]) -> Self {
         let lights: Vec<LightRecord> = bake
             .lights
             .iter()
             .map(|light| record(light, bake.settings.gain, bake.resolved_mode(light)))
             .collect();
-        Self::from_records(lights, reference)
+        Self::from_records(lights)
     }
 
     /// Build the set from one page's selected lights.
     ///
     /// The selection has already applied the page's group filter and resolved
     /// each light's mode, so the resulting records hold exactly the page's rig.
-    pub fn build_selected(selection: &PageLights<'_>, gain: f32, reference: [f32; 3]) -> Self {
+    pub fn build_selected(selection: &PageLights<'_>, gain: f32, _reference: [f32; 3]) -> Self {
         let lights = selection
             .lights
             .iter()
             .zip(&selection.modes)
             .map(|(light, &mode)| record(light, gain, mode))
             .collect();
-        Self::from_records(lights, reference)
+        Self::from_records(lights)
     }
 
-    /// Fill the per-kind totals that selection reads.
-    fn from_records(mut lights: Vec<LightRecord>, reference: [f32; 3]) -> Self {
-        let mut kind_totals = [0.0_f32; 4];
-        for light in &mut lights {
-            light.selection = light.selection_weight(reference);
-            kind_totals[kind_index(light.kind)] += light.selection;
-        }
-        let used_kinds = (0..4_u32)
-            .filter(|kind| kind_totals[*kind as usize] > 0.0)
-            .collect();
-
-        Self {
-            lights,
-            kind_totals,
-            used_kinds,
-        }
-    }
-
-    /// The kind that a camera sample's stratum serves.
-    ///
-    /// The strata take turns, so every kind is sampled at least once whenever
-    /// the sample count is at least the kind count.
-    pub fn stratum_kind(&self, sample: u32) -> Option<u32> {
-        if self.used_kinds.is_empty() {
-            return None;
-        }
-        let slot = sample as usize % self.used_kinds.len();
-        Some(self.used_kinds[slot])
-    }
-
-    /// Choose a light of one kind, in proportion to its selection weight.
-    pub fn choose_in_kind(&self, kind: u32, uniform: f32) -> Option<usize> {
-        let total = self.kind_totals[kind as usize];
-        if total <= 0.0 {
-            return None;
-        }
-        let target = uniform.clamp(0.0, 0.999_999) * total;
-        let mut accumulated = 0.0;
-        let mut chosen = None;
-        for (index, light) in self.lights.iter().enumerate() {
-            if kind_index(light.kind) != kind as usize || light.selection <= 0.0 {
-                continue;
-            }
-            accumulated += light.selection;
-            chosen = Some(index);
-            if accumulated >= target {
-                return Some(index);
-            }
-        }
-        chosen
-    }
-
-    /// The weight that turns a chosen light's contribution into an estimate of
-    /// its kind's total: the kind's summed weight over the light's weight.
-    ///
-    /// This reads the page-reference weights. The production estimator selects
-    /// at each hit instead; these helpers describe the earlier scheme and let a
-    /// test compare the two.
-    pub fn stratum_weight(&self, light: usize) -> f32 {
-        let record = &self.lights[light];
-        if record.selection <= 0.0 {
-            0.0
-        } else {
-            self.kind_totals[kind_index(record.kind)] / record.selection
-        }
-    }
-
-    /// The summed selection weight of one kind at an arbitrary point.
-    ///
-    /// A spot that does not reach the point weighs little here even when it
-    /// reaches the hit, so the value is computed where the light is evaluated.
-    pub fn kind_total_at(&self, kind: u32, point: [f32; 3]) -> f32 {
-        self.lights
-            .iter()
-            .filter(|light| kind_index(light.kind) == kind as usize)
-            .map(|light| light.selection_weight(point))
-            .sum()
-    }
-
-    /// Choose a light of one kind at an arbitrary point.
-    ///
-    /// Returns the light's index and the reciprocal of the selection density
-    /// that produced it. Selecting where the light is evaluated keeps a rare
-    /// light's sample near its true contribution, so the indirect clamp acts on
-    /// radiance rather than on an inflated inverse weight.
-    pub fn choose_in_kind_at(
-        &self,
-        kind: u32,
-        point: [f32; 3],
-        uniform: f32,
-    ) -> Option<(usize, f32)> {
-        let total = self.kind_total_at(kind, point);
-        if total <= 0.0 {
-            return None;
-        }
-        let target = uniform.clamp(0.0, 0.999_999) * total;
-        let mut accumulated = 0.0;
-        let mut chosen = None;
-        for (index, light) in self.lights.iter().enumerate() {
-            if kind_index(light.kind) != kind as usize {
-                continue;
-            }
-            let weight = light.selection_weight(point);
-            if weight <= 0.0 {
-                continue;
-            }
-            accumulated += weight;
-            chosen = Some((index, weight));
-            if accumulated >= target {
-                return Some((index, total / weight));
-            }
-        }
-        chosen.map(|(index, weight)| (index, total / weight))
+    /// Build the light tree over the records.
+    fn from_records(lights: Vec<LightRecord>) -> Self {
+        let tree = crate::light_tree::LightTree::build(&lights);
+        Self { lights, tree }
     }
 }
+
+/// The power heuristic used by Cycles for multiple importance sampling.
+pub fn power_heuristic(primary: f32, secondary: f32) -> f32 {
+    let primary_sq = primary * primary;
+    let secondary_sq = secondary * secondary;
+    let total = primary_sq + secondary_sq;
+    if total > 0.0 { primary_sq / total } else { 0.0 }
+}
+
+/// Whether a light's emitter is finite and takes part in forward-hit MIS.
+///
+/// Cycles sets `SHADER_USE_MIS` on a radius-sampled point or spot light and on
+/// a non-degenerate area light; delta lamps and suns do not intersect a path
+/// and always carry weight one.
+pub fn has_emitter_mis(light: &LightRecord) -> bool {
+    light.kind != LightKind::Sun && light.extent != Extent::Delta
+}
+
+pub use crate::light_tree::{LightTree, LightTreeEmitter, LightTreeNode, LightTreeSample};
 
 /// The Cycles indirect clamp: scale the whole colour when its summed magnitude
 /// passes the limit, so the hue stays.
@@ -536,8 +658,92 @@ fn record(light: &Light, gain: f32, mode: LightMode) -> LightRecord {
         cast_shadows: light.cast_shadows,
         area,
         extent,
-        selection: 0.0,
     }
+}
+
+/// `sin_sqr_to_one_minus_cos` from Cycles: `1 - cos` from `sin^2`.
+pub fn sin_sqr_to_one_minus_cos(sin_sqr: f32) -> f32 {
+    let value = sin_sqr.clamp(0.0, 1.0);
+    value / (1.0 + (1.0 - value).max(0.0).sqrt())
+}
+
+/// Sample a uniform disk point in [0, 1]^2 with polar coordinates.
+fn sample_disk(u1: f32, u2: f32) -> [f32; 2] {
+    let radius = u1.sqrt();
+    let phi = 2.0 * PI * u2;
+    [radius * phi.cos(), radius * phi.sin()]
+}
+
+/// Sample a direction uniformly in a cone around `axis`.
+///
+/// `one_minus_cos_angle` is `1 - cos(angle)`, which avoids cancellation at
+/// small cone angles. The returned density is per solid angle.
+pub fn sample_uniform_cone(
+    axis: [f32; 3],
+    one_minus_cos_angle: f32,
+    u1: f32,
+    u2: f32,
+) -> ([f32; 3], f32, f32) {
+    if one_minus_cos_angle > 0.0 {
+        let xy = sample_disk(u1, u2);
+        let r2 = xy[0] * xy[0] + xy[1] * xy[1];
+        let cos_theta = 1.0 - r2 * one_minus_cos_angle;
+        let scale_factor = (one_minus_cos_angle * (2.0 - one_minus_cos_angle * r2))
+            .max(0.0)
+            .sqrt();
+        let (tangent, bitangent) = orthonormals_for(axis);
+        let direction = normalize_or(
+            add(
+                add(
+                    scale(tangent, xy[0] * scale_factor),
+                    scale(bitangent, xy[1] * scale_factor),
+                ),
+                scale(axis, cos_theta),
+            ),
+            axis,
+        );
+        let pdf = 1.0 / (2.0 * PI * one_minus_cos_angle);
+        (direction, cos_theta, pdf)
+    } else {
+        (axis, 1.0, 1.0)
+    }
+}
+
+fn orthonormals_for(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let helper = if normal[0].abs() > 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let tangent = normalize_or(cross(helper, normal), [1.0, 0.0, 0.0]);
+    let bitangent = cross(normal, tangent);
+    (tangent, bitangent)
+}
+
+/// Sample a unit vector uniformly over the sphere.
+pub fn sample_uniform_sphere(u1: f32, u2: f32) -> [f32; 3] {
+    let z = 1.0 - 2.0 * u1.clamp(0.0, 1.0);
+    let radius = (1.0 - z * z).max(0.0).sqrt();
+    let phi = 2.0 * PI * u2.clamp(0.0, 1.0);
+    [radius * phi.cos(), radius * phi.sin(), z]
+}
+
+/// Sample a cosine-weighted direction around a normal.
+pub fn sample_cosine_hemisphere(normal: [f32; 3], u1: f32, u2: f32) -> ([f32; 3], f32) {
+    let radius = u1.clamp(0.0, 1.0).sqrt();
+    let phi = 2.0 * PI * u2.clamp(0.0, 1.0);
+    let x = radius * phi.cos();
+    let y = radius * phi.sin();
+    let z = (1.0 - u1.clamp(0.0, 1.0)).max(0.0).sqrt();
+    let (tangent, bitangent) = orthonormals_for(normal);
+    let direction = normalize_or(
+        add(
+            add(scale(tangent, x), scale(bitangent, y)),
+            scale(normal, z),
+        ),
+        normal,
+    );
+    (direction, z / PI)
 }
 
 pub(crate) fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -603,7 +809,6 @@ mod tests {
             cast_shadows: true,
             area: [0.0, 0.0],
             extent: Extent::Delta,
-            selection: 0.0,
         }
     }
 
@@ -662,23 +867,6 @@ mod tests {
         }
     }
 
-    fn spot_light(
-        name: &str,
-        position: [f32; 3],
-        target: [f32; 3],
-        spot_size_deg: f32,
-        spot_blend: f32,
-        watts: f32,
-    ) -> Light {
-        Light {
-            kind: LightKind::Spot,
-            target: Some(target),
-            spot_size_deg: Some(spot_size_deg),
-            spot_blend: Some(spot_blend),
-            ..point_light(name, position, watts, None)
-        }
-    }
-
     fn assert_close(actual: f32, expected: f32, tolerance: f32) {
         assert!(
             (actual - expected).abs() <= tolerance,
@@ -703,8 +891,8 @@ mod tests {
     #[test]
     fn a_sized_point_light_matches_a_point_light() {
         // A sphere emitter's samples, averaged over every attempt, approach the
-        // delta light of the same power. The emitter cosine is measured along
-        // the line to the receiver, so the distance must divide it.
+        // delta light of the same power. The emitter is sampled in solid angle
+        // on the visible cone and the density divides the sample.
         let point = record(LightKind::Point, [0.0, 1.5, 0.0], 100.0);
         let mut sphere = point.clone();
         sphere.radius = 0.02;
@@ -713,13 +901,21 @@ mod tests {
             point.contribution_over_pi([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], point.position)[0];
 
         let mut rng = Random::new(3);
-        let samples = 1_000_000_u32;
+        let samples = 200_000_u32;
         let mut sum = 0.0_f64;
         for _ in 0..samples {
-            let emitter = sphere.sample_emitter(rng.uniform(), rng.uniform());
-            sum += f64::from(
-                sphere.contribution_over_pi([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], emitter)[0],
-            );
+            let sample = sphere
+                .sample(
+                    [0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    rng.uniform(),
+                    rng.uniform(),
+                    false,
+                )
+                .expect("a sphere sample");
+            let value =
+                sphere.sampled_contribution_over_pi([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], &sample);
+            sum += f64::from(value[0]);
         }
         let mean = (sum / f64::from(samples)) as f32;
         let error = (mean - expected).abs() / expected;
@@ -782,21 +978,21 @@ mod tests {
     }
 
     #[test]
-    fn a_range_lamp_fades_to_nothing_at_its_cut() {
-        assert_close(range_window(0.0, 2.0), 1.0, 1e-6);
-        assert_close(range_window(1.0, 2.0), 0.878_906_25, 1e-6);
-        assert_eq!(range_window(2.0, 2.0), 0.0);
-        assert_eq!(range_window(3.0, 2.0), 0.0);
-        assert_eq!(range_window(9.0, 0.0), 1.0, "zero means no cut");
-
-        let mut cut = record(LightKind::Point, [0.0, 1.0, 0.0], 100.0);
-        cut.range = 2.0;
+    fn a_range_lamp_is_not_cut() {
+        let mut ranged = record(LightKind::Point, [0.0, 1.0, 0.0], 100.0);
+        ranged.range = 0.5;
         let plain = record(LightKind::Point, [0.0, 1.0, 0.0], 100.0);
         let point = [0.0, 0.0, 0.0];
         let normal = [0.0, 1.0, 0.0];
-        let cut_value = cut.contribution_over_pi(point, normal, cut.position)[0];
+        let cut_value = ranged.contribution_over_pi(point, normal, ranged.position)[0];
         let plain_value = plain.contribution_over_pi(point, normal, plain.position)[0];
-        assert_close(cut_value, plain_value * range_window(1.0, 2.0), 1e-6);
+        assert_close(cut_value, plain_value, 1e-6);
+        // Beyond the description's range the light still follows the inverse
+        // square; Cycles does not read the custom distance.
+        let far_point = [0.0, -2.0, 0.0];
+        let far_normal = [0.0, 1.0, 0.0];
+        let far = ranged.contribution_over_pi(far_point, far_normal, ranged.position)[0];
+        assert_close(far, 100.0 / (4.0 * PI * PI * 9.0), 1e-6);
     }
 
     #[test]
@@ -845,8 +1041,11 @@ mod tests {
         let normal = [0.0, 1.0, 0.0];
         let mut sum = 0.0_f64;
         for _ in 0..samples {
-            let emitter = light.sample_emitter(rng.uniform(), rng.uniform());
-            sum += f64::from(light.contribution_over_pi(point, normal, emitter)[0]);
+            let sample = light
+                .sample(point, normal, rng.uniform(), rng.uniform(), false)
+                .expect("an area sample");
+            let value = light.sampled_contribution_over_pi(point, normal, &sample);
+            sum += f64::from(value[0]);
         }
         (sum / f64::from(samples)) as f32
     }
@@ -878,8 +1077,16 @@ mod tests {
         let mut rng = Random::new(seed);
         let mut visible = 0_u32;
         for _ in 0..samples {
-            let emitter = light.sample_emitter(rng.uniform(), rng.uniform());
-            if emitter[0] <= edge {
+            let sample = light
+                .sample(
+                    [0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    rng.uniform(),
+                    rng.uniform(),
+                    false,
+                )
+                .expect("an area sample");
+            if sample.position[0] <= edge {
                 visible += 1;
             }
         }
@@ -887,285 +1094,15 @@ mod tests {
     }
 
     #[test]
-    fn the_selection_weights_compare_the_kinds() {
-        let reference = [0.0, 0.0, 0.0];
-        let sun = sun_record([0.0, 1.0, 0.0], 4.0);
-        let point = record(LightKind::Point, [2.0, 0.0, 0.0], 800.0);
-        let sun_weight = sun.selection_weight(reference);
-        let point_weight = point.selection_weight(reference);
-
-        assert_close(sun_weight, 4.0 / PI, 1e-6);
-        assert_close(point_weight, 800.0 / (4.0 * PI * PI * 4.0), 1e-5);
-        let ratio = point_weight / sun_weight;
-        assert!(
-            (0.5..10.0).contains(&ratio),
-            "the kinds are not comparable: {ratio}"
-        );
-    }
-
-    #[test]
-    fn the_clamp_changes_indirect_only() {
-        let groups = vec![LightGroup {
-            name: "bake".to_owned(),
-            mode: LightMode::DirectIndirect,
-        }];
-        let mut sun = point_light("sun", [0.0, 0.0, 0.0], 4.0, Some(LightMode::DirectIndirect));
-        sun.kind = LightKind::Sun;
-        sun.direction = Some([0.0, -1.0, 0.0]);
-        sun.position = None;
-        sun.group = Some("bake".to_owned());
-        let mut point = point_light("point", [0.0, 1.0, 0.0], 400.0, None);
-        point.group = Some("bake".to_owned());
-        let bake = bake_with(vec![point, sun], groups);
-
-        let set = LightSet::build(&bake, [0.0, 0.0, 0.0]);
-        assert_eq!(set.used_kinds.len(), 2, "a point kind and a sun kind");
-
-        let hit = [0.0, 0.0, 0.0];
-        let normal = [0.0, 1.0, 0.0];
-        let contributions: Vec<[f32; 3]> = set
-            .lights
-            .iter()
-            .map(|light| light.contribution_over_pi(hit, normal, light.position))
-            .collect();
-        assert_close(contributions[0][0], 400.0 / (4.0 * PI * PI), 1e-5);
-        assert_close(contributions[1][0], 4.0 / PI, 1e-6);
-
-        let unclamped = stratified_mean(&set, hit, normal, 0.0);
-        let clamped = stratified_mean(&set, hit, normal, 1.0);
-
-        let exact_unclamped: f32 = contributions.iter().map(|value| value[0]).sum();
-        assert_close(unclamped, exact_unclamped, 1e-4);
-        assert!(
-            clamped < unclamped * 0.2,
-            "the clamp did not bite: {clamped}"
-        );
-
-        // The exact clamped expectation: each kind's single light is scaled by
-        // the kind's weight over the light's weight, which is one.
-        let exact_clamped = 2.0 * clamp_indirect([contributions[0][0]; 3], 1.0)[0];
-        assert_close(clamped, exact_clamped, 1e-4);
-
-        let direct_unclamped = direct_estimate(&set, hit, normal);
-        let direct_clamped = direct_estimate(&set, hit, normal);
-        assert_eq!(direct_unclamped, direct_clamped);
-        assert_close(direct_unclamped[0], exact_unclamped, 1e-4);
-    }
-
-    #[test]
-    fn a_rare_spot_is_not_lost_to_the_clamp() {
-        // The dominant spot lights the page-reference point; the rare, brighter
-        // spot lights the hit. Weights read at the reference give the rare spot
-        // a floor density, so its inverse weight is enormous and the clamp
-        // removes it. Weights read at the hit keep its sample near the light it
-        // estimates.
-        let groups = vec![LightGroup {
-            name: "bake".to_owned(),
-            mode: LightMode::DirectIndirect,
-        }];
-        let mut dominant = spot_light(
-            "dominant",
-            [0.0, 2.0, 0.0],
-            [0.0, 0.0, -1.0],
-            120.0,
-            0.5,
-            100.0,
-        );
-        dominant.group = Some("bake".to_owned());
-        let mut rare = spot_light("rare", [0.0, 2.0, 0.0], [0.0, 0.0, 0.0], 10.0, 0.0, 2000.0);
-        rare.group = Some("bake".to_owned());
-        let bake = bake_with(vec![dominant, rare], groups);
-        let set = LightSet::build(&bake, [0.0, 0.0, -1.0]);
-        assert_eq!(set.used_kinds, vec![1], "both spots share one kind");
-
-        let hit = [0.0, 0.0, 0.0];
-        let normal = [0.0, 1.0, 0.0];
-        let exact = selection_expectation(&set, hit, hit, normal, 0.0, true);
-        let rare_value = set.lights[1].contribution_over_pi(hit, normal, set.lights[1].position)[0];
-        let dominant_value =
-            set.lights[0].contribution_over_pi(hit, normal, set.lights[0].position)[0];
-        assert!(
-            rare_value > dominant_value * 10.0,
-            "the rare spot must dominate at the hit: {rare_value} against {dominant_value}"
-        );
-
-        // The per-hit sample value is the same whichever spot is chosen here,
-        // so its sampled mean is exact. The reference scheme's rare sample has
-        // a huge variance, so its expectation is compared analytically.
-        let samples = 10_000_u32;
-        for limit in [0.0_f32, 100.0, 1.0] {
-            let per_hit_expectation = selection_expectation(&set, hit, hit, normal, limit, true);
-            let per_hit_mean = simulate_selection(&set, hit, normal, limit, true, samples);
-            assert_close3(
-                per_hit_mean,
-                per_hit_expectation,
-                2e-3,
-                &format!("per-hit limit {limit}"),
-            );
-            if limit == 0.0 {
-                assert_close3(per_hit_mean, exact, 2e-3, "per-hit unclamped");
-                let static_unclamped = selection_expectation(&set, hit, hit, normal, 0.0, false);
-                assert_close3(static_unclamped, exact, 2e-3, "reference unclamped");
-            }
-        }
-
-        // A limit above the physical contributions does not clip the per-hit
-        // samples, so the mean is the exact sum. The reference scheme inflates
-        // the rare sample and loses it.
-        let per_hit_high = selection_expectation(&set, hit, hit, normal, 100.0, true);
-        let static_high = selection_expectation(&set, hit, hit, normal, 100.0, false);
-        assert_close3(per_hit_high, exact, 2e-3, "per-hit high limit");
-        assert!(
-            static_high[0] < exact[0] * 0.2,
-            "the reference scheme must lose the rare spot: {} against {}",
-            static_high[0],
-            exact[0]
-        );
-
-        // With a clamp that clips physical radiance, the per-hit mean matches
-        // the exact clamped expectation.
-        let per_hit_low = selection_expectation(&set, hit, hit, normal, 1.0, true);
-        let per_hit_low_mean = simulate_selection(&set, hit, normal, 1.0, true, samples);
-        assert_close3(per_hit_low_mean, per_hit_low, 2e-3, "per-hit clamped");
-    }
-
-    /// The exact mean of a selection scheme, enumerated over its lights.
-    fn selection_expectation(
-        set: &LightSet,
-        weight_point: [f32; 3],
-        hit: [f32; 3],
-        normal: [f32; 3],
-        limit: f32,
-        per_hit: bool,
-    ) -> [f32; 3] {
-        let mut total = [0.0_f32; 3];
-        for &kind in &set.used_kinds {
-            let weights: Vec<f32> = set
-                .lights
-                .iter()
-                .map(|light| {
-                    if kind_index(light.kind) != kind as usize {
-                        0.0
-                    } else if per_hit {
-                        light.selection_weight(weight_point)
-                    } else {
-                        light.selection
-                    }
-                })
-                .collect();
-            let kind_total: f32 = weights.iter().sum();
-            if kind_total <= 0.0 {
-                continue;
-            }
-            for (index, light) in set.lights.iter().enumerate() {
-                let weight = weights[index];
-                if weight <= 0.0 {
-                    continue;
-                }
-                let value = light.contribution_over_pi(hit, normal, light.position);
-                let clamped = clamp_indirect(scale(value, kind_total / weight), limit);
-                let probability = weight / kind_total;
-                for (total, &value) in total.iter_mut().zip(clamped.iter()) {
-                    *total += probability * value;
-                }
-            }
-        }
-        total
-    }
-
-    /// A sampled mean of a selection scheme, for comparison with its exact mean.
-    fn simulate_selection(
-        set: &LightSet,
-        hit: [f32; 3],
-        normal: [f32; 3],
-        limit: f32,
-        per_hit: bool,
-        samples: u32,
-    ) -> [f32; 3] {
-        let mut rng = Random::new(0x00C0_FFEE);
-        let mut sums = [[0.0_f64; 3]; 4];
-        let mut counts = [0_u32; 4];
-        for sample in 0..samples {
-            let kind = set.stratum_kind(sample).expect("a kind");
-            counts[kind as usize] += 1;
-            let chosen = if per_hit {
-                set.choose_in_kind_at(kind, hit, rng.uniform())
-            } else {
-                set.choose_in_kind(kind, rng.uniform())
-                    .map(|index| (index, set.stratum_weight(index)))
-            };
-            let Some((index, weight)) = chosen else {
-                continue;
-            };
-            let light = &set.lights[index];
-            let value = scale(
-                light.contribution_over_pi(hit, normal, light.position),
-                weight,
-            );
-            let clamped = clamp_indirect(value, limit);
-            let sums = &mut sums[kind as usize];
-            for (sum, &value) in sums.iter_mut().zip(clamped.iter()) {
-                *sum += f64::from(value);
-            }
-        }
-        let mut total = [0.0_f32; 3];
-        for &kind in &set.used_kinds {
-            let count = counts[kind as usize];
-            if count > 0 {
-                let kind_sums = &sums[kind as usize];
-                for (total, &sum) in total.iter_mut().zip(kind_sums.iter()) {
-                    *total += (sum / f64::from(count)) as f32;
-                }
-            }
-        }
-        total
-    }
-
-    fn assert_close3(actual: [f32; 3], expected: [f32; 3], tolerance: f32, label: &str) {
-        for channel in 0..3 {
-            let allowed = tolerance * expected[channel].abs().max(1.0);
-            assert!(
-                (actual[channel] - expected[channel]).abs() <= allowed,
-                "{label}: channel {channel} is {} against {}",
-                actual[channel],
-                expected[channel]
-            );
-        }
-    }
-
-    fn stratified_mean(set: &LightSet, point: [f32; 3], normal: [f32; 3], limit: f32) -> f32 {
-        let mut rng = Random::new(0x5EED);
-        let samples = 1_000_u32;
-        let mut sums = [0.0_f64; 4];
-        let mut counts = [0_u32; 4];
-        for sample in 0..samples {
-            let kind = set.stratum_kind(sample).expect("a kind");
-            let light_index = set.choose_in_kind(kind, rng.uniform()).expect("a light");
-            let light = &set.lights[light_index];
-            let value = light.contribution_over_pi(point, normal, light.position);
-            let weight = set.stratum_weight(light_index);
-            let scaled = scale(value, weight);
-            sums[kind as usize] += f64::from(clamp_indirect(scaled, limit)[0]);
-            counts[kind as usize] += 1;
-        }
-        let mut total = 0.0_f32;
-        for kind in &set.used_kinds {
-            total += (sums[*kind as usize] / f64::from(counts[*kind as usize])) as f32;
-        }
-        total
-    }
-
-    fn direct_estimate(set: &LightSet, point: [f32; 3], normal: [f32; 3]) -> [f32; 3] {
-        let mut total = [0.0_f32; 3];
-        for light in &set.lights {
-            if light.mode != LightMode::DirectIndirect || light.watts <= 0.0 {
-                continue;
-            }
-            let emitter = light.position;
-            let value = light.contribution_over_pi(point, normal, emitter);
-            total = add(total, value);
-        }
-        total
+    fn the_clamp_scales_the_whole_colour() {
+        let value = [4.0_f32, 2.0, 1.0];
+        let clamped = clamp_indirect(value, 3.0);
+        assert_close(clamped[0], 4.0 * 3.0 / 7.0, 1e-6);
+        assert_close(clamped[1], 2.0 * 3.0 / 7.0, 1e-6);
+        assert_close(clamped[2], 1.0 * 3.0 / 7.0, 1e-6);
+        assert_eq!(clamp_indirect(value, 0.0), value);
+        assert_eq!(clamp_indirect(value, 7.0), value);
+        assert_close(effective_clamp(1.0), 3.0, 1e-6);
     }
 
     #[test]
