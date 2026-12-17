@@ -4682,10 +4682,12 @@ mod tests {
     #[test]
     fn the_closure_tables_match_the_shader_offsets() {
         use tandoor_core::closure::{
-            CLOSURE_TABLE_FLOATS, TABLE_GGX_E_AVG_OFFSET, TABLE_GGX_E_OFFSET,
-            TABLE_GGX_GEN_SCHLICK_IOR_S_OFFSET, TABLE_GGX_GEN_SCHLICK_S_OFFSET,
-            closure_table_values, ggx_average_reflectance, ggx_dielectric_interpolation,
-            ggx_directional_reflectance, ggx_metal_interpolation,
+            CLOSURE_TABLE_FLOATS, TABLE_CIE_COLOR_MATCH_OFFSET, TABLE_CIE_D65_SPD_OFFSET,
+            TABLE_GGX_E_AVG_OFFSET, TABLE_GGX_E_OFFSET, TABLE_GGX_GEN_SCHLICK_IOR_S_OFFSET,
+            TABLE_GGX_GEN_SCHLICK_S_OFFSET, TABLE_GGX_GLASS_E_AVG_OFFSET, TABLE_GGX_GLASS_E_OFFSET,
+            TABLE_GGX_GLASS_INV_E_AVG_OFFSET, TABLE_GGX_GLASS_INV_E_OFFSET, TABLE_SHEEN_LTC_OFFSET,
+            TABLE_THIN_FILM_CMF_OFFSET, closure_table_values, ggx_average_reflectance,
+            ggx_dielectric_interpolation, ggx_directional_reflectance, ggx_metal_interpolation,
         };
         let values = closure_table_values();
         assert_eq!(values.len(), CLOSURE_TABLE_FLOATS);
@@ -4701,6 +4703,17 @@ mod tests {
                 "TABLE_GGX_GEN_SCHLICK_S_OFFSET",
                 TABLE_GGX_GEN_SCHLICK_S_OFFSET,
             ),
+            ("TABLE_GGX_GLASS_E_OFFSET", TABLE_GGX_GLASS_E_OFFSET),
+            ("TABLE_GGX_GLASS_E_AVG_OFFSET", TABLE_GGX_GLASS_E_AVG_OFFSET),
+            ("TABLE_GGX_GLASS_INV_E_OFFSET", TABLE_GGX_GLASS_INV_E_OFFSET),
+            (
+                "TABLE_GGX_GLASS_INV_E_AVG_OFFSET",
+                TABLE_GGX_GLASS_INV_E_AVG_OFFSET,
+            ),
+            ("TABLE_SHEEN_LTC_OFFSET", TABLE_SHEEN_LTC_OFFSET),
+            ("TABLE_THIN_FILM_CMF_OFFSET", TABLE_THIN_FILM_CMF_OFFSET),
+            ("TABLE_CIE_COLOR_MATCH_OFFSET", TABLE_CIE_COLOR_MATCH_OFFSET),
+            ("TABLE_CIE_D65_SPD_OFFSET", TABLE_CIE_D65_SPD_OFFSET),
         ] {
             let declaration = format!("const {name}: u32 = {expected}u;");
             assert!(
@@ -4728,6 +4741,18 @@ mod tests {
         assert!((ggx_average_reflectance(1.0) - 0.409_137).abs() < 2e-6);
         assert!((ggx_dielectric_interpolation(1.0, 1.0, 1.5) - 0.001_382_315).abs() < 2e-6);
         assert!((ggx_metal_interpolation(1.0, 1.0) - 0.000_172).abs() < 2e-6);
+        assert!(
+            (values[TABLE_CIE_COLOR_MATCH_OFFSET] - 0.0014).abs() < 1e-6,
+            "the CIE colour-matching table starts at 380 nm"
+        );
+        assert!(
+            (values[TABLE_CIE_D65_SPD_OFFSET] - 49.9755).abs() < 1e-4,
+            "the D65 table starts at 380 nm"
+        );
+        assert!(
+            (values[TABLE_THIN_FILM_CMF_OFFSET] - 1.0).abs() < 1e-5,
+            "the normalized thin-film table starts at its first entry"
+        );
     }
 
     /// A dropped command names the batch that dropped it.
@@ -5580,6 +5605,7 @@ mod tests {
                 metallic_roughness_texture: None,
                 specular_factor: 1.0,
                 ior: 1.5,
+                ..Material::default()
             }],
             images: vec![image],
             triangle_count: 0,

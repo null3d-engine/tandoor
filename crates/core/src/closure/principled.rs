@@ -315,11 +315,22 @@ impl PrincipledClosure {
     }
 
     /// Build the complete Cycles Principled closure stack at a hit.
-    #[allow(clippy::collapsible_if)]
     pub fn evaluate(
         material: &PrincipledMaterial,
         geometry: &PrincipledGeometry,
         specular_transport: bool,
+    ) -> Self {
+        Self::evaluate_at_wavelength(material, geometry, specular_transport, None)
+    }
+
+    /// Build the closure stack at one sampled dispersion wavelength, if the
+    /// path has entered RGB dispersion mode.
+    #[allow(clippy::collapsible_if, clippy::too_many_arguments)]
+    pub fn evaluate_at_wavelength(
+        material: &PrincipledMaterial,
+        geometry: &PrincipledGeometry,
+        specular_transport: bool,
+        wavelength_um: Option<f32>,
     ) -> Self {
         let normal = safe_normalize_fallback(geometry.normal, [0.0, 0.0, 1.0]);
         let view = safe_normalize_fallback(geometry.view, [0.0, 0.0, 1.0]);
@@ -674,13 +685,18 @@ impl PrincipledClosure {
                     let abbe_number = material.dispersion_abbe.max(0.0);
                     let inv_abbe = safe_divide(dispersion_scale, abbe_number);
                     let original_ior = material.ior.max(1e-5);
-                    let effective_ior = if backfacing {
-                        1.0 / original_ior
-                    } else {
-                        original_ior
+                    let effective_ior = match wavelength_um {
+                        Some(wavelength) => super::fresnel::glass_ior_at_wavelength(
+                            original_ior,
+                            inv_abbe,
+                            wavelength,
+                            backfacing,
+                        ),
+                        None if backfacing => 1.0 / original_ior,
+                        None => original_ior,
                     };
                     let glass_film_ior = if backfacing {
-                        thinfilm_ior / material.ior.max(1e-5)
+                        thinfilm_ior * effective_ior
                     } else {
                         thinfilm_ior
                     };

@@ -120,6 +120,7 @@ fn probe_closure() {
     let tangent = vec3f(1.0, 0.0, 0.0);
     let closure = general_closure(
         material, sample, alpha, normal, normal, view, tangent, true, backfacing, true,
+        probe_params.w, false,
     );
     let light_dir = normalize(vec3f(-0.3, 0.5, 1.0));
     var eval_sum = vec3f(0.0);
@@ -255,11 +256,16 @@ impl Probe {
         })
     }
 
-    fn run(&self, mode: u32, alpha: f32, backfacing: bool) -> [f32; 40] {
+    fn run(&self, mode: u32, alpha: f32, backfacing: bool, wavelength: f32) -> [f32; 40] {
         self.queue.write_buffer(
             &self.params,
             0,
-            cast_slice(&[mode as f32, alpha, f32::from(u8::from(backfacing)), 0.0]),
+            cast_slice(&[
+                mode as f32,
+                alpha,
+                f32::from(u8::from(backfacing)),
+                wavelength,
+            ]),
         );
         let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
             label: Some("closure probe"),
@@ -372,7 +378,12 @@ fn cpu_material(mode: u32) -> PrincipledMaterial {
     m
 }
 
-fn cpu_closure(mode: u32, alpha: f32, backfacing: bool) -> PrincipledClosure {
+fn cpu_closure(
+    mode: u32,
+    alpha: f32,
+    backfacing: bool,
+    wavelength: Option<f32>,
+) -> PrincipledClosure {
     let view = {
         let v = [0.4_f32, 0.2, 1.0];
         let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
@@ -388,7 +399,7 @@ fn cpu_closure(mode: u32, alpha: f32, backfacing: bool) -> PrincipledClosure {
     };
     let mut material = cpu_material(mode);
     material.alpha = alpha;
-    PrincipledClosure::evaluate(&material, &geometry, true)
+    PrincipledClosure::evaluate_at_wavelength(&material, &geometry, true, wavelength)
 }
 
 fn normalize(v: [f32; 3]) -> [f32; 3] {
@@ -421,9 +432,15 @@ fn the_general_closure_matches_the_cpu_stack() {
         (7, 1.0, false),
         (8, 1.0, true),
     ] {
-        let out = probe.run(mode, alpha, backfacing);
+        let wavelength = if mode == 3 || mode == 8 { 0.65 } else { 0.0 };
+        let out = probe.run(mode, alpha, backfacing, wavelength);
         assert!(out.iter().all(|v| v.is_finite()), "mode {mode}: {out:?}");
-        let cpu = cpu_closure(mode, alpha, backfacing);
+        let cpu = cpu_closure(
+            mode,
+            alpha,
+            backfacing,
+            (wavelength > 0.0).then_some(wavelength),
+        );
         let label = format!("mode {mode}");
         assert_close(
             &format!("{label} layer count"),

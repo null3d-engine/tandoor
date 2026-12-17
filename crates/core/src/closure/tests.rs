@@ -936,16 +936,38 @@ fn closed_transmission_inverts_the_backface_ior_and_keeps_thin_film_local() {
         2e-6,
         "dispersed ior red",
     );
-    let eta_back = 1.0 / 1.5;
-    let b_back = (eta_back - 1.0) * 0.025 * fac;
-    let a_back = eta_back - b_back / (ld * ld);
-    let value_back = a_back + b_back / (0.65_f64 * 0.65);
+    let a_back = eta - b / (ld * ld);
+    let value_back = a_back + b / (0.65_f64 * 0.65);
     close(
         glass_ior_at_wavelength(1.5, 0.025, 0.65, true),
         1.0 / value_back,
         2e-6,
         "dispersed backface ior",
     );
+    // The RGB dispersion wavelength distribution integrates to the D65 white
+    // point under its sampling density.
+    let mut mean = [0.0_f64; 3];
+    let samples = 4096;
+    for i in 0..samples {
+        let rand = (i as f32 + 0.5) / samples as f32;
+        let (wavelength, probability) = crate::closure::sample_wavelength(rand);
+        let rgb = crate::closure::wavelength_to_rgb_d65(wavelength);
+        for channel in 0..3 {
+            mean[channel] += f64::from(rgb[channel]) / f64::from(probability) / samples as f64;
+        }
+    }
+    for (channel, value) in mean.iter().enumerate() {
+        close(
+            *value as f32,
+            1.0,
+            2.0e-3,
+            &format!("D65 white channel {channel}"),
+        );
+    }
+    let (wavelength, probability) = crate::closure::sample_wavelength(0.2);
+    assert!((0.38..=0.78).contains(&wavelength) && probability > 0.0);
+    let rgb = crate::closure::wavelength_to_rgb_d65(0.65);
+    assert!(rgb[0] > rgb[1].max(rgb[2]), "red wavelength: {rgb:?}");
 }
 
 #[test]
@@ -1714,4 +1736,190 @@ fn the_average_roughness_widens_diffuse_and_ignores_a_mirror() {
     let rough = PrincipledClosure::new([0.5; 3], 0.0, 0.8, 1.5, 1.0, 1.0, true);
     assert!(rough.average_roughness_squared() > smooth.average_roughness_squared());
     assert!(smooth.average_roughness_squared() > 0.0);
+}
+
+#[test]
+fn the_homogeneous_random_walk_coefficients_and_moments_match_cycles() {
+    use crate::closure::subsurface::*;
+
+    // Van de Hulst similarity remap: white albedo gives an almost unitary
+    // scattering albedo and inverse-radius extinction.
+    let (sigma_t, alpha) = random_walk_remap_van_de_hulst(1.0, 0.25, 0.5);
+    let root = (9.592_17_f64 + 41.680_8 + 17.712_6).sqrt();
+    let inner = 4.208_63 - root + 4.097_12;
+    let s_sq = inner * inner;
+    let expected_alpha = ((1.0 - s_sq) / (1.0 - 0.5 * s_sq)).clamp(0.0, 0.999_999);
+    close(alpha, expected_alpha, 1e-6, "van de Hulst albedo");
+    close(sigma_t, 4.0, 1e-6, "van de Hulst extinction");
+
+    // Scalar remap at zero anisotropy: extinction is the inverse mean free
+    // path, and the albedo is the d'Eon fit.
+    let (sigma_t, alpha) = random_walk_remap_scalar(0.4, 0.5, 0.0);
+    let a = 1.826_052_378_2_f64;
+    let b = 4.985_111_943_85_f64 + 0.127_355_959_438_f64 * (0.0_f64).exp();
+    let c = 1.096_861_024_24_f64;
+    let d = 0.496_310_210_422_f64;
+    let e = 4.231_902_997_01_f64 + 0.003_106_039_490_88_f64;
+    let f = 2.406_029_994_08_f64;
+    let blend = 0.4_f64.powf(0.25);
+    let expected = ((1.0 - blend) * a * (b * 0.4_f64).atan().powf(c)
+        + blend * d * (e * 0.4_f64).atan().powf(f))
+    .clamp(0.0, 0.999_999);
+    close(alpha, expected, 1e-5, "scalar remap albedo");
+    close(sigma_t, 2.0, 1e-6, "scalar extinction");
+
+    let medium = random_walk_coefficients(
+        [0.02; 3],
+        [0.1; 3],
+        0.0,
+        SubsurfaceMethod::RandomWalk,
+        [0.02; 3],
+    );
+    assert!(medium.alpha.iter().all(|value| *value >= 0.2 - 1e-6));
+    let raw_alpha = random_walk_remap_van_de_hulst(0.02, 0.1, 0.0).1;
+    close(
+        medium.throughput[0],
+        f64::from(raw_alpha / 0.2),
+        1e-5,
+        "low-albedo throughput compensation",
+    );
+
+    // The scalar path is selected for legacy and skin methods with positive
+    // anisotropy; the new random walk always uses Van de Hulst.
+    let vdh = random_walk_coefficients(
+        [0.5; 3],
+        [0.25; 3],
+        0.5,
+        SubsurfaceMethod::RandomWalk,
+        [0.5; 3],
+    );
+    let legacy = random_walk_coefficients(
+        [0.5; 3],
+        [0.25; 3],
+        0.5,
+        SubsurfaceMethod::RandomWalkLegacy,
+        [0.5; 3],
+    );
+    assert!((vdh.sigma_t[0] - 4.0).abs() < 1e-6);
+    assert!((legacy.sigma_t[0] - 8.0).abs() < 1e-6);
+    assert!((legacy.alpha[0] - vdh.alpha[0]).abs() > 1e-6);
+
+    // Phase sampling has the Henyey-Greenstein mean cosine, and the free
+    // flight has mean inverse extinction.
+    let mut rng = 0x1234_5678_u32;
+    let mut next = || {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (rng as f32) / (u32::MAX as f32)
+    };
+    let mut cosine_sum = 0.0_f64;
+    let mut distance_sum = 0.0_f64;
+    let samples = 8192;
+    for _ in 0..samples {
+        let rand = [next(), next()];
+        let (direction, pdf) = sample_phase_henyey_greenstein([0.0, 0.0, 1.0], 0.5, rand);
+        cosine_sum += f64::from(direction[2]);
+        assert!(pdf > 0.0 && direction.iter().all(|value| value.is_finite()));
+        let rand_t = next().clamp(1e-6, 1.0 - 1e-6);
+        distance_sum += f64::from(-(1.0 - rand_t).ln() / 4.0);
+    }
+    close(
+        (cosine_sum / samples as f64) as f32,
+        0.5,
+        0.02,
+        "Henyey-Greenstein mean cosine",
+    );
+    close(
+        (distance_sum / samples as f64) as f32,
+        0.25,
+        0.01,
+        "exponential mean free path",
+    );
+
+    // Conservative channel MIS keeps the mean path throughput at one in a
+    // homogeneous white medium across repeated free flights and scatters.
+    let mut energy_sum = 0.0_f64;
+    let paths = 4096;
+    let bounces = 8;
+    for _ in 0..paths {
+        let medium = random_walk_coefficients(
+            [1.0; 3],
+            [0.1; 3],
+            0.25,
+            SubsurfaceMethod::RandomWalk,
+            [1.0; 3],
+        );
+        let mut throughput = medium.throughput;
+        for _ in 0..bounces {
+            let channel_rand = next();
+            let (channel, channel_pdf) =
+                sample_volume_channel(medium.alpha, throughput, channel_rand);
+            let sigma = medium.sigma_t[channel];
+            let distance_rand = next().clamp(1e-6, 1.0 - 1e-6);
+            let t = -(1.0 - distance_rand).ln() / sigma;
+            let transmittance: [f32; 3] = std::array::from_fn(|c| (-medium.sigma_t[c] * t).exp());
+            let pdf: [f32; 3] = std::array::from_fn(|c| medium.sigma_s[c] * transmittance[c]);
+            let denominator = (0..3).map(|c| channel_pdf[c] * pdf[c]).sum::<f32>();
+            for c in 0..3 {
+                throughput[c] *= pdf[c] / denominator;
+            }
+            let _ = sample_phase_henyey_greenstein([0.0, 0.0, 1.0], 0.25, [next(), next()]);
+        }
+        energy_sum += f64::from((throughput[0] + throughput[1] + throughput[2]) / 3.0);
+    }
+    close(
+        (energy_sum / paths as f64) as f32,
+        1.0,
+        0.05,
+        "homogeneous random walk energy",
+    );
+
+    // The Burley disk profile samples a point whose height and radius lie on
+    // the truncation sphere.
+    for i in 0..32 {
+        let xi = (i as f32 + 0.5) / 32.0;
+        let d = 0.2_f32;
+        let (r, h) = burley_sample(d, xi);
+        close(
+            (r * r + h * h).sqrt() / d,
+            16.0,
+            1e-4,
+            "Burley truncation radius",
+        );
+    }
+    for i in 0..32 {
+        let xi = (i as f32 + 0.5) / 32.0;
+        let scaled = burley_root_find(xi * BURLEY_TRUNCATE_CDF);
+        let cdf = 1.0 - 0.25 * (-scaled).exp() - 0.75 * (-scaled / 3.0).exp();
+        close(
+            cdf,
+            f64::from(xi * BURLEY_TRUNCATE_CDF),
+            2e-4,
+            "Burley root CDF",
+        );
+        let (r, _) = burley_sample(0.2, xi);
+        close(r / 0.2, f64::from(scaled), 2e-4, "Burley sampled radius");
+    }
+
+    // The entry bounce refracts into the surface, and the skin diffuse arm
+    // samples the inward hemisphere.
+    let normal = [0.0_f32, 0.0, 1.0];
+    let view = [0.0_f32, 0.6, 0.8];
+    for method in [
+        SubsurfaceMethod::RandomWalk,
+        SubsurfaceMethod::RandomWalkLegacy,
+    ] {
+        let wo = subsurface_entry_bounce(normal, view, 1.4, 0.4, method, [0.3, 0.7])
+            .expect("entry direction");
+        assert!(dot(normal, wo) < 0.0, "entry direction enters the medium");
+    }
+    let wo = subsurface_entry_bounce(
+        normal,
+        view,
+        1.4,
+        1.0,
+        SubsurfaceMethod::RandomWalkSkin,
+        [0.2, 0.7],
+    )
+    .expect("skin diffuse entry");
+    assert!(dot([0.0, 0.0, -1.0], wo) > 0.0);
 }

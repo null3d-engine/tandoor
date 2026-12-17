@@ -491,19 +491,25 @@ pub fn conductor_nk_from_f0_f82(f0: Color, b: Color) -> (Color, Color, Color) {
 }
 
 /// The Cauchy dispersion formula Cycles applies to a transmissive glass IOR
-/// in spectral mode. `inv_abbe = dispersion_scale / abbe_number`, the value
-/// `bsdf_glass_ior` receives. A zero inverse Abbe number leaves the IOR
-/// unchanged.
+/// in RGB dispersion mode. `ior` is the material IOR after the closure's
+/// front/backface flip; the Cycles helper flips a backface value back to the
+/// material IOR before evaluating the Cauchy curve and flips the result again.
+/// A zero inverse Abbe number leaves the effective IOR unchanged.
 pub fn glass_ior_at_wavelength(
     ior: f32,
     inv_abbe: f32,
     wavelength_um: f32,
     backfacing: bool,
 ) -> f32 {
+    let effective = if backfacing { 1.0 / ior } else { ior };
     if inv_abbe == 0.0 {
-        return ior;
+        return effective;
     }
-    let eta = if backfacing { 1.0 / ior } else { ior };
+    let eta = if backfacing {
+        1.0 / effective
+    } else {
+        effective
+    };
     let lambda_d = 0.5876_f32;
     let lambda_c = 0.6563_f32;
     let lambda_f = 0.4861_f32;
@@ -513,6 +519,68 @@ pub fn glass_ior_at_wavelength(
     let a = eta - b * inv_lambda_d_sq;
     let value = a + b / (wavelength_um * wavelength_um);
     if backfacing { 1.0 / value } else { value }
+}
+
+/// One sampled wavelength and its sampling density from the Cycles D65
+/// luminance fit.
+#[allow(clippy::excessive_precision, clippy::inconsistent_digit_grouping)]
+pub fn sample_wavelength(rand: f32) -> (f32, f32) {
+    const A: f32 = 21.713_484_445_648_51;
+    const X0: f32 = 0.555_486_790_583_425_8;
+    const Y0: f32 = 0.021_659_159_132_699_574;
+    const N: f32 = 0.970_763_329_486_318_3;
+    let r = (N * rand.clamp(0.0, 0.999_999) + Y0).clamp(1.0e-7, 1.0 - 1.0e-7);
+    let mut probability = A * r * (1.0 - r);
+    probability *= (0.78f32 - 0.38f32) / N;
+    let wavelength = -(1.0 / r - 1.0).ln() / A + X0;
+    (wavelength.clamp(0.38, 0.78), probability)
+}
+
+/// Convert one wavelength in micrometers to linear RGB with the D65
+/// illuminant, using the Cycles CIE table and working-space matrix.
+#[allow(clippy::excessive_precision, clippy::inconsistent_digit_grouping)]
+pub fn wavelength_to_rgb_d65(wavelength_um: f32) -> Color {
+    use super::{TABLE_CIE_COLOR_MATCH, TABLE_CIE_D65_SPD, thin_film_sensitivity};
+    let _ = thin_film_sensitivity;
+    let raw = (wavelength_um - 0.38) / 0.005;
+    let index = raw.floor();
+    let fraction = raw - index;
+    let i = index as isize;
+    if !(0..80).contains(&i) {
+        return [0.0; 3];
+    }
+    let i = i as usize;
+    let row0 = &TABLE_CIE_COLOR_MATCH[3 * i..3 * i + 3];
+    let row1 = &TABLE_CIE_COLOR_MATCH[3 * (i + 1)..3 * (i + 1) + 3];
+    let mut xyz = [0.0_f32; 3];
+    for channel in 0..3 {
+        xyz[channel] = row0[channel] + (row1[channel] - row0[channel]) * fraction;
+    }
+    let spd = TABLE_CIE_D65_SPD[i] + (TABLE_CIE_D65_SPD[i + 1] - TABLE_CIE_D65_SPD[i]) * fraction;
+    let scale = spd * 0.037_855_282_425_880_43;
+    for value in &mut xyz {
+        *value *= scale;
+    }
+    const XYZ_TO_RGB: [[f32; 3]; 3] = [
+        [3.240_969_9, -1.537_383_2, -0.498_610_8],
+        [-0.969_243_6, 1.875_967_5, 0.041_555_1],
+        [0.055_630_1, -0.203_977_0, 1.056_971_5],
+    ];
+    std::array::from_fn(|row| {
+        XYZ_TO_RGB[row][0] * xyz[0] + XYZ_TO_RGB[row][1] * xyz[1] + XYZ_TO_RGB[row][2] * xyz[2]
+    })
+}
+
+/// The Cycles RGB dispersion throughput weight at one sampled wavelength:
+/// the D65 colour divided by the sampling density.
+pub fn dispersion_throughput_weight(wavelength_um: f32, probability: f32) -> Color {
+    let rgb = wavelength_to_rgb_d65(wavelength_um);
+    let inverse = if probability > 0.0 {
+        1.0 / probability
+    } else {
+        0.0
+    };
+    [rgb[0] * inverse, rgb[1] * inverse, rgb[2] * inverse]
 }
 
 /// The slab tint used by the coat and the thin-wall glass: Beer-Lambert

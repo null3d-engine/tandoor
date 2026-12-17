@@ -31,12 +31,17 @@ tables. Offsets are in floats:
 | Closed-glass backface inverse average reflectance | 102432 | 1024 |
 | Sheen LTC transforms and albedo | 103456 | 3072 |
 | Normalized thin-film Fourier sensitivity | 106528 | 3072 |
-| **Total** | | **109600** |
+| CIE 1931 colour-matching rows (D65 dispersion) | 109600 | 243 |
+| D65 spectral power distribution | 109843 | 81 |
+| **Total** | | **109924** |
 
-The buffer is 438,400 bytes. Before the general closure tables it held 35,872
-floats (143,488 bytes); the general closure adds 294,912 bytes. The thin-film
+The buffer is 439,696 bytes. Before the general closure tables it held 35,872
+floats (143,488 bytes); the general closure adds 296,208 bytes. The thin-film
 table is normalized at runtime from the Cycles colour-matching table using the
-Cycles OCIO D65 XYZ-to-Rec.709 matrix and the first row as the normalizer.
+Cycles OCIO D65 XYZ-to-Rec.709 matrix and the first row as the normalizer. The
+CIE and D65 tables are read directly by the RGB dispersion path and the
+wavelength-to-RGB conversion, matching the Cycles 5.3 `kernel/tables.h` and
+`kernel/util/colorspace.h` definitions.
 
 ## Material record
 

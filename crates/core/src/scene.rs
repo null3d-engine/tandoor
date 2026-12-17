@@ -1146,6 +1146,7 @@ fn texture_ref_for(
 }
 
 /// Read one named texture slot from a material extension object.
+#[allow(clippy::too_many_arguments)]
 fn load_extension_texture(
     extension: Option<&Map<String, Value>>,
     slot: &str,

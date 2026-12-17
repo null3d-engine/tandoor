@@ -107,9 +107,13 @@ selection probabilities are the Cycles sample weights.
    rough thin-glass closure. A smooth thin glass passes through as a transparent
    closure with its transmittance. A closed surface uses a GGX glass lobe with
    reflection and refraction. On a back face the IOR inverts and the thin-film
-   IOR is taken local to the glass. Dispersion records the Cauchy inverse Abbe
-   number; the RGB path uses the base IOR because a wavelength-resolved split
-   needs a spectral integrator.
+   IOR is taken local to the glass. Dispersion follows Cycles 5.3 RGB
+   dispersion: the host shader flag asks the path for one wavelength from the
+   D65 luminance fit, the closed glass evaluates the Cauchy curve at that
+   wavelength, and the first dispersive hit multiplies the path throughput by
+   `wavelength_to_rgb_d65(wavelength) / probability`. The path reuses that
+   wavelength across later bounces. This is exact Cycles 5.3 behavior, including
+   its `#ifdef __SPECTRAL__` RGB implementation.
 7. **Dielectric specular.** The GGX dielectric lobe takes the remaining weight
    and applies the specular-tint colour to its F0. Its layer albedo attenuates
    the layers below it. A thin-film stack replaces the F0 curve with the Airy
@@ -118,8 +122,16 @@ selection probabilities are the Cycles sample weights.
    translucent transmission around the normal. A closed surface uses the
    BSSRDF setup: each channel below the minimum radius stays a diffuse layer,
    and the remaining channels carry the random-walk, Burley, legacy or skin
-   radius adjustment and sample weight. The GPU path transports the closed
-   setup as a local diffuse layer; the spatial random-walk march is an open gap.
+   radius adjustment and sample weight. The bakery transports the closed
+   closure through the same mesh locally. Random-walk methods refract through
+   the entry interface with the Cycles GGX visible-normal draw (or sample a
+   diffuse entry for skin), compute the Cycles homogeneous scattering albedo
+   and extinction with the Van de Hulst or scalar remap, sample exponential
+   free flights and Henyey-Greenstein or Dwivedi guided phase directions with
+   the similarity switch, and exit at the mesh boundary for a white diffuse
+   response. The Burley method uses the Cycles Christensen-Burley disk profile,
+   radius root solve and multi-hit MIS resampling. All configured methods are
+   implemented without a local-diffuse approximation.
 9. **Diffuse.** The remaining weight times the base colour is Lambertian when
    diffuse roughness is almost zero. A larger diffuse roughness uses the
    improved Oren-Nayar model with its multiple-scatter energy compensation.

@@ -907,7 +907,12 @@ fn ggx_aniso_distribution(alpha_x: f32, alpha_y: f32, local_h: [f32; 3]) -> f32 
     M_1_PI / (alpha_x * alpha_y * len_sq * len_sq)
 }
 
-fn ggx_sample_vndf(wi: [f32; 3], alpha_x: f32, alpha_y: f32, rand: [f32; 2]) -> [f32; 3] {
+pub(crate) fn ggx_sample_vndf(
+    wi: [f32; 3],
+    alpha_x: f32,
+    alpha_y: f32,
+    rand: [f32; 2],
+) -> [f32; 3] {
     let wi_ = normalize([alpha_x * wi[0], alpha_y * wi[1], wi[2]]);
     let lensq = wi_[0] * wi_[0] + wi_[1] * wi_[1];
     let (t1, t2) = if lensq > 1e-7 {

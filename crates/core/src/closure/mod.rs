@@ -26,6 +26,7 @@ mod fresnel;
 mod lobes;
 mod math;
 mod principled;
+pub mod subsurface;
 #[cfg(test)]
 mod tests;
 
@@ -33,11 +34,13 @@ pub use fresnel::*;
 pub use lobes::*;
 pub use math::*;
 pub use principled::*;
+pub use subsurface::*;
 
 use crate::closure_tables::{
-    TABLE_GGX_E, TABLE_GGX_E_AVG, TABLE_GGX_GEN_SCHLICK_IOR_S, TABLE_GGX_GEN_SCHLICK_S_Z15_Z16,
-    TABLE_GGX_GLASS_E, TABLE_GGX_GLASS_E_AVG, TABLE_GGX_GLASS_INV_E, TABLE_GGX_GLASS_INV_E_AVG,
-    TABLE_SHEEN_LTC, TABLE_THIN_FILM_CMF,
+    TABLE_CIE_COLOR_MATCH, TABLE_CIE_D65_SPD, TABLE_GGX_E, TABLE_GGX_E_AVG,
+    TABLE_GGX_GEN_SCHLICK_IOR_S, TABLE_GGX_GEN_SCHLICK_S_Z15_Z16, TABLE_GGX_GLASS_E,
+    TABLE_GGX_GLASS_E_AVG, TABLE_GGX_GLASS_INV_E, TABLE_GGX_GLASS_INV_E_AVG, TABLE_SHEEN_LTC,
+    TABLE_THIN_FILM_CMF,
 };
 
 /// The smallest closure weight that allocates a microfacet lobe.
@@ -86,8 +89,14 @@ pub const TABLE_SHEEN_LTC_OFFSET: usize =
     TABLE_GGX_GLASS_INV_E_AVG_OFFSET + TABLE_GGX_GLASS_INV_E_AVG.len();
 /// The offset of the normalized thin-film Fourier colour-matching table.
 pub const TABLE_THIN_FILM_CMF_OFFSET: usize = TABLE_SHEEN_LTC_OFFSET + TABLE_SHEEN_LTC.len();
+/// The offset of the CIE 1931 colour-matching rows used by RGB dispersion.
+pub const TABLE_CIE_COLOR_MATCH_OFFSET: usize =
+    TABLE_THIN_FILM_CMF_OFFSET + TABLE_THIN_FILM_CMF.len();
+/// The offset of the D65 spectral power distribution.
+pub const TABLE_CIE_D65_SPD_OFFSET: usize =
+    TABLE_CIE_COLOR_MATCH_OFFSET + TABLE_CIE_COLOR_MATCH.len();
 /// The number of floats in the closure table buffer.
-pub const CLOSURE_TABLE_FLOATS: usize = TABLE_THIN_FILM_CMF_OFFSET + TABLE_THIN_FILM_CMF.len();
+pub const CLOSURE_TABLE_FLOATS: usize = TABLE_CIE_D65_SPD_OFFSET + TABLE_CIE_D65_SPD.len();
 
 /// The closure tables in one contiguous buffer, in the same layout the kernel
 /// reads.
@@ -103,6 +112,8 @@ pub fn closure_table_values() -> Vec<f32> {
     values.extend_from_slice(&TABLE_GGX_GLASS_INV_E_AVG);
     values.extend_from_slice(&TABLE_SHEEN_LTC);
     values.extend_from_slice(&TABLE_THIN_FILM_CMF);
+    values.extend_from_slice(&TABLE_CIE_COLOR_MATCH);
+    values.extend_from_slice(&TABLE_CIE_D65_SPD);
     values
 }
 
