@@ -52,6 +52,11 @@ const VARIANT_MARKER: &str = "// INSERT: trace_ray";
 /// another surface at the same hit distance. The ray masks use the low
 /// eight bits, so the flag never selects a surface.
 const AMBIGUOUS_FLAG: u32 = 0x8000_0000;
+/// The high bit below the ambiguity flag marks a surface that takes part in a
+/// coplanar overlap. Shadow rays from it use the deterministic hierarchy, so
+/// they skip only the source and meet another overlapping plane at zero
+/// distance as Cycles does.
+const COPLANAR_OVERLAP_FLAG: u32 = 0x4000_0000;
 /// The most ray-accounting work one direction dispatch may hold, so its 32-bit
 /// counter cannot wrap.
 const DIRECTION_MAX_TEXELS: usize = 1 << 20;
@@ -1851,11 +1856,16 @@ impl GpuTrace {
         }
         let (target_indices, target_meshes) = target_order(inputs.scene);
         let (bvh, bvh_seconds) = build_hierarchy(inputs.raster);
-        let ambiguous = ambiguous_triangles(inputs.raster, &bvh);
+        let (ambiguous, coplanar_overlap) = tie_triangle_flags(inputs.raster, &bvh);
         let mut triangles = triangle_records(inputs.scene, inputs.raster, &target_indices)?;
-        for (record, &can_tie) in triangles.iter_mut().zip(&ambiguous) {
+        for ((record, &can_tie), &overlap) in
+            triangles.iter_mut().zip(&ambiguous).zip(&coplanar_overlap)
+        {
             if can_tie {
                 record.info[2] |= AMBIGUOUS_FLAG;
+            }
+            if overlap {
+                record.info[2] |= COPLANAR_OVERLAP_FLAG;
             }
         }
         let textures = upload_textures(device, queue, inputs.scene)?;
@@ -2757,19 +2767,22 @@ fn corner_meets_surface(
         .any(|&point| point_meets_triangle(point, surface, normal, tolerance))
 }
 
-/// Mark the triangles whose surface can tie with another surface.
+/// Mark the triangles whose surface can tie with another surface, and the
+/// subset that takes part in a coplanar overlap.
 ///
-/// A ray that meets such a triangle takes the deterministic hierarchy,
+/// A ray that meets a tied triangle takes the deterministic hierarchy,
 /// because the hardware structure build can commit either surface at the same
 /// distance and the choice can differ between processes. Two shapes make a
 /// tie: a corner that two meshes share, and two coplanar surfaces that overlap
 /// in area, in one mesh or across meshes. The set over-approximates the ties,
-/// so a flagged ray still takes the exact nearest hit.
-fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
+/// so a flagged ray still takes the exact nearest hit. A coplanar overlap
+/// pair is marked in both vectors; other tie kinds are marked only ambiguous.
+fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>) {
     let triangles = &raster.triangles;
     let mut flagged = vec![false; triangles.len()];
+    let mut coplanar_overlap = vec![false; triangles.len()];
     if triangles.is_empty() {
-        return flagged;
+        return (flagged, coplanar_overlap);
     }
 
     // A triangle that repeats an earlier one exactly is collapsed from the
@@ -2983,6 +2996,8 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
         {
             flagged[index] = true;
             flagged[other] = true;
+            coplanar_overlap[index] = true;
+            coplanar_overlap[other] = true;
         }
     };
     while let Some((first, second)) = stack.pop() {
@@ -3025,7 +3040,7 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
         }
     }
 
-    flagged
+    (flagged, coplanar_overlap)
 }
 
 /// Build the deterministic hierarchy over the flat triangle list.
@@ -4767,7 +4782,7 @@ mod tests {
         }
     }
 
-    fn ambiguous_set(triangles: Vec<Triangle>) -> Vec<bool> {
+    fn tie_sets(triangles: Vec<Triangle>) -> (Vec<bool>, Vec<bool>) {
         let raster = Rasterised {
             width: 1,
             height: 1,
@@ -4788,7 +4803,11 @@ mod tests {
             .map(|triangle| triangle.positions)
             .collect();
         let bvh = Bvh::build(&positions);
-        ambiguous_triangles(&raster, &bvh)
+        tie_triangle_flags(&raster, &bvh)
+    }
+
+    fn ambiguous_set(triangles: Vec<Triangle>) -> Vec<bool> {
+        tie_sets(triangles).0
     }
 
     #[test]
@@ -4807,6 +4826,27 @@ mod tests {
             raster_triangle(0, [[0.05, 0.05, 0.0], [0.3, 0.05, 0.0], [0.05, 0.3, 0.0]]),
         ]);
         assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn coincident_coplanar_sheets_are_flagged_for_shadow_ties() {
+        let corners = [
+            [-1.2_f32, 1.0, 1.2],
+            [1.2, 1.0, 1.2],
+            [-1.2, 1.0, -1.2],
+            [1.2, 1.0, -1.2],
+        ];
+        let triangle = |ids: [usize; 3]| {
+            raster_triangle(0, [corners[ids[0]], corners[ids[1]], corners[ids[2]]])
+        };
+        let (ambiguous, coplanar) = tie_sets(vec![
+            triangle([0, 2, 1]),
+            triangle([1, 2, 3]),
+            triangle([0, 2, 3]),
+            triangle([0, 3, 1]),
+        ]);
+        assert_eq!(ambiguous, vec![true; 4]);
+        assert_eq!(coplanar, vec![true; 4]);
     }
 
     #[test]

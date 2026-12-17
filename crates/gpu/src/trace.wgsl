@@ -385,7 +385,15 @@ fn intersect_triangle_from(
     if determinant == 0.0 {
         return empty_triangle_hit();
     }
-    let t = (u * (scale_z * a[kz]) + v * (scale_z * b[kz]) + w * (scale_z * c[kz])) / determinant;
+    // The ray distance comes from the plane normal, as in Cycles
+    // `ray_triangle_intersect`, so a point on the triangle plane gives a
+    // stable zero distance instead of canceling in the sheared coefficients.
+    let geometric = cross(triangle.p1.xyz - triangle.p0.xyz, triangle.p2.xyz - triangle.p0.xyz);
+    let denominator = dot(geometric, direction);
+    if denominator == 0.0 {
+        return empty_triangle_hit();
+    }
+    let t = dot(a, geometric) / denominator;
     if t < t_min {
         return empty_triangle_hit();
     }
@@ -403,7 +411,6 @@ fn intersect_triangle_from(
         return empty_triangle_hit();
     }
 
-    let geometric = cross(triangle.p1.xyz - triangle.p0.xyz, triangle.p2.xyz - triangle.p0.xyz);
     let front = select(0u, 1u, dot(geometric, direction) < 0.0);
     return TriangleHit(1u, t, vec2f(weights.y / scale, weights.z / scale), front);
 }
@@ -425,6 +432,10 @@ const STACK_SIZE: u32 = 64u;
 /// The high bit of a triangle's mask marks a surface that can tie with
 /// another surface at the same hit distance.
 const AMBIGUOUS_FLAG: u32 = 0x80000000u;
+/// The high bit below the ambiguity flag marks a triangle in a coplanar
+/// overlap. Its shadow rays use the deterministic hierarchy so the other
+/// overlapping plane blocks at zero distance.
+const COPLANAR_OVERLAP_FLAG: u32 = 0x40000000u;
 
 struct BvhNode {
     min: vec3f,
@@ -562,6 +573,11 @@ fn trace_shadow(
     excluded_triangle: u32,
 ) -> Hit {
     atomicAdd(&rays, 1u);
+    if excluded_triangle != NO_TRIANGLE
+        && (triangles[excluded_triangle].info.z & COPLANAR_OVERLAP_FLAG) != 0u
+    {
+        return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
+    }
     return trace_shadow_ray(origin, direction, t_max, mask, excluded_triangle);
 }
 
