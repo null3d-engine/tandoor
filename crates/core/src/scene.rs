@@ -103,8 +103,10 @@ pub struct Material {
     pub roughness: f32,
     /// The glTF KHR_materials_specular factor. The neutral value is 1.0,
     /// which is Blender's Specular IOR Level 0.5; zero keeps the whole diffuse
-    /// lobe. `specularColorFactor` and the specular texture are not read, so
-    /// the model's specular share is achromatic.
+    /// lobe. The factor scales the normal-incidence F0 while the grazing F90
+    /// stays one, matching Cycles Principled. `specularColorFactor` and the
+    /// specular texture are not read, so the model's specular share is
+    /// achromatic.
     pub specular_factor: f32,
     /// The dielectric index of refraction, which sets the Fresnel F0.
     pub ior: f32,
@@ -1816,11 +1818,11 @@ mod tests {
     #[test]
     fn the_dielectric_lobe_restores_its_lost_energy() {
         let mut state = 0x9e37_79b9u32;
-        for factor in [1.0_f32, 0.5, 0.0] {
+        for factor in [1.0_f32, 0.5, 0.35] {
             for index in 0..21 {
                 let roughness = index as f32 / 20.0;
                 let f0 = (0.04 * factor).clamp(0.0, 1.0);
-                let f90 = factor.clamp(0.0, 1.0);
+                let f90 = 1.0_f32;
                 let alpha = roughness * roughness;
                 let alpha_sq = alpha * alpha;
                 let samples = 100_000;

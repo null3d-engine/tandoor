@@ -1335,12 +1335,12 @@ const NEUTRAL_DIELECTRIC_F0: f32 = 0.04;
 
 /// The exact unpolarised dielectric Fresnel at one cosine.
 ///
-/// The glTF specular factor scales the whole curve, so F0 is the factor times
-/// the IOR's normal-incidence reflectance and F90 is the factor. The IOR is
-/// recovered from that ratio. The curve is the average of the two
-/// polarisations from the Fresnel equations, and it meets F0 at normal
-/// incidence and F90 at grazing. Schlick's polynomial underestimates it
-/// through the mid angles.
+/// The glTF specular factor scales the normal-incidence reflectance F0, while
+/// the grazing limit F90 stays one, as Cycles Principled does after mapping
+/// the factor to Specular IOR Level. The IOR is recovered from the scaled F0.
+/// The curve is the average of the two polarisations from the Fresnel
+/// equations, and it meets F0 at normal incidence and F90 at grazing. Schlick's
+/// polynomial underestimates it through the mid angles.
 fn dielectric_fresnel(cosine: f32, f0: f32, f90: f32) -> f32 {
     let factor = clamp(f90, 0.0, 1.0);
     if factor <= 0.0 {
@@ -1428,8 +1428,8 @@ fn half_vector(incoming: vec3f, outgoing: vec3f) -> vec3f {
 
 /// The dielectric specular lobe at one pair of directions.
 ///
-/// F0 comes from the material's specular factor and IOR ratio, and F90 from
-/// the specular factor alone. The single scatter keeps its angular Fresnel
+/// F0 comes from the material's specular factor and IOR ratio, while F90 is
+/// the white grazing limit. The single scatter keeps its angular Fresnel
 /// profile; the energy compensation scales it by the reciprocal white
 /// directional energy and adds the multiple-scatter share through the
 /// average-Fresnel darkening.
@@ -1463,9 +1463,10 @@ fn dielectric_specular(
     let distribution = ggx_distribution(n_dot_h, alpha_sq);
     let geometry = smith_g2(n_dot_i, n_dot_o, alpha_sq);
     let f0 = clamp(NEUTRAL_DIELECTRIC_F0 * material.alpha.w, 0.0, 1.0);
-    // The glTF specular factor scales both ends of the Fresnel curve, so a
-    // factor of zero removes the reflection at every angle.
-    let f90 = clamp(bitcast<f32>(material.buckets.z), 0.0, 1.0);
+    // Cycles Principled scales F0 by the specular factor and keeps the
+    // grazing Fresnel limit at one. A zero F0 gives an effective IOR of one
+    // and so reflects nothing at any angle.
+    let f90 = 1.0;
     // The half-vector and view dot can round just above one when the light
     // sits on the mirror direction; clamp the cosine to its interval.
     let fresnel_cosine = clamp(dot(half, outgoing), 0.0, 1.0);

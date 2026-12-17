@@ -55,8 +55,9 @@ bounces over-provided.
 
 The specular factor scales the share: 1.0 keeps the tabled share, 0 leaves
 the whole diffuse lobe, and a factor above the neutral enlarges the share. The
-factor scales both ends of the Fresnel curve, so a factor of zero reflects
-nothing at any angle. The diffuse weight takes the remainder. When
+factor scales the normal-incidence Fresnel F0 while the grazing limit F90 stays
+one, matching Cycles Principled, and a factor of zero reflects nothing at any
+angle. The diffuse weight takes the remainder. When
 `specularTransport` is off there is no specular share to remove, so a bounce
 surface keeps the full diffuse albedo and the attenuation is not applied. At an
 indirect hit, a dielectric reflects its diffuse colour times that remaining
