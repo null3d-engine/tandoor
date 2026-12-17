@@ -87,12 +87,13 @@ fn temp_dir(tag: &str) -> PathBuf {
 /// material, keeping the diffuse albedo that the diffuse-only mode sees.
 ///
 /// A dielectric keeps its base colour, which is its full diffuse albedo when
-/// no specular share is present. A metal reflects through its base colour and
-/// has no diffuse albedo, so its base colour is black. A metallic-roughness
+/// no specular share is present. A metal has no diffuse albedo, and the exact
+/// F82 conductor Fresnel still reflects at grazing with a black F0, so its
+/// base colour is black and its metallic factor is zero. A metallic-roughness
 /// texture is allowed only on a fully metal material, where the black base
-/// colour removes both the diffuse share and the lobe; a textured dielectric
-/// could vary its metalness in a way that the material factors alone do not
-/// describe.
+/// colour and zero metallic factor remove the diffuse share and both lobes; a
+/// textured dielectric could vary its metalness in a way that the material
+/// factors alone do not describe.
 fn specular_free_demo_scene(tag: &str) -> PathBuf {
     let description = BakeDescription::load(description_path()).expect("bake");
     let loaded = Scene::load(demo_dir().join("demo-room.glb"), &description.pages[0])
@@ -154,6 +155,7 @@ fn specular_free_demo_scene(tag: &str) -> PathBuf {
                 .entry("pbrMetallicRoughness")
                 .or_insert_with(|| serde_json::json!({}));
             parameters["baseColorFactor"] = serde_json::json!([0.0, 0.0, 0.0, 1.0]);
+            parameters["metallicFactor"] = serde_json::json!(0.0);
         }
         let extensions = object
             .entry("extensions")
@@ -637,6 +639,27 @@ fn a_diffuse_only_bake_equals_a_specular_free_scene_and_repeats() {
     let scene = demo_dir().join("demo-room.glb");
     let specular_free = specular_free_demo_scene("diffuse-only-proof");
     let mut description = BakeDescription::load(description_path()).expect("bake");
+    // The specular-free copy lowers metal materials to metalness zero, so
+    // their primary diffuse closure exists and the stored field is no longer
+    // zeroed by the full-metal presence marker. Keep the same dielectric
+    // targets in both bakes; the full-metal presence marker has its own test.
+    let loaded = Scene::load(&scene, &description.pages[0]).expect("the demo scene");
+    let metal_materials: Vec<usize> = loaded
+        .materials
+        .iter()
+        .enumerate()
+        .filter(|(_, material)| material.metallic >= 1.0)
+        .map(|(index, _)| index)
+        .collect();
+    let metal_meshes: std::collections::HashSet<String> = loaded
+        .meshes
+        .iter()
+        .filter(|mesh| metal_materials.contains(&mesh.material))
+        .map(|mesh| mesh.name.clone())
+        .collect();
+    description.pages[0]
+        .targets
+        .retain(|name| !metal_meshes.contains(name));
     description.pages[0].width = 512;
     description.pages[0].height = 512;
     description.scene.file = scene.display().to_string();
