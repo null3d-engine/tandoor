@@ -49,7 +49,7 @@ struct Material {
     // Metallic-roughness image rectangle.
     metallic_rect: vec4f,
     // x alpha mode (0 opaque, 1 mask, 2 blend), y mask cutoff, z base colour
-    // factor alpha, w the glTF specular factor times the IOR F0 scale.
+    // factor alpha, w the material IOR.
     alpha: vec4f,
     // x base colour bucket, y metallic-roughness bucket. Each selects one of
     // the role's per-side texture arrays. z is the glTF specular factor's bits.
@@ -169,7 +169,7 @@ struct ProbeHit {
     pad: u32,
     // The sampled base colour with alpha in w.
     base: vec4f,
-    // Roughness, metalness, the specular share scale, alpha.
+    // Roughness, metalness, the material IOR, alpha.
     factors: vec4f,
 };
 
@@ -184,8 +184,9 @@ struct ProbeHit {
 @group(0) @binding(10) var<storage, read_write> probe_hits: array<ProbeHit>;
 // Two entries for each kind: the first index in the order, then the count.
 @group(0) @binding(13) var<storage, read> kind_info: array<u32>;
+// The light indices grouped by kind, followed at the light count by the
+// direct-pass light indices.
 @group(0) @binding(14) var<storage, read> kind_order: array<u32>;
-@group(0) @binding(15) var<storage, read> direct_lights: array<u32>;
 // One texture array for each side bucket of each colour role. A material's
 // bucket index selects the array; a slot that no bucket fills binds a white
 // one-layer stand-in.
@@ -237,6 +238,9 @@ const BEYOND_WORD: u32 = 6u;
 // One for each valid texel whose invocation reached the shading code. The host
 // compares it with the dispatched count, so a dropped command is named.
 @group(0) @binding(25) var<storage, read_write> shaded_texels: atomic<u32>;
+// The Cycles Principled closure tables: GGX E, GGX Eavg, the dielectric
+// Generalized-Schlick interpolation table and the fixed-exponent planes.
+@group(0) @binding(51) var<storage, read> closure_tables: array<f32>;
 const PI: f32 = 3.141592653589793;
 const SHADOW_CULL: u32 = 0xFEu;
 const GATHER_CULL: u32 = 0xFFu;
@@ -1139,133 +1143,6 @@ fn sample_metallic(bucket: u32, uv: vec2f, packed_wrap: u32, rect: vec4f, layer:
     return vec4f(1.0);
 }
 
-/// The cosine-weighted average of WHITE_ALBEDO over the view hemisphere.
-const WHITE_ALBEDO_AVERAGE: array<f32, 21> = array<f32, 21>(
-    1.0, 0.99997383, 0.9995591, 0.99783474, 0.9939623, 0.9871228,
-    0.97638774, 0.960991, 0.94035757, 0.9141585, 0.88232917, 0.8451044,
-    0.80300343, 0.75681484, 0.70753783, 0.65631187, 0.60432035, 0.552702,
-    0.5024662, 0.4544415, 0.40924674,
-);
-
-/// The directional-hemispherical reflectance of a white single-scatter GGX at
-/// 17 view cosines between zero and one, for each roughness step. Row-major:
-/// roughness index times 17 plus the cosine index.
-const WHITE_ALBEDO: array<f32, 357> = array<f32, 357>(
-    0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-    1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-    1.0, 1.0, 1.0, 1.0, 1.0, 0.0,
-    0.99912274, 0.99978155, 0.9999036, 0.99994415, 0.9999624, 0.9999733,
-    0.99998116, 0.99998385, 0.9999888, 0.99998957, 0.9999905, 0.9999925,
-    0.99999434, 0.9999941, 0.99999344, 0.9999859, 0.0, 0.9845426,
-    0.9963065, 0.9984021, 0.99910474, 0.99941945, 0.9995824, 0.99966806,
-    0.999734, 0.9997853, 0.9998182, 0.99984276, 0.999861, 0.99987215,
-    0.9998816, 0.9998974, 0.9999011, 0.0, 0.93829536, 0.980329,
-    0.99116015, 0.9950289, 0.9968094, 0.9977474, 0.9982788, 0.99863446,
-    0.9988814, 0.99904764, 0.9991667, 0.9992679, 0.99932814, 0.99939865,
-    0.9994435, 0.99949825, 0.0, 0.8979218, 0.946322, 0.9721213,
-    0.9835736, 0.989277, 0.9923917, 0.99425775, 0.99546087, 0.9962698,
-    0.99684125, 0.9972681, 0.9975764, 0.997819, 0.99801105, 0.99817306,
-    0.99829316, 0.0, 0.88859606, 0.9101177, 0.9413623, 0.96155477,
-    0.97353077, 0.98074394, 0.98529416, 0.9883248, 0.9904093, 0.9918945,
-    0.9929873, 0.9938141, 0.99445117, 0.9949572, 0.99536216, 0.9957121,
-    0.0, 0.89637285, 0.88747823, 0.9091763, 0.9317316, 0.94883215,
-    0.96084726, 0.9692029, 0.9750887, 0.9793181, 0.98242265, 0.9847498,
-    0.98654264, 0.98793805, 0.9890455, 0.9899364, 0.9906829, 0.0,
-    0.9071818, 0.8789281, 0.8847254, 0.9014901, 0.91887826, 0.9336466,
-    0.94533855, 0.95434606, 0.96127206, 0.9666117, 0.97076863, 0.9740443,
-    0.97665286, 0.9787575, 0.98047423, 0.9818692, 0.0, 0.9154105,
-    0.8776295, 0.8692681, 0.87610227, 0.8888413, 0.9026423, 0.9154084,
-    0.9264388, 0.9356668, 0.9432734, 0.949512, 0.9546338, 0.95885164,
-    0.9623448, 0.9652568, 0.96768045, 0.0, 0.9201089, 0.87784725,
-    0.8594246, 0.85633457, 0.8618363, 0.87142384, 0.8823978, 0.8932898,
-    0.9033975, 0.9124318, 0.9203416, 0.9271878, 0.93308216, 0.9381447,
-    0.9424949, 0.9462473, 0.0, 0.9211355, 0.8764873, 0.85135615,
-    0.8400826, 0.83805865, 0.8417708, 0.84872776, 0.85726315, 0.8663177,
-    0.8752528, 0.8837174, 0.89153224, 0.8986336, 0.9050206, 0.9107297,
-    0.9158108, 0.0, 0.9191414, 0.8722672, 0.8424008, 0.8247572,
-    0.8160171, 0.81357193, 0.8154004, 0.819999, 0.82626593, 0.8334256,
-    0.8409472, 0.8484735, 0.8557784, 0.86272454, 0.8692381, 0.87528145,
-    0.0, 0.91448575, 0.86487, 0.83108956, 0.80837274, 0.79393846,
-    0.78575367, 0.7822317, 0.7821232, 0.78445727, 0.7884821, 0.7936265,
-    0.7994619, 0.80566996, 0.8120191, 0.818343, 0.8245183, 0.0,
-    0.90770876, 0.8544293, 0.81686026, 0.78976, 0.7704473, 0.75713706,
-    0.74851555, 0.74355346, 0.7414317, 0.74149317, 0.74321204, 0.7461679,
-    0.7500249, 0.75451714, 0.7594348, 0.76461494, 0.0, 0.89908993,
-    0.8412735, 0.79967636, 0.7684551, 0.7447694, 0.7268833, 0.71358454,
-    0.7039731, 0.697342, 0.69312453, 0.69086224, 0.6901772, 0.6907587,
-    0.69235027, 0.6947397, 0.69774735, 0.0, 0.8889305, 0.8257538,
-    0.77978134, 0.7444568, 0.7166775, 0.6946192, 0.6770746, 0.66317576,
-    0.6522712, 0.6438485, 0.6374986, 0.63288546, 0.6297315, 0.62780553,
-    0.62691176, 0.6268883, 0.0, 0.8775123, 0.8082677, 0.75755614,
-    0.7180525, 0.68632436, 0.66039556, 0.6389897, 0.62121886, 0.606431,
-    0.5941305, 0.5839271, 0.5755085, 0.56861895, 0.5630464, 0.55861294,
-    0.55516326, 0.0, 0.86503077, 0.78916264, 0.7334364, 0.6896786,
-    0.6541057, 0.62455547, 0.5996462, 0.57843083, 0.56022644, 0.54452205,
-    0.53092295, 0.5191182, 0.508857, 0.49993438, 0.49218035, 0.4854539,
-    0.0, 0.8516675, 0.76878047, 0.70785207, 0.6598271, 0.620539,
-    0.58761686, 0.5595572, 0.53533494, 0.5142177, 0.49566087, 0.47924826,
-    0.46465504, 0.45162195, 0.4399394, 0.4294348, 0.41996673, 0.0,
-    0.83758533, 0.74741995, 0.6812167, 0.62899405, 0.58617234, 0.5501622,
-    0.5193256, 0.4925495, 0.46904108, 0.44821388, 0.42962104, 0.41291577,
-    0.3978216, 0.38411683, 0.37161976, 0.36018, 0.0, 0.8229265,
-    0.7253467, 0.65390706, 0.5976408, 0.5515361, 0.5127686, 0.479557,
-    0.45069385, 0.42532113, 0.40280545, 0.38266504, 0.36452663, 0.3480934,
-    0.33312744, 0.3194341, 0.3068544,
-);
-
-/// The Principled diffuse remainder after the specular lobe's directional
-/// reflectance at the outgoing direction, at the neutral glTF specular factor
-/// (Blender Specular IOR Level 0.5) and the neutral IOR.
-///
-/// The values are 1 minus the lobe reflectance viewed from that direction:
-/// base colour one, metallic zero, those specular settings, no coat, sheen or
-/// transmission. The reflectance integrates the exact-Fresnel,
-/// height-correlated masking-shadowing and multiple-scatter lobe over the
-/// incident hemisphere, so the diffuse and specular shares together return the
-/// incoming energy at that view. Rows are roughness 0 to 1 and columns are the
-/// view cosine 0 to 1, both in 0.05 steps; the table is bilinear between the
-/// points. The material's specular factor scales the complement of this curve.
-const SPECULAR_ENERGY_WEIGHTS: array<f32, 441> = array<f32, 441>(
-    0.0005812, 0.2478695, 0.4284075, 0.5616944, 0.6611056, 0.7358096, 0.7922437, 0.8350183, 0.8674908, 0.8921393, 0.9108133, 0.9249061, 0.9354750, 0.9433275, 0.9490831, 0.9532193, 0.9561053, 0.9580274, 0.9592081, 0.9598206, 0.9600000,
-    0.0687821, 0.2507441, 0.4292166, 0.5620233, 0.6612560, 0.7358765, 0.7922724, 0.8350257, 0.8674900, 0.8921343, 0.9108057, 0.9248982, 0.9354683, 0.9433219, 0.9490787, 0.9532160, 0.9561029, 0.9580258, 0.9592072, 0.9598201, 0.9599995,
-    0.1699718, 0.2857180, 0.4388945, 0.5660421, 0.6631196, 0.7367696, 0.7926828, 0.8351905, 0.8675288, 0.8921112, 0.9107561, 0.9248401, 0.9354137, 0.9432718, 0.9490383, 0.9531844, 0.9560792, 0.9580106, 0.9591986, 0.9598170, 0.9600046,
-    0.2814443, 0.3759929, 0.4731655, 0.5809342, 0.6702752, 0.7403468, 0.7944562, 0.8360159, 0.8678498, 0.8921667, 0.9106832, 0.9247103, 0.9352686, 0.9431375, 0.9489234, 0.9530922, 0.9560110, 0.9579658, 0.9591752, 0.9598129, 0.9600167,
-    0.3876335, 0.4722904, 0.5353371, 0.6132924, 0.6871812, 0.7493196, 0.7992076, 0.8384645, 0.8690203, 0.8926339, 0.9107680, 0.9246064, 0.9350824, 0.9429337, 0.9487331, 0.9529343, 0.9558942, 0.9578908, 0.9591372, 0.9598113, 0.9600512,
-    0.4836372, 0.5533012, 0.6050419, 0.6596293, 0.7152165, 0.7657522, 0.8086657, 0.8437853, 0.8718994, 0.8940835, 0.9113936, 0.9247734, 0.9350148, 0.9427601, 0.9485346, 0.9527566, 0.9557567, 0.9578043, 0.9591075, 0.9598331, 0.9601082,
-    0.5663297, 0.6223444, 0.6671951, 0.7087441, 0.7498717, 0.7886461, 0.8232070, 0.8527486, 0.8772549, 0.8971586, 0.9130554, 0.9255858, 0.9353321, 0.9428158, 0.9484676, 0.9526549, 0.9556730, 0.9577640, 0.9591250, 0.9599131, 0.9602575,
-    0.6352337, 0.6810470, 0.7192631, 0.7530470, 0.7846780, 0.8142647, 0.8411647, 0.8648705, 0.8851810, 0.9021798, 0.9161332, 0.9273913, 0.9363398, 0.9433408, 0.9487240, 0.9527795, 0.9557547, 0.9578579, 0.9592622, 0.9601089, 0.9605135,
-    0.6915940, 0.7300399, 0.7623265, 0.7904517, 0.8158352, 0.8389765, 0.8599380, 0.8786062, 0.8949169, 0.9088882, 0.9206369, 0.9303445, 0.9382350, 0.9445411, 0.9494899, 0.9532931, 0.9561398, 0.9581976, 0.9596086, 0.9604947, 0.9609574,
-    0.7372279, 0.7703276, 0.7977014, 0.8213520, 0.8422501, 0.8608844, 0.8775389, 0.8923181, 0.9053040, 0.9165668, 0.9261941, 0.9342987, 0.9410162, 0.9464935, 0.9508795, 0.9543191, 0.9569489, 0.9588932, 0.9602634, 0.9611572, 0.9616614,
-    0.7739542, 0.8031284, 0.8266070, 0.8466671, 0.8641582, 0.8795102, 0.8930447, 0.9049471, 0.9153729, 0.9244397, 0.9322501, 0.9389008, 0.9444898, 0.9491187, 0.9528897, 0.9559021, 0.9582506, 0.9600254, 0.9613089, 0.9621752, 0.9626898,
-    0.8034240, 0.8297087, 0.8501535, 0.8673653, 0.8822011, 0.8950707, 0.9062898, 0.9160634, 0.9245715, 0.9319506, 0.9383146, 0.9437601, 0.9483721, 0.9522314, 0.9554152, 0.9579963, 0.9600431, 0.9616199, 0.9627875, 0.9636008, 0.9641092,
-    0.8270436, 0.8512206, 0.8693147, 0.8842996, 0.8970553, 0.9080098, 0.9174702, 0.9256467, 0.9327167, 0.9388215, 0.9440759, 0.9485764, 0.9524005, 0.9556198, 0.9582982, 0.9604938, 0.9622594, 0.9636434, 0.9646906, 0.9654425, 0.9659369,
-    0.8459834, 0.8686528, 0.8849562, 0.8981966, 0.9093280, 0.9187915, 0.9268984, 0.9338557, 0.9398372, 0.9449800, 0.9493944, 0.9531734, 0.9563888, 0.9591061, 0.9613809, 0.9632624, 0.9647946, 0.9660154, 0.9669600, 0.9676601, 0.9681441,
-    0.8611935, 0.8828478, 0.8977765, 0.9096674, 0.9195307, 0.9278321, 0.9348873, 0.9409046, 0.9460530, 0.9504638, 0.9542424, 0.9574759, 0.9602314, 0.9625680, 0.9645360, 0.9661784, 0.9675330, 0.9686315, 0.9695023, 0.9701711, 0.9706605,
-    0.8734388, 0.8944724, 0.9083614, 0.9192062, 0.9280811, 0.9354753, 0.9417111, 0.9469994, 0.9515049, 0.9553548, 0.9586489, 0.9614696, 0.9638790, 0.9659313, 0.9676720, 0.9691395, 0.9703674, 0.9713823, 0.9722086, 0.9728677, 0.9733793,
-    0.8833288, 0.9040520, 0.9171688, 0.9272084, 0.9353137, 0.9419992, 0.9475955, 0.9523153, 0.9563221, 0.9597387, 0.9626610, 0.9651671, 0.9673149, 0.9691544, 0.9707273, 0.9720681, 0.9732073, 0.9741678, 0.9749712, 0.9756355, 0.9761765,
-    0.8913460, 0.9120123, 0.9245647, 0.9339870, 0.9414922, 0.9476233, 0.9527190, 0.9569943, 0.9606115, 0.9636909, 0.9663250, 0.9685883, 0.9705353, 0.9722127, 0.9736590, 0.9749058, 0.9759806, 0.9769042, 0.9776953, 0.9783701, 0.9789418,
-    0.8978720, 0.9186904, 0.9308383, 0.9397874, 0.9468250, 0.9525199, 0.9572210, 0.9611460, 0.9644564, 0.9672706, 0.9696783, 0.9717509, 0.9735403, 0.9750904, 0.9764370, 0.9776091, 0.9786325, 0.9795255, 0.9803054, 0.9809864, 0.9815803,
-    0.9032077, 0.9243396, 0.9362129, 0.9448013, 0.9514718, 0.9568217, 0.9612092, 0.9648552, 0.9679211, 0.9705234, 0.9727495, 0.9746687, 0.9763301, 0.9777756, 0.9790385, 0.9801463, 0.9811226, 0.9819842, 0.9827469, 0.9834237, 0.9840255,
-    0.9075905, 0.9291697, 0.9408639, 0.9491784, 0.9555590, 0.9606321, 0.9647665, 0.9681867, 0.9710539, 0.9734830, 0.9755598, 0.9773514, 0.9789048, 0.9802597, 0.9814482, 0.9824954, 0.9834239, 0.9842491, 0.9849855, 0.9856448, 0.9862369,
-);
-
-/// Bilinear interpolation of `SPECULAR_ENERGY_WEIGHTS` at one roughness and
-/// view cosine, both clamped to the unit interval.
-fn specular_energy_weight(roughness: f32, cosine: f32) -> f32 {
-    let r = clamp(roughness, 0.0, 1.0) * 20.0;
-    let c = clamp(cosine, 0.0, 1.0) * 20.0;
-    let row = min(u32(floor(r)), 19u);
-    let column = min(u32(floor(c)), 19u);
-    let row_fraction = r - f32(row);
-    let column_fraction = c - f32(column);
-    let base = row * 21u + column;
-    let low = SPECULAR_ENERGY_WEIGHTS[base]
-        + (SPECULAR_ENERGY_WEIGHTS[base + 1u] - SPECULAR_ENERGY_WEIGHTS[base]) * column_fraction;
-    let high = SPECULAR_ENERGY_WEIGHTS[base + 21u]
-        + (SPECULAR_ENERGY_WEIGHTS[base + 22u] - SPECULAR_ENERGY_WEIGHTS[base + 21u]) * column_fraction;
-    return low + (high - low) * row_fraction;
-}
-
 /// A surface's sampled material inputs at a point.
 struct MaterialSample {
     base: vec3f,
@@ -1330,36 +1207,7 @@ fn smith_g2(n_dot_i: f32, n_dot_o: f32, alpha_sq: f32) -> f32 {
         / (1.0 + smith_lambda(n_dot_i, alpha_sq) + smith_lambda(n_dot_o, alpha_sq));
 }
 
-/// The dielectric F0 at the neutral glTF specular factor and IOR.
-const NEUTRAL_DIELECTRIC_F0: f32 = 0.04;
-
-/// The exact unpolarised dielectric Fresnel at one cosine.
-///
-/// The glTF specular factor scales the normal-incidence reflectance F0, while
-/// the grazing limit F90 stays one, as Cycles Principled does after mapping
-/// the factor to Specular IOR Level. The IOR is recovered from the scaled F0.
-/// The curve is the average of the two polarisations from the Fresnel
-/// equations, and it meets F0 at normal incidence and F90 at grazing. Schlick's
-/// polynomial underestimates it through the mid angles.
-fn dielectric_fresnel(cosine: f32, f0: f32, f90: f32) -> f32 {
-    let factor = clamp(f90, 0.0, 1.0);
-    if factor <= 0.0 {
-        return 0.0;
-    }
-    let normal = clamp(f0 / factor, 0.0, 0.999999);
-    let root = sqrt(normal);
-    let ior = (1.0 + root) / (1.0 - root);
-    let view = clamp(cosine, 0.0, 1.0);
-    let sin_i = sqrt(max(1.0 - view * view, 0.0));
-    let sin_t = sin_i / ior;
-    let cos_t = sqrt(max(1.0 - sin_t * sin_t, 0.0));
-    let parallel = (ior * view - cos_t) / max(ior * view + cos_t, 1.0e-8);
-    let perpendicular = (view - ior * cos_t) / max(view + ior * cos_t, 1.0e-8);
-    let exact = 0.5 * (parallel * parallel + perpendicular * perpendicular);
-    return factor * clamp(exact, 0.0, 1.0);
-}
-
-/// The luminance weights the light choice and lobe split read.
+/// The luminance weights the light choice reads.
 const LIGHT_LUMA: vec3f = vec3f(0.2126, 0.7152, 0.0722);
 
 /// The GGX normal distribution at one half-vector cosine.
@@ -1373,50 +1221,6 @@ fn ggx_distribution(n_dot_h: f32, alpha_sq: f32) -> f32 {
     return alpha_sq / (PI * denominator * denominator);
 }
 
-/// The interval index and fraction for the roughness tables.
-fn roughness_step(roughness: f32) -> vec2f {
-    let scaled = clamp(roughness, 0.0, 1.0) * 20.0;
-    let index = min(u32(scaled), 20u);
-    return vec2f(f32(index), scaled - f32(index));
-}
-
-/// The white lobe's hemisphere-average reflectance at one roughness.
-fn white_albedo_average(roughness: f32) -> f32 {
-    let step = roughness_step(roughness);
-    let index = u32(step.x);
-    if index >= 20u {
-        return WHITE_ALBEDO_AVERAGE[20];
-    }
-    return WHITE_ALBEDO_AVERAGE[index]
-        + (WHITE_ALBEDO_AVERAGE[index + 1u] - WHITE_ALBEDO_AVERAGE[index]) * step.y;
-}
-
-/// The white lobe's directional reflectance at one view cosine and roughness.
-///
-/// The lowest sampled cosine bounds a grazing view. The table's zero-cosine
-/// cell is a boundary convention, and the energy compensation cannot divide by
-/// it, so the lookup saturates at the first measured cell instead.
-fn white_albedo(cosine: f32, roughness: f32) -> f32 {
-    let step = roughness_step(roughness);
-    let row = u32(step.x);
-    let next_row = min(row + 1u, 20u);
-    let scaled = clamp(cosine, 1.0 / 16.0, 1.0) * 16.0;
-    let column = min(u32(scaled), 16u);
-    let next_column = min(column + 1u, 16u);
-    let fraction = scaled - f32(column);
-    let low = mix(
-        WHITE_ALBEDO[row * 17u + column],
-        WHITE_ALBEDO[row * 17u + next_column],
-        fraction,
-    );
-    let high = mix(
-        WHITE_ALBEDO[next_row * 17u + column],
-        WHITE_ALBEDO[next_row * 17u + next_column],
-        fraction,
-    );
-    return mix(low, high, step.y);
-}
-
 /// The mirror half vector of two directions, or zero when they cancel.
 fn half_vector(incoming: vec3f, outgoing: vec3f) -> vec3f {
     let sum = incoming + outgoing;
@@ -1426,84 +1230,321 @@ fn half_vector(incoming: vec3f, outgoing: vec3f) -> vec3f {
     return normalize(sum);
 }
 
-/// The dielectric specular lobe at one pair of directions.
-///
-/// F0 comes from the material's specular factor and IOR ratio, while F90 is
-/// the white grazing limit. The single scatter keeps its angular Fresnel
-/// profile; the energy compensation scales it by the reciprocal white
-/// directional energy and adds the multiple-scatter share through the
-/// average-Fresnel darkening.
-///
-/// The half vector is passed in rather than rebuilt from the directions: at a
-/// very fine roughness the distribution is so narrow that a rounding-level
-/// difference between the sampling density's half vector and a rebuilt one
-/// changes the lobe by many orders of magnitude, and the estimator's weight no
-/// longer cancels it.
-fn dielectric_specular(
-    material: Material,
-    surface: MaterialSample,
-    normal: vec3f,
-    incoming: vec3f,
-    outgoing: vec3f,
-    half: vec3f,
-) -> vec3f {
-    let n_dot_i = dot(normal, incoming);
-    let n_dot_o = dot(normal, outgoing);
-    if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
-        return vec3f(0.0);
-    }
-    let n_dot_h = max(dot(normal, half), 0.0);
-    if n_dot_h <= 0.0 {
-        return vec3f(0.0);
-    }
+// The offsets of the closure tables in the closure table buffer. The same
+// layout is built by `tandoor_core::closure::closure_table_values`.
+const GGX_E_RES: u32 = 32u;
+const GGX_GEN_SCHLICK_RES_IOR: u32 = 32u;
+const TABLE_GGX_E_OFFSET: u32 = 0u;
+const TABLE_GGX_E_AVG_OFFSET: u32 = 1024u;
+const TABLE_GGX_GEN_SCHLICK_IOR_S_OFFSET: u32 = 1056u;
+const TABLE_GGX_GEN_SCHLICK_S_OFFSET: u32 = 33824u;
+const CLOSURE_WEIGHT_CUTOFF: f32 = 1.0e-5;
 
-    let roughness = clamp(surface.roughness, 1e-3, 1.0);
-    let alpha = roughness * roughness;
-    let alpha_sq = alpha * alpha;
-    let distribution = ggx_distribution(n_dot_h, alpha_sq);
-    let geometry = smith_g2(n_dot_i, n_dot_o, alpha_sq);
-    let f0 = clamp(NEUTRAL_DIELECTRIC_F0 * material.alpha.w, 0.0, 1.0);
-    // Cycles Principled scales F0 by the specular factor and keeps the
-    // grazing Fresnel limit at one. A zero F0 gives an effective IOR of one
-    // and so reflects nothing at any angle.
-    let f90 = 1.0;
-    // The half-vector and view dot can round just above one when the light
-    // sits on the mirror direction; clamp the cosine to its interval.
-    let fresnel_cosine = clamp(dot(half, outgoing), 0.0, 1.0);
-    let fresnel = dielectric_fresnel(fresnel_cosine, f0, f90);
-    // Two grazing cosines multiply to a value below the smallest subnormal, and
-    // a GPU that flushes that intermediate to zero turns the quotient into an
-    // infinity. Scaling the denominator by 1e8 keeps it near four instead of
-    // 4e-8, and the matching 1e8 on the result leaves the expression's value
-    // unchanged. The floors bound the division, and the geometry term already
-    // carries the same cosines, so the grazing ratio stays finite.
-    let single = distribution * geometry * fresnel
-        / (4.0e8 * max(n_dot_i, 1e-4) * max(n_dot_o, 1e-4))
-        * 1.0e8;
-    // The energy compensation scales the single scatter by the reciprocal of
-    // the white directional energy and adds the multiple-scatter share through
-    // the average-Fresnel darkening, the form the reference's Principled
-    // surface uses. The view direction carries the energy, so the scale is
-    // constant across the sampled lobe.
-    let average_fresnel = f0 + (f90 - f0) / 21.0;
-    let average_energy = clamp(white_albedo_average(roughness), 0.0, 1.0);
-    let energy = clamp(white_albedo(n_dot_o, roughness), 1.0e-3, 1.0);
-    let multiple_fresnel = average_fresnel * average_energy
-        / max(1.0 - average_fresnel * (1.0 - average_energy), 1.0e-4);
-    let compensated = single * (1.0 + multiple_fresnel * (1.0 - energy) / energy);
-    return vec3f(compensated);
+/// A one-dimensional Cycles lookup-table read.
+fn closure_lookup_1d(x: f32, offset: u32, size: u32) -> f32 {
+    let scaled = clamp(x, 0.0, 1.0) * f32(size - 1u);
+    let index = min(u32(floor(scaled)), size - 1u);
+    let next = min(index + 1u, size - 1u);
+    let fraction = scaled - f32(index);
+    let low = closure_tables[offset + index];
+    if fraction == 0.0 {
+        return low;
+    }
+    let high = closure_tables[offset + next];
+    return (1.0 - fraction) * low + fraction * high;
 }
 
-/// The white GGX single-scatter lobe.
-///
-/// The unit white reflectance lets the caller apply the metal's base colour
-/// once to the single scatter and twice to the multiple scatter.
-fn white_single(
+/// A two-dimensional Cycles lookup-table read.
+fn closure_lookup_2d(x: f32, y: f32, offset: u32, xsize: u32, ysize: u32) -> f32 {
+    let scaled = clamp(y, 0.0, 1.0) * f32(ysize - 1u);
+    let index = min(u32(floor(scaled)), ysize - 1u);
+    let next = min(index + 1u, ysize - 1u);
+    let fraction = scaled - f32(index);
+    let low = closure_lookup_1d(x, offset + xsize * index, xsize);
+    if fraction == 0.0 {
+        return low;
+    }
+    let high = closure_lookup_1d(x, offset + xsize * next, xsize);
+    return (1.0 - fraction) * low + fraction * high;
+}
+
+/// A three-dimensional Cycles lookup-table read.
+fn closure_lookup_3d(
+    x: f32,
+    y: f32,
+    z: f32,
+    offset: u32,
+    xsize: u32,
+    ysize: u32,
+    zsize: u32,
+) -> f32 {
+    let scaled = clamp(z, 0.0, 1.0) * f32(zsize - 1u);
+    let index = min(u32(floor(scaled)), zsize - 1u);
+    let next = min(index + 1u, zsize - 1u);
+    let fraction = scaled - f32(index);
+    let low = closure_lookup_2d(x, y, offset + xsize * ysize * index, xsize, ysize);
+    if fraction == 0.0 {
+        return low;
+    }
+    let high = closure_lookup_2d(x, y, offset + xsize * ysize * next, xsize, ysize);
+    return (1.0 - fraction) * low + fraction * high;
+}
+
+fn ggx_directional_reflectance(roughness: f32, view_cosine: f32) -> f32 {
+    let rough = clamp(roughness, 0.0, 1.0);
+    let y = sqrt(max(clamp(view_cosine, 0.0, 1.0), 0.0));
+    return closure_lookup_2d(rough, y, TABLE_GGX_E_OFFSET, GGX_E_RES, GGX_E_RES);
+}
+
+fn ggx_average_reflectance(roughness: f32) -> f32 {
+    return closure_lookup_1d(clamp(roughness, 0.0, 1.0), TABLE_GGX_E_AVG_OFFSET, GGX_E_RES);
+}
+
+fn ggx_dielectric_interpolation(roughness: f32, view_cosine: f32, eta: f32) -> f32 {
+    let rough = clamp(roughness, 0.0, 1.0);
+    let y = sqrt(max(clamp(view_cosine, 0.0, 1.0), 0.0));
+    let z = sqrt(abs((eta - 1.0) / (eta + 1.0)));
+    return closure_lookup_3d(
+        rough,
+        y,
+        z,
+        TABLE_GGX_GEN_SCHLICK_IOR_S_OFFSET,
+        GGX_E_RES,
+        GGX_E_RES,
+        GGX_GEN_SCHLICK_RES_IOR,
+    );
+}
+
+fn ggx_metal_interpolation(roughness: f32, view_cosine: f32) -> f32 {
+    let rough = clamp(roughness, 0.0, 1.0);
+    let y = sqrt(max(clamp(view_cosine, 0.0, 1.0), 0.0));
+    return closure_lookup_3d(
+        rough,
+        y,
+        0.5,
+        TABLE_GGX_GEN_SCHLICK_S_OFFSET,
+        GGX_E_RES,
+        GGX_E_RES,
+        2u,
+    );
+}
+
+fn f0_from_ior(ior: f32) -> f32 {
+    let ratio = (ior - 1.0) / (ior + 1.0);
+    return ratio * ratio;
+}
+
+fn ior_from_f0(f0: f32) -> f32 {
+    let root = sqrt(clamp(f0, 0.0, 0.99));
+    return (1.0 + root) / (1.0 - root);
+}
+
+/// The unpolarised dielectric Fresnel reflectance, from the Fresnel equations.
+fn dielectric_fresnel_value(cosine: f32, eta: f32) -> f32 {
+    let eta_cos_theta_t_sq = eta * eta - (1.0 - cosine * cosine);
+    if eta_cos_theta_t_sq <= 0.0 {
+        return 1.0;
+    }
+    let c = abs(cosine);
+    let cos_theta_t = -sqrt(eta_cos_theta_t_sq) / eta;
+    let r_s = (c + eta * cos_theta_t) / (c - eta * cos_theta_t);
+    let r_p = (cos_theta_t + eta * c) / (eta * c - cos_theta_t);
+    return 0.5 * (r_s * r_s + r_p * r_p);
+}
+
+/// The average single-scattering dielectric Fresnel fit Cycles uses for energy
+/// compensation.
+fn fresnel_dielectric_fss(eta: f32) -> f32 {
+    if eta < 1.0 {
+        return 0.997118 + eta * (0.1014 - eta * (0.965241 + eta * 0.130607));
+    }
+    return (eta - 1.0) / (4.08567 + 1.00071 * eta);
+}
+
+/// The exact dielectric Fresnel remapped through Generalized Schlick.
+fn generalized_schlick_fresnel(cosine: f32, eta: f32, f0: f32) -> f32 {
+    let f_real = dielectric_fresnel_value(cosine, eta);
+    let f0_real = f0_from_ior(eta);
+    let s = clamp((f_real - f0_real) / (1.0 - f0_real), 0.0, 1.0);
+    return f0 + (1.0 - f0) * s;
+}
+
+/// The F82-Tint conductor Fresnel with a white tint, which reduces to
+/// Schlick's polynomial.
+fn conductor_fresnel(cosine: f32, f0: vec3f) -> vec3f {
+    let s = clamp(1.0 - clamp(cosine, 0.0, 1.0), 0.0, 1.0);
+    let s2 = s * s;
+    let s5 = s2 * s2 * s;
+    let base = clamp(f0, vec3f(0.0), vec3f(1.0));
+    return clamp(base + (vec3f(1.0) - base) * s5, vec3f(0.0), vec3f(1.0));
+}
+
+fn conductor_fss(f0: vec3f) -> vec3f {
+    let base = clamp(f0, vec3f(0.0), vec3f(1.0));
+    return base + (vec3f(1.0) - base) * (1.0 / 21.0);
+}
+
+fn darkening_from_fss(fss: f32, eavg: f32, missing: f32, energy_scale: f32) -> f32 {
+    if fss == 1.0 {
+        return 1.0;
+    }
+    let fms = fss * eavg / (1.0 - fss * (1.0 - eavg));
+    return (1.0 + fms * missing) / energy_scale;
+}
+
+fn average3(value: vec3f) -> f32 {
+    return (value.x + value.y + value.z) * (1.0 / 3.0);
+}
+
+struct PrincipledClosure {
+    roughness: f32,
+    eta: f32,
+    f0: f32,
+    has_dielectric: f32,
+    dielectric_weight: f32,
+    metal_weight: vec3f,
+    metal_f0: vec3f,
+    energy_scale: f32,
+    diffuse_albedo: vec3f,
+    specular_energy: vec3f,
+    dielectric_layer_albedo: f32,
+    diffuse_sample_weight: f32,
+    dielectric_sample_weight: f32,
+    metal_sample_weight: f32,
+}
+
+/// The dielectric specular parameters: eta, F0, Fss and presence.
+fn dielectric_specular_params(ior_in: f32, specular_factor: f32) -> vec4f {
+    let ior = max(ior_in, 1.0e-5);
+    let level = max(0.5 * specular_factor, 0.0);
+    var eta = ior;
+    var f0 = f0_from_ior(eta);
+    if level != 0.5 {
+        f0 = f0 * 2.0 * level;
+        eta = ior_from_f0(f0);
+        if ior < 1.0 {
+            eta = 1.0 / eta;
+        }
+    }
+    let f0_clamped = clamp(f0, 0.0, 1.0);
+    let f0_real = f0_from_ior(eta);
+    let fss_real = fresnel_dielectric_fss(eta);
+    let s = clamp((fss_real - f0_real) / (1.0 - f0_real), 0.0, 1.0);
+    let fss = f0_clamped + (1.0 - f0_clamped) * s;
+    let present = select(0.0, 1.0, eta != 1.0);
+    return vec4f(eta, f0_clamped, fss, present);
+}
+
+/// The Principled BSDF closure at a hit.
+fn principled_closure(
+    material: Material,
+    surface: MaterialSample,
+    view_cosine: f32,
+    specular_transport: bool,
+) -> PrincipledClosure {
+    let metallic = clamp(surface.metallic, 0.0, 1.0);
+    let roughness = clamp(surface.roughness, 0.0, 1.0);
+    let base = max(surface.base, vec3f(0.0));
+    let metal_f0 = clamp(base, vec3f(0.0), vec3f(1.0));
+    let diffuse_off = base * (1.0 - metallic);
+    if !specular_transport {
+        return PrincipledClosure(
+            roughness,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            vec3f(0.0),
+            metal_f0,
+            1.0,
+            diffuse_off,
+            vec3f(0.0),
+            0.0,
+            average3(diffuse_off),
+            0.0,
+            0.0,
+        );
+    }
+    let metal_present = metallic > CLOSURE_WEIGHT_CUTOFF;
+    let weight_after_metal = select(1.0, 1.0 - metallic, metal_present);
+    let e = ggx_directional_reflectance(roughness, view_cosine);
+    let missing = (1.0 - e) / e;
+    let energy_scale = 1.0 + missing;
+    let eavg = ggx_average_reflectance(roughness);
+    let specular_factor = bitcast<f32>(material.buckets.z);
+    let specular = dielectric_specular_params(max(material.alpha.w, 1.0e-5), specular_factor);
+    let has_dielectric = specular.w > 0.5 && weight_after_metal > 0.0;
+    var dielectric_weight = 0.0;
+    var dielectric_layer_albedo = 0.0;
+    var remaining = weight_after_metal;
+    if has_dielectric {
+        let darkening = darkening_from_fss(specular.z, eavg, missing, energy_scale);
+        dielectric_weight = weight_after_metal * darkening;
+        let interpolation = ggx_dielectric_interpolation(roughness, view_cosine, specular.x);
+        let estimate = specular.y + (1.0 - specular.y) * interpolation;
+        dielectric_layer_albedo = dielectric_weight * estimate;
+        remaining = clamp(weight_after_metal - dielectric_layer_albedo, 0.0, weight_after_metal);
+    }
+    var metal_weight = vec3f(0.0);
+    var metal_sample_weight = 0.0;
+    var specular_energy = vec3f(dielectric_layer_albedo);
+    if metal_present {
+        let fss = conductor_fss(metal_f0);
+        var darkening = vec3f(1.0);
+        if fss.x != 1.0 || fss.y != 1.0 || fss.z != 1.0 {
+            let fms = fss * eavg / (vec3f(1.0) - fss * (1.0 - eavg));
+            darkening = (vec3f(1.0) + fms * missing) / energy_scale;
+        }
+        metal_weight = darkening * metallic;
+        let interpolation = ggx_metal_interpolation(roughness, view_cosine);
+        let estimate = metal_f0 + (vec3f(1.0) - metal_f0) * interpolation;
+        metal_sample_weight = metallic * average3(estimate) * average3(darkening);
+        specular_energy = vec3f(dielectric_layer_albedo) + metal_weight * estimate;
+    }
+    let diffuse_albedo = base * remaining;
+    let diffuse_sample_weight = average3(diffuse_albedo);
+    return PrincipledClosure(
+        roughness,
+        specular.x,
+        specular.y,
+        select(0.0, 1.0, has_dielectric),
+        dielectric_weight,
+        metal_weight,
+        metal_f0,
+        energy_scale,
+        diffuse_albedo,
+        specular_energy,
+        dielectric_layer_albedo,
+        diffuse_sample_weight,
+        dielectric_layer_albedo,
+        metal_sample_weight,
+    );
+}
+
+fn closure_dielectric_fresnel(closure: PrincipledClosure, cosine: f32) -> f32 {
+    if closure.has_dielectric < 0.5 {
+        return 0.0;
+    }
+    return generalized_schlick_fresnel(cosine, closure.eta, closure.f0);
+}
+
+fn closure_specular_pick(closure: PrincipledClosure) -> f32 {
+    let specular = closure.dielectric_sample_weight + closure.metal_sample_weight;
+    let total = closure.diffuse_sample_weight + specular;
+    if total > 0.0 {
+        return clamp(specular / total, 0.0, 1.0);
+    }
+    return 0.0;
+}
+
+/// The white GGX geometry factor D * G2 / (4 n_i n_o), with the
+/// flush-safe denominator scaling the estimator uses.
+fn ggx_specular_geometry(
     normal: vec3f,
     incoming: vec3f,
     outgoing: vec3f,
-    roughness: f32,
     half: vec3f,
+    roughness: f32,
 ) -> f32 {
     let n_dot_i = dot(normal, incoming);
     let n_dot_o = dot(normal, outgoing);
@@ -1519,51 +1560,34 @@ fn white_single(
     let alpha_sq = alpha * alpha;
     let distribution = ggx_distribution(n_dot_h, alpha_sq);
     let geometry = smith_g2(n_dot_i, n_dot_o, alpha_sq);
-    // The two grazing cosines' product is below the smallest subnormal, and a
-    // GPU that flushes that intermediate to zero makes the quotient infinite.
-    // Scaling the denominator by 1e8 keeps it near four instead of 4e-8, and
-    // the matching 1e8 on the result leaves the value unchanged.
     return distribution * geometry
         / (4.0e8 * max(n_dot_i, 1e-4) * max(n_dot_o, 1e-4))
         * 1.0e8;
 }
 
-/// The specular reflection of a light toward `incoming` seen from `outgoing`.
-///
-/// A dielectric part carries the Fresnel-weighted lobe and its multiple
-/// scattering. A metal part carries its base colour once on the single
-/// scatter and twice on the multiple scatter, because the multiple lobe
-/// reflects at least twice. The two mix by the sampled metalness.
+/// The Cycles Principled specular BRDF at one pair of directions.
 fn specular_lobe(
-    material: Material,
-    surface: MaterialSample,
+    closure: PrincipledClosure,
     normal: vec3f,
     incoming: vec3f,
     outgoing: vec3f,
     half: vec3f,
 ) -> vec3f {
-    let dielectric = dielectric_specular(material, surface, normal, incoming, outgoing, half);
-    // A sample with no metalness has no metal arm at all. Computing it anyway
-    // lets a zero base colour multiply any stray non-finite single value into
-    // a NaN, and the mix keeps that NaN even at metalness zero.
-    if surface.metallic <= 0.0 {
-        return dielectric;
+    let geometry = ggx_specular_geometry(
+        normal,
+        incoming,
+        outgoing,
+        half,
+        closure.roughness,
+    );
+    if geometry <= 0.0 {
+        return vec3f(0.0);
     }
-    let single = white_single(normal, incoming, outgoing, surface.roughness, half);
-    // The metal's multiple-scatter Fresnel is its base colour. The base enters
-    // once on the single scatter and once through the multiple-scatter share,
-    // so a white metal conserves the energy.
-    let n_dot_o = dot(normal, outgoing);
-    let energy = clamp(white_albedo(n_dot_o, surface.roughness), 1.0e-3, 1.0);
-    let average_energy = clamp(white_albedo_average(surface.roughness), 0.0, 1.0);
-    // The F82 conductor Fresnel's default-tint average is F0 plus the grazing
-    // end over 21; a white metal keeps its unit average.
-    let metal_average = surface.base + (vec3f(1.0) - surface.base) / 21.0;
-    let metal_fresnel = metal_average * average_energy
-        / max(vec3f(1.0) - metal_average * (1.0 - average_energy), vec3f(1.0e-4));
-    let metal = surface.base * single
-        * (1.0 + metal_fresnel * (1.0 - energy) / energy);
-    return mix(dielectric, metal, surface.metallic);
+    let cosine = clamp(dot(half, outgoing), 0.0, 1.0);
+    let dielectric = closure.dielectric_weight * closure_dielectric_fresnel(closure, cosine);
+    let conductor = conductor_fresnel(cosine, closure.metal_f0) * closure.metal_weight;
+    let fresnel = vec3f(dielectric) + conductor;
+    return fresnel * (geometry * closure.energy_scale);
 }
 
 /// The share of specular-continuation draws that sample by a cosine density;
@@ -1986,7 +2010,7 @@ fn direct_lighting(texel: Texel, triangle: Triangle, state: ptr<function, u32>) 
 
     var total = vec3f(0.0);
     for (var slot = 0u; slot < direct_count; slot = slot + 1u) {
-        let index = direct_lights[slot];
+        let index = kind_order[uniforms.light_count + slot];
         let light = lights[index];
         var accumulated = vec3f(0.0);
         var accepted = 0u;
@@ -2225,41 +2249,20 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 }
 
                 let hit_surface = material_surface(material, material_uv);
-                let dielectric = 1.0 - hit_surface.metallic;
                 let view = -direction;
                 let spec_normal =
                     ensure_valid_specular_reflection(face_normal, view, hit_normal);
                 let view_cosine_spec = clamp(dot(spec_normal, view), 0.0, 1.0);
-                // Without specular transport there is no specular share to
-                // subtract, so the diffuse lobe keeps its full albedo and the
-                // lobe takes no direct light and no continuation. The branch
-                // also keeps the table out of the diffuse-only trace.
-                var weight = 1.0;
-                var specular_energy = vec3f(0.0);
-                if uniforms.specular_transport != 0u {
-                    let specular = (1.0
-                        - specular_energy_weight(hit_surface.roughness, view_cosine_spec))
-                        * material.alpha.w;
-                    weight = 1.0 - specular;
-                    // The specular energy a full dielectric or metal part
-                    // carries: the lobe's reflectance at the view for the
-                    // dielectric, the base colour for the metal. It splits the
-                    // continuation between the lobes.
-                    specular_energy = mix(
-                        vec3f(specular),
-                        hit_surface.base,
-                        hit_surface.metallic,
-                    );
-                }
-                let diffuse_albedo = hit_surface.base * (dielectric * weight);
+                let closure = principled_closure(
+                    material,
+                    hit_surface,
+                    view_cosine_spec,
+                    uniforms.specular_transport != 0u,
+                );
+                let diffuse_albedo = closure.diffuse_albedo;
+                let specular_energy = closure.specular_energy;
+                let specular_pick = closure_specular_pick(closure);
                 let path_throughput = throughput;
-                let diffuse_luma = dot(diffuse_albedo, LIGHT_LUMA);
-                let specular_luma = dot(specular_energy, LIGHT_LUMA);
-                let energy = diffuse_luma + specular_luma;
-                var specular_pick = 0.0;
-                if energy > 0.0 {
-                    specular_pick = clamp(specular_luma / energy, 0.0, 1.0);
-                }
                 let choice = choose_light_at_hit(
                     kind,
                     hit_point,
@@ -2285,8 +2288,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                         // toward the previous vertex, opposite the traced ray.
                         let incoming = light_toward(choice.index, hit_point, emitter);
                         let specular = specular_lobe(
-                            material,
-                            hit_surface,
+                            closure,
                             spec_normal,
                             incoming,
                             view,
@@ -2433,8 +2435,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                 + (1.0 - MULTIPLE_SAMPLE_MIX) * pdf_ggx;
                             if pdf > 0.0 {
                                 let specular = specular_lobe(
-                                    material,
-                                    hit_surface,
+                                    closure,
                                     spec_normal,
                                     normalize(next_direction),
                                     view,

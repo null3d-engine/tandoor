@@ -15,11 +15,10 @@ use tandoor_core::bake::{
     BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SceneRef, Settings,
 };
 use tandoor_core::bvh::{Bvh, Ray};
+use tandoor_core::closure::{PrincipledClosure, dielectric_specular, generalized_schlick_fresnel};
 use tandoor_core::light::{LightRecord, LightSet, Random, kind_index};
 use tandoor_core::raster::{Rasterised, rasterise};
-use tandoor_core::scene::{
-    AlphaMode, Material, Mesh, Scene, specular_energy_weight, white_albedo, white_albedo_average,
-};
+use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_core::texture::{MaterialTextureRef, TextureImage, TextureTransform, WrapMode};
 use tandoor_gpu::trace::{DEBUG_STRIDE, DebugInputs, trace_page_debug};
 use tandoor_gpu::{TraceInputs, TraceReport, open_device, texture_memory, trace_page};
@@ -897,27 +896,19 @@ impl<'a> Mirror<'a> {
                     let spec_normal =
                         ensure_valid_specular_reflection(face_normal, view, hit_normal);
                     let view_cosine_spec = dot(spec_normal, view).clamp(0.0, 1.0);
-                    let diffuse = diffuse_albedo(
-                        material,
-                        &hit_surface,
+                    let closure = PrincipledClosure::new(
+                        hit_surface.base,
+                        hit_surface.metallic,
+                        hit_surface.roughness,
+                        material.ior,
+                        material.specular_factor,
                         view_cosine_spec,
                         self.specular_transport,
                     );
-                    let specular_energy = specular_energy(
-                        material,
-                        &hit_surface,
-                        view_cosine_spec,
-                        self.specular_transport,
-                    );
+                    let diffuse = closure.diffuse_albedo;
+                    let specular_energy = closure.specular_energy;
                     let path_throughput = throughput;
-                    let diffuse_luma = dot(diffuse, LIGHT_LUMA);
-                    let specular_luma = dot(specular_energy, LIGHT_LUMA);
-                    let energy = diffuse_luma + specular_luma;
-                    let specular_pick = if energy > 0.0 {
-                        (specular_luma / energy).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
+                    let specular_pick = closure.specular_pick();
 
                     let choice = self.choose_light(
                         kind,
@@ -948,8 +939,7 @@ impl<'a> Mirror<'a> {
                                 normalize(sub(emitter, hit_point))
                             };
                             let specular = specular_lobe(
-                                material,
-                                &hit_surface,
+                                &closure,
                                 spec_normal,
                                 incoming,
                                 view,
@@ -1033,8 +1023,7 @@ impl<'a> Mirror<'a> {
                                 + (1.0 - MULTIPLE_SAMPLE_MIX) * pdf_ggx;
                             if pdf > 0.0 {
                                 let specular = specular_lobe(
-                                    material,
-                                    &hit_surface,
+                                    &closure,
                                     spec_normal,
                                     normalize(next_direction),
                                     view,
@@ -1296,38 +1285,6 @@ fn material_sample(material: &Material, uv: [f32; 2], images: &[TextureImage]) -
     }
 }
 
-/// The pass's diffuse closure at one bounce surface.
-///
-/// The layered response keeps the view-resolved diffuse retention and scales
-/// its complement, the specular lobe's reflectance at that view, by the
-/// material's specular factor. The two shares return the incoming light. With
-/// specular transport disabled there is no specular share to subtract, so the
-/// diffuse lobe keeps its full albedo.
-fn diffuse_weight(
-    material: &Material,
-    roughness: f32,
-    cosine: f32,
-    specular_transport: bool,
-) -> f32 {
-    if !specular_transport {
-        return 1.0;
-    }
-    1.0 - (1.0 - specular_energy_weight(roughness, cosine)) * material.specular_share_scale()
-}
-
-fn diffuse_albedo(
-    material: &Material,
-    sample: &MaterialSample,
-    cosine: f32,
-    specular_transport: bool,
-) -> [f32; 3] {
-    mul(
-        sample.base,
-        (1.0 - sample.metallic)
-            * diffuse_weight(material, sample.roughness, cosine, specular_transport),
-    )
-}
-
 const LIGHT_LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
 fn smith_g1(cosine: f32, alpha_sq: f32) -> f32 {
@@ -1351,22 +1308,6 @@ fn ggx_distribution(n_dot_h: f32, alpha_sq: f32) -> f32 {
     alpha_sq / (std::f32::consts::PI * denominator * denominator)
 }
 
-fn specular_energy(
-    material: &Material,
-    sample: &MaterialSample,
-    cosine: f32,
-    specular_transport: bool,
-) -> [f32; 3] {
-    if !specular_transport {
-        return [0.0; 3];
-    }
-    let complement =
-        (1.0 - specular_energy_weight(sample.roughness, cosine)) * material.specular_share_scale();
-    std::array::from_fn(|channel| {
-        complement * (1.0 - sample.metallic) + sample.base[channel] * sample.metallic
-    })
-}
-
 fn half_vector(incoming: [f32; 3], outgoing: [f32; 3]) -> [f32; 3] {
     let sum = add(incoming, outgoing);
     if dot(sum, sum) < 1e-12 {
@@ -1375,106 +1316,13 @@ fn half_vector(incoming: [f32; 3], outgoing: [f32; 3]) -> [f32; 3] {
     normalize(sum)
 }
 
-/// The exact unpolarised dielectric Fresnel at one cosine.
-///
-/// The specular factor scales F0 while F90 stays one; the IOR is recovered
-/// from the ratio of F0 to F90. The curve averages the two polarisations and
-/// meets F0 at normal incidence and F90 at grazing.
-fn dielectric_fresnel(cosine: f32, f0: f32, f90: f32) -> f32 {
-    let factor = f90.clamp(0.0, 1.0);
-    if factor <= 0.0 {
-        return 0.0;
-    }
-    let normal = (f0 / factor).clamp(0.0, 0.999_999);
-    let root = normal.sqrt();
-    let ior = (1.0 + root) / (1.0 - root);
-    let cosine = cosine.clamp(0.0, 1.0);
-    let sin_i = (1.0 - cosine * cosine).max(0.0).sqrt();
-    let sin_t = sin_i / ior;
-    let cos_t = (1.0 - sin_t * sin_t).max(0.0).sqrt();
-    let parallel = (ior * cosine - cos_t) / (ior * cosine + cos_t).max(1.0e-8);
-    let perpendicular = (cosine - ior * cos_t) / (cosine + ior * cos_t).max(1.0e-8);
-    let exact = 0.5 * (parallel * parallel + perpendicular * perpendicular);
-    factor * exact.clamp(0.0, 1.0)
-}
-
-fn dielectric_specular(
-    material: &Material,
-    sample: &MaterialSample,
+/// The white GGX geometry factor, mirroring the shader's flush-safe form.
+fn ggx_specular_geometry(
     normal: [f32; 3],
     incoming: [f32; 3],
     outgoing: [f32; 3],
     half: [f32; 3],
-) -> f32 {
-    let n_dot_i = dot(normal, incoming);
-    let n_dot_o = dot(normal, outgoing);
-    if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
-        return 0.0;
-    }
-    let n_dot_h = dot(normal, half).max(0.0);
-    if n_dot_h <= 0.0 {
-        return 0.0;
-    }
-    let roughness = sample.roughness.clamp(1e-3, 1.0);
-    let alpha = roughness * roughness;
-    let alpha_sq = alpha * alpha;
-    let distribution = ggx_distribution(n_dot_h, alpha_sq);
-    let geometry = smith_g2(n_dot_i, n_dot_o, alpha_sq);
-    let f0 = (0.04 * material.specular_share_scale()).clamp(0.0, 1.0);
-    let f90 = 1.0_f32;
-    let fresnel_cosine = dot(half, outgoing).clamp(0.0, 1.0);
-    let fresnel = dielectric_fresnel(fresnel_cosine, f0, f90);
-    // The scaled denominator mirrors the shader's flush-safe form.
-    let single =
-        distribution * geometry * fresnel / (4.0e8 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4)) * 1.0e8;
-    let average_fresnel = f0 + (f90 - f0) / 21.0;
-    let average_energy = white_albedo_average(roughness).clamp(0.0, 1.0);
-    let energy = white_albedo(n_dot_o.clamp(0.0, 1.0), roughness).clamp(1e-3, 1.0);
-    let multiple_fresnel = average_fresnel * average_energy
-        / (1.0 - average_fresnel * (1.0 - average_energy)).max(1e-4);
-    single * (1.0 + multiple_fresnel * (1.0 - energy) / energy)
-}
-
-/// The specular factor scales F0 and leaves the grazing limit at one.
-///
-/// Cycles maps KHR_materials_specular.specularFactor 0.35 to Specular IOR
-/// Level 0.175, which scales F0 to 0.014 and keeps F90 white. The Fresnel
-/// curve is therefore the exact dielectric curve at the effective IOR from
-/// 0.014, not the curve scaled to F90 0.35.
-#[test]
-fn the_specular_factor_keeps_the_grazing_fresnel_limit() {
-    let factor = 0.35_f32;
-    let f0 = 0.04 * factor;
-    let expected = [
-        (1.0_f32, 0.014_f32),
-        (0.9, 0.014_426_895),
-        (0.75, 0.017_919_522),
-        (0.5, 0.047_226_448),
-        (0.25, 0.200_045_13),
-        (0.1, 0.517_952_7),
-        (0.0, 1.0),
-    ];
-    for (cosine, value) in expected {
-        let actual = dielectric_fresnel(cosine, f0, 1.0);
-        assert!(
-            (actual - value).abs() <= 2e-6,
-            "cosine {cosine}: Fresnel {actual} against expected {value}"
-        );
-    }
-    let grazing = dielectric_fresnel(0.1, f0, 1.0);
-    let scaled = dielectric_fresnel(0.1, f0, factor);
-    assert!(
-        grazing > scaled * 2.5,
-        "the grazing limit must stay near one: {grazing} against {scaled}"
-    );
-}
-
-fn white_single(
-    normal: [f32; 3],
-    incoming: [f32; 3],
-    outgoing: [f32; 3],
     roughness: f32,
-    half: [f32; 3],
 ) -> f32 {
     let n_dot_i = dot(normal, incoming);
     let n_dot_o = dot(normal, outgoing);
@@ -1493,8 +1341,59 @@ fn white_single(
     distribution * geometry / (4.0e8 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4)) * 1.0e8
 }
 
-/// The white single-scatter directional albedo carries the height-correlated
-/// Smith masking-shadowing term.
+/// The Cycles Principled specular BRDF at one pair of directions.
+fn specular_lobe(
+    closure: &PrincipledClosure,
+    normal: [f32; 3],
+    incoming: [f32; 3],
+    outgoing: [f32; 3],
+    half: [f32; 3],
+) -> [f32; 3] {
+    let geometry = ggx_specular_geometry(normal, incoming, outgoing, half, closure.roughness);
+    if geometry <= 0.0 {
+        return [0.0; 3];
+    }
+    let cosine = dot(half, outgoing).clamp(0.0, 1.0);
+    let fresnel = closure.specular_fresnel_weighted(cosine);
+    mul(fresnel, geometry)
+}
+
+/// The dielectric Fresnel curve matches the Cycles Generalized-Schlick
+/// evaluation of the specular factor, with F90 fixed at one.
+#[test]
+fn the_specular_factor_keeps_the_grazing_fresnel_limit() {
+    let specular = dielectric_specular(1.5, 0.35);
+    assert!((specular.f0 - 0.014).abs() <= 2e-7);
+    assert!((specular.eta - 1.268_400_8).abs() <= 2e-6);
+    let expected = [
+        (1.0_f32, 0.014_f32),
+        (0.9, 0.014_426_895),
+        (0.75, 0.017_919_522),
+        (0.5, 0.047_226_448),
+        (0.25, 0.200_045_13),
+        (0.1, 0.517_952_7),
+        (0.0, 1.0),
+    ];
+    for (cosine, value) in expected {
+        let actual = generalized_schlick_fresnel(cosine, specular.eta, specular.f0);
+        assert!(
+            (actual - value).abs() <= 2e-6,
+            "cosine {cosine}: Fresnel {actual} against expected {value}"
+        );
+    }
+    let grazing = generalized_schlick_fresnel(0.1, specular.eta, specular.f0);
+    assert!(
+        grazing > 0.5,
+        "the grazing limit must stay above the scaled F0: {grazing}"
+    );
+    assert_eq!(
+        generalized_schlick_fresnel(0.0, specular.eta, specular.f0),
+        1.0
+    );
+}
+
+/// The white geometry factor carries the height-correlated Smith
+/// masking-shadowing term.
 ///
 /// At roughness one and a 75-degree view the term gives 0.5903, while the
 /// separable product gives 0.4873: 17 per cent low where the room's rough
@@ -1519,7 +1418,7 @@ fn the_white_lobe_carries_the_height_correlated_masking() {
                 theta.cos(),
             ];
             let half = half_vector(incoming, outgoing);
-            let lobe = white_single(normal, incoming, outgoing, roughness, half);
+            let lobe = ggx_specular_geometry(normal, incoming, outgoing, half, roughness);
             integral += f64::from(lobe * theta.cos() * theta.sin() * dtheta * dphi);
         }
     }
@@ -1529,31 +1428,6 @@ fn the_white_lobe_carries_the_height_correlated_masking() {
         "the white directional albedo at roughness {roughness} and 75 degrees is \
          {integral}, against the height-correlated term's {expected}"
     );
-}
-
-fn specular_lobe(
-    material: &Material,
-    sample: &MaterialSample,
-    normal: [f32; 3],
-    incoming: [f32; 3],
-    outgoing: [f32; 3],
-    half: [f32; 3],
-) -> [f32; 3] {
-    let dielectric = dielectric_specular(material, sample, normal, incoming, outgoing, half);
-    if sample.metallic <= 0.0 {
-        return [dielectric; 3];
-    }
-    let single = white_single(normal, incoming, outgoing, sample.roughness, half);
-    let n_dot_o = dot(normal, outgoing);
-    let energy = white_albedo(n_dot_o.clamp(0.0, 1.0), sample.roughness).clamp(1e-3, 1.0);
-    let average_energy = white_albedo_average(sample.roughness).clamp(0.0, 1.0);
-    std::array::from_fn(|channel| {
-        let base = sample.base[channel];
-        let average = base + (1.0 - base) / 21.0;
-        let fresnel = average * average_energy / (1.0 - average * (1.0 - average_energy)).max(1e-4);
-        let metal = base * single * (1.0 + fresnel * (1.0 - energy) / energy);
-        dielectric * (1.0 - sample.metallic) + metal * sample.metallic
-    })
 }
 
 const MULTIPLE_SAMPLE_MIX: f32 = 0.5;
@@ -1660,23 +1534,25 @@ fn relative_error(actual: &[f32], expected: &[f32]) -> f32 {
 }
 
 #[test]
-fn the_specular_share_scale_follows_the_factor_and_ior() {
-    let mut material = white_material();
-    assert!((material.specular_share_scale() - 1.0).abs() < 1e-6);
-    material.specular_factor = 0.0;
-    assert_eq!(material.specular_share_scale(), 0.0);
-    material.specular_factor = 1.0;
-    assert!((material.specular_share_scale() - 1.0).abs() < 1e-6);
-    material.specular_factor = 0.5;
-    assert!((material.specular_share_scale() - 0.5).abs() < 1e-6);
-    material.ior = 1.0;
-    assert_eq!(material.specular_share_scale(), 0.0);
-    material.ior = 1.8;
-    let f0 = |ior: f32| {
-        let ratio = (ior - 1.0) / (ior + 1.0);
-        ratio * ratio
-    };
-    assert!((material.specular_share_scale() - 0.5 * f0(1.8) / f0(1.5)).abs() < 1e-6);
+fn the_specular_factor_and_ior_set_the_closure_parameters() {
+    let neutral = dielectric_specular(1.5, 1.0);
+    assert!((neutral.eta - 1.5).abs() < 1e-6);
+    assert!((neutral.f0 - 0.04).abs() < 1e-6);
+    assert!(neutral.present);
+    let absent = dielectric_specular(1.5, 0.0);
+    assert!(!absent.present);
+    assert_eq!(absent.f0, 0.0);
+    let half = dielectric_specular(1.5, 0.5);
+    assert!((half.f0 - 0.02).abs() < 1e-6);
+    assert!(half.present);
+    let no_ior = dielectric_specular(1.0, 1.0);
+    assert!(!no_ior.present);
+    assert_eq!(no_ior.f0, 0.0);
+    let high = dielectric_specular(1.8, 1.0);
+    let ratio = (1.8 - 1.0) / (1.8 + 1.0);
+    assert!((high.f0 - ratio * ratio).abs() < 1e-6);
+    assert!((high.eta - 1.8).abs() < 1e-6);
+    assert!(high.present);
 }
 
 #[test]
@@ -1929,8 +1805,17 @@ fn the_secondary_specular_normal_follows_cycles_bump_correction() {
     let emitter = [4.0_f32, 1.8, 0.0];
     let incoming = normalize(sub(emitter, point));
     let half = half_vector(incoming, view);
-    let raw_lobe = specular_lobe(&material, &sample, raw_normal, incoming, view, half);
-    let corrected_lobe = specular_lobe(&material, &sample, spec_normal, incoming, view, half);
+    let closure = PrincipledClosure::new(
+        sample.base,
+        sample.metallic,
+        sample.roughness,
+        material.ior,
+        material.specular_factor,
+        dot(spec_normal, view).clamp(0.0, 1.0),
+        true,
+    );
+    let raw_lobe = specular_lobe(&closure, raw_normal, incoming, view, half);
+    let corrected_lobe = specular_lobe(&closure, spec_normal, incoming, view, half);
     assert!(
         corrected_lobe[0] > raw_lobe[0] * 10.0,
         "the corrected normal must raise the glossy lobe: {} against {}",

@@ -316,8 +316,7 @@ struct GpuMaterial {
     /// The metallic-roughness image's rectangle in the array.
     metallic_rect: [f32; 4],
     /// The alpha mode (0 opaque, 1 mask, 2 blend), the mask cutoff, the base
-    /// colour factor's alpha and the glTF specular factor times the IOR F0
-    /// scale.
+    /// colour factor's alpha and the material IOR.
     alpha: [f32; 4],
     /// The base and metallic-roughness bucket indices, the glTF specular
     /// factor's bits and a spare word.
@@ -435,7 +434,7 @@ pub struct ProbeHit {
     pub pad: u32,
     /// The sampled base colour with alpha in the fourth channel.
     pub base: [f32; 4],
-    /// Roughness, metalness, the specular share scale and alpha.
+    /// Roughness, metalness, the material IOR and alpha.
     pub factors: [f32; 4],
 }
 
@@ -1782,13 +1781,13 @@ struct GpuTrace {
     texels: Buffer,
     triangles: Buffer,
     materials: Buffer,
+    /// The Cycles Principled closure lookup tables.
+    closure_tables: Buffer,
     lights: Buffer,
     /// For each kind, the first index in the order and its count.
     kind_info: Buffer,
-    /// The light indices grouped by kind.
+    /// The light indices grouped by kind, then the direct-pass light indices.
     kind_order: Buffer,
-    /// The indices of the lights that the direct pass samples.
-    direct_lights: Buffer,
     /// The direction page's valid texels, or an empty placeholder.
     direction_texels: Buffer,
     /// The direction lights, or an empty placeholder.
@@ -1889,26 +1888,22 @@ impl GpuTrace {
         );
         let triangle_buffer = create_storage(device, "triangles", bytemuck::cast_slice(&triangles));
         let material_buffer = create_storage(device, "materials", bytemuck::cast_slice(&materials));
+        let closure_tables = create_storage(
+            device,
+            "closure tables",
+            bytemuck::cast_slice(&tandoor_core::closure::closure_table_values()),
+        );
         let light_buffer = create_storage(device, "lights", bytemuck::cast_slice(&tables.records));
         let kind_info_buffer =
             create_storage(device, "kind info", bytemuck::cast_slice(&tables.kind_info));
-        let kind_order_buffer = if tables.kind_order.is_empty() {
+        let mut light_order =
+            Vec::with_capacity(tables.kind_order.len() + tables.direct_lights.len());
+        light_order.extend_from_slice(&tables.kind_order);
+        light_order.extend_from_slice(&tables.direct_lights);
+        let kind_order_buffer = if light_order.is_empty() {
             empty_storage(device, "kind order")
         } else {
-            create_storage(
-                device,
-                "kind order",
-                bytemuck::cast_slice(&tables.kind_order),
-            )
-        };
-        let direct_lights_buffer = if tables.direct_lights.is_empty() {
-            empty_storage(device, "direct lights")
-        } else {
-            create_storage(
-                device,
-                "direct lights",
-                bytemuck::cast_slice(&tables.direct_lights),
-            )
+            create_storage(device, "light order", bytemuck::cast_slice(&light_order))
         };
         let direction_records = inputs
             .direction
@@ -2094,10 +2089,10 @@ impl GpuTrace {
             texels: texel_buffer,
             triangles: triangle_buffer,
             materials: material_buffer,
+            closure_tables,
             lights: light_buffer,
             kind_info: kind_info_buffer,
             kind_order: kind_order_buffer,
-            direct_lights: direct_lights_buffer,
             direction_texels,
             direction_lights,
             direction_count: direction_records.len() as u32,
@@ -2184,10 +2179,6 @@ impl GpuTrace {
                     resource: self.kind_order.as_entire_binding(),
                 },
                 BindGroupEntry {
-                    binding: 15,
-                    resource: self.direct_lights.as_entire_binding(),
-                },
-                BindGroupEntry {
                     binding: 20,
                     resource: self.chart_mask.as_entire_binding(),
                 },
@@ -2271,6 +2262,10 @@ impl GpuTrace {
             entries.push(BindGroupEntry {
                 binding: 50,
                 resource: self.debug_counter.as_entire_binding(),
+            });
+            entries.push(BindGroupEntry {
+                binding: 51,
+                resource: self.closure_tables.as_entire_binding(),
             });
             if !self.software {
                 let uploaded = uploaded.expect("the hardware bind group needs structures");
@@ -3853,7 +3848,7 @@ fn material_records(scene: &Scene, textures: &UploadedTextures) -> Vec<GpuMateri
                     material.alpha_mode.code() as f32,
                     material.alpha_cutoff,
                     material.base_color_alpha,
-                    material.specular_share_scale(),
+                    material.ior,
                 ],
             }
         })
@@ -3971,7 +3966,6 @@ fn bind_group_entries(software: bool) -> Vec<BindGroupLayoutEntry> {
     entries.extend([
         storage_entry(13, true),
         storage_entry(14, true),
-        storage_entry(15, true),
         storage_entry(20, true),
         storage_entry(21, false),
         storage_entry(22, true),
@@ -3994,6 +3988,7 @@ fn bind_group_entries(software: bool) -> Vec<BindGroupLayoutEntry> {
     entries.push(storage_entry(48, true));
     entries.push(storage_entry(49, false));
     entries.push(storage_entry(50, false));
+    entries.push(storage_entry(51, true));
     entries
 }
 
@@ -4187,54 +4182,57 @@ mod tests {
         );
     }
 
-    /// The shader's white-albedo tables and the CPU copy carry the same
-    /// numbers. The two halves build the metal and dielectric multiple
-    /// scattering, so a value added to one side alone would move the lobe.
+    /// The closure table buffer carries each Cycles table at the offset the
+    /// shader reads, and the shader's offset constants agree with the core.
     #[test]
-    fn the_white_tables_match_the_core_copy() {
-        let shader = shader_source(false);
-        for (name, core) in [
-            ("WHITE_ALBEDO", &tandoor_core::scene::WHITE_ALBEDO[..]),
+    fn the_closure_tables_match_the_shader_offsets() {
+        use tandoor_core::closure::{
+            CLOSURE_TABLE_FLOATS, TABLE_GGX_E_AVG_OFFSET, TABLE_GGX_E_OFFSET,
+            TABLE_GGX_GEN_SCHLICK_IOR_S_OFFSET, TABLE_GGX_GEN_SCHLICK_S_OFFSET,
+            closure_table_values, ggx_average_reflectance, ggx_dielectric_interpolation,
+            ggx_directional_reflectance, ggx_metal_interpolation,
+        };
+        let values = closure_table_values();
+        assert_eq!(values.len(), CLOSURE_TABLE_FLOATS);
+        let source = shader_source(false);
+        for (name, expected) in [
+            ("TABLE_GGX_E_OFFSET", TABLE_GGX_E_OFFSET),
+            ("TABLE_GGX_E_AVG_OFFSET", TABLE_GGX_E_AVG_OFFSET),
             (
-                "WHITE_ALBEDO_AVERAGE",
-                &tandoor_core::scene::WHITE_ALBEDO_AVERAGE[..],
+                "TABLE_GGX_GEN_SCHLICK_IOR_S_OFFSET",
+                TABLE_GGX_GEN_SCHLICK_IOR_S_OFFSET,
+            ),
+            (
+                "TABLE_GGX_GEN_SCHLICK_S_OFFSET",
+                TABLE_GGX_GEN_SCHLICK_S_OFFSET,
             ),
         ] {
-            let parsed = wgsl_float_array(&shader, name);
-            assert_eq!(parsed.len(), core.len(), "{name}: length");
-            for (index, (shader_value, core_value)) in parsed.iter().zip(core).enumerate() {
-                assert_eq!(shader_value, core_value, "{name}[{index}]");
-            }
+            let declaration = format!("const {name}: u32 = {expected}u;");
+            assert!(
+                source.contains(&declaration),
+                "the shader must declare {name} as {expected}"
+            );
         }
-    }
-
-    /// The shader's view-resolved diffuse table and the core copy carry the
-    /// same numbers in the same order.
-    #[test]
-    fn the_specular_energy_table_matches_the_core_copy() {
-        let shader = shader_source(false);
-        let parsed = wgsl_float_array(&shader, "SPECULAR_ENERGY_WEIGHTS");
-        let core: Vec<f32> = tandoor_core::scene::SPECULAR_ENERGY_WEIGHTS
-            .iter()
-            .flatten()
-            .copied()
-            .collect();
-        assert_eq!(parsed.len(), core.len(), "the table length");
-        for (index, (shader_value, core_value)) in parsed.iter().zip(&core).enumerate() {
-            assert_eq!(shader_value, core_value, "the table[{index}]");
-        }
-    }
-
-    /// The numbers of one shader array of floats.
-    fn wgsl_float_array(source: &str, name: &str) -> Vec<f32> {
-        let header = format!("const {name}: array<f32");
-        let start = source.find(&header).expect("the shader declares the table");
-        let start = source[start..].find('(').expect("the array opens") + start + 1;
-        let end = source[start..].find(");").expect("the array closes") + start;
-        source[start..end]
-            .split(',')
-            .filter_map(|value| value.trim().parse::<f32>().ok())
-            .collect()
+        assert!(
+            (values[TABLE_GGX_E_OFFSET] - 1.0).abs() < 1e-6,
+            "the GGX E table starts at its first entry"
+        );
+        assert!(
+            (values[TABLE_GGX_E_AVG_OFFSET] - 1.0).abs() < 1e-6,
+            "the GGX Eavg table starts at its first entry"
+        );
+        assert!(
+            (values[TABLE_GGX_GEN_SCHLICK_IOR_S_OFFSET] - 1.0).abs() < 1e-6,
+            "the dielectric interpolation table starts at its first entry"
+        );
+        assert!(
+            (values[TABLE_GGX_GEN_SCHLICK_S_OFFSET] - 1.0).abs() < 1e-6,
+            "the fixed-exponent table starts at its first entry"
+        );
+        assert!((ggx_directional_reflectance(1.0, 1.0) - 0.306_853).abs() < 2e-6);
+        assert!((ggx_average_reflectance(1.0) - 0.409_137).abs() < 2e-6);
+        assert!((ggx_dielectric_interpolation(1.0, 1.0, 1.5) - 0.001_382_315).abs() < 2e-6);
+        assert!((ggx_metal_interpolation(1.0, 1.0) - 0.000_172).abs() < 2e-6);
     }
 
     /// A dropped command names the batch that dropped it.

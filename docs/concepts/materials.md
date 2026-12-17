@@ -37,39 +37,59 @@ cause, the failure mode and how to detect it.
 
 ## Specular and IOR
 
-The bake reads `KHR_materials_specular.specularFactor` and
-`KHR_materials_ior.ior`. The specular factor is neutral at 1.0. The IOR
-defaults to 1.5 and scales the share through the
-Fresnel F0 ratio to IOR 1.5. The diffuse weight follows a table computed at that
-neutral level from the specular lobe's exact-Fresnel, height-correlated
-masking-shadowing and multiple-scatter reflectance. The table is indexed by the
-bounce surface's roughness and its outgoing view cosine, the cosine between the
-surface normal and the direction toward the previous path vertex, in 0.05 steps
-and bilinear between them.
+The bake evaluates the Cycles 5.3.0 Principled BSDF closure at every bounce
+surface. It reads the base colour, the metallic factor, the roughness,
+`KHR_materials_specular.specularFactor` and `KHR_materials_ior.ior` (default
+1.5).
 
-The tabled quantity is the diffuse retention at that view: one minus the lobe's
-directional reflectance, so the diffuse and specular shares together return the
-incoming light. The reflectance grows toward grazing, more so on smooth
-surfaces; a single roughness-only share would leave the smooth and grazing
-bounces over-provided.
+Roughness sets the GGX microfacet width `alpha = roughness^2`. The dielectric
+and metal lobes use the GGX normal distribution and the height-correlated
+Smith masking-shadowing term.
 
-The specular factor scales the share: 1.0 keeps the tabled share, 0 leaves
-the whole diffuse lobe, and a factor above the neutral enlarges the share. The
-factor scales the normal-incidence Fresnel F0 while the grazing limit F90 stays
-one, matching Cycles Principled, and a factor of zero reflects nothing at any
-angle. The diffuse weight takes the remainder. When
-`specularTransport` is off there is no specular share to remove, so a bounce
-surface keeps the full diffuse albedo and the attenuation is not applied. At an
-indirect hit, a dielectric reflects its diffuse colour times that remaining
-weight and a directional GGX specular lobe. The lobe keeps its Fresnel rise
-toward grazing; it is sampled into the path and its reflection continues to the
-next surface, so specular interreflection is traced. The continuation depth is
-`glossyBounces` in the bake description; the map's specular content saturates
-by depth two, and the default depth has headroom. A metal reflects its base
-colour on the single
-scatter and its base colour squared on the multiple scatter, because the
-multiple lobe reflects at least twice. A rough coloured metal is therefore
-darker than its base, and the two terms restore the white lobe's unit energy.
+The glTF specular factor maps to Blender's Specular IOR Level as
+`0.5 * specularFactor`. The neutral level 0.5 leaves the IOR's F0 unchanged. A
+different level scales F0 by twice the level and derives the effective IOR from
+the scaled F0; the grazing limit F90 stays one. The dielectric lobe evaluates
+the exact unpolarised Fresnel equations at the effective IOR and remaps the
+curve between its real F0 and F90 through Generalized Schlick. A factor of zero
+gives an effective IOR of one, so the dielectric lobe is absent and the diffuse
+layer keeps its full weight.
+
+Cycles layers the closures in a fixed order:
+
+- **Metal.** When metalness is non-zero, a GGX lobe with weight equal to the
+  metalness uses the F82-Tint conductor Fresnel. With the default white
+  specular tint this reduces to Schlick's polynomial, with F0 set to the base
+  colour clamped to one. The remaining weight becomes one minus the metalness.
+- **Dielectric specular.** The GGX dielectric lobe takes the remaining weight.
+  Its layer albedo is the darkened lobe weight times the Cycles
+  Generalized-Schlick GGX directional interpolation table at the view cosine,
+  the cosine between the surface normal and the direction toward the previous
+  path vertex. The layer attenuates the weight under it.
+- **Diffuse.** The Lambertian diffuse layer takes the remaining weight after
+  the dielectric layer albedo, times the base colour.
+
+Energy compensation follows Cycles. The GGX directional reflectance E and its
+cosine-weighted average E_avg come from the Cycles precomputed tables at the
+bounce surface's roughness and view cosine. Each microfacet lobe is scaled by
+1 / E. The average Fresnel Fss, from the dielectric Fresnel fit or the
+conductor F82 average, gives the multiple-scatter average
+`Fms = Fss * E_avg / (1 - Fss * (1 - E_avg))`. The lobe's closure weight is
+darkened by `(1 + Fms * (1 - E) / E) / (1 / E)`. The Fresnel term keeps its
+angle profile. The closure reads the Cycles GGX tables directly; no fitted luma
+table or scalar split enters it.
+
+At an indirect hit, the next-event light evaluates the diffuse closure and the
+active specular closures. The path chooses a closure in proportion to the
+Cycles sample weights. A diffuse continuation samples a cosine hemisphere; a
+specular continuation samples the half-vector and cosine mixture and evaluates
+the exact microfacet lobes. Specular interreflection is therefore traced. The
+continuation depth is `glossyBounces` in the bake description; the map's
+specular content saturates by depth two, and the default depth has headroom.
+
+When `specularTransport` is off, the specular closures are absent and no layer
+attenuation is applied. A bounce surface then keeps its diffuse albedo times one
+minus the metalness.
 
 The stored map carries the incident light divided by pi. A texel whose primary
 surface is a full metal stores zero, because the diffuse closure does not
@@ -79,8 +99,10 @@ and the consumer applies its diffuse colour and metalness at run time. glTF's
 A bake warns for each target whose material is a full metal with no
 metallic-roughness image, so an empty map has a stated cause.
 
-The bake does not read `specularColorFactor` or the specular texture. A coloured
-or textured specular reflection is a known limitation of the model.
+The model reads the scalar specular factor and IOR inputs. It does not read
+`specularColorFactor` or a specular texture, and it does not implement coat or
+sheen layers. The reference scene's materials use none of these inputs, so
+those closures are outside this model.
 
 ## Alpha
 
