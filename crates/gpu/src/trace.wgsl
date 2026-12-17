@@ -848,7 +848,7 @@ fn march_transmission(
         let h1 = hit.bary.x;
         let h2 = hit.bary.y;
         let h0 = 1.0 - h1 - h2;
-        let hit_point = triangle.p0.xyz * h0 + triangle.p1.xyz * h1 + triangle.p2.xyz * h2;
+        let hit_point = triangle_point(triangle, vec3f(h0, h1, h2));
         let material_uv = triangle.uv0.zw * h0 + triangle.uv1.zw * h1 + triangle.uv2.zw * h2;
         let alpha = material_alpha(materials[triangle.info.x], material_uv);
         if alpha >= 1.0 {
@@ -1932,11 +1932,18 @@ fn normalized_weights(weights: vec3f) -> vec3f {
     return clamped / (clamped.x + clamped.y + clamped.z);
 }
 
+/// The point on a triangle at barycentric weights, from the first vertex along
+/// the two edge offsets. This matches Cycles `triangle_point_from_uv` and keeps
+/// a point on a coincident plane exactly on that plane.
+fn triangle_point(triangle: Triangle, weights: vec3f) -> vec3f {
+    return triangle.p0.xyz
+        + weights.y * (triangle.p1.xyz - triangle.p0.xyz)
+        + weights.z * (triangle.p2.xyz - triangle.p0.xyz);
+}
+
 /// Interpolate the surface point and normal from the triangle at the weights.
 fn surface_from_weights(triangle: Triangle, weights: vec3f) -> Surface {
-    let point = triangle.p0.xyz * weights.x
-        + triangle.p1.xyz * weights.y
-        + triangle.p2.xyz * weights.z;
+    let point = triangle_point(triangle, weights);
     let normal = normalize(
         triangle.n0.xyz * weights.x
             + triangle.n1.xyz * weights.y
@@ -2170,7 +2177,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 let h1 = hit.bary.x;
                 let h2 = hit.bary.y;
                 let h0 = 1.0 - h1 - h2;
-                let hit_point = triangle.p0.xyz * h0 + triangle.p1.xyz * h1 + triangle.p2.xyz * h2;
+                let hit_point = triangle_point(triangle, vec3f(h0, h1, h2));
                 let hit_normal = hit_shading_normal(
                     triangle.n0.xyz * h0 + triangle.n1.xyz * h1 + triangle.n2.xyz * h2,
                     hit.front_face,

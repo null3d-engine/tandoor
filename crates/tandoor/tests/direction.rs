@@ -174,17 +174,11 @@ fn texel_surface(
         let sum: f32 = weights.iter().sum();
         weights = [weights[0] / sum, weights[1] / sum, weights[2] / sum];
     }
-    let point = [
-        triangle.positions[0][0] * weights[0]
-            + triangle.positions[1][0] * weights[1]
-            + triangle.positions[2][0] * weights[2],
-        triangle.positions[0][1] * weights[0]
-            + triangle.positions[1][1] * weights[1]
-            + triangle.positions[2][1] * weights[2],
-        triangle.positions[0][2] * weights[0]
-            + triangle.positions[1][2] * weights[1]
-            + triangle.positions[2][2] * weights[2],
-    ];
+    let point = std::array::from_fn(|axis| {
+        triangle.positions[0][axis]
+            + weights[1] * (triangle.positions[1][axis] - triangle.positions[0][axis])
+            + weights[2] * (triangle.positions[2][axis] - triangle.positions[0][axis])
+    });
     let mut normal = [
         triangle.normals[0][0] * weights[0]
             + triangle.normals[1][0] * weights[1]

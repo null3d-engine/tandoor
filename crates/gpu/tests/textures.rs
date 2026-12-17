@@ -438,6 +438,17 @@ fn varied_image() -> TextureImage {
     }
 }
 
+/// The point on a triangle at barycentric weights: the first vertex plus the
+/// two edge offsets, matching Cycles and the kernel so a point on a coincident
+/// plane stays exactly on that plane.
+fn triangle_point(positions: &[[f32; 3]; 3], weights: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|axis| {
+        positions[0][axis]
+            + weights[1] * (positions[1][axis] - positions[0][axis])
+            + weights[2] * (positions[2][axis] - positions[0][axis])
+    })
+}
+
 fn texel_point(
     raster: &Rasterised,
     material_uvs: &[[[f32; 2]; 3]],
@@ -456,11 +467,7 @@ fn texel_point(
         let l2 = f32::from((texel.bary >> 16) as u16) / 65535.0;
         [1.0 - l1 - l2, l1, l2]
     });
-    let point = std::array::from_fn(|axis| {
-        triangle.positions[0][axis] * weights[0]
-            + triangle.positions[1][axis] * weights[1]
-            + triangle.positions[2][axis] * weights[2]
-    });
+    let point = triangle_point(&triangle.positions, weights);
     let normal = std::array::from_fn(|axis| {
         triangle.normals[0][axis] * weights[0]
             + triangle.normals[1][axis] * weights[1]
@@ -786,11 +793,7 @@ impl<'a> Mirror<'a> {
             ) else {
                 continue;
             };
-            let point = std::array::from_fn(|axis| {
-                triangle.positions[0][axis] * weights[0]
-                    + triangle.positions[1][axis] * weights[1]
-                    + triangle.positions[2][axis] * weights[2]
-            });
+            let point = triangle_point(&triangle.positions, weights);
             let normal = normalize(std::array::from_fn(|axis| {
                 triangle.normals[0][axis] * weights[0]
                     + triangle.normals[1][axis] * weights[1]
@@ -848,11 +851,7 @@ impl<'a> Mirror<'a> {
                     let h1 = hit.bary[0];
                     let h2 = hit.bary[1];
                     let h0 = 1.0 - h1 - h2;
-                    let hit_point = std::array::from_fn(|axis| {
-                        triangle.positions[0][axis] * h0
-                            + triangle.positions[1][axis] * h1
-                            + triangle.positions[2][axis] * h2
-                    });
+                    let hit_point = triangle_point(&triangle.positions, [h0, h1, h2]);
                     let mut hit_normal = normalize(std::array::from_fn(|axis| {
                         triangle.normals[0][axis] * h0
                             + triangle.normals[1][axis] * h1
@@ -1215,9 +1214,7 @@ impl<'a> Mirror<'a> {
             let h1 = hit.bary[0];
             let h2 = hit.bary[1];
             let h0 = 1.0 - h1 - h2;
-            let hit_point = std::array::from_fn(|axis| {
-                triangle[0][axis] * h0 + triangle[1][axis] * h1 + triangle[2][axis] * h2
-            });
+            let hit_point = triangle_point(triangle, [h0, h1, h2]);
             let uv = self.material_uvs[hit.triangle as usize];
             let material_uv = [
                 uv[0][0] * h0 + uv[1][0] * h1 + uv[2][0] * h2,
@@ -3872,6 +3869,63 @@ fn a_gather_ray_uses_the_cycles_offset_and_ignores_zero_distance_overlaps() {
             .intersect(&triangles, &masks, &zero_overlap_ray, GATHER_CULL)
             .is_some(),
         "the guard is what ignores the zero-distance overlap"
+    );
+}
+
+#[test]
+fn a_coplanar_hit_point_stays_on_the_plane_and_blocks_shadow_at_zero_distance() {
+    // Two triangles share an exact plane. The edge-offset point form keeps the
+    // shared coordinate at its vertex value for every barycentric weight, as
+    // Cycles does, while a sum around the origin can leave the plane by
+    // rounding.
+    let first = [[1.0_f32, -1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 0.0, 1.0]];
+    let second = [[1.0_f32, -2.0, -2.0], [1.0, 2.0, -2.0], [1.0, 0.0, 2.0]];
+    let plane = 1.0_f32;
+    for bary in [[0.1_f32, 0.2], [0.3, 0.4], [0.05, 0.8]] {
+        let weights = [1.0 - bary[0] - bary[1], bary[0], bary[1]];
+        for (label, positions) in [("first", first), ("second", second)] {
+            let point = triangle_point(&positions, weights);
+            assert_eq!(
+                point[0].to_bits(),
+                plane.to_bits(),
+                "{label} triangle point stays on the shared plane: {point:?}"
+            );
+        }
+    }
+
+    // A shadow ray from an interior point of the first triangle skips that
+    // source and meets the coincident second triangle at zero distance.
+    let weights = [0.5_f32, 0.2, 0.3];
+    let point = triangle_point(&first, weights);
+    let direction = normalize([-1.0_f32, -0.2, -0.1]);
+    let triangles = [first, second];
+    let masks = [SHADOW_MASK; 2];
+    let bvh = Bvh::build(&triangles);
+    let shadow_ray = Ray {
+        origin: point,
+        direction,
+        t_min: 0.0,
+        t_max: 10.0,
+    };
+    let hit = bvh
+        .intersect_excluding(&triangles, &masks, &shadow_ray, SHADOW_CULL, Some(0))
+        .expect("the coincident second triangle blocks the shadow ray");
+    assert_eq!(hit.triangle, 1);
+    assert!(
+        hit.t.abs() <= 1e-7,
+        "the coincident surface is met at zero distance: {}",
+        hit.t
+    );
+
+    // A gather ray uses its positive minimum and reaches neither triangle.
+    let gather_ray = Ray {
+        t_min: PATH_T_MIN,
+        ..shadow_ray
+    };
+    assert!(
+        bvh.intersect_excluding(&triangles, &masks, &gather_ray, GATHER_CULL, Some(0),)
+            .is_none(),
+        "the gather minimum ignores both zero-distance coplanar hits"
     );
 }
 
