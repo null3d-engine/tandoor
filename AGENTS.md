@@ -44,6 +44,10 @@ maintainer guides under [`.dev/`](.dev/README.md).
    frames. See the parity guide in `docs/`.
 10. **Keep the bake deterministic.** The same inputs, seed and GPU give the same
     EXR. Never split one texel's samples across threads.
+11. **Close fundamental gaps.** When an error comes from a fundamental gap in
+    the model, sampling, geometry or data, fix that gap. Do not approximate over
+    it with calibration, compensation or a workaround. Accuracy outranks
+    refactoring and validation cost.
 
 ## Guides
 
