@@ -255,6 +255,7 @@ fn box_bake(bounces: u32) -> BakeDescription {
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
             placement: None,
+            filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
         }],
         lights: vec![Light {
             name: "lamp".to_owned(),

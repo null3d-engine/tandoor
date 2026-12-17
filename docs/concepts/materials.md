@@ -13,9 +13,9 @@ material's textures and treats alpha as coverage.
 
 A material colours its surface from two glTF images:
 
-- The base-colour image is stored in sRGB. Bilinear filtering blends the four
-  taps in their sRGB encoding, and the blended colour is decoded to linear
-  light. Its alpha channel is coverage, not colour.
+- The base-colour image is stored in sRGB. Filtering blends stored bytes in
+  their sRGB encoding, and the blended colour is decoded to linear light once.
+  Its alpha channel is coverage, not colour.
 - The metallic-roughness image is linear. The bake reads roughness from the
   green channel and metalness from the blue channel, as glTF packs them.
 
@@ -25,9 +25,46 @@ the transform. A texture that reads the page's light-map set is refused, because
 the light map and the material cannot share one set of coordinates.
 
 The glTF sampler wrap modes apply: repeat, mirrored repeat and clamp to edge.
-The sampler reads mip level 0 with bilinear filtering. A bake shades a light-map
-texel centre and has no ray differentials to choose a mip, so a mip would blur
-the albedo by the light-map density instead of the surface.
+The wrap acts on every filter tap, so a tap across a repeat or mirror seam reads
+the edge on the other side.
+
+### Filter modes
+
+Each page in the bake description carries a `filter` field that names the
+default texture filtering mode. Its default is `level0_encoded_bilinear`, which
+is the reference-matching mode: it reads level zero with bilinear filtering in
+the stored encoding, so a reference bake stays deterministic and byte-identical
+to the Cycles non-tiled image path. A glTF sampler whose magnification or
+minification filter is nearest overrides its slot to nearest; a linear sampler
+leaves the page default alone.
+
+The modes are:
+
+- `level0_encoded_bilinear` - level-zero bilinear in stored bytes. Base colour
+  blends its encoded taps before decoding once. No mip chain is allocated.
+- `trilinear` - an encoded-space mip chain sampled trilingually. The UV
+  derivative's longer axis selects the level, so one filtered sample does not
+  alias along a stretched coordinate.
+- `anisotropic` - trilingually filtered at the shorter-axis level with up to
+  sixteen taps along the major UV axis and the hard sixteen-to-one anisotropy
+  ratio clamp from the Cycles tiled-image rule.
+- `nearest` - level-zero point sampling.
+
+Mip chains are built from the stored bytes, not from decoded linear light. Each
+level is the two-by-two box average of the previous level with odd dimensions
+repeating the edge texel, and the sum rounds half up to eight bits. Base colour
+mips therefore average sRGB bytes and decode the blended result once. The chain
+runs from the full image to one texel.
+
+Mip levels are selected from UV derivatives. At the primary surface the
+derivative comes from one page texel's footprint mapped through the triangle's
+light-map and material UV sets, including UV transforms. Every secondary ray
+carries a compact footprint and direction spread: the footprint transfers
+through the ray length, the hit triangle's tangent frame turns it into UV
+derivatives, and a rough bounce widens the direction spread from the closure
+roughness. Shadow rays carry zero derivatives and read level zero. A bucket
+rounds its side up to a power of two when it holds a mip chain, and the manifest
+records the page filter and the largest allocated mip level.
 
 The bake reads the base-colour and metallic-roughness images. Every image is
 converted to eight-bit RGBA before sampling; a 16-bit or floating-point source

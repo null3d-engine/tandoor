@@ -28,7 +28,7 @@ use tandoor_core::light::{Extent, LightSet, kind_index};
 use tandoor_core::light_tree::{LightTree, TreeNodeKind};
 use tandoor_core::raster::Rasterised;
 use tandoor_core::scene::{Material, Scene};
-use tandoor_core::texture::{MaterialTextureRef, TextureImage, WrapMode};
+use tandoor_core::texture::{MaterialTextureRef, TextureFilter, TextureImage, WrapMode};
 use wgpu::util::DeviceExt;
 use wgpu::{
     BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
@@ -322,6 +322,8 @@ struct GpuMaterial {
     /// The base and metallic-roughness bucket indices, the glTF specular
     /// factor's bits and a spare word.
     buckets: [u32; 4],
+    /// The base and metallic-roughness filter codes, then two spare words.
+    filter_mode: [u32; 4],
 }
 
 #[repr(C)]
@@ -417,7 +419,8 @@ struct Uniforms {
     direct_tree_root: u32,
     /// The number of selected finite lights that can be forward-hit.
     finite_light_count: u32,
-    padding0: u32,
+    /// One when any material slot selects a mip-filtering mode.
+    texture_mip_filtering: u32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -590,6 +593,8 @@ pub struct TraceReport {
     pub direction: Option<DirectionTrace>,
     /// The outside-hit distance histogram, when the diagnostic was asked for.
     pub footprint_distance: Option<FootprintDistance>,
+    /// The largest mip level index any texture bucket allocated.
+    pub texture_max_level: u32,
 }
 
 /// What one direction pass measured and produced.
@@ -1104,7 +1109,7 @@ fn trace_page_batched(
                     light_tree_root: trace.light_tree_root,
                     direct_tree_root: trace.direct_tree_root,
                     finite_light_count: trace.finite_light_count,
-                    padding0: 0,
+                    texture_mip_filtering: u32::from(trace.texture_mip_filtering),
                 };
 
                 gpu_scope(device, "a trace dispatch", || {
@@ -1363,6 +1368,15 @@ fn trace_page_batched(
             bvh_seconds: trace.bvh_seconds,
             direction,
             footprint_distance,
+            texture_max_level: trace
+                .textures_memory
+                .base
+                .buckets
+                .iter()
+                .chain(&trace.textures_memory.metallic.buckets)
+                .map(TextureBucketMemory::max_level)
+                .max()
+                .unwrap_or(0),
         },
         debug_dump,
     ))
@@ -1526,7 +1540,7 @@ fn trace_direction(
                 light_tree_root: NO_TREE_ROOT,
                 direct_tree_root: NO_TREE_ROOT,
                 finite_light_count: 0,
-                padding0: 0,
+                texture_mip_filtering: 0,
             };
             expected += (chunk_end - chunk_start) as u64;
 
@@ -1831,6 +1845,8 @@ struct GpuTrace {
     direct_tree_root: u32,
     /// The number of selected finite lights that can be forward-hit.
     finite_light_count: u32,
+    /// True when any material slot selects a mip-filtering mode.
+    texture_mip_filtering: bool,
     /// The direction page's valid texels, or an empty placeholder.
     direction_texels: Buffer,
     /// The direction lights, or an empty placeholder.
@@ -1902,6 +1918,7 @@ impl GpuTrace {
         }
         let textures = upload_textures(device, queue, inputs.scene)?;
         let textures_memory = texture_memory(inputs.scene)?;
+        let texture_mip_filtering = scene_uses_mip_filtering(inputs.scene);
         let materials = material_records(inputs.scene, &textures);
         let tables = light_records(
             inputs.lights,
@@ -2162,6 +2179,7 @@ impl GpuTrace {
                         && (light.color[0] != 0.0 || light.color[1] != 0.0 || light.color[2] != 0.0)
                 })
                 .count() as u32,
+            texture_mip_filtering,
             direction_texels,
             direction_lights,
             direction_count: direction_records.len() as u32,
@@ -3518,6 +3536,7 @@ impl TextureRole {
 struct PlannedBucket {
     side: u32,
     images: Vec<u32>,
+    mip_levels: u32,
 }
 
 /// One role's plan: where each image lives and the arrays to build.
@@ -3539,7 +3558,8 @@ impl RolePlan {
                 TextureBucketMemory {
                     side: bucket.side,
                     layers,
-                    bytes: u64::from(bucket.side) * u64::from(bucket.side) * 4 * u64::from(layers),
+                    mip_levels: bucket.mip_levels,
+                    bytes: mip_chain_bytes(bucket.side, bucket.mip_levels, layers),
                 }
             })
             .collect();
@@ -3560,6 +3580,11 @@ fn plan_role(
     slot: impl Fn(&Material) -> Option<MaterialTextureRef>,
     label: &str,
 ) -> Result<RolePlan> {
+    let mip_filtering = scene
+        .materials
+        .iter()
+        .filter_map(&slot)
+        .any(|texture| texture.filter.uses_mips());
     let mut placements = vec![None; scene.images.len()];
     let mut referenced = vec![false; scene.images.len()];
     for material in &scene.materials {
@@ -3593,7 +3618,7 @@ fn plan_role(
         if images.is_empty() {
             continue;
         }
-        let side = images
+        let max_side = images
             .iter()
             .map(|image| {
                 let image = &scene.images[*image as usize];
@@ -3601,11 +3626,23 @@ fn plan_role(
             })
             .max()
             .unwrap_or(1);
+        // A power-of-two array side guarantees every image's ceil-halved mip
+        // level fits the array's floor-shifted level dimensions.
+        let side = if mip_filtering {
+            max_side.next_power_of_two()
+        } else {
+            max_side
+        };
+        let mip_levels = if mip_filtering { side.ilog2() + 1 } else { 1 };
         let bucket = buckets.len() as u32;
         for (layer, image) in images.iter().enumerate() {
             placements[*image as usize] = Some((bucket, layer as u32));
         }
-        buckets.push(PlannedBucket { side, images });
+        buckets.push(PlannedBucket {
+            side,
+            images,
+            mip_levels,
+        });
     }
     // The class list has one slot per rung and every array fills one slot.
     debug_assert!(buckets.len() <= MAX_TEXTURE_BUCKETS);
@@ -3622,8 +3659,38 @@ pub struct TextureBucketMemory {
     pub side: u32,
     /// The array's layers.
     pub layers: u32,
-    /// The array's bytes.
+    /// The array's mip levels. One in the level-zero reference mode.
+    pub mip_levels: u32,
+    /// The array's bytes across every layer and mip level.
     pub bytes: u64,
+}
+
+impl TextureBucketMemory {
+    /// The last mip level index the array holds.
+    pub fn max_level(&self) -> u32 {
+        self.mip_levels.saturating_sub(1)
+    }
+}
+
+/// The bytes one square array of `layers` layers and `mip_levels` levels keeps.
+fn mip_chain_bytes(side: u32, mip_levels: u32, layers: u32) -> u64 {
+    let mut texels = 0_u64;
+    for level in 0..mip_levels {
+        let level_side = u64::from((side >> level).max(1));
+        texels += level_side * level_side;
+    }
+    texels * 4 * u64::from(layers)
+}
+
+/// True when any material slot selects a mip-filtering mode.
+fn scene_uses_mip_filtering(scene: &Scene) -> bool {
+    scene.materials.iter().any(|material| {
+        material
+            .base_color_texture
+            .into_iter()
+            .chain(material.metallic_roughness_texture)
+            .any(|texture| texture.filter.uses_mips())
+    })
 }
 
 /// One colour role's array buckets and total size.
@@ -3762,7 +3829,7 @@ fn upload_role(
                 height: planned.side,
                 depth_or_array_layers: layers,
             },
-            mip_level_count: 1,
+            mip_level_count: planned.mip_levels,
             sample_count: 1,
             dimension: TextureDimension::D2,
             format,
@@ -3771,10 +3838,28 @@ fn upload_role(
         });
         for (layer, image) in planned.images.iter().enumerate() {
             let image = &scene.images[*image as usize];
-            match place_layer(image, planned.side) {
-                None => write_layer(queue, &texture, planned.side, layer as u32, &image.rgba),
-                Some(pixels) => {
-                    write_layer(queue, &texture, planned.side, layer as u32, &pixels);
+            let layer = layer as u32;
+            if planned.mip_levels == 1 {
+                match place_layer(image, planned.side) {
+                    None => write_mip(queue, &texture, planned.side, 0, layer, &image.rgba),
+                    Some(pixels) => write_mip(queue, &texture, planned.side, 0, layer, &pixels),
+                }
+            } else {
+                let chain = image.mip_chain(image.max_mip_level());
+                for level in 0..planned.mip_levels {
+                    let Some(mip) = chain.get(level as usize) else {
+                        break;
+                    };
+                    let level_side = (planned.side >> level).max(1);
+                    let pixels = tandoor_core::texture::pad_layer(
+                        mip.width, mip.height, &mip.rgba, level_side,
+                    );
+                    match pixels {
+                        None => write_mip(queue, &texture, level_side, level, layer, &mip.rgba),
+                        Some(padded) => {
+                            write_mip(queue, &texture, level_side, level, layer, &padded)
+                        }
+                    }
                 }
             }
         }
@@ -3818,7 +3903,7 @@ fn dummy_array(
         usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    write_layer(queue, &texture, 1, 0, &[255, 255, 255, 255]);
+    write_mip(queue, &texture, 1, 0, 0, &[255, 255, 255, 255]);
     texture.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(TextureViewDimension::D2Array),
         ..Default::default()
@@ -3852,36 +3937,7 @@ fn check_bucket_limits(
 /// same one-texel edge the sampler clamps to when the image filled the layer,
 /// so a smaller image samples at the same values for the same coordinates.
 fn place_layer(image: &TextureImage, side: u32) -> Option<Vec<u8>> {
-    let width = image.width as usize;
-    let height = image.height as usize;
-    let side = side as usize;
-    if width == side && height == side {
-        return None;
-    }
-    let mut out = vec![0_u8; side * side * 4];
-    for y in 0..height {
-        let from = y * width * 4;
-        out[y * side * 4..y * side * 4 + width * 4]
-            .copy_from_slice(&image.rgba[from..from + width * 4]);
-    }
-    // The tap a bilinear filter takes past the right edge repeats the last
-    // column; past the bottom edge it repeats the last row. The corner is the
-    // last texel on both axes.
-    if width < side {
-        for y in 0..height {
-            let from = (y * width + width - 1) * 4;
-            let to = (y * side + width) * 4;
-            out[to..to + 4].copy_from_slice(&image.rgba[from..from + 4]);
-        }
-    }
-    if height < side {
-        for x in 0..=width.min(side - 1) {
-            let source = (height - 1) * width + x.min(width - 1);
-            let to = (height * side + x) * 4;
-            out[to..to + 4].copy_from_slice(&image.rgba[source * 4..source * 4 + 4]);
-        }
-    }
-    Some(out)
+    tandoor_core::texture::pad_layer(image.width, image.height, &image.rgba, side)
 }
 
 /// An image's rectangle in its bucket, as origin and size in layer fractions.
@@ -3894,12 +3950,19 @@ fn texture_rect(image: &TextureImage, side: u32) -> [f32; 4] {
     ]
 }
 
-/// Write one square layer of RGBA bytes into an array texture.
-fn write_layer(queue: &Queue, texture: &wgpu::Texture, side: u32, layer: u32, pixels: &[u8]) {
+/// Write one square mip level of RGBA bytes into an array texture layer.
+fn write_mip(
+    queue: &Queue,
+    texture: &wgpu::Texture,
+    side: u32,
+    mip_level: u32,
+    layer: u32,
+    pixels: &[u8],
+) {
     queue.write_texture(
         TexelCopyTextureInfo {
             texture,
-            mip_level: 0,
+            mip_level,
             origin: Origin3d {
                 x: 0,
                 y: 0,
@@ -3970,6 +4033,20 @@ fn material_records(scene: &Scene, textures: &UploadedTextures) -> Vec<GpuMateri
                     material.alpha_cutoff,
                     material.base_color_alpha,
                     material.ior,
+                ],
+                filter_mode: [
+                    material
+                        .base_color_texture
+                        .map_or(TextureFilter::Level0EncodedBilinear.code(), |texture| {
+                            texture.filter.code()
+                        }),
+                    material
+                        .metallic_roughness_texture
+                        .map_or(TextureFilter::Level0EncodedBilinear.code(), |texture| {
+                            texture.filter.code()
+                        }),
+                    0,
+                    0,
                 ],
             }
         })
@@ -4277,6 +4354,10 @@ mod tests {
             ),
             ("alpha", std::mem::offset_of!(GpuMaterial, alpha)),
             ("buckets", std::mem::offset_of!(GpuMaterial, buckets)),
+            (
+                "filter_mode",
+                std::mem::offset_of!(GpuMaterial, filter_mode),
+            ),
         ];
         assert_eq!(
             shader.len(),
@@ -4729,6 +4810,7 @@ mod tests {
                     uv_set: 0,
                     wrap: [WrapMode::Repeat; 2],
                     transform: TextureTransform::default(),
+                    filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
                 }),
                 metallic_roughness_texture: None,
                 specular_factor: 1.0,
@@ -4834,6 +4916,7 @@ mod tests {
                 buckets: vec![TextureBucketMemory {
                     side: 4096,
                     layers: 128,
+                    mip_levels: 1,
                     bytes: 8 * gib,
                 }],
                 bytes: 8 * gib,
@@ -4842,6 +4925,7 @@ mod tests {
                 buckets: vec![TextureBucketMemory {
                     side: 128,
                     layers: 127,
+                    mip_levels: 1,
                     bytes: gib,
                 }],
                 bytes: gib,
@@ -5187,5 +5271,90 @@ mod tests {
             raster_triangle(0, [[0.0, 0.0, 0.0], [1e-7, 0.0, 0.0], [0.0, 1e-7, 0.0]]),
         ]);
         assert_eq!(flagged, vec![false, false]);
+    }
+    fn filtered_scene(image: TextureImage, filter: TextureFilter) -> Scene {
+        Scene {
+            meshes: Vec::new(),
+            materials: vec![Material {
+                name: "filtered".to_owned(),
+                base_color: [1.0; 3],
+                base_color_alpha: 1.0,
+                metallic: 0.0,
+                roughness: 1.0,
+                emissive: [0.0; 3],
+                alpha_mode: tandoor_core::scene::AlphaMode::Opaque,
+                alpha_cutoff: 0.5,
+                base_color_texture: Some(MaterialTextureRef {
+                    image: 0,
+                    uv_set: 0,
+                    wrap: [WrapMode::Repeat; 2],
+                    transform: TextureTransform::default(),
+                    filter,
+                }),
+                metallic_roughness_texture: None,
+                specular_factor: 1.0,
+                ior: 1.5,
+            }],
+            images: vec![image],
+            triangle_count: 0,
+        }
+    }
+
+    #[test]
+    fn the_memory_report_adds_the_mip_chain_and_rounds_the_bucket_side() {
+        let square = TextureImage {
+            name: "square".to_owned(),
+            width: 16,
+            height: 16,
+            rgba: vec![0; 16 * 16 * 4],
+        };
+        let level_zero = texture_memory(&filtered_scene(
+            square.clone(),
+            TextureFilter::Level0EncodedBilinear,
+        ))
+        .expect("level-zero memory");
+        let bucket = &level_zero.base.buckets[0];
+        assert_eq!(bucket.side, 16);
+        assert_eq!(bucket.mip_levels, 1);
+        assert_eq!(bucket.max_level(), 0);
+        assert_eq!(bucket.bytes, 16 * 16 * 4);
+        assert!(!scene_uses_mip_filtering(&filtered_scene(
+            square.clone(),
+            TextureFilter::Nearest,
+        )));
+
+        for filter in [TextureFilter::Trilinear, TextureFilter::Anisotropic] {
+            let scene = filtered_scene(square.clone(), filter);
+            assert!(scene_uses_mip_filtering(&scene));
+            let memory = texture_memory(&scene).expect("mip memory");
+            let bucket = &memory.base.buckets[0];
+            assert_eq!(bucket.side, 16);
+            assert_eq!(bucket.mip_levels, 5);
+            assert_eq!(bucket.max_level(), 4);
+            assert_eq!(bucket.bytes, (256 + 64 + 16 + 4 + 1) * 4);
+            assert!(memory.bytes() > level_zero.bytes());
+        }
+
+        // A non-power-of-two side rounds up to the next power of two so the
+        // ceil-halved image levels fit the array's floor-shifted mip levels.
+        let odd = TextureImage {
+            name: "odd".to_owned(),
+            width: 6,
+            height: 6,
+            rgba: vec![0; 6 * 6 * 4],
+        };
+        let level_zero_odd = texture_memory(&filtered_scene(
+            odd.clone(),
+            TextureFilter::Level0EncodedBilinear,
+        ))
+        .expect("odd level zero");
+        assert_eq!(level_zero_odd.base.buckets[0].side, 6);
+        assert_eq!(level_zero_odd.base.buckets[0].bytes, 6 * 6 * 4);
+        let mip_odd =
+            texture_memory(&filtered_scene(odd, TextureFilter::Trilinear)).expect("odd mip");
+        let bucket = &mip_odd.base.buckets[0];
+        assert_eq!(bucket.side, 8);
+        assert_eq!(bucket.mip_levels, 4);
+        assert_eq!(bucket.bytes, (64 + 16 + 4 + 1) * 4);
     }
 }

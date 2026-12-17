@@ -14,7 +14,9 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::bake::Page;
-use crate::texture::{MaterialTextureRef, TextureImage, TextureTransform, WrapMode};
+use crate::texture::{
+    MaterialTextureRef, TextureFilter, TextureImage, TextureTransform, UvDerivatives, WrapMode,
+};
 
 /// One texture slot that a material reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,13 +131,29 @@ impl Material {
     /// image alpha, so a partly transparent surface carries a proportional
     /// share of the diffuse lobe.
     pub fn alpha_at(&self, uv: [f32; 2], images: &[TextureImage]) -> f32 {
+        self.alpha_at_with(uv, images, &UvDerivatives::ZERO)
+    }
+
+    /// The surface's alpha at a point with UV derivatives for mip selection.
+    pub fn alpha_at_with(
+        &self,
+        uv: [f32; 2],
+        images: &[TextureImage],
+        derivatives: &UvDerivatives,
+    ) -> f32 {
         if self.alpha_mode == AlphaMode::Opaque {
             return 1.0;
         }
         let mut alpha = self.base_color_alpha;
         if let Some(texture) = self.base_color_texture {
-            alpha *=
-                images[texture.image as usize].sample_alpha(uv, texture.wrap, &texture.transform);
+            alpha *= images[texture.image as usize].sample_alpha_filtered(
+                uv,
+                texture.wrap,
+                &texture.transform,
+                derivatives,
+                texture.filter,
+                0.0,
+            );
         }
         if self.alpha_mode == AlphaMode::Mask {
             if alpha >= self.alpha_cutoff { 1.0 } else { 0.0 }
@@ -283,12 +301,14 @@ impl Scene {
                 alpha_cutoff: material.alpha_cutoff().unwrap_or(0.5),
                 base_color_texture: load_texture_ref(
                     pbr.base_color_texture(),
+                    page.filter,
                     &mut image_data,
                     &mut images,
                     &mut image_layers,
                 )?,
                 metallic_roughness_texture: load_texture_ref(
                     pbr.metallic_roughness_texture(),
+                    page.filter,
                     &mut image_data,
                     &mut images,
                     &mut image_layers,
@@ -584,6 +604,7 @@ fn compute_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
 /// The image is decoded once and shared by every slot that reads it.
 fn load_texture_ref(
     info: Option<gltf::texture::Info<'_>>,
+    page_filter: TextureFilter,
     decoded: &mut [gltf::image::Data],
     images: &mut Vec<TextureImage>,
     layers: &mut HashMap<usize, u32>,
@@ -616,6 +637,7 @@ fn load_texture_ref(
         WrapMode::from_gltf(sampler.wrap_s()),
         WrapMode::from_gltf(sampler.wrap_t()),
     ];
+    let filter = sampled_filter(&sampler, page_filter);
 
     let index = image.index();
     let layer = match layers.get(&index) {
@@ -641,7 +663,31 @@ fn load_texture_ref(
         uv_set,
         wrap,
         transform,
+        filter,
     }))
+}
+
+/// Resolve a slot's filter mode: the page default, or nearest when the glTF
+/// sampler explicitly asks for point sampling.
+///
+/// A linear sampler does not override the page default, so the reference
+/// scene's `LINEAR` / `LINEAR_MIPMAP_LINEAR` samplers stay on the reference
+/// mode and a page that opts into mips controls them.
+fn sampled_filter(
+    sampler: &gltf::texture::Sampler<'_>,
+    page_filter: TextureFilter,
+) -> TextureFilter {
+    use gltf::texture::{MagFilter, MinFilter};
+    let nearest_mag = sampler.mag_filter() == Some(MagFilter::Nearest);
+    let nearest_min = matches!(
+        sampler.min_filter(),
+        Some(MinFilter::Nearest | MinFilter::NearestMipmapNearest | MinFilter::NearestMipmapLinear)
+    );
+    if nearest_mag || nearest_min {
+        TextureFilter::Nearest
+    } else {
+        page_filter
+    }
 }
 
 /// Decode one glTF image into straight eight-bit RGBA.
@@ -1364,6 +1410,7 @@ mod tests {
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
             placement: None,
+            filter: crate::texture::TextureFilter::Level0EncodedBilinear,
         };
         let result = Scene::load(dir.join("scene.gltf"), &page);
         (dir, result)
@@ -1516,6 +1563,55 @@ mod tests {
         let specular = crate::closure::dielectric_specular(1.5, 0.5);
         assert!((specular.f0 - 0.02).abs() < 1e-6);
         assert!(specular.present);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn the_page_filter_resolves_into_each_material_texture_slot() {
+        use crate::texture::TextureFilter;
+        let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
+        let mut page = bake.pages[0].clone();
+        for filter in [
+            TextureFilter::Level0EncodedBilinear,
+            TextureFilter::Trilinear,
+            TextureFilter::Anisotropic,
+        ] {
+            page.filter = filter;
+            let scene = Scene::load(demo_dir().join("demo-room.glb"), &page).expect("scene");
+            for material in &scene.materials {
+                for texture in [
+                    material.base_color_texture,
+                    material.metallic_roughness_texture,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    assert_eq!(
+                        texture.filter, filter,
+                        "material {} slot resolved to {:?}",
+                        material.name, texture.filter
+                    );
+                }
+            }
+        }
+
+        // An explicit glTF nearest sampler overrides the page default; the
+        // linear reference samplers leave it alone.
+        let (dir, result) = texture_scene(1, |value| {
+            value["samplers"] = serde_json::json!([
+                { "magFilter": 9728, "minFilter": 9728 }
+            ]);
+            value["textures"] = serde_json::json!([{ "source": 0, "sampler": 0 }]);
+            value["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] =
+                serde_json::json!({ "index": 0 });
+        });
+        let scene = result.expect("the nearest sampler loads");
+        assert_eq!(
+            scene.materials[0]
+                .base_color_texture
+                .expect("base colour slot")
+                .filter,
+            TextureFilter::Nearest
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

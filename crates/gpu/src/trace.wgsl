@@ -54,6 +54,8 @@ struct Material {
     // x base colour bucket, y metallic-roughness bucket. Each selects one of
     // the role's per-side texture arrays. z is the glTF specular factor's bits.
     buckets: vec4u,
+    // x base colour filter_mode code, y metallic-roughness filter_mode code, z/w spare.
+    filter_mode: vec4u,
 };
 
 struct Light {
@@ -131,7 +133,8 @@ struct Uniforms {
     light_tree_root: u32,
     direct_tree_root: u32,
     finite_light_count: u32,
-    padding0: u32,
+    // One when any material slot selects a mip-filtering mode.
+    texture_mip_filtering: u32,
 };
 
 /// The per-texel sample-batch accumulators, one set for each of four kinds.
@@ -276,6 +279,11 @@ const NO_TEXTURE: u32 = 0xFFFFFFFFu;
 const NO_TARGET: u32 = 0xFFFFFFFFu;
 const WRAP_REPEAT: u32 = 0u;
 const WRAP_MIRROR: u32 = 1u;
+const FILTER_LEVEL0: u32 = 0u;
+const FILTER_TRILINEAR: u32 = 1u;
+const FILTER_ANISOTROPIC: u32 = 2u;
+const FILTER_NEAREST: u32 = 3u;
+const ANISOTROPIC_RATIO: f32 = 16.0;
 // The most transparent surfaces one ray crosses before it is terminated.
 const TRANSPARENT_HIT_LIMIT: u32 = 16u;
 // A transmission below this share is treated as blocked.
@@ -1903,7 +1911,7 @@ fn march_transmission(
         let h0 = 1.0 - h1 - h2;
         let hit_point = triangle_point(triangle, vec3f(h0, h1, h2));
         let material_uv = triangle.uv0.zw * h0 + triangle.uv1.zw * h1 + triangle.uv2.zw * h2;
-        let alpha = material_alpha(materials[triangle.info.x], material_uv);
+        let alpha = material_alpha(materials[triangle.info.x], material_uv, zero_derivatives());
         if alpha >= 1.0 {
             return 0.0;
         }
@@ -2038,7 +2046,7 @@ fn texture_uv(uv: vec2f, transform: vec4f, scale: vec4f) -> vec2f {
     );
 }
 
-/// The texel a filter tap reads after the wrap mode acts on it.
+/// The texel a filter_mode tap reads after the wrap mode acts on it.
 fn wrap_tap(index: f32, side: i32, mode: u32) -> i32 {
     if side <= 1 {
         return 0;
@@ -2050,7 +2058,7 @@ fn wrap_tap(index: f32, side: i32, mode: u32) -> i32 {
 
 /// One bilinear sample of an image inside a bucket layer.
 ///
-/// The wrap acts on each tap, as a sampler's filter footprint does, so a tap
+/// The wrap acts on each tap, as a sampler's filter_mode footprint does, so a tap
 /// that crosses the repeat or mirror seam reads the texel on the other side.
 fn sample_layer(
     layer_texture: texture_2d_array<f32>,
@@ -2147,6 +2155,342 @@ fn sample_metallic(bucket: u32, uv: vec2f, packed_wrap: u32, rect: vec4f, layer:
     return vec4f(1.0);
 }
 
+/// The UV derivatives carried by a surface, in the same form as the core
+/// differential module.
+struct UvDerivatives {
+    // d u / d x and d u / d y.
+    du: vec2f,
+    // d v / d x and d v / d y.
+    dv: vec2f,
+}
+
+fn zero_derivatives() -> UvDerivatives {
+    return UvDerivatives(vec2f(0.0), vec2f(0.0));
+}
+
+/// Apply a texture transform's linear part to UV derivatives.
+fn transform_derivatives(transform: vec4f, scale: vec4f, derivatives: UvDerivatives) -> UvDerivatives {
+    let cosine = transform.z;
+    let sine = transform.w;
+    let m00 = cosine * scale.x;
+    let m01 = -sine * scale.y;
+    let m10 = sine * scale.x;
+    let m11 = cosine * scale.y;
+    return UvDerivatives(
+        vec2f(
+            m00 * derivatives.du.x + m01 * derivatives.dv.x,
+            m00 * derivatives.du.y + m01 * derivatives.dv.y,
+        ),
+        vec2f(
+            m10 * derivatives.du.x + m11 * derivatives.dv.x,
+            m10 * derivatives.du.y + m11 * derivatives.dv.y,
+        ),
+    );
+}
+
+/// The last mip level index of an image.
+fn image_max_level(width: u32, height: u32) -> u32 {
+    var value = max(width, height) - 1u;
+    var levels = 0u;
+    while value > 0u {
+        levels = levels + 1u;
+        value = value >> 1u;
+    }
+    return levels;
+}
+
+/// The isotropic trilinear mip level for UV derivatives.
+fn isotropic_flevel(du: vec2f, dv: vec2f, width: f32, height: f32, mip_bias: f32) -> f32 {
+    let dudxy_sq = dot(du, du) * width * width;
+    let dvdxy_sq = dot(dv, dv) * height * height;
+    let max_sq = max(dudxy_sq, dvdxy_sq);
+    if max_sq <= 0.0 {
+        return -1.0e30 + mip_bias;
+    }
+    return 0.5 * log2(max_sq) + mip_bias;
+}
+
+/// The Cycles tiled-image mip level, with the hard sixteen-to-one clamp.
+fn cycles_anisotropic_flevel(
+    du: vec2f,
+    dv: vec2f,
+    width: f32,
+    height: f32,
+    mip_bias: f32,
+) -> f32 {
+    let dudxy_sq = dot(du, du) * width * width;
+    let dvdxy_sq = dot(dv, dv) * height * height;
+    let max_sq = max(dudxy_sq, dvdxy_sq);
+    let min_sq = min(dudxy_sq, dvdxy_sq);
+    let inv_aniso_ratio_sq = 1.0 / (ANISOTROPIC_RATIO * ANISOTROPIC_RATIO);
+    let clamped = max(min_sq, max_sq * inv_aniso_ratio_sq);
+    if clamped <= 0.0 {
+        return -1.0e30 + mip_bias;
+    }
+    return 0.5 * log2(clamped) + mip_bias;
+}
+
+/// One bilinear sample of one mip level of an image inside a bucket layer.
+fn sample_layer_level(
+    layer_texture: texture_2d_array<f32>,
+    uv: vec2f,
+    packed_wrap: u32,
+    rect: vec4f,
+    layer: i32,
+    level: u32,
+) -> vec4f {
+    let dimensions = textureDimensions(layer_texture);
+    let base_width = max(i32(round(rect.z * f32(dimensions.x))), 1);
+    let base_height = max(i32(round(rect.w * f32(dimensions.y))), 1);
+    let scale = 1u << level;
+    let width = max(1u, (u32(base_width) + scale - 1u) >> level);
+    let height = max(1u, (u32(base_height) + scale - 1u) >> level);
+    let x = uv.x * f32(width) - 0.5;
+    let y = uv.y * f32(height) - 0.5;
+    let base_x = floor(x);
+    let base_y = floor(y);
+    let fraction_x = x - base_x;
+    let fraction_y = y - base_y;
+    let x0 = wrap_tap(base_x, i32(width), packed_wrap & 0xFFu);
+    let x1 = wrap_tap(base_x + 1.0, i32(width), packed_wrap & 0xFFu);
+    let y0 = wrap_tap(base_y, i32(height), (packed_wrap >> 8u) & 0xFFu);
+    let y1 = wrap_tap(base_y + 1.0, i32(height), (packed_wrap >> 8u) & 0xFFu);
+    let low = mix(
+        textureLoad(layer_texture, vec2<i32>(x0, y0), layer, i32(level)),
+        textureLoad(layer_texture, vec2<i32>(x1, y0), layer, i32(level)),
+        fraction_x,
+    );
+    let high = mix(
+        textureLoad(layer_texture, vec2<i32>(x0, y1), layer, i32(level)),
+        textureLoad(layer_texture, vec2<i32>(x1, y1), layer, i32(level)),
+        fraction_x,
+    );
+    return mix(low, high, fraction_y);
+}
+
+/// One point sample of the stored level-zero image inside a bucket layer.
+fn sample_nearest_layer(
+    layer_texture: texture_2d_array<f32>,
+    uv: vec2f,
+    packed_wrap: u32,
+    rect: vec4f,
+    layer: i32,
+) -> vec4f {
+    let dimensions = textureDimensions(layer_texture);
+    let width = max(i32(round(rect.z * f32(dimensions.x))), 1);
+    let height = max(i32(round(rect.w * f32(dimensions.y))), 1);
+    let origin = vec2<i32>(
+        i32(round(rect.x * f32(dimensions.x))),
+        i32(round(rect.y * f32(dimensions.y))),
+    );
+    let x = uv.x * f32(width);
+    let y = uv.y * f32(height);
+    let ix = wrap_tap(floor(x), width, packed_wrap & 0xFFu);
+    let iy = wrap_tap(floor(y), height, (packed_wrap >> 8u) & 0xFFu);
+    return textureLoad(layer_texture, origin + vec2<i32>(ix, iy), layer, 0);
+}
+
+/// Sample a mip chain trilinearly at one continuous level.
+fn sample_trilinear_levels(
+    layer_texture: texture_2d_array<f32>,
+    uv: vec2f,
+    packed_wrap: u32,
+    rect: vec4f,
+    layer: i32,
+    flevel: f32,
+    max_level: u32,
+) -> vec4f {
+    let level = clamp(flevel, 0.0, f32(max_level));
+    let low = min(u32(floor(level)), max_level);
+    let high = min(low + 1u, max_level);
+    let low_sample = sample_layer_level(layer_texture, uv, packed_wrap, rect, layer, low);
+    let weight = level - f32(low);
+    if high == low || weight <= 0.0 {
+        return low_sample;
+    }
+    let high_sample = sample_layer_level(layer_texture, uv, packed_wrap, rect, layer, high);
+    return mix(low_sample, high_sample, weight);
+}
+
+/// Sample one image with trilinear mip filtering.
+fn sample_trilinear_layer(
+    layer_texture: texture_2d_array<f32>,
+    uv: vec2f,
+    packed_wrap: u32,
+    rect: vec4f,
+    layer: i32,
+    derivatives: UvDerivatives,
+) -> vec4f {
+    let dimensions = textureDimensions(layer_texture);
+    let width = max(i32(round(rect.z * f32(dimensions.x))), 1);
+    let height = max(i32(round(rect.w * f32(dimensions.y))), 1);
+    let max_level = image_max_level(u32(width), u32(height));
+    let flevel = isotropic_flevel(
+        derivatives.du,
+        derivatives.dv,
+        f32(width),
+        f32(height),
+        0.0,
+    );
+    return sample_trilinear_levels(
+        layer_texture,
+        uv,
+        packed_wrap,
+        rect,
+        layer,
+        clamp(flevel, 0.0, f32(max_level)),
+        max_level,
+    );
+}
+
+/// Sample one image with anisotropic filtering along the major UV axis.
+fn sample_anisotropic_layer(
+    layer_texture: texture_2d_array<f32>,
+    uv: vec2f,
+    packed_wrap: u32,
+    rect: vec4f,
+    layer: i32,
+    derivatives: UvDerivatives,
+) -> vec4f {
+    let dimensions = textureDimensions(layer_texture);
+    let base_width = max(i32(round(rect.z * f32(dimensions.x))), 1);
+    let base_height = max(i32(round(rect.w * f32(dimensions.y))), 1);
+    let width = f32(base_width);
+    let height = f32(base_height);
+    let max_level = image_max_level(u32(base_width), u32(base_height));
+    let dudxy_sq = dot(derivatives.du, derivatives.du) * width * width;
+    let dvdxy_sq = dot(derivatives.dv, derivatives.dv) * height * height;
+    let major_is_u = dudxy_sq >= dvdxy_sq;
+    let major_sq = max(dudxy_sq, dvdxy_sq);
+    let minor_sq = min(dudxy_sq, dvdxy_sq);
+    var ratio = 1.0;
+    if major_sq > 0.0 {
+        ratio = clamp(sqrt(major_sq) / max(sqrt(minor_sq), 1.0e-20), 1.0, ANISOTROPIC_RATIO);
+    }
+    let taps = clamp(i32(ceil(ratio)), 1, 16);
+    let extent = select(length(derivatives.dv), length(derivatives.du), major_is_u);
+    let flevel = clamp(
+        cycles_anisotropic_flevel(
+            derivatives.du,
+            derivatives.dv,
+            width,
+            height,
+            0.0,
+        ),
+        0.0,
+        f32(max_level),
+    );
+    var total = vec4f(0.0);
+    for (var tap = 0; tap < taps; tap = tap + 1) {
+        let offset = (f32(tap) + 0.5) / f32(taps) - 0.5;
+        var shifted = uv;
+        if major_is_u {
+            shifted.x = shifted.x + offset * extent;
+        } else {
+            shifted.y = shifted.y + offset * extent;
+        }
+        total = total + sample_trilinear_levels(
+            layer_texture,
+            shifted,
+            packed_wrap,
+            rect,
+            layer,
+            flevel,
+            max_level,
+        );
+    }
+    return total / f32(taps);
+}
+
+/// Sample one bucket array with a slot's resolved filter_mode mode.
+fn sample_filtered_layer(
+    layer_texture: texture_2d_array<f32>,
+    uv: vec2f,
+    packed_wrap: u32,
+    rect: vec4f,
+    layer: i32,
+    filter_mode: u32,
+    derivatives: UvDerivatives,
+) -> vec4f {
+    if filter_mode == FILTER_LEVEL0 {
+        return sample_layer(layer_texture, uv, packed_wrap, rect, layer);
+    }
+    if filter_mode == FILTER_NEAREST {
+        return sample_nearest_layer(layer_texture, uv, packed_wrap, rect, layer);
+    }
+    if filter_mode == FILTER_TRILINEAR {
+        return sample_trilinear_layer(layer_texture, uv, packed_wrap, rect, layer, derivatives);
+    }
+    return sample_anisotropic_layer(layer_texture, uv, packed_wrap, rect, layer, derivatives);
+}
+
+/// Sample the base colour bucket with an explicit filter_mode, before decoding.
+fn sample_base_encoded_filtered(
+    bucket: u32,
+    uv: vec2f,
+    packed_wrap: u32,
+    rect: vec4f,
+    layer: i32,
+    filter_mode: u32,
+    derivatives: UvDerivatives,
+) -> vec4f {
+    if bucket == 0u { return sample_filtered_layer(base_bucket_0, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    if bucket == 1u { return sample_filtered_layer(base_bucket_1, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    if bucket == 2u { return sample_filtered_layer(base_bucket_2, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    if bucket == 3u { return sample_filtered_layer(base_bucket_3, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    if bucket == 4u { return sample_filtered_layer(base_bucket_4, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    if bucket == 5u { return sample_filtered_layer(base_bucket_5, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    if bucket == 6u { return sample_filtered_layer(base_bucket_6, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    if bucket == 7u { return sample_filtered_layer(base_bucket_7, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    return vec4f(1.0);
+}
+
+/// Sample the base colour bucket and decode the blended colour once.
+fn sample_base_filtered(
+    bucket: u32,
+    uv: vec2f,
+    packed_wrap: u32,
+    rect: vec4f,
+    layer: i32,
+    filter_mode: u32,
+    derivatives: UvDerivatives,
+) -> vec4f {
+    if filter_mode == FILTER_LEVEL0 {
+        return sample_base(bucket, uv, packed_wrap, rect, layer);
+    }
+    let sample = sample_base_encoded_filtered(bucket, uv, packed_wrap, rect, layer, filter_mode, derivatives);
+    return vec4f(
+        srgb_to_linear(sample.r),
+        srgb_to_linear(sample.g),
+        srgb_to_linear(sample.b),
+        sample.a,
+    );
+}
+
+/// Sample the metallic-roughness bucket with an explicit filter_mode.
+fn sample_metallic_filtered(
+    bucket: u32,
+    uv: vec2f,
+    packed_wrap: u32,
+    rect: vec4f,
+    layer: i32,
+    filter_mode: u32,
+    derivatives: UvDerivatives,
+) -> vec4f {
+    if filter_mode == FILTER_LEVEL0 {
+        return sample_metallic(bucket, uv, packed_wrap, rect, layer);
+    }
+    if bucket == 0u { return sample_filtered_layer(metallic_bucket_0, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    if bucket == 1u { return sample_filtered_layer(metallic_bucket_1, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    if bucket == 2u { return sample_filtered_layer(metallic_bucket_2, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    if bucket == 3u { return sample_filtered_layer(metallic_bucket_3, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    if bucket == 4u { return sample_filtered_layer(metallic_bucket_4, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    if bucket == 5u { return sample_filtered_layer(metallic_bucket_5, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    if bucket == 6u { return sample_filtered_layer(metallic_bucket_6, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    if bucket == 7u { return sample_filtered_layer(metallic_bucket_7, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
+    return vec4f(1.0);
+}
+
 /// A surface's sampled material inputs at a point.
 struct MaterialSample {
     base: vec3f,
@@ -2155,30 +2499,48 @@ struct MaterialSample {
 }
 
 /// The material's sampled base colour, metalness and roughness.
-fn material_surface(material: Material, uv: vec2f) -> MaterialSample {
+fn material_surface(
+    material: Material,
+    uv: vec2f,
+    derivatives: UvDerivatives,
+) -> MaterialSample {
     // The base colour image's alpha is read by `material_alpha`, not here.
     var base = material.base.rgb;
     var metallic = material.base.a;
     var roughness = material.params.x;
     if material.texture.x != NO_TEXTURE {
         let coordinate = texture_uv(uv, material.base_transform, material.base_scale);
+        let moved_derivatives = transform_derivatives(
+            material.base_transform,
+            material.base_scale,
+            derivatives,
+        );
         base = base
-            * sample_base(
+            * sample_base_filtered(
                 material.buckets.x,
                 coordinate,
                 material.texture.z,
                 material.base_rect,
                 i32(material.texture.x),
+                material.filter_mode.x,
+                moved_derivatives,
             ).rgb;
     }
     if material.texture.y != NO_TEXTURE {
         let coordinate = texture_uv(uv, material.metallic_transform, material.metallic_scale);
-        let sample = sample_metallic(
+        let moved_derivatives = transform_derivatives(
+            material.metallic_transform,
+            material.metallic_scale,
+            derivatives,
+        );
+        let sample = sample_metallic_filtered(
             material.buckets.y,
             coordinate,
             material.texture.w,
             material.metallic_rect,
             i32(material.texture.y),
+            material.filter_mode.y,
+            moved_derivatives,
         );
         metallic = metallic * sample.b;
         roughness = roughness * sample.g;
@@ -2541,6 +2903,179 @@ fn closure_specular_pick(closure: PrincipledClosure) -> f32 {
     return 0.0;
 }
 
+/// The primary surface's material UV derivatives and world footprint.
+struct PrimaryDifferentials {
+    uv: UvDerivatives,
+    d_p_compact: f32,
+}
+
+/// Map the primary light-map texel footprint to material UV derivatives.
+///
+/// One page texel step in light-map UV space maps through the triangle's
+/// light-map Jacobian to barycentric weight changes, then through the
+/// material UV set and the positions.
+fn primary_differentials(texel: Texel, triangle: Triangle) -> PrimaryDifferentials {
+    if uniforms.texture_mip_filtering == 0u {
+        return PrimaryDifferentials(zero_derivatives(), 0.0);
+    }
+    let edge1 = triangle.uv1.xy - triangle.uv0.xy;
+    let edge2 = triangle.uv2.xy - triangle.uv0.xy;
+    let det = edge1.x * edge2.y - edge2.x * edge1.y;
+    if abs(det) < 1.0e-20 {
+        return PrimaryDifferentials(zero_derivatives(), 0.0);
+    }
+    let inverse = 1.0 / det;
+    let step_x = vec2f(1.0 / f32(max(uniforms.width, 1u)), 0.0);
+    let step_y = vec2f(0.0, 1.0 / f32(max(uniforms.height, 1u)));
+    let l1_x = (step_x.x * edge2.y - edge2.x * step_x.y) * inverse;
+    let l2_x = (edge1.x * step_x.y - step_x.x * edge1.y) * inverse;
+    let l1_y = (step_y.x * edge2.y - edge2.x * step_y.y) * inverse;
+    let l2_y = (edge1.x * step_y.y - step_y.x * edge1.y) * inverse;
+    let material_uv1 = triangle.uv1.zw - triangle.uv0.zw;
+    let material_uv2 = triangle.uv2.zw - triangle.uv0.zw;
+    let world_edge1 = triangle.p1.xyz - triangle.p0.xyz;
+    let world_edge2 = triangle.p2.xyz - triangle.p0.xyz;
+    let world_x = world_edge1 * l1_x + world_edge2 * l2_x;
+    let world_y = world_edge1 * l1_y + world_edge2 * l2_y;
+    return PrimaryDifferentials(
+        UvDerivatives(
+            vec2f(
+                l1_x * material_uv1.x + l2_x * material_uv2.x,
+                l1_y * material_uv1.x + l2_y * material_uv2.x,
+            ),
+            vec2f(
+                l1_x * material_uv1.y + l2_x * material_uv2.y,
+                l1_y * material_uv1.y + l2_y * material_uv2.y,
+            ),
+        ),
+        0.5 * (length(world_x) + length(world_y)),
+    );
+}
+
+struct DifferentialBasis {
+    first: vec3f,
+    second: vec3f,
+}
+
+/// Cycles' `make_orthonormals`: two unit vectors tangent to a normal.
+fn differential_orthonormals(normal: vec3f) -> DifferentialBasis {
+    var first = vec3f(1.0, 0.0, 0.0);
+    if abs(normal.x) > abs(normal.y) {
+        let span = normal.x * normal.x + normal.z * normal.z;
+        if span > 0.0 {
+            let inverse = inverseSqrt(span);
+            first = vec3f(normal.z * inverse, 0.0, -normal.x * inverse);
+        }
+    } else {
+        let span = normal.y * normal.y + normal.z * normal.z;
+        if span > 0.0 {
+            let inverse = inverseSqrt(span);
+            first = vec3f(0.0, normal.z * inverse, -normal.y * inverse);
+        } else {
+            first = vec3f(0.0, 1.0, 0.0);
+        }
+    }
+    return DifferentialBasis(first, cross(normal, first));
+}
+
+struct TriangleTangents {
+    d_p_du: vec3f,
+    d_p_dv: vec3f,
+}
+
+/// A triangle's world-space derivatives with respect to its material UVs.
+fn triangle_dpdu_dpdv(triangle: Triangle) -> TriangleTangents {
+    let edge1 = triangle.p1.xyz - triangle.p0.xyz;
+    let edge2 = triangle.p2.xyz - triangle.p0.xyz;
+    let tangent1 = triangle.uv1.zw - triangle.uv0.zw;
+    let tangent2 = triangle.uv2.zw - triangle.uv0.zw;
+    let det = tangent1.x * tangent2.y - tangent2.x * tangent1.y;
+    if abs(det) < 1.0e-20 {
+        return TriangleTangents(vec3f(0.0), vec3f(0.0));
+    }
+    let inverse = 1.0 / det;
+    return TriangleTangents(
+        (edge1 * tangent2.y - edge2 * tangent1.y) * inverse,
+        (edge2 * tangent1.x - edge1 * tangent2.x) * inverse,
+    );
+}
+
+/// Solve UV derivatives from two world-space surface derivatives.
+///
+/// Mirrors Cycles `differential_dudv`, including its axis projection.
+fn differential_dudv(
+    d_p_du_in: vec3f,
+    d_p_dv_in: vec3f,
+    d_p_dx_in: vec3f,
+    d_p_dy_in: vec3f,
+    normal: vec3f,
+) -> UvDerivatives {
+    var d_p_du = d_p_du_in;
+    var d_p_dv = d_p_dv_in;
+    var d_p_dx = d_p_dx_in;
+    var d_p_dy = d_p_dy_in;
+    let xn = abs(normal.x);
+    let yn = abs(normal.y);
+    let zn = abs(normal.z);
+    if zn < xn || zn < yn {
+        if yn < xn || yn < zn {
+            d_p_du.x = d_p_du.y;
+            d_p_dv.x = d_p_dv.y;
+            d_p_dx.x = d_p_dx.y;
+            d_p_dy.x = d_p_dy.y;
+        }
+        d_p_du.y = d_p_du.z;
+        d_p_dv.y = d_p_dv.z;
+        d_p_dx.y = d_p_dx.z;
+        d_p_dy.y = d_p_dy.z;
+    }
+    let det = d_p_du.x * d_p_dv.y - d_p_dv.x * d_p_du.y;
+    var inverse = 0.0;
+    if det != 0.0 {
+        inverse = 1.0 / det;
+    }
+    let du_dx = (d_p_dx.x * d_p_dv.y - d_p_dx.y * d_p_dv.x) * inverse;
+    let dv_dx = (d_p_dx.y * d_p_du.x - d_p_dx.x * d_p_du.y) * inverse;
+    let du_dy = (d_p_dy.x * d_p_dv.y - d_p_dy.y * d_p_dv.x) * inverse;
+    let dv_dy = (d_p_dy.y * d_p_du.x - d_p_dy.x * d_p_du.y) * inverse;
+    return UvDerivatives(vec2f(du_dx, du_dy), vec2f(dv_dx, dv_dy));
+}
+
+/// Transfer a compact hit footprint to material UV derivatives.
+fn hit_derivatives(triangle: Triangle, normal: vec3f, d_p: f32) -> UvDerivatives {
+    let tangents = triangle_dpdu_dpdv(triangle);
+    let basis = differential_orthonormals(normal);
+    return differential_dudv(
+        tangents.d_p_du,
+        tangents.d_p_dv,
+        basis.first * d_p,
+        basis.second * d_p,
+        normal,
+    );
+}
+
+/// Widen a direction differential after a rough bounce.
+fn widen_dd(prev_d_d: f32, average_roughness_squared: f32) -> f32 {
+    if average_roughness_squared > 0.0 {
+        return max(prev_d_d, sqrt(average_roughness_squared));
+    }
+    return prev_d_d;
+}
+
+/// The sample-weighted roughness squared used to widen ray differentials.
+fn closure_average_roughness_squared(closure: PrincipledClosure) -> f32 {
+    let specular_weight = closure.dielectric_sample_weight + closure.metal_sample_weight;
+    let total = closure.diffuse_sample_weight + specular_weight;
+    if total <= 0.0 {
+        return 0.0;
+    }
+    let roughness = clamp(closure.roughness, 0.0, 1.0);
+    let alpha = roughness * roughness;
+    let specular_roughness_squared = alpha * alpha;
+    return (closure.diffuse_sample_weight + specular_weight * specular_roughness_squared)
+        / total;
+}
+
 /// The white GGX geometry factor D * G2 / (4 n_i n_o), with the
 /// flush-safe denominator scaling the estimator uses.
 fn ggx_specular_geometry(
@@ -2726,7 +3261,7 @@ fn bsdf_direction_pdf(
 /// reaches the cutoff and zero below it. A blend keeps that product, so a
 /// partly transparent surface carries a proportional share of its diffuse
 /// response and the complement passes through.
-fn material_alpha(material: Material, uv: vec2f) -> f32 {
+fn material_alpha(material: Material, uv: vec2f, derivatives: UvDerivatives) -> f32 {
     let mode = u32(material.alpha.x);
     if mode == 0u {
         return 1.0;
@@ -2734,13 +3269,20 @@ fn material_alpha(material: Material, uv: vec2f) -> f32 {
     var alpha = material.alpha.z;
     if material.texture.x != NO_TEXTURE {
         let coordinate = texture_uv(uv, material.base_transform, material.base_scale);
+        let moved_derivatives = transform_derivatives(
+            material.base_transform,
+            material.base_scale,
+            derivatives,
+        );
         alpha = alpha
-            * sample_base_encoded(
+            * sample_base_encoded_filtered(
                 material.buckets.x,
                 coordinate,
                 material.texture.z,
                 material.base_rect,
                 i32(material.texture.x),
+                material.filter_mode.x,
+                moved_derivatives,
             ).a;
     }
     if mode == 1u {
@@ -3081,6 +3623,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
     let batch_slot = array_index * 4u;
     var total_sum = vec3f(0.0);
     var accepted_paths = 0u;
+    let primary_differential = primary_differentials(texel, triangle);
 
     for (var offset = 0u; offset < uniforms.samples; offset = offset + 1u) {
         let path = uniforms.sample_start + offset;
@@ -3092,6 +3635,8 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
         let primary = surface_from_weights(triangle, normalized_weights(weights));
 
         var origin = primary.point;
+        var ray_dP = primary_differential.d_p_compact;
+        var ray_dD = 0.0;
         let shading_normal = primary.normal;
         var prev_point = primary.point;
         var prev_normal = shading_normal;
@@ -3215,12 +3760,21 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 let material_uv =
                     triangle.uv0.zw * h0 + triangle.uv1.zw * h1 + triangle.uv2.zw * h2;
 
+                var hit_uv_derivatives = zero_derivatives();
+                var transferred_dP = 0.0;
+                if uniforms.texture_mip_filtering != 0u {
+                    let hit_distance = dot(hit_point - ray_origin, direction);
+                    transferred_dP = ray_dP + hit_distance * ray_dD;
+                    hit_uv_derivatives =
+                        hit_derivatives(triangle, face_normal, transferred_dP);
+                }
+
                 // The branch is the estimator: an opaque surface always takes
                 // the surface branch, a clear one always passes, and a partial
                 // one is chosen with its own probability. No inverse weight is
                 // applied, so the mean is alpha times the surface contribution
                 // plus (1 - alpha) times the pass-through contribution.
-                let alpha = material_alpha(material, material_uv);
+                let alpha = material_alpha(material, material_uv, hit_uv_derivatives);
                 if lamp_only {
                     var lamp_surface = alpha >= 1.0;
                     if alpha > 0.0 && alpha < 1.0 {
@@ -3235,6 +3789,9 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                         break;
                     }
                     transparent_hits = transparent_hits + 1u;
+                    if uniforms.texture_mip_filtering != 0u {
+                        ray_dP = transferred_dP;
+                    }
                     source_triangle = hit.triangle;
                     ray_geometric = face_normal;
                     ray_origin = hit_point + direction * 1e-4;
@@ -3260,13 +3817,16 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                         break;
                     }
                     transparent_hits = transparent_hits + 1u;
+                    if uniforms.texture_mip_filtering != 0u {
+                        ray_dP = transferred_dP;
+                    }
                     source_triangle = hit.triangle;
                     ray_geometric = face_normal;
                     ray_origin = hit_point + direction * 1e-4;
                     continue;
                 }
 
-                let hit_surface = material_surface(material, material_uv);
+                let hit_surface = material_surface(material, material_uv, hit_uv_derivatives);
                 let view = -direction;
                 let spec_normal =
                     ensure_valid_specular_reflection(face_normal, view, hit_normal);
@@ -3277,6 +3837,10 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                     view_cosine_spec,
                     uniforms.specular_transport != 0u,
                 );
+                if uniforms.texture_mip_filtering != 0u {
+                    ray_dP = transferred_dP;
+                    ray_dD = widen_dd(ray_dD, closure_average_roughness_squared(closure));
+                }
                 let diffuse_albedo = closure.diffuse_albedo;
                 let specular_energy = closure.specular_energy;
                 let specular_pick = closure_specular_pick(closure);
@@ -3583,12 +4147,13 @@ fn shade(index: u32) {
     let material = materials[triangle.info.x];
     let material_uv =
         triangle.uv0.zw * surface.weights.x + triangle.uv1.zw * surface.weights.y + triangle.uv2.zw * surface.weights.z;
-    let alpha = material_alpha(material, material_uv);
+    let primary_differential = primary_differentials(texel, triangle);
+    let alpha = material_alpha(material, material_uv, primary_differential.uv);
     // The DIFFUSE pass stores the primary surface's diffuse presence. A full
     // metal has no diffuse closure, so its texel is exactly zero; a partial
     // metal keeps the incident field, because the consumer applies its own
     // diffuse colour and the metalness down-weight live.
-    let primary = material_surface(material, material_uv);
+    let primary = material_surface(material, material_uv, primary_differential.uv);
     let presence = select(1.0, 0.0, primary.metallic >= 1.0);
 
     let seed = uniforms.seed ^ (texel.page * 747796405u) + 1u;
@@ -3856,8 +4421,8 @@ fn probe(@builtin(global_invocation_id) id: vec3u) {
         let h0 = 1.0 - h1 - h2;
         let uv = triangle.uv0.zw * h0 + triangle.uv1.zw * h1 + triangle.uv2.zw * h2;
         let material = materials[triangle.info.x];
-        let sample = material_surface(material, uv);
-        let alpha = material_alpha(material, uv);
+        let sample = material_surface(material, uv, zero_derivatives());
+        let alpha = material_alpha(material, uv, zero_derivatives());
         probe_hits[id.x] = ProbeHit(
             hit.triangle,
             hit.front_face,

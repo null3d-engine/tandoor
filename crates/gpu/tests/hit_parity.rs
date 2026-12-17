@@ -645,6 +645,7 @@ fn shared_edge_scene() -> (Scene, Page) {
         no_shadow_cast: Vec::new(),
         light_groups: Vec::new(),
         placement: None,
+        filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
         chart_margin_texels: Default::default(),
     };
     (scene, page)

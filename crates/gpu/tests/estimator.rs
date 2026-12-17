@@ -34,6 +34,7 @@ fn fixture_page() -> Page {
         no_shadow_cast: Vec::new(),
         light_groups: Vec::new(),
         placement: None,
+        filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
     }
 }
 

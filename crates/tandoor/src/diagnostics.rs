@@ -382,6 +382,7 @@ mod tests {
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
             placement: None,
+            filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
         };
         let scene = Scene {
             meshes: vec![Mesh {

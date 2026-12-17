@@ -109,6 +109,14 @@ pub struct Page {
     /// selected; the selection records it so the bake can report the loss.
     #[serde(default)]
     pub light_groups: Vec<String>,
+    /// How the page's material textures filter their texels.
+    ///
+    /// The default level-zero encoded bilinear mode matches the Cycles
+    /// reference bake. Trilinear and anisotropic modes opt into encoded-space
+    /// mip chains and UV-differential level selection. A glTF sampler that
+    /// asks for point sampling overrides a slot to nearest.
+    #[serde(default)]
+    pub filter: crate::texture::TextureFilter,
     /// The placement that maps this page's GLB frame to the engine's world, as
     /// one row-major 4x4 matrix with the translation in the last column. It
     /// applies to the direction map only: radiance is UV-based and needs no
@@ -1029,6 +1037,7 @@ mod tests {
                 no_shadow_cast: Vec::new(),
                 light_groups: Vec::new(),
                 placement: None,
+                filter: crate::texture::TextureFilter::Level0EncodedBilinear,
             }],
             lights: vec![Light {
                 name: "key".to_owned(),
@@ -1535,5 +1544,55 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 4, "the demo has four spot lights");
+    }
+    #[test]
+    fn a_page_filter_round_trips_every_mode_and_defaults_to_level_zero() {
+        use crate::texture::TextureFilter;
+        let omitted: Page = serde_json::from_str(r#"{"name":"room","width":8,"height":8}"#)
+            .expect("a page without a filter");
+        assert_eq!(omitted.filter, TextureFilter::Level0EncodedBilinear);
+        let explicit: Page = serde_json::from_str(
+            r#"{"name":"room","width":8,"height":8,"filter":"level0_encoded_bilinear"}"#,
+        )
+        .expect("an explicit reference filter");
+        assert_eq!(omitted.filter, explicit.filter);
+        assert_eq!(
+            serde_json::to_value(&omitted).expect("page json"),
+            serde_json::to_value(&explicit).expect("page json"),
+            "an omitted filter resolves to the explicit reference description"
+        );
+        for (name, mode) in [
+            (
+                "level0_encoded_bilinear",
+                TextureFilter::Level0EncodedBilinear,
+            ),
+            ("trilinear", TextureFilter::Trilinear),
+            ("anisotropic", TextureFilter::Anisotropic),
+            ("nearest", TextureFilter::Nearest),
+        ] {
+            let json = format!(r#"{{"name":"room","width":8,"height":8,"filter":"{name}"}}"#);
+            let page: Page = serde_json::from_str(&json).expect("a valid filter mode");
+            assert_eq!(page.filter, mode);
+            assert_eq!(page.filter.label(), name);
+            assert_eq!(name.parse::<TextureFilter>().expect("parse"), mode);
+        }
+        let error = serde_json::from_str::<Page>(
+            r#"{"name":"room","width":8,"height":8,"filter":"trilinear_mip"}"#,
+        )
+        .expect_err("unknown filter modes are refused");
+        assert!(error.to_string().contains("unknown variant"), "{error}");
+        assert_eq!(
+            [
+                TextureFilter::Level0EncodedBilinear.code(),
+                TextureFilter::Trilinear.code(),
+                TextureFilter::Anisotropic.code(),
+                TextureFilter::Nearest.code(),
+            ],
+            [0, 1, 2, 3]
+        );
+        assert!(TextureFilter::Trilinear.uses_mips());
+        assert!(TextureFilter::Anisotropic.uses_mips());
+        assert!(!TextureFilter::Level0EncodedBilinear.uses_mips());
+        assert!(!TextureFilter::Nearest.uses_mips());
     }
 }

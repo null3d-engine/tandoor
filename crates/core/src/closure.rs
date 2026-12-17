@@ -451,6 +451,25 @@ impl PrincipledClosure {
             0.0
         }
     }
+
+    /// The sample-weighted roughness squared used to widen ray differentials.
+    ///
+    /// A diffuse closure counts as one, as in Cycles; a microfacet closure
+    /// counts its alpha product, roughness squared squared. The weights are
+    /// the closure sample weights, so a mirror or smooth specular surface
+    /// leaves the direction spread unchanged while a rough or diffuse surface
+    /// widens it.
+    pub fn average_roughness_squared(&self) -> f32 {
+        let specular_weight = self.dielectric_sample_weight + self.metal_sample_weight;
+        let total = self.diffuse_sample_weight + specular_weight;
+        if total.is_nan() || total <= 0.0 {
+            return 0.0;
+        }
+        let roughness = self.roughness.clamp(0.0, 1.0);
+        let alpha = roughness * roughness;
+        let specular_roughness_squared = alpha * alpha;
+        (self.diffuse_sample_weight + specular_weight * specular_roughness_squared) / total
+    }
 }
 
 #[cfg(test)]
@@ -719,5 +738,20 @@ mod tests {
         assert_eq!(closure.metal_weight, [0.0; 3]);
         assert_eq!(closure.specular_energy, [0.0; 3]);
         assert_eq!(closure.specular_pick(), 0.0);
+    }
+    #[test]
+    fn the_average_roughness_widens_diffuse_and_ignores_a_mirror() {
+        // A black smooth dielectric is a mirror: its diffuse weight is zero
+        // and its specular roughness is zero, so the spread stays unchanged.
+        let mirror = PrincipledClosure::new([0.0; 3], 0.0, 0.0, 1.5, 1.0, 1.0, true);
+        assert_eq!(mirror.average_roughness_squared(), 0.0);
+        // A white Lambertian surface counts as roughness squared one.
+        let diffuse = PrincipledClosure::new([1.0; 3], 0.0, 0.0, 1.5, 0.0, 1.0, true);
+        assert!((diffuse.average_roughness_squared() - 1.0).abs() < 1e-6);
+        // A rough dielectric sits between and increases with roughness.
+        let smooth = PrincipledClosure::new([0.5; 3], 0.0, 0.2, 1.5, 1.0, 1.0, true);
+        let rough = PrincipledClosure::new([0.5; 3], 0.0, 0.8, 1.5, 1.0, 1.0, true);
+        assert!(rough.average_roughness_squared() > smooth.average_roughness_squared());
+        assert!(smooth.average_roughness_squared() > 0.0);
     }
 }
