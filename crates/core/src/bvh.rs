@@ -113,6 +113,19 @@ impl Bvh {
         ray: &Ray,
         cull_mask: u32,
     ) -> Option<Hit> {
+        self.intersect_excluding(triangles, masks, ray, cull_mask, None)
+    }
+
+    /// Trace a ray while ignoring one triangle, as a shadow ray ignores the
+    /// surface it starts from.
+    pub fn intersect_excluding(
+        &self,
+        triangles: &[[[f32; 3]; 3]],
+        masks: &[u32],
+        ray: &Ray,
+        cull_mask: u32,
+        excluded: Option<u32>,
+    ) -> Option<Hit> {
         assert_eq!(masks.len(), triangles.len(), "one mask for each triangle");
         if self.nodes.is_empty() {
             return None;
@@ -139,7 +152,7 @@ impl Bvh {
                 let first = (node.left & !LEAF_FLAG) as usize;
                 let count = node.right as usize;
                 for &triangle in &self.order[first..first + count] {
-                    if masks[triangle as usize] & cull_mask == 0 {
+                    if excluded == Some(triangle) || masks[triangle as usize] & cull_mask == 0 {
                         continue;
                     }
                     let positions = &triangles[triangle as usize];
@@ -602,6 +615,55 @@ mod tests {
             }
         }
         assert!(leaves > 1);
+    }
+
+    #[test]
+    fn an_excluded_triangle_leaves_its_neighbour_visible() {
+        // Two adjacent triangles share the edge between their first two
+        // vertices. The second rises from that edge. A ray leaves a point on
+        // the first triangle and meets the second; excluding the first
+        // triangle must still report the second, on the same mesh list.
+        let source = [[-1.0_f32, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
+        let neighbour = [[-1.0_f32, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.5]];
+        let triangles = [source, neighbour];
+        let masks = [SHADOW_MASK; 2];
+        let bvh = Bvh::build(&triangles);
+        let origin = [0.0_f32, -0.5, 0.0];
+        let ray = Ray {
+            origin,
+            direction: [0.0, 0.0, 1.0],
+            t_min: 0.0,
+            t_max: 10.0,
+        };
+
+        let source_hit = bvh
+            .intersect_excluding(&triangles, &masks, &ray, SHADOW_CULL, None)
+            .expect("without exclusion the source triangle is met at the origin");
+        assert_eq!(source_hit.triangle, 0);
+        assert!(
+            source_hit.t <= 1e-6,
+            "the source hit is at t = {}",
+            source_hit.t
+        );
+
+        let neighbour_hit = bvh
+            .intersect_excluding(&triangles, &masks, &ray, SHADOW_CULL, Some(0))
+            .expect("excluding the source leaves the neighbour");
+        assert_eq!(neighbour_hit.triangle, 1);
+        assert!(
+            neighbour_hit.t > 0.05 && neighbour_hit.t < 0.3,
+            "the neighbour hit is at t = {}",
+            neighbour_hit.t
+        );
+
+        let single = [source];
+        let alone = Bvh::build(&single);
+        assert!(
+            alone
+                .intersect_excluding(&single, &[SHADOW_MASK], &ray, SHADOW_CULL, Some(0))
+                .is_none(),
+            "excluding the only triangle leaves no hit"
+        );
     }
 
     #[test]

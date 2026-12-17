@@ -70,6 +70,24 @@ const EDGE_TIE: f32 = 0.00001;
 /// protects thin triangles as well as large ones.
 const EDGE_TIE_DISTANCE: f32 = 1e-5;
 
+fn near_edge_tie(triangle: Triangle, bary: vec2f, t: f32) -> bool {
+    let edge_a = triangle.p1.xyz - triangle.p0.xyz;
+    let edge_b = triangle.p2.xyz - triangle.p0.xyz;
+    let double_area = length(cross(edge_a, edge_b));
+    let h0 = 1.0 - bary.x - bary.y;
+    let h1 = bary.x;
+    let h2 = bary.y;
+    let edge0 = max(length(triangle.p2.xyz - triangle.p1.xyz), 1e-20);
+    let edge1 = max(length(triangle.p0.xyz - triangle.p2.xyz), 1e-20);
+    let edge2 = max(length(triangle.p1.xyz - triangle.p0.xyz), 1e-20);
+    let edge_distance = min(
+        min(abs(h0) * double_area / edge0, abs(h1) * double_area / edge1),
+        abs(h2) * double_area / edge2,
+    );
+    let smallest = min(h0, min(h1, h2));
+    return smallest < EDGE_TIE || edge_distance < EDGE_TIE_DISTANCE * max(1.0, t);
+}
+
 fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
     var query: ray_query;
     rayQueryInitialize(&query, accel, RayDesc(0u, mask, T_MIN, t_max, origin, direction));
@@ -98,23 +116,54 @@ fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
     // A hit near a triangle edge belongs to either neighbouring triangle, and
     // the structure build may commit either one. Walk the deterministic
     // hierarchy so the choice does not depend on the build.
-    let committed = triangles[triangle];
-    let edge_a = committed.p1.xyz - committed.p0.xyz;
-    let edge_b = committed.p2.xyz - committed.p0.xyz;
-    let double_area = length(cross(edge_a, edge_b));
-    let h0 = 1.0 - recomputed.bary.x - recomputed.bary.y;
-    let h1 = recomputed.bary.x;
-    let h2 = recomputed.bary.y;
-    let edge0 = max(length(committed.p2.xyz - committed.p1.xyz), 1e-20);
-    let edge1 = max(length(committed.p0.xyz - committed.p2.xyz), 1e-20);
-    let edge2 = max(length(committed.p1.xyz - committed.p0.xyz), 1e-20);
-    let edge_distance = min(
-        min(abs(h0) * double_area / edge0, abs(h1) * double_area / edge1),
-        abs(h2) * double_area / edge2,
-    );
-    let smallest = min(h0, min(h1, h2));
-    if smallest < EDGE_TIE || edge_distance < EDGE_TIE_DISTANCE * max(1.0, recomputed.t) {
+    if near_edge_tie(triangles[triangle], recomputed.bary, recomputed.t) {
         return software_trace_ray(origin, direction, t_max, mask);
+    }
+    return Hit(1u, triangle, recomputed.bary, recomputed.front);
+}
+
+/// A shadow ray skips the triangle it starts from, as Cycles does with
+/// `ray.self.prim`. Triangles are walked as candidates so the excluded hit is
+/// ignored without changing the nearest accepted hit.
+fn trace_shadow_ray(
+    origin: vec3f,
+    direction: vec3f,
+    t_max: f32,
+    mask: u32,
+    excluded_triangle: u32,
+) -> Hit {
+    var query: ray_query;
+    rayQueryInitialize(
+        &query,
+        accel,
+        RayDesc(RAY_FLAG_FORCE_NO_OPAQUE, mask, 0.0, t_max, origin, direction),
+    );
+    while rayQueryProceed(&query) {
+        let candidate = rayQueryGetCandidateIntersection(&query);
+        if candidate.kind == RAY_QUERY_INTERSECTION_TRIANGLE {
+            let triangle =
+                triangle_starts[candidate.instance_index] + candidate.primitive_index;
+            if triangle != excluded_triangle {
+                rayQueryConfirmIntersection(&query);
+            }
+        }
+    }
+    let intersection = rayQueryGetCommittedIntersection(&query);
+    if intersection.kind == RAY_QUERY_INTERSECTION_NONE {
+        return miss();
+    }
+    let triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
+    if triangle == excluded_triangle
+        || (triangles[triangle].info.z & AMBIGUOUS_FLAG) != 0u
+    {
+        return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
+    }
+    let recomputed = intersect_triangle_from(origin, direction, triangles[triangle], 0.0);
+    if recomputed.hit == 0u {
+        return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
+    }
+    if near_edge_tie(triangles[triangle], recomputed.bary, recomputed.t) {
+        return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
     }
     return Hit(1u, triangle, recomputed.bary, recomputed.front);
 }
@@ -124,6 +173,16 @@ fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
 const SOFTWARE_BODY: &str = r#"
 fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, cull_mask: u32) -> Hit {
     return software_trace_ray(origin, direction, t_max, cull_mask);
+}
+
+fn trace_shadow_ray(
+    origin: vec3f,
+    direction: vec3f,
+    t_max: f32,
+    cull_mask: u32,
+    excluded_triangle: u32,
+) -> Hit {
+    return software_trace_shadow(origin, direction, t_max, cull_mask, excluded_triangle);
 }
 "#;
 

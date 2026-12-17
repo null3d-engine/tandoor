@@ -332,7 +332,12 @@ fn empty_triangle_hit() -> TriangleHit {
     return TriangleHit(0u, 0.0, vec2f(0.0), 0u);
 }
 
-fn intersect_triangle(origin: vec3f, direction: vec3f, triangle: Triangle) -> TriangleHit {
+fn intersect_triangle_from(
+    origin: vec3f,
+    direction: vec3f,
+    triangle: Triangle,
+    t_min: f32,
+) -> TriangleHit {
     let absolute = abs(direction);
     var kz = 0u;
     if absolute.y > absolute.x {
@@ -376,7 +381,7 @@ fn intersect_triangle(origin: vec3f, direction: vec3f, triangle: Triangle) -> Tr
         return empty_triangle_hit();
     }
     let t = (u * (scale_z * a[kz]) + v * (scale_z * b[kz]) + w * (scale_z * c[kz])) / determinant;
-    if t < T_MIN {
+    if t < t_min {
         return empty_triangle_hit();
     }
 
@@ -396,6 +401,10 @@ fn intersect_triangle(origin: vec3f, direction: vec3f, triangle: Triangle) -> Tr
     let geometric = cross(triangle.p1.xyz - triangle.p0.xyz, triangle.p2.xyz - triangle.p0.xyz);
     let front = select(0u, 1u, dot(geometric, direction) < 0.0);
     return TriangleHit(1u, t, vec2f(weights.y / scale, weights.z / scale), front);
+}
+
+fn intersect_triangle(origin: vec3f, direction: vec3f, triangle: Triangle) -> TriangleHit {
+    return intersect_triangle_from(origin, direction, triangle, T_MIN);
 }
 
 
@@ -437,14 +446,24 @@ fn bvh_node(index: u32) -> BvhNode {
     );
 }
 
-fn box_hit(node: BvhNode, origin: vec3f, inverse: vec3f, t_max: f32) -> bool {
+fn box_hit_from(
+    node: BvhNode,
+    origin: vec3f,
+    inverse: vec3f,
+    t_max: f32,
+    t_min: f32,
+) -> bool {
     let first = (node.min - origin) * inverse;
     let second = (node.max - origin) * inverse;
     let low = min(first, second);
     let high = max(first, second);
-    let near = max(max(low.x, low.y), max(low.z, T_MIN));
+    let near = max(max(low.x, low.y), max(low.z, t_min));
     let far = min(min(high.x, high.y), min(high.z, t_max));
     return near <= far;
+}
+
+fn box_hit(node: BvhNode, origin: vec3f, inverse: vec3f, t_max: f32) -> bool {
+    return box_hit_from(node, origin, inverse, t_max, T_MIN);
 }
 
 fn software_trace_ray(origin: vec3f, direction: vec3f, t_max: f32, cull_mask: u32) -> Hit {
@@ -493,11 +512,79 @@ fn software_trace_ray(origin: vec3f, direction: vec3f, t_max: f32, cull_mask: u3
     return best;
 }
 
+fn software_trace_shadow(
+    origin: vec3f,
+    direction: vec3f,
+    t_max: f32,
+    cull_mask: u32,
+    excluded_triangle: u32,
+) -> Hit {
+    if bvh[0] == 0u {
+        return miss();
+    }
+    let inverse = 1.0 / direction;
+    let order_base = 1u + bvh[0] * 8u;
+    var best = miss();
+    var best_t = t_max;
+    var stack: array<u32, STACK_SIZE>;
+    var top = 0u;
+    stack[0] = 0u;
+    top = 1u;
+    loop {
+        if top == 0u {
+            break;
+        }
+        top = top - 1u;
+        let node = bvh_node(stack[top]);
+        if !box_hit_from(node, origin, inverse, best_t, 0.0) {
+            continue;
+        }
+        if (node.left & LEAF_FLAG) != 0u {
+            let first = node.left & ~LEAF_FLAG;
+            let count = node.right;
+            for (var index = 0u; index < count; index = index + 1u) {
+                let triangle_id = bvh[order_base + first + index];
+                if triangle_id == excluded_triangle {
+                    continue;
+                }
+                let triangle = triangles[triangle_id];
+                if (triangle.info.z & cull_mask) == 0u {
+                    continue;
+                }
+                let result = intersect_triangle_from(origin, direction, triangle, 0.0);
+                if result.hit != 0u && result.t < best_t {
+                    best_t = result.t;
+                    best = Hit(1u, triangle_id, result.bary, result.front);
+                }
+            }
+        } else {
+            stack[top] = node.left;
+            top = top + 1u;
+            stack[top] = node.right;
+            top = top + 1u;
+        }
+    }
+    return best;
+}
+
 // INSERT: trace_ray
 
 fn trace(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
     atomicAdd(&rays, 1u);
     return trace_ray(origin, direction, t_max, mask);
+}
+
+const NO_TRIANGLE: u32 = 0xFFFFFFFFu;
+
+fn trace_shadow(
+    origin: vec3f,
+    direction: vec3f,
+    t_max: f32,
+    mask: u32,
+    excluded_triangle: u32,
+) -> Hit {
+    atomicAdd(&rays, 1u);
+    return trace_shadow_ray(origin, direction, t_max, mask, excluded_triangle);
 }
 
 /// Sample a point on a light's emitter.
@@ -585,6 +672,93 @@ fn light_contribution(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) -
     return light.color.rgb * value;
 }
 
+/// A shadow ray's starting point and whether it ignores the surface it leaves.
+struct ShadowStart {
+    origin: vec3f,
+    skip_self: bool,
+}
+
+/// The smooth-surface lift Cycles uses near the shadow terminator.
+///
+/// This is the parabolic and linear-envelope height in
+/// `light/sample.h:shadow_ray_smooth_surface_offset`. The raw vertex normals
+/// and positions define the same surface as Cycles; `geometric` is the
+/// geometric normal oriented for the light and the incoming ray.
+fn shadow_smooth_surface_offset(
+    triangle: Triangle,
+    weights: vec3f,
+    geometric: vec3f,
+) -> vec3f {
+    let v0 = triangle.p0.xyz;
+    let v1 = triangle.p1.xyz;
+    let v2 = triangle.p2.xyz;
+    let n0 = triangle.n0.xyz;
+    let n1 = triangle.n1.xyz;
+    let n2 = triangle.n2.xyz;
+    let u = weights.x;
+    let v = weights.y;
+    let w = weights.z;
+    let p = v0 * u + v1 * v + v2 * w;
+    let n = n0 * u + n1 * v + n2 * w;
+    let a = dot(n2 - n0, v0 - v2);
+    let b = dot(n2 - n1, v1 - v2);
+    let c = dot(n1 - n0, v1 - v0);
+    var h = a * u * (u - 1.0) + (a + b + c) * u * v + b * v * (v - 1.0);
+    if dot(n, geometric) > 0.0 {
+        let h0_edge = max(max(dot(v1 - v0, n0), dot(v2 - v0, n0)), 0.0);
+        let h1_edge = max(max(dot(v0 - v1, n1), dot(v2 - v1, n1)), 0.0);
+        let h2_edge = max(max(dot(v0 - v2, n2), dot(v1 - v2, n2)), 0.0);
+        let h0 = max(dot(v0 - p, n0) + h0_edge, 0.0);
+        let h1 = max(dot(v1 - p, n1) + h1_edge, 0.0);
+        let h2 = max(dot(v2 - p, n2) + h2_edge, 0.0);
+        h = max(min(min(h0, h1), h2), h * 0.5);
+    } else {
+        let h0_edge = max(max(dot(v0 - v1, n0), dot(v0 - v2, n0)), 0.0);
+        let h1_edge = max(max(dot(v1 - v0, n1), dot(v1 - v2, n1)), 0.0);
+        let h2_edge = max(max(dot(v2 - v0, n2), dot(v2 - v1, n2)), 0.0);
+        let h0 = max(dot(p - v0, n0) + h0_edge, 0.0);
+        let h1 = max(dot(p - v1, n1) + h1_edge, 0.0);
+        let h2 = max(dot(p - v2, n2) + h2_edge, 0.0);
+        h = min(-min(min(h0, h1), h2), h * 0.5);
+    }
+    return n * h;
+}
+
+/// The starting point of a shadow ray and its self-skip flag, as Cycles
+/// computes them in `light/sample.h:shadow_ray_offset`.
+fn shadow_ray_start(
+    point: vec3f,
+    triangle: Triangle,
+    weights: vec3f,
+    normal: vec3f,
+    geometric: vec3f,
+    light: Light,
+    emitter: vec3f,
+) -> ShadowStart {
+    let toward_light = select(
+        normalize(emitter - point),
+        light.direction.xyz,
+        u32(light.params.x) == 2u,
+    );
+    let nl = dot(normal, toward_light);
+    let flip_geometric = nl < 0.0;
+    let nl_abs = abs(nl);
+    let ng = select(geometric, -geometric, flip_geometric);
+    let ngl = dot(ng, toward_light);
+    let cutoff = 0.1;
+    var offset_amount = clamp(1.0 - ngl / cutoff, 0.0, 1.0);
+    if nl_abs < cutoff {
+        offset_amount = clamp(2.0 - (ngl + nl_abs) / cutoff, 0.0, 1.0);
+    }
+    var start = ShadowStart(point, true);
+    if offset_amount > 0.0 {
+        start.origin = point
+            + shadow_smooth_surface_offset(triangle, weights, ng) * offset_amount;
+        start.skip_self = ngl > 0.0;
+    }
+    return start;
+}
+
 /// The share of a light that reaches a point through transparent surfaces.
 ///
 /// The ray marches through transparent hits, multiplying the transmission by
@@ -592,13 +766,16 @@ fn light_contribution(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) -
 /// shadow rule, not the indirect cap: up to `TRANSPARENT_HIT_LIMIT` transparent
 /// hits are crossed, and the 17th transparent hit blocks the light. `reaim`
 /// turns the ray back toward the emitter after each transparent hit, as a point
-/// or spot light needs; a sun keeps its direction.
+/// or spot light needs; a sun keeps its direction. A shadow rule segment uses
+/// zero minimum distance and ignores the excluded triangle.
 fn march_transmission(
     origin_in: vec3f,
     direction_in: vec3f,
     t_max_in: f32,
     emitter: vec3f,
     reaim: bool,
+    shadow_rule: bool,
+    excluded_triangle: u32,
 ) -> f32 {
     var origin = origin_in;
     var direction = direction_in;
@@ -606,7 +783,12 @@ fn march_transmission(
     var transmission = 1.0;
     var transparent_hits = 0u;
     loop {
-        let hit = trace(origin, direction, t_max, SHADOW_CULL);
+        var hit: Hit;
+        if shadow_rule {
+            hit = trace_shadow(origin, direction, t_max, SHADOW_CULL, excluded_triangle);
+        } else {
+            hit = trace(origin, direction, t_max, SHADOW_CULL);
+        }
         if hit.hit == 0u {
             return transmission;
         }
@@ -645,15 +827,49 @@ fn march_transmission(
 }
 
 /// The share of a light that reaches a point through transparent surfaces.
-fn shadow_transmission(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) -> f32 {
+///
+/// The ray starts at the exact point, skips the source triangle when the light
+/// lies in front of the geometric face (`ray.self.prim`), and lifts near a
+/// smooth-normal shadow terminator. Other triangles on the same mesh still
+/// cast shadows.
+fn shadow_transmission(
+    point: vec3f,
+    triangle: Triangle,
+    weights: vec3f,
+    normal: vec3f,
+    geometric: vec3f,
+    source_triangle: u32,
+    index: u32,
+    emitter: vec3f,
+) -> f32 {
     let light = lights[index];
-    let origin = point + normal * 1e-4;
+    let start = shadow_ray_start(point, triangle, weights, normal, geometric, light, emitter);
+    let excluded_triangle = select(NO_TRIANGLE, source_triangle, start.skip_self);
     if u32(light.params.x) == 2u {
-        return march_transmission(origin, light.direction.xyz, 1e30, emitter, false);
+        return march_transmission(
+            start.origin,
+            light.direction.xyz,
+            1e30,
+            emitter,
+            false,
+            true,
+            excluded_triangle,
+        );
     }
-    let delta = emitter - point;
+    let delta = emitter - start.origin;
     let distance = length(delta);
-    return march_transmission(origin, delta / distance, distance - 1e-4, emitter, true);
+    if !(distance > 0.0) {
+        return 1.0;
+    }
+    return march_transmission(
+        start.origin,
+        delta / distance,
+        distance,
+        emitter,
+        true,
+        true,
+        excluded_triangle,
+    );
 }
 
 /// The share of a direction light that reaches a point.
@@ -680,7 +896,7 @@ fn direction_transmission(
         // A light closer than the offsets is not stopped by its own surface.
         return 1.0;
     }
-    return march_transmission(origin, unit, t_max, emitter, !sun);
+    return march_transmission(origin, unit, t_max, emitter, !sun, false, NO_TRIANGLE);
 }
 
 /// The Cycles indirect clamp: scale the whole colour when its summed magnitude
@@ -1723,9 +1939,22 @@ fn direct_lighting(texel: Texel, triangle: Triangle, state: ptr<function, u32>) 
             let emitter = sample_emitter(index, random(state), random(state));
             var value = light_contribution(primary.point, primary.normal, index, emitter);
             if light.params2.x > 0.5 && any(value > vec3f(0.0)) {
+                let raw_geometric = normalize(cross(
+                    triangle.p1.xyz - triangle.p0.xyz,
+                    triangle.p2.xyz - triangle.p0.xyz,
+                ));
+                let face_normal = select(
+                    raw_geometric,
+                    -raw_geometric,
+                    dot(raw_geometric, primary.normal) < 0.0,
+                );
                 value = value * shadow_transmission(
                     primary.point,
+                    triangle,
+                    primary.weights,
                     primary.normal,
+                    face_normal,
+                    texel.triangle,
                     index,
                     emitter,
                 );
@@ -1995,7 +2224,11 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                     if lights[choice.index].params2.x > 0.5 && any(value > vec3f(0.0)) {
                         value = value * shadow_transmission(
                             hit_point,
+                            triangle,
+                            vec3f(h0, h1, h2),
                             hit_normal,
+                            face_normal,
+                            hit.triangle,
                             choice.index,
                             emitter,
                         );
