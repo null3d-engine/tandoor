@@ -23,19 +23,17 @@
 //!   1,000,000 paths, seed 12345, 9 bounces) gives the cumulative means
 //!   0.747723, 1.091774, 1.259815 and 1.421037 at 1, 2, 3 and 8 bounces at
 //!   the full diffuse albedo 0.5. `DIFFUSE_REFERENCE` holds those values.
-//! - The neutral-specular box applies the view-resolved diffuse retention at
-//!   each hit: base colour 0.5 times the retention at the roughness-one row
-//!   and the cosine between the hit normal and the direction to the previous
-//!   vertex. The specular lobe adds its box reflectance 0.0139003 with the
-//!   exact dielectric Fresnel, the height-correlated masking-shadowing term
-//!   and the reciprocal-energy multiple-scatter scaling. Every vertex keeps
-//!   both its diffuse and its specular next-event light, and the path
-//!   continues on their total reflectance. The same script gives the
-//!   first-bounce quadrature 0.755457 and the cumulative means 0.755150,
-//!   1.104921, 1.276807 and 1.443544 at 1, 2, 3 and 8 bounces.
+//! - The neutral-specular box applies the exact Cycles Principled closure at
+//!   each hit: the dielectric GGX lobe with its exact Fresnel, height-
+//!   correlated masking-shadowing term and GGX energy-compensation tables,
+//!   layered over the remaining diffuse weight. Every vertex keeps both its
+//!   diffuse and its specular next-event light, and the path chooses a closure
+//!   by the Cycles sample weights and samples the chosen lobe. The same script
+//!   gives the first-bounce quadrature 0.754879 and the cumulative means
+//!   0.755339, 1.108670, 1.284752 and 1.460558 at 1, 2, 3 and 8 bounces.
 //!   `SPECULAR_EXPECTED` holds those values rounded to four decimals. The
-//!   directional lobe spreads the reflected light, so the box level keeps the
-//!   1.5 per cent tolerance.
+//!   path tracer and the kernel sample the same closures, so the box level
+//!   keeps the 1.5 per cent tolerance for Monte Carlo and device rounding.
 //!
 //! The estimator's standard error is about 0.2 per cent at 65,536 samples
 //! (one sigma), so the tolerance is 0.5 per cent: about 2.5 sigma, which
@@ -97,22 +95,22 @@ const PROBE_PAGE: u32 = PROBE_ROW * PROBE_SIDE + PROBE_COLUMN;
 /// semantics.
 ///
 /// The DIFFUSE-indirect pass stores the incident light with the bounce
-/// surface's view-resolved diffuse closure: base colour 0.5 times the retention
-/// at the hit's view cosine. The specular lobe adds its box reflectance,
-/// 0.0139003 with the exact dielectric Fresnel, the height-correlated
-/// masking-shadowing term and the reciprocal-energy multiple-scatter scaling.
-/// Every vertex keeps both its diffuse and its specular next-event light, and
-/// the path continues on their total reflectance.
-/// `scripts/closed_box_reference.py` applies the retention at each hit's view
-/// cosine and gives the first-bounce quadrature 0.755457 and the cumulative
-/// means 0.755150, 1.104921, 1.276807 and 1.443544 at 1, 2, 3 and 8 bounces.
-/// The diffuse-only series remains the tracer's product-contract check.
+/// surface's exact Cycles Principled closure: the dielectric GGX lobe with
+/// its exact Fresnel, height-correlated masking-shadowing and GGX energy-
+/// compensation tables, layered over the diffuse weight that remains after
+/// the specular layer's estimated albedo. Every vertex keeps both its diffuse
+/// and its specular next-event light, and the path chooses and samples the
+/// closures by the Cycles weights. `scripts/closed_box_reference.py` mirrors
+/// that closure and gives the first-bounce quadrature 0.754879 and the
+/// cumulative means 0.755339, 1.108670, 1.284752 and 1.460558 at 1, 2, 3 and
+/// 8 bounces. The diffuse-only series remains the tracer's product-contract
+/// check.
 ///
 /// This is a transport and parity check of the bounce series at the pass's
-/// own per-bounce reflectance. It is not an independent lobe-energy oracle;
-/// the lobe's energy is tested by the core white-metal and coloured-metal
-/// directional-reflectance integrals and their Cycles points.
-const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7552), (2, 1.1049), (3, 1.2768), (8, 1.4435)];
+/// own per-bounce closure. The closure's directional reflectance, Fresnel and
+/// layer weights are tested against the Cycles tables and formulas by the core
+/// closure regressions.
+const SPECULAR_EXPECTED: [(u32, f32); 4] = [(1, 0.7553), (2, 1.1087), (3, 1.2848), (8, 1.4606)];
 
 /// One inward-facing quad as four positions, four normals and two triangles.
 fn quad(corners: [[f32; 3]; 4], normal: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
@@ -344,10 +342,11 @@ fn the_closed_box_follows_the_truncated_bounce_series() {
 
 #[test]
 fn the_specular_closed_box_follows_the_total_reflectance_series() {
-    // The scalar reference carries the lobe's box reflectance as a Lambertian
-    // reflectance and keeps both the diffuse and specular next-event light at
-    // every vertex after a specular continuation. The directional lobe spreads
-    // the reflected light, so the box level keeps a 1.5 per cent tolerance.
+    // The reference path tracer mirrors the exact closure, its layer weights
+    // and its closure sampling, keeping both the diffuse and specular
+    // next-event light at every vertex after a specular continuation. The box
+    // level keeps the 1.5 per cent tolerance for Monte Carlo and device
+    // rounding.
     const TOLERANCE: f32 = 0.015;
     let scene = box_scene_with(1.0);
     let base = box_bake(1);
@@ -457,16 +456,15 @@ fn the_diffuse_only_switch_returns_the_diffuse_series() {
     assert!(first_value.is_some(), "the one-bounce term ran");
 }
 
-/// The one-specular series at the neutral specular factor: one reflection at
-/// each hit and no continuation. `scripts/closed_box_reference.py` applies the
-/// view-resolved diffuse closure at each hit and the box specular reflectance
-/// at the hit's next-event light, so each value carries the specular term
-/// through the preceding diffuse throughput.
+/// The one-specular series at the neutral specular factor: the exact closure's
+/// diffuse and specular next-event light at each hit, with no specular
+/// continuation. `scripts/closed_box_reference.py` mirrors that estimator and
+/// gives the cumulative means below.
 const ONE_SPECULAR_EXPECTED: [(u32, f32); 4] = [
-    (1, 0.755_150),
-    (2, 1.095_291),
-    (3, 1.257_829),
-    (8, 1.407_628),
+    (1, 0.754_602),
+    (2, 1.095_795),
+    (3, 1.258_974),
+    (8, 1.409_424),
 ];
 
 #[test]

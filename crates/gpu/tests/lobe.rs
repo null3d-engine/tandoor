@@ -48,17 +48,17 @@ fn probe_lobe() {
     let pdf = 0.5 * pdf_cos + 0.5 * pdf_ggx;
     let rebuilt = half_vector(direction, view);
     var material: Material;
-    // The failing sample is a black dielectric: specular factor one, base
-    // colour and metalness zero.
-    material.alpha = vec4f(0.0, 0.0, 0.0, 1.0);
+    // The failing sample is a black dielectric: specular factor one, IOR 1.5,
+    // base colour and metalness zero.
+    material.alpha = vec4f(0.0, 0.0, 0.0, 1.5);
     material.buckets = vec4u(0u, 0u, bitcast<u32>(1.0), 0u);
     let surface = MaterialSample(vec3f(0.0), 0.0, roughness);
-    let exact = specular_lobe(material, surface, normal, direction, view, half);
+    let closure = principled_closure(material, surface, dot(normal, view), true);
+    let exact = specular_lobe(closure, normal, direction, view, half);
     // One representable step above the sampled half's cosine: the lobe that a
     // rebuilt half produced when its rounding landed on the normal.
     let mismatched = specular_lobe(
-        material,
-        surface,
+        closure,
         normal,
         direction,
         view,
@@ -111,7 +111,11 @@ fn the_grazing_estimator_cancels_the_lobe_at_the_sampled_half() {
     };
     let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: Some("lobe probe"),
-        entries: &[storage_entry(4, false), storage_entry(50, true)],
+        entries: &[
+            storage_entry(4, false),
+            storage_entry(50, true),
+            storage_entry(51, true),
+        ],
     });
     let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
         label: Some("lobe probe"),
@@ -151,6 +155,14 @@ fn the_grazing_estimator_cancels_the_lobe_at_the_sampled_half() {
         0,
         bytemuck::cast_slice(&[N_DOT_V, N_DOT_H, ROUGHNESS, 0.0]),
     );
+    let tables = tandoor_core::closure::closure_table_values();
+    let table_buffer = device.create_buffer(&BufferDescriptor {
+        label: Some("lobe probe closure tables"),
+        size: std::mem::size_of_val(tables.as_slice()) as u64,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&table_buffer, 0, bytemuck::cast_slice(&tables));
     let bind_group = device.create_bind_group(&BindGroupDescriptor {
         label: Some("lobe probe"),
         layout: &layout,
@@ -162,6 +174,10 @@ fn the_grazing_estimator_cancels_the_lobe_at_the_sampled_half() {
             BindGroupEntry {
                 binding: 50,
                 resource: params.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 51,
+                resource: table_buffer.as_entire_binding(),
             },
         ],
     });

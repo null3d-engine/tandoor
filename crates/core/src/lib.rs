@@ -6,6 +6,8 @@
 
 pub mod bake;
 pub mod bvh;
+pub mod closure;
+mod closure_tables;
 pub mod direction;
 pub mod exr;
 pub mod footprint;
