@@ -16,7 +16,7 @@ use tandoor_core::bake::{
 };
 use tandoor_core::bvh::{Bvh, Ray};
 use tandoor_core::closure::{PrincipledClosure, dielectric_specular, generalized_schlick_fresnel};
-use tandoor_core::light::{LightRecord, LightSet, Random, kind_index};
+use tandoor_core::light::{LightRecord, LightSet, Random};
 use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_core::texture::{MaterialTextureRef, TextureImage, TextureTransform, WrapMode};
@@ -659,113 +659,6 @@ impl<'a> Mirror<'a> {
         }
     }
 
-    /// The expected value of one light at the hit, mirroring the kernel.
-    #[allow(clippy::too_many_arguments)]
-    fn choice_weight(
-        &self,
-        index: usize,
-        point: [f32; 3],
-        normal: [f32; 3],
-        view: [f32; 3],
-        diffuse_albedo: [f32; 3],
-        specular_energy: [f32; 3],
-        roughness: f32,
-    ) -> f32 {
-        let light = &self.set.lights[index];
-        let base = light.selection_weight(point);
-        if base <= 0.0 {
-            return 0.0;
-        }
-        let incoming = if light.kind == LightKind::Sun {
-            light.direction
-        } else {
-            normalize(sub(light.position, point))
-        };
-        let half_sum = add(incoming, view);
-        let mut distribution = 0.0;
-        if dot(half_sum, half_sum) > 1e-12 {
-            let half = normalize(half_sum);
-            let n_dot_h = dot(normal, half).max(0.0);
-            let limited = roughness.clamp(1e-3, 1.0);
-            let alpha = limited * limited;
-            distribution = ggx_distribution(n_dot_h, alpha * alpha);
-        }
-        let diffuse = dot(diffuse_albedo, LIGHT_LUMA);
-        let specular = std::f32::consts::PI * distribution * dot(specular_energy, LIGHT_LUMA);
-        base * (diffuse + specular).max(1e-6)
-    }
-
-    /// Choose a light of a kind in proportion to its diffuse and specular
-    /// value at the hit, mirroring the kernel's selection.
-    #[allow(clippy::too_many_arguments)]
-    fn choose_light(
-        &self,
-        kind: u32,
-        point: [f32; 3],
-        normal: [f32; 3],
-        view: [f32; 3],
-        diffuse_albedo: [f32; 3],
-        specular_energy: [f32; 3],
-        roughness: f32,
-        u: f32,
-    ) -> Option<(usize, f32)> {
-        let mut total = 0.0;
-        for (index, light) in self.set.lights.iter().enumerate() {
-            if kind_index(light.kind) != kind as usize {
-                continue;
-            }
-            total += self.choice_weight(
-                index,
-                point,
-                normal,
-                view,
-                diffuse_albedo,
-                specular_energy,
-                roughness,
-            );
-        }
-        if total <= 0.0 {
-            return None;
-        }
-        let threshold = u.clamp(0.0, 0.999_999) * total;
-        let mut accumulated = 0.0;
-        let mut chosen = None;
-        for (index, light) in self.set.lights.iter().enumerate() {
-            if kind_index(light.kind) != kind as usize {
-                continue;
-            }
-            let weight = self.choice_weight(
-                index,
-                point,
-                normal,
-                view,
-                diffuse_albedo,
-                specular_energy,
-                roughness,
-            );
-            if weight <= 0.0 {
-                continue;
-            }
-            accumulated += weight;
-            chosen = Some(index);
-            if accumulated >= threshold {
-                return Some((index, total / weight));
-            }
-        }
-        chosen.map(|index| {
-            let weight = self.choice_weight(
-                index,
-                point,
-                normal,
-                view,
-                diffuse_albedo,
-                specular_energy,
-                roughness,
-            );
-            (index, total / weight)
-        })
-    }
-
     /// The expected radiance at a page texel after `bounces` diffuse bounces.
     fn radiance(&self, raster: &Rasterised, index: usize, samples: u32, bounces: u32) -> [f32; 3] {
         let texel = raster.texels[index];
@@ -773,22 +666,18 @@ impl<'a> Mirror<'a> {
         let (_, _, primary_uv) = texel_point(raster, &self.material_uvs, index);
         let primary_material = &self.scene.materials[triangle.material as usize];
         let primary_alpha = primary_material.alpha_at(primary_uv, &self.scene.images);
-        let used = &self.set.used_kinds;
-        assert_eq!(used.len(), 1, "the mirror handles one light kind");
-
         let seed = self.seed ^ texel.page.wrapping_mul(747_796_405).wrapping_add(1);
-        let mut sums = [[0.0_f32; 3]; 4];
-        let mut counts = [0_u32; 4];
+        let mut sum = [0.0_f32; 3];
+        let mut count = 0_u32;
         for path in 0..samples {
-            let slot = path as usize % used.len();
             let Some(weights) = primary_weights(
                 self.seed,
                 raster.width,
                 raster.height,
                 texel.page,
                 triangle.uvs,
-                path / used.len() as u32,
-                slot as u32,
+                path,
+                0,
             ) else {
                 continue;
             };
@@ -802,7 +691,6 @@ impl<'a> Mirror<'a> {
             // kernel's sample batches are, so a batch boundary leaves the
             // estimate unchanged.
             let mut rng = Random::new(sample_state(seed, path));
-            let kind = used[slot];
             let mut origin = point;
             let shading_normal = normal;
             let primary_positions = self.triangles[texel.triangle as usize];
@@ -906,70 +794,64 @@ impl<'a> Mirror<'a> {
                         self.specular_transport,
                     );
                     let diffuse = closure.diffuse_albedo;
-                    let specular_energy = closure.specular_energy;
                     let path_throughput = throughput;
                     let specular_pick = closure.specular_pick();
 
-                    let choice = self.choose_light(
-                        kind,
-                        hit_point,
-                        hit_normal,
-                        view,
-                        diffuse,
-                        specular_energy,
-                        hit_surface.roughness,
-                        rng.uniform(),
-                    );
-                    if let Some((index, inverse)) = choice {
-                        let light = &self.set.lights[index];
-                        let emitter = light.sample_emitter(rng.uniform(), rng.uniform());
-                        let diffuse_contribution = mul(
-                            light.contribution_over_pi(hit_point, hit_normal, emitter),
-                            inverse,
-                        );
-                        let spec_contribution = mul(
-                            light.contribution_over_pi(hit_point, spec_normal, emitter),
-                            inverse,
-                        );
-                        let mut value = cmul(path_throughput, cmul(diffuse, diffuse_contribution));
-                        if self.specular_transport {
-                            let incoming = if light.kind == LightKind::Sun {
-                                light.direction
-                            } else {
-                                normalize(sub(emitter, hit_point))
-                            };
-                            let specular = specular_lobe(
-                                &closure,
-                                spec_normal,
-                                incoming,
-                                view,
-                                half_vector(incoming, view),
+                    let ux = rng.uniform();
+                    let uy = rng.uniform();
+                    let usel = rng.uniform();
+                    if let Some(selection) =
+                        self.set
+                            .tree
+                            .sample(&self.set.lights, hit_point, hit_normal, false, usel)
+                    {
+                        let light = &self.set.lights[selection.light_index];
+                        if let Some(sample) = light.sample(hit_point, hit_normal, ux, uy, false) {
+                            let inverse = 1.0 / selection.pdf_selection;
+                            let diffuse_contribution = mul(
+                                light.sampled_contribution_over_pi(hit_point, hit_normal, &sample),
+                                inverse,
                             );
-                            value = add(
-                                value,
-                                mul(
-                                    cmul(cmul(path_throughput, spec_contribution), specular),
-                                    std::f32::consts::PI,
-                                ),
+                            let spec_contribution = mul(
+                                light.sampled_contribution_over_pi(hit_point, spec_normal, &sample),
+                                inverse,
                             );
-                        }
-                        if light.cast_shadows && value.iter().any(|channel| *channel > 0.0) {
-                            value = mul(
-                                value,
-                                self.shadow_transmission(
-                                    hit_point,
-                                    hit.triangle,
-                                    [h0, h1, h2],
-                                    hit_normal,
-                                    face_normal,
-                                    light,
-                                    emitter,
-                                ),
-                            );
-                        }
-                        let sums = &mut sums[kind as usize];
-                        for (sum, value) in sums.iter_mut().zip(value.iter()) {
-                            *sum += value;
+                            let mut value =
+                                cmul(path_throughput, cmul(diffuse, diffuse_contribution));
+                            if self.specular_transport {
+                                let incoming = sample.direction;
+                                let specular = specular_lobe(
+                                    &closure,
+                                    spec_normal,
+                                    incoming,
+                                    view,
+                                    half_vector(incoming, view),
+                                );
+                                value = add(
+                                    value,
+                                    mul(
+                                        cmul(cmul(path_throughput, spec_contribution), specular),
+                                        std::f32::consts::PI,
+                                    ),
+                                );
+                            }
+                            if light.cast_shadows && value.iter().any(|channel| *channel > 0.0) {
+                                value = mul(
+                                    value,
+                                    self.shadow_transmission(
+                                        hit_point,
+                                        hit.triangle,
+                                        [h0, h1, h2],
+                                        hit_normal,
+                                        face_normal,
+                                        light,
+                                        sample.position,
+                                    ),
+                                );
+                            }
+                            for (sum, value) in sum.iter_mut().zip(value.iter()) {
+                                *sum += value;
+                            }
                         }
                     }
 
@@ -1063,16 +945,14 @@ impl<'a> Mirror<'a> {
                     break;
                 }
             }
-            counts[kind as usize] += 1;
+            count += 1;
         }
 
-        let mut total = [0.0_f32; 3];
-        for kind in used {
-            if counts[*kind as usize] > 0 {
-                let mean = mul(sums[*kind as usize], 1.0 / counts[*kind as usize] as f32);
-                total = add(total, mean);
-            }
-        }
+        let total = if count > 0 {
+            mul(sum, 1.0 / count as f32)
+        } else {
+            [0.0_f32; 3]
+        };
         mul(total, primary_alpha)
     }
 
@@ -1284,8 +1164,6 @@ fn material_sample(material: &Material, uv: [f32; 2], images: &[TextureImage]) -
         roughness,
     }
 }
-
-const LIGHT_LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
 fn smith_g1(cosine: f32, alpha_sq: f32) -> f32 {
     2.0 * cosine / (cosine + (alpha_sq + (1.0 - alpha_sq) * cosine * cosine).sqrt())
@@ -2432,9 +2310,14 @@ fn the_demo_page_draws_a_textured_bounce() {
     bake.pages[0].height = 128;
     bake.settings.bounces = 1;
     bake.settings.diffuse_bounces = 1;
+    // The demo's indirect clamp compresses the light tree's high-weight
+    // samples nonlinearly and hides the texture darkening in the page mean.
+    // This check isolates the texture response, so disable the clamp.
+    bake.settings.indirect_clamp = 0.0;
     let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let samples = 64_u32;
     let started = Instant::now();
-    let textured = trace(&device, &queue, &bake, &scene, &raster, 8, true, None);
+    let textured = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
     let textured_seconds = started.elapsed().as_secs_f64();
 
     // The same scene with factor-only materials: the indirect light is brighter
@@ -2445,7 +2328,7 @@ fn the_demo_page_draws_a_textured_bounce() {
         material.metallic_roughness_texture = None;
     }
     let plain_started = Instant::now();
-    let factor_only = trace(&device, &queue, &bake, &plain, &raster, 8, true, None);
+    let factor_only = trace(&device, &queue, &bake, &plain, &raster, samples, true, None);
     let plain_seconds = plain_started.elapsed().as_secs_f64();
 
     let mean = |radiance: &[[f32; 4]]| {
@@ -2468,7 +2351,7 @@ fn the_demo_page_draws_a_textured_bounce() {
          factor-only mean {plain_mean:.6} in {plain_seconds:.3} s; \
          textures {} bytes ({} base bucket(s) and {} metallic bucket(s); largest base side {})",
         raster.texels.len(),
-        8,
+        samples,
         textured.rays,
         memory.bytes(),
         memory.base.buckets.len(),
@@ -2486,7 +2369,7 @@ fn the_demo_page_draws_a_textured_bounce() {
             &bake,
             &scene,
             &raster,
-            8,
+            samples,
             false,
             Some(&uploaded),
         );

@@ -12,6 +12,7 @@ use tandoor_core::bake::{
 };
 use tandoor_core::bvh::{Bvh, Ray};
 use tandoor_core::light::{LightRecord, LightSet, Random, clamp_indirect, effective_clamp};
+use tandoor_core::light_tree::LightTree;
 use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_gpu::{TraceInputs, open_device, trace_page, trace_page_with_batch};
@@ -780,39 +781,10 @@ fn a_page_subset_selects_lights_in_every_pass() {
         .collect();
     assert_eq!(names, vec!["a_red", "a_green"]);
     assert_eq!(selection.direct_indices().len(), 2);
-    let set = LightSet::build_selected(&selection, direct.settings.gain, [0.0; 3]);
     let report = trace(&device, &queue, &direct, &scene, &raster, 256, true, None);
-    let per_light = (256
-        / set
-            .lights
-            .iter()
-            .filter(|light| light.mode == LightMode::DirectIndirect)
-            .count() as u32)
-        .max(1);
+    let world = CpuWorld::new(&scene, &raster, &direct);
     for (index, texel) in raster.texels.iter().enumerate() {
-        let mut expected = [0.0_f32; 3];
-        let mut accepted = 0_u32;
-        for attempt in 0..per_light {
-            let Some((point, normal)) =
-                primary_surface(&raster, direct.settings.seed, index, attempt)
-            else {
-                continue;
-            };
-            for light in &set.lights {
-                if light.mode == LightMode::DirectIndirect {
-                    expected = add(
-                        expected,
-                        light.contribution_over_pi(point, normal, light.position),
-                    );
-                }
-            }
-            accepted += 1;
-        }
-        if accepted > 0 {
-            expected = mul(expected, 1.0 / accepted as f32);
-        } else {
-            expected = [0.0; 3];
-        }
+        let expected = world.direct(texel.page, texel.triangle, 256, direct.settings.seed);
         let actual = report.radiance[texel.page as usize];
         for channel in 0..3 {
             let tolerance = 1e-4_f32.max(expected[channel] * 1e-3);
@@ -992,11 +964,11 @@ fn the_direct_pass_matches_the_core_model_for_every_kind() {
         tandoor_gpu::skip_without_adapter("the kind comparison: no GPU adapter is available");
         return;
     };
-    // Delta emitters only, so one sample per light is exact. A sun, a spot and
-    // a point exercise the three direct branches; the area branch is stochastic
-    // and is covered by the analytic model tests.
-    let mut bake = fixture_bake(0.0, 1, 0, false);
-    bake.lights = vec![
+    // Delta emitters only, one light per run, so one sample selects that light
+    // with density one and the sample is exact. A point, a spot and a sun
+    // exercise the three direct branches; the area branch is stochastic and is
+    // covered by the analytic model and convergence tests.
+    let lights = [
         Light {
             name: "point".to_owned(),
             kind: LightKind::Point,
@@ -1049,32 +1021,36 @@ fn the_direct_pass_matches_the_core_model_for_every_kind() {
             area: None,
         },
     ];
-
     let scene = fixture_scene();
-    let raster = raster(&bake, &scene);
-    let set = LightSet::build(&bake, [0.0; 3]);
-    let report = trace(&device, &queue, &bake, &scene, &raster, 1, true, None);
-    assert_eq!(report.bounces, 0);
-
-    for (index, texel) in raster.texels.iter().enumerate() {
-        let mut expected = [0.0_f32; 3];
-        if let Some((point, normal)) = primary_surface(&raster, bake.settings.seed, index, 0) {
-            for light in &set.lights {
-                let value = light.contribution_over_pi(point, normal, light.position);
-                for (expected, &value) in expected.iter_mut().zip(value.iter()) {
-                    *expected += value;
+    for light in lights {
+        let name = light.name.clone();
+        let mut bake = fixture_bake(0.0, 1, 0, false);
+        bake.lights = vec![light];
+        let raster = raster(&bake, &scene);
+        let set = LightSet::build(&bake, [0.0; 3]);
+        let report = trace(&device, &queue, &bake, &scene, &raster, 1, true, None);
+        assert_eq!(report.bounces, 0);
+        for (index, texel) in raster.texels.iter().enumerate() {
+            let mut expected = [0.0_f32; 3];
+            if let Some((point, normal)) = primary_surface(&raster, bake.settings.seed, index, 0) {
+                let light = &set.lights[0];
+                if light.kind == LightKind::Sun {
+                    expected = light.contribution_over_pi(point, normal, light.position);
+                } else if let Some(sample) = light.sample(point, normal, 0.5, 0.5, false) {
+                    expected = light.sampled_contribution_over_pi(point, normal, &sample);
                 }
             }
-        }
-        let actual = report.radiance[texel.page as usize];
-        for channel in 0..3 {
-            let tolerance = 1e-4_f32.max(expected[channel] * 1e-3);
-            assert!(
-                (actual[channel] - expected[channel]).abs() <= tolerance,
-                "texel {index} channel {channel}: {} against {}",
-                actual[channel],
-                expected[channel]
-            );
+            let actual = report.radiance[texel.page as usize];
+            for channel in 0..3 {
+                let tolerance = 1e-4_f32.max(expected[channel] * 1e-3);
+                assert!(
+                    (actual[channel] - expected[channel]).abs() <= tolerance,
+                    "{} texel {index} channel {channel}: {} against {}",
+                    name,
+                    actual[channel],
+                    expected[channel]
+                );
+            }
         }
     }
 }
@@ -2259,6 +2235,7 @@ struct CpuWorld {
     masks: Vec<u32>,
     bvh: Bvh,
     lights: LightSet,
+    direct_tree: LightTree,
     width: u32,
     height: u32,
     page_seed: u32,
@@ -2294,6 +2271,13 @@ impl CpuWorld {
             .collect();
         let bvh = Bvh::build(&triangles);
         let lights = LightSet::build(bake, [0.0; 3]);
+        let direct_items: Vec<(usize, &LightRecord)> = lights
+            .lights
+            .iter()
+            .enumerate()
+            .filter(|(_, light)| light.mode == LightMode::DirectIndirect && light.watts > 0.0)
+            .collect();
+        let direct_tree = LightTree::build_subset(&direct_items);
         Self {
             triangles,
             normals,
@@ -2301,6 +2285,7 @@ impl CpuWorld {
             masks,
             bvh,
             lights,
+            direct_tree,
             width: raster.width,
             height: raster.height,
             page_seed: bake.settings.seed,
@@ -2430,70 +2415,78 @@ impl CpuWorld {
             .is_some()
     }
 
-    /// The kernel's direct pass: one emitter sample for each light's accepted
-    /// footprint attempt, shadows against the same hierarchy, per-light means
-    /// added. A rejected primary sample leaves the emitter stream untouched.
+    /// The kernel's direct pass: one light-tree sample for each accepted
+    /// footprint attempt, shadows against the same hierarchy, divided by the
+    /// selection density. A rejected primary sample leaves the emitter stream
+    /// untouched.
     fn direct(&self, page: u32, triangle: u32, samples: u32, seed: u32) -> [f32; 3] {
-        let direct: Vec<&LightRecord> = self
-            .lights
-            .lights
-            .iter()
-            .filter(|light| light.mode == LightMode::DirectIndirect && light.watts > 0.0)
-            .collect();
-        if direct.is_empty() {
+        if self.direct_tree.is_empty() {
             return [0.0; 3];
         }
-        let per_light = (samples / direct.len() as u32).max(1);
-        let mut rng = Random::new(seed);
-        let mut total = [0.0_f32; 3];
         let uvs = self.uvs[triangle as usize];
-        for light in direct {
-            let mut accumulated = [0.0_f32; 3];
-            let mut accepted = 0_u32;
-            for attempt in 0..per_light {
-                let Some(weights) = primary_weights(
-                    self.page_seed,
-                    self.width,
-                    self.height,
-                    page,
-                    uvs,
-                    attempt,
-                    0,
-                ) else {
-                    continue;
-                };
-                let positions = &self.triangles[triangle as usize];
-                let point = triangle_point(positions, weights);
-                let normals = &self.normals[triangle as usize];
-                let normal = std::array::from_fn(|axis| {
-                    normals[0][axis] * weights[0]
-                        + normals[1][axis] * weights[1]
-                        + normals[2][axis] * weights[2]
-                });
-                let magnitude = length(normal);
-                let normal = if magnitude < 1e-12 {
-                    [0.0, 1.0, 0.0]
-                } else {
-                    div(normal, magnitude)
-                };
-                let emitter = light.sample_emitter(rng.uniform(), rng.uniform());
-                let mut value = light.contribution_over_pi(point, normal, emitter);
-                if light.cast_shadows
-                    && value.iter().any(|channel| *channel > 0.0)
-                    && self.shadowed(point, triangle, weights, normal, light, emitter)
-                {
-                    value = [0.0; 3];
-                }
-                add_assign(&mut accumulated, value);
-                accepted += 1;
+        // The page seed in the kernel is the uniforms seed; callers pass it.
+        let texel_seed = seed ^ page.wrapping_mul(747_796_405).wrapping_add(1);
+        let mut accumulated = [0.0_f32; 3];
+        let mut accepted = 0_u32;
+        for attempt in 0..samples.max(1) {
+            let Some(weights) = primary_weights(
+                self.page_seed,
+                self.width,
+                self.height,
+                page,
+                uvs,
+                attempt,
+                0,
+            ) else {
+                continue;
+            };
+            accepted += 1;
+            let positions = &self.triangles[triangle as usize];
+            let point = triangle_point(positions, weights);
+            let normals = &self.normals[triangle as usize];
+            let normal = std::array::from_fn(|axis| {
+                normals[0][axis] * weights[0]
+                    + normals[1][axis] * weights[1]
+                    + normals[2][axis] * weights[2]
+            });
+            let magnitude = length(normal);
+            let normal = if magnitude < 1e-12 {
+                [0.0, 1.0, 0.0]
+            } else {
+                div(normal, magnitude)
+            };
+            let mut rng = Random::new(sample_state(texel_seed, attempt));
+            let ux = rng.uniform();
+            let uy = rng.uniform();
+            let usel = rng.uniform();
+            let Some(selection) =
+                self.direct_tree
+                    .sample(&self.lights.lights, point, normal, false, usel)
+            else {
+                continue;
+            };
+            if selection.pdf_selection <= 0.0 || selection.pdf_selection.is_nan() {
+                continue;
             }
-            if accepted > 0 {
-                for (total, &value) in total.iter_mut().zip(accumulated.iter()) {
-                    *total += value / accepted as f32;
-                }
+            let light = &self.lights.lights[selection.light_index];
+            let Some(sample) = light.sample(point, normal, ux, uy, false) else {
+                continue;
+            };
+            let mut value = light.sampled_contribution_over_pi(point, normal, &sample);
+            value = mul(value, 1.0 / selection.pdf_selection);
+            if light.cast_shadows
+                && value.iter().any(|channel| *channel > 0.0)
+                && self.shadowed(point, triangle, weights, normal, light, sample.position)
+            {
+                value = [0.0; 3];
             }
+            add_assign(&mut accumulated, value);
         }
-        total
+        if accepted > 0 {
+            mul(accumulated, 1.0 / accepted as f32)
+        } else {
+            [0.0; 3]
+        }
     }
 }
 
@@ -3058,10 +3051,9 @@ fn the_indirect_estimator_matches_two_lights_of_one_kind() {
     assert_eq!(raster.valid_texels(), 1024);
 
     let set = LightSet::build(&bake, [0.0; 3]);
-    assert_eq!(
-        set.used_kinds,
-        vec![1, 2],
-        "the rejected spot still forms a kind, and both suns share one"
+    assert!(
+        !set.tree.is_empty(),
+        "the two suns and the rejected spot must form a tree"
     );
     let hit_point = [0.0, 2.0, 0.0];
     let hit_normal = [0.0, -1.0, 0.0];
@@ -3071,41 +3063,26 @@ fn the_indirect_estimator_matches_two_lights_of_one_kind() {
         bake.settings.indirect_clamp = limit;
         let report = trace(&device, &queue, &bake, &scene, &raster, 32_768, true, None);
 
-        // Each kind has its own total and its own mean; the means add.
+        // The tree selects each visible light at its selection PDF; the
+        // clamped expectation sums each light's clamped contribution times
+        // that probability.
         let mut expected = [0.0_f32; 3];
-        for &kind in &set.used_kinds {
-            let kind_weights: Vec<f32> = set
-                .lights
-                .iter()
-                .map(|light| {
-                    if tandoor_core::light::kind_index(light.kind) == kind as usize {
-                        light.selection_weight(hit_point)
-                    } else {
-                        0.0
-                    }
-                })
-                .collect();
-            let kind_total: f32 = kind_weights.iter().sum();
-            if kind_total <= 0.0 {
+        for (index, light) in set.lights.iter().enumerate() {
+            let probability =
+                set.tree
+                    .pdf_for_light(&set.lights, hit_point, hit_normal, false, index);
+            if probability <= 0.0 {
                 continue;
             }
-            for (index, light) in set.lights.iter().enumerate() {
-                let weight = kind_weights[index];
-                if weight <= 0.0 {
-                    continue;
-                }
-                let contribution =
-                    light.contribution_over_pi(hit_point, hit_normal, light.position);
-                let scaled = [
-                    albedo[0] * contribution[0] * kind_total / weight,
-                    albedo[1] * contribution[1] * kind_total / weight,
-                    albedo[2] * contribution[2] * kind_total / weight,
-                ];
-                let clamped = clamp_indirect(scaled, effective_clamp(limit));
-                let probability = weight / kind_total;
-                for (expected, &value) in expected.iter_mut().zip(clamped.iter()) {
-                    *expected += probability * value;
-                }
+            let contribution = light.contribution_over_pi(hit_point, hit_normal, light.position);
+            let scaled = [
+                albedo[0] * contribution[0] / probability,
+                albedo[1] * contribution[1] / probability,
+                albedo[2] * contribution[2] / probability,
+            ];
+            let clamped = clamp_indirect(scaled, effective_clamp(limit));
+            for (expected, &value) in expected.iter_mut().zip(clamped.iter()) {
+                *expected += probability * value;
             }
         }
 
@@ -3192,8 +3169,12 @@ fn the_sized_emitters_soften_their_shadows() {
         for &column in &probes {
             let page = (row * 32 + column) as u32;
             let index = find_texel(&raster, page);
-            let expected =
-                world.direct(page, raster.texels[index].triangle, samples, 0x1234 + page);
+            let expected = world.direct(
+                page,
+                raster.texels[index].triangle,
+                samples,
+                bake.settings.seed,
+            );
             let actual = software.radiance[page as usize];
             for channel in 0..3 {
                 let allowance = 0.08 * expected[channel].max(0.5);
@@ -3215,6 +3196,240 @@ fn the_sized_emitters_soften_their_shadows() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn the_direct_pass_matches_the_core_model_with_mixed_lights() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the mixed direct run: no GPU adapter is available");
+        return;
+    };
+    let mut bake = fixture_bake(0.0, 48, 0, false);
+    bake.pages[0].width = 8;
+    bake.pages[0].height = 8;
+    let light = |name: &str,
+                 kind: LightKind,
+                 position: [f32; 3],
+                 target: Option<[f32; 3]>,
+                 direction: Option<[f32; 3]>,
+                 color: [f32; 3],
+                 watts: f32,
+                 radius: f32,
+                 spot: Option<(f32, f32)>,
+                 area: Option<[f32; 2]>| Light {
+        name: name.to_owned(),
+        kind,
+        group: Some("bake".to_owned()),
+        mode: None,
+        position: Some(position),
+        target,
+        direction,
+        color,
+        watts,
+        radius,
+        spot_size_deg: spot.map(|value| value.0),
+        spot_blend: spot.map(|value| value.1),
+        range: None,
+        cast_shadows: false,
+        area,
+    };
+    bake.lights = vec![
+        light(
+            "red_point",
+            LightKind::Point,
+            [0.8, 1.5, -0.8],
+            None,
+            None,
+            [1.0, 0.2, 0.1],
+            120.0,
+            0.0,
+            None,
+            None,
+        ),
+        light(
+            "green_point",
+            LightKind::Point,
+            [-0.8, 1.4, 0.7],
+            None,
+            None,
+            [0.2, 1.0, 0.2],
+            180.0,
+            0.0,
+            None,
+            None,
+        ),
+        light(
+            "blue_spot",
+            LightKind::Spot,
+            [0.0, 2.0, 0.0],
+            Some([0.3, 0.0, -0.2]),
+            None,
+            [0.2, 0.3, 1.0],
+            220.0,
+            0.0,
+            Some((55.0, 0.4)),
+            None,
+        ),
+        light(
+            "amber_spot",
+            LightKind::Spot,
+            [-0.4, 1.9, -0.5],
+            Some([-0.1, 0.0, 0.1]),
+            None,
+            [1.0, 0.6, 0.1],
+            150.0,
+            0.0,
+            Some((75.0, 0.6)),
+            None,
+        ),
+        light(
+            "panel",
+            LightKind::Area,
+            [0.4, 1.8, 0.4],
+            None,
+            Some([0.0, -1.0, 0.0]),
+            [0.8, 0.8, 0.9],
+            90.0,
+            0.0,
+            None,
+            Some([0.4, 0.3]),
+        ),
+        light(
+            "sized_point",
+            LightKind::Point,
+            [-0.2, 1.6, 0.2],
+            None,
+            None,
+            [0.5, 0.7, 0.3],
+            80.0,
+            0.08,
+            None,
+            None,
+        ),
+    ];
+    let scene = fixture_scene();
+    let raster = raster(&bake, &scene);
+    let world = CpuWorld::new(&scene, &raster, &bake);
+    let report = trace(&device, &queue, &bake, &scene, &raster, 48, true, None);
+    let mut checked = 0;
+    for texel in &raster.texels {
+        let expected = world.direct(texel.page, texel.triangle, 48, bake.settings.seed);
+        let actual = report.radiance[texel.page as usize];
+        for channel in 0..3 {
+            let tolerance = 1e-4_f32.max(expected[channel].abs() * 2e-3);
+            assert!(
+                (actual[channel] - expected[channel]).abs() <= tolerance,
+                "texel {} channel {channel}: {} against CPU tree mirror {}",
+                texel.page,
+                actual[channel],
+                expected[channel]
+            );
+        }
+        checked += 1;
+    }
+    assert!(checked > 0, "the fixture must trace at least one texel");
+}
+
+#[test]
+fn a_finite_emitter_combines_nee_and_forward_hits() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the finite MIS run: no GPU adapter is available");
+        return;
+    };
+    // A large area lamp just below a thin ceiling lights the ceiling underside.
+    // The ceiling's diffuse continuation often hits the lamp, so NEE and the
+    // forward hit both sample the same integral and must combine without bias.
+    let height = 2.0_f32;
+    let scene = thin_ceiling_scene(height);
+    let samples = 65_536_u32;
+    let mut bake = fixture_bake(0.0, samples, 1, false);
+    bake.groups = vec![LightGroup {
+        name: "bake".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    bake.settings.specular_transport = false;
+    bake.pages[0].width = 2;
+    bake.pages[0].height = 2;
+    bake.lights = vec![Light {
+        name: "panel".to_owned(),
+        kind: LightKind::Area,
+        group: Some("bake".to_owned()),
+        mode: None,
+        position: Some([-0.5, 1.5, -0.5]),
+        target: None,
+        direction: Some([0.0, 1.0, 0.0]),
+        color: [1.0, 1.0, 1.0],
+        watts: 10.0,
+        radius: 0.0,
+        spot_size_deg: None,
+        spot_blend: None,
+        range: None,
+        cast_shadows: false,
+        area: Some([1.0, 1.0]),
+    }];
+    let raster = raster(&bake, &scene);
+    let page = 0_u32;
+    let index = find_texel(&raster, page);
+    let texel = raster.texels[index];
+    let triangle = &raster.triangles[texel.triangle as usize];
+    let report = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
+    let actual = report.radiance[page as usize];
+
+    // Independent NEE-only Monte Carlo of the same one-bounce integral.
+    let set = LightSet::build(&bake, [0.0; 3]);
+    let light = &set.lights[0];
+    let albedo = scene.materials[0].base_color;
+    let ceiling_normal = [0.0, -1.0, 0.0];
+    let floor_normal = [0.0, 1.0, 0.0];
+    let cpu_samples = 262_144_u32;
+    let mut sums = [0.0_f64; 3];
+    let mut accepted = 0_u64;
+    for path in 0..cpu_samples {
+        let Some(weights) = primary_weights(
+            bake.settings.seed,
+            raster.width,
+            raster.height,
+            page,
+            triangle.uvs,
+            path,
+            0,
+        ) else {
+            continue;
+        };
+        accepted += 1;
+        let point = triangle_point(&triangle.positions, weights);
+        let mut rng = Random::new(sample_state(0x00C0_FFEE, path));
+        let (direction, _) = tandoor_core::light::sample_cosine_hemisphere(
+            floor_normal,
+            rng.uniform(),
+            rng.uniform(),
+        );
+        if direction[1] <= 1e-6 || direction[1].is_nan() {
+            continue;
+        }
+        let t = (height - point[1]) / direction[1];
+        if t <= 0.0 || t.is_nan() {
+            continue;
+        }
+        let hit = add(point, mul(direction, t));
+        let Some(sample) = light.sample(hit, ceiling_normal, rng.uniform(), rng.uniform(), false)
+        else {
+            continue;
+        };
+        let contribution = light.sampled_contribution_over_pi(hit, ceiling_normal, &sample);
+        for channel in 0..3 {
+            sums[channel] += f64::from(albedo[channel]) * f64::from(contribution[channel]);
+        }
+    }
+    assert!(accepted > u64::from(cpu_samples) * 9 / 10);
+    let expected = sums.map(|sum| (sum / accepted as f64) as f32);
+    for channel in 0..3 {
+        let tolerance = (expected[channel] * 0.04).max(1e-4);
+        assert!(
+            (actual[channel] - expected[channel]).abs() <= tolerance,
+            "channel {channel}: GPU {actual:?} against NEE-only reference {expected:?}"
+        );
     }
 }
 
@@ -3366,7 +3581,7 @@ fn the_indirect_pass_averages_every_kind_over_the_full_footprint() {
     assert_eq!(raster.valid_texels(), 16);
 
     let set = LightSet::build(&bake, [0.0; 3]);
-    assert_eq!(set.used_kinds, vec![0, 1]);
+    assert_eq!(set.tree.emitters.len(), 2);
     let report = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
 
     let albedo = scene.materials[0].base_color;
@@ -3397,7 +3612,10 @@ fn the_indirect_pass_averages_every_kind_over_the_full_footprint() {
         let expected = expected.map(|value| (value / count) as f32);
         let actual = report.radiance[page as usize];
         for channel in 0..3 {
-            let tolerance = (expected[channel] * 0.01).max(1e-4);
+            // The tree weights each light by its geometry importance and the
+            // average energy; a single colour channel can carry twice the
+            // estimator variance of the stratified old sampler.
+            let tolerance = (expected[channel] * 0.025).max(1e-4);
             assert!(
                 (actual[channel] - expected[channel]).abs() <= tolerance,
                 "texel {page} channel {channel}: {actual:?} against full-footprint mean {expected:?}"

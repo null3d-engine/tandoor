@@ -67,8 +67,28 @@ struct Light {
     params: vec4f,
     // x casts shadows, y range, z area width, w area height.
     params2: vec4f,
-    // x selection weight, y spare, z extent (0 delta, 1 sphere, 2 rect).
+    // x indirect tree emitter index, y spare, z extent (0 delta, 1 sphere,
+    // 2 rect), w spare.
     params3: vec4f,
+};
+
+struct LightTreeNode {
+    // xyz bounding minimum, w energy.
+    bbox_min: vec4f,
+    // xyz bounding maximum, w theta_o.
+    bbox_max: vec4f,
+    // xyz cone axis, w theta_e.
+    bcone_axis: vec4f,
+    // x node type (0 inner, 1 leaf, 2 distant), y left or first emitter,
+    // z right or emitter count, w bit trail.
+    link: vec4u,
+};
+
+struct LightTreeEmitter {
+    // x energy, y theta_o, z theta_e.
+    cone_energy: vec4f,
+    // x light index, y bit trail.
+    info: vec4u,
 };
 
 struct Uniforms {
@@ -108,8 +128,10 @@ struct Uniforms {
     debug_record_limit: u32,
     // One when a path may carry specular transport.
     specular_transport: u32,
+    light_tree_root: u32,
+    direct_tree_root: u32,
+    finite_light_count: u32,
     padding0: u32,
-    padding1: u32,
 };
 
 /// The per-texel sample-batch accumulators, one set for each of four kinds.
@@ -182,11 +204,10 @@ struct ProbeHit {
 @group(0) @binding(6) var<storage, read_write> rays: atomic<u32>;
 @group(0) @binding(9) var<storage, read> probe_rays: array<ProbeRay>;
 @group(0) @binding(10) var<storage, read_write> probe_hits: array<ProbeHit>;
-// Two entries for each kind: the first index in the order, then the count.
-@group(0) @binding(13) var<storage, read> kind_info: array<u32>;
-// The light indices grouped by kind, followed at the light count by the
-// direct-pass light indices.
-@group(0) @binding(14) var<storage, read> kind_order: array<u32>;
+// The flattened Cycles light tree nodes for the indirect and direct trees.
+@group(0) @binding(13) var<storage, read> light_tree_nodes: array<LightTreeNode>;
+// The flattened light tree emitters for the indirect and direct trees.
+@group(0) @binding(14) var<storage, read> light_tree_emitters: array<LightTreeEmitter>;
 // One texture array for each side bucket of each colour role. A material's
 // bucket index selects the array; a slot that no bucket fills binds a white
 // one-layer stand-in.
@@ -316,16 +337,6 @@ fn spot_attenuation(cos_cone: f32, cos_outer: f32, blend_width: f32) -> f32 {
     }
     let x = clamp((cos_cone - cos_outer) * blend_width, 0.0, 1.0);
     return x * x * (3.0 - 2.0 * x);
-}
-
-/// The engine's range window: one inside the cut, falling to zero at the cut.
-fn range_window(center_distance: f32, range: f32) -> f32 {
-    if range <= 0.0 {
-        return 1.0;
-    }
-    let ratio = center_distance / range;
-    let inner = clamp(1.0 - ratio * ratio * ratio * ratio, 0.0, 1.0);
-    return inner * inner;
 }
 
 // The watertight ray-triangle test. The software path walks the hierarchy
@@ -580,89 +591,1127 @@ fn trace_path(
     return trace_path_ray(origin, direction, t_max, mask, excluded_triangle);
 }
 
-/// Sample a point on a light's emitter.
-fn sample_emitter(index: u32, u1: f32, u2: f32) -> vec3f {
+const NO_TREE_ROOT: u32 = 0xFFFFFFFFu;
+
+fn safe_normalize_or(value: vec3f, fallback: vec3f) -> vec3f {
+    let magnitude = length(value);
+    if magnitude < 1e-12 {
+        return fallback;
+    }
+    return value * (1.0 / magnitude);
+}
+
+fn sin_from_cos(cosine: f32) -> f32 {
+    return sqrt(max(0.0, 1.0 - cosine * cosine));
+}
+
+fn cos_from_sin(sine: f32) -> f32 {
+    return sqrt(max(0.0, 1.0 - sine * sine));
+}
+
+fn sin_sqr_to_one_minus_cos(sine_sq: f32) -> f32 {
+    let value = clamp(sine_sq, 0.0, 1.0);
+    return value / (1.0 + sqrt(max(0.0, 1.0 - value)));
+}
+
+struct OrthoBasis {
+    tangent: vec3f,
+    bitangent: vec3f,
+};
+
+fn orthonormals_normalized(normal: vec3f) -> OrthoBasis {
+    let helper = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(normal.x) > 0.9);
+    let tangent = safe_normalize_or(cross(helper, normal), vec3f(1.0, 0.0, 0.0));
+    let bitangent = cross(normal, tangent);
+    return OrthoBasis(tangent, bitangent);
+}
+
+fn area_basis(normal_in: vec3f) -> OrthoBasis {
+    let normal = safe_normalize_or(normal_in, vec3f(0.0, -1.0, 0.0));
+    return orthonormals_normalized(normal);
+}
+
+struct UnitLen {
+    direction: vec3f,
+    distance: f32,
+};
+
+fn unit_len(value: vec3f) -> UnitLen {
+    let magnitude = length(value);
+    if magnitude > 0.0 {
+        return UnitLen(value / magnitude, magnitude);
+    }
+    return UnitLen(vec3f(0.0), 0.0);
+}
+
+struct DirectionPdf {
+    direction: vec3f,
+    pdf: f32,
+};
+
+struct ConeSample {
+    direction: vec3f,
+    cos_theta: f32,
+    pdf: f32,
+};
+
+fn sample_uniform_cone(
+    axis: vec3f,
+    one_minus_cos_angle: f32,
+    u1: f32,
+    u2: f32,
+) -> ConeSample {
+    if one_minus_cos_angle > 0.0 {
+        let radius = sqrt(clamp(u1, 0.0, 1.0));
+        let phi = 2.0 * PI * clamp(u2, 0.0, 1.0);
+        let x = radius * cos(phi);
+        let y = radius * sin(phi);
+        let r2 = x * x + y * y;
+        let cos_theta = 1.0 - r2 * one_minus_cos_angle;
+        let scale_factor = sqrt(max(0.0, one_minus_cos_angle * (2.0 - one_minus_cos_angle * r2)));
+        let basis = orthonormals_normalized(axis);
+        let direction = safe_normalize_or(
+            basis.tangent * (x * scale_factor)
+                + basis.bitangent * (y * scale_factor)
+                + axis * cos_theta,
+            axis,
+        );
+        return ConeSample(direction, cos_theta, 1.0 / (2.0 * PI * one_minus_cos_angle));
+    }
+    return ConeSample(axis, 1.0, 1.0);
+}
+
+fn sample_uniform_sphere(u1: f32, u2: f32) -> vec3f {
+    let z = 1.0 - 2.0 * clamp(u1, 0.0, 1.0);
+    let radius = sqrt(max(0.0, 1.0 - z * z));
+    let phi = 2.0 * PI * clamp(u2, 0.0, 1.0);
+    return vec3f(radius * cos(phi), radius * sin(phi), z);
+}
+
+fn sample_cosine_hemisphere(normal: vec3f, u1: f32, u2: f32) -> DirectionPdf {
+    let u = clamp(u1, 0.0, 1.0);
+    let radius = sqrt(u);
+    let phi = 2.0 * PI * clamp(u2, 0.0, 1.0);
+    let x = radius * cos(phi);
+    let y = radius * sin(phi);
+    let z = sqrt(max(0.0, 1.0 - u));
+    let basis = orthonormals_normalized(normal);
+    let direction = safe_normalize_or(
+        basis.tangent * x + basis.bitangent * y + normal * z,
+        normal,
+    );
+    return DirectionPdf(direction, z / PI);
+}
+
+fn power_heuristic(primary: f32, secondary: f32) -> f32 {
+    let primary_sq = primary * primary;
+    let secondary_sq = secondary * secondary;
+    let total = primary_sq + secondary_sq;
+    if total > 0.0 {
+        return primary_sq / total;
+    }
+    return 0.0;
+}
+
+fn light_tree_importance(
+    normal: vec3f,
+    has_transmission: bool,
+    point_to_centroid: vec3f,
+    cos_theta_u: f32,
+    bcone_axis: vec3f,
+    theta_o: f32,
+    theta_e: f32,
+    max_distance: f32,
+    min_distance: f32,
+    energy: f32,
+) -> vec2f {
+    let sin_theta_u = sin_from_cos(cos_theta_u);
+    let raw_cosine = dot(point_to_centroid, normal);
+    let cos_theta_i = select(raw_cosine, abs(raw_cosine), has_transmission);
+    let sin_theta_i = sin_from_cos(cos_theta_i);
+    let cos_min_incidence_angle = select(
+        cos_theta_i * cos_theta_u + sin_theta_i * sin_theta_u,
+        1.0,
+        cos_theta_i >= cos_theta_u,
+    );
+    if !has_transmission && cos_min_incidence_angle < 0.0 {
+        return vec2f(0.0);
+    }
+    let cos_max_incidence_angle = max(
+        cos_theta_i * cos_theta_u - sin_theta_i * sin_theta_u,
+        0.0,
+    );
+    let opposite = -point_to_centroid;
+    var cos_theta = 1.0;
+    var sin_theta = 0.0;
+    if !all(bcone_axis == opposite) {
+        cos_theta = dot(bcone_axis, opposite);
+        sin_theta = sin_from_cos(cos_theta);
+    }
+    let cos_theta_minus_theta_u = cos_theta * cos_theta_u + sin_theta * sin_theta_u;
+    let cos_theta_o = cos(theta_o);
+    let sin_theta_o = sin(theta_o);
+    var cos_min_outgoing_angle = 0.0;
+    if cos_theta >= cos_theta_u || cos_theta_minus_theta_u >= cos_theta_o {
+        cos_min_outgoing_angle = 1.0;
+    } else if theta_o + theta_e > PI || cos_theta_minus_theta_u > cos(theta_o + theta_e) {
+        let sin_theta_minus_theta_u = sin_from_cos(cos_theta_minus_theta_u);
+        cos_min_outgoing_angle = cos_theta_minus_theta_u * cos_theta_o
+            + sin_theta_minus_theta_u * sin_theta_o;
+    } else {
+        return vec2f(0.0);
+    }
+    let max_importance = abs(
+        cos_min_incidence_angle * energy * cos_min_outgoing_angle
+            / (min_distance * min_distance),
+    );
+    let cos_theta_plus_theta_u = cos_theta * cos_theta_u - sin_theta * sin_theta_u;
+    var min_importance = 0.0;
+    if !(
+        theta_e - theta_o < 0.0
+        || cos_theta < 0.0
+        || cos_theta_u < 0.0
+        || cos_theta_plus_theta_u < cos(theta_e - theta_o)
+    ) {
+        let sin_theta_plus_theta_u = sin_from_cos(cos_theta_plus_theta_u);
+        let cos_max_outgoing_angle = cos_theta_plus_theta_u * cos_theta_o
+            - sin_theta_plus_theta_u * sin_theta_o;
+        min_importance = abs(
+            cos_max_incidence_angle * energy * cos_max_outgoing_angle
+                / (max_distance * max_distance),
+        );
+    }
+    return vec2f(max_importance, min_importance);
+}
+
+fn light_tree_node_importance(
+    node: LightTreeNode,
+    point: vec3f,
+    normal: vec3f,
+    has_transmission: bool,
+) -> vec2f {
+    let theta_o = node.bbox_max.w;
+    let theta_e = node.bcone_axis.w;
+    let energy = node.bbox_min.w;
+    let axis = node.bcone_axis.xyz;
+    if node.link.x == 2u {
+        return light_tree_importance(
+            normal,
+            has_transmission,
+            -axis,
+            cos(theta_o + theta_e),
+            axis,
+            theta_o,
+            theta_e,
+            1.0,
+            1.0,
+            energy,
+        );
+    }
+    let bbox_min = node.bbox_min.xyz;
+    let bbox_max = node.bbox_max.xyz;
+    let centroid = 0.5 * (bbox_min + bbox_max);
+    let extent = bbox_max - centroid;
+    let visible = has_transmission
+        || (dot(normal, centroid - point) + dot(abs(normal), abs(extent)) > 0.0);
+    if !visible {
+        return vec2f(0.0);
+    }
+    let offset = centroid - point;
+    let unit = unit_len(offset);
+    let distance_sq = dot(offset, offset);
+    let radius = bbox_max - centroid;
+    let radius_sq = dot(radius, radius);
+    let cos_theta_u = select(
+        sqrt(max(0.0, 1.0 - radius_sq / max(distance_sq, 1e-30))),
+        -1.0,
+        distance_sq <= radius_sq,
+    );
+    let distance = max(unit.distance, 0.5 * length(centroid - bbox_max));
+    return light_tree_importance(
+        normal,
+        has_transmission,
+        unit.direction,
+        cos_theta_u,
+        axis,
+        theta_o,
+        theta_e,
+        distance,
+        distance,
+        energy,
+    );
+}
+
+fn light_tree_emitter_importance(
+    emitter_index: u32,
+    point: vec3f,
+    normal: vec3f,
+    has_transmission: bool,
+) -> vec2f {
+    let emitter = light_tree_emitters[emitter_index];
+    let light = lights[emitter.info.x];
+    let kind = u32(light.params.x);
+    let theta_o = emitter.cone_energy.y;
+    let theta_e = emitter.cone_energy.z;
+    let energy = emitter.cone_energy.x;
+    if kind == 2u {
+        let toward_light = safe_normalize_or(light.direction.xyz, vec3f(0.0, 0.0, 1.0));
+        return light_tree_importance(
+            normal,
+            has_transmission,
+            toward_light,
+            cos(theta_o + theta_e),
+            -toward_light,
+            theta_o,
+            theta_e,
+            1.0,
+            1.0,
+            energy,
+        );
+    }
+    let centroid = light.position.xyz;
+    let radius = max(light.position.w, 0.0);
+    let axis = select(
+        safe_normalize_or(light.direction.xyz, vec3f(0.0, -1.0, 0.0)),
+        safe_normalize_or(point - centroid, vec3f(0.0, 0.0, 1.0)),
+        kind == 0u,
+    );
+    let unit = unit_len(centroid - point);
+    let point_to_centroid = unit.direction;
+    let min_distance = unit.distance;
+    let is_sphere = radius > 0.0 && (kind == 0u || kind == 1u);
+    var max_distance = min_distance;
+    var min_param_distance = min_distance;
+    var cos_theta_u = 0.0;
+    if kind == 0u {
+        if is_sphere {
+            if min_distance > radius {
+                cos_theta_u = cos_from_sin(radius / min_distance);
+                max_distance = min_distance / max(cos_theta_u, 1e-30);
+            } else {
+                cos_theta_u = -1.0;
+                max_distance = radius / 1.4142135623730951;
+                min_param_distance = max_distance;
+            }
+        } else {
+            let hypotenuse = sqrt(radius * radius + min_distance * min_distance);
+            cos_theta_u = select(1.0, min_distance / hypotenuse, hypotenuse > 0.0);
+            max_distance = hypotenuse;
+        }
+        return light_tree_importance(
+            normal,
+            has_transmission,
+            point_to_centroid,
+            cos_theta_u,
+            axis,
+            0.0,
+            theta_e,
+            max_distance,
+            min_param_distance,
+            energy,
+        );
+    }
+    if kind == 1u {
+        if is_sphere {
+            if min_distance > radius {
+                cos_theta_u = cos_from_sin(radius / min_distance);
+                max_distance = min_distance / max(cos_theta_u, 1e-30);
+            } else {
+                cos_theta_u = -1.0;
+                max_distance = radius / 1.4142135623730951;
+                min_param_distance = max_distance;
+            }
+        } else {
+            let hypotenuse = sqrt(radius * radius + min_distance * min_distance);
+            cos_theta_u = select(1.0, min_distance / hypotenuse, hypotenuse > 0.0);
+            max_distance = hypotenuse;
+        }
+        let cos_axis_point = dot(axis, -point_to_centroid);
+        let cos_min_outgoing_angle = cos(max(
+            0.0,
+            acos(clamp(cos_axis_point, -1.0, 1.0))
+                - acos(clamp(cos_theta_u, -1.0, 1.0)),
+        ));
+        let spot_energy = energy
+            * spot_attenuation(
+                cos_min_outgoing_angle,
+                cos(theta_e),
+                light.params.z,
+            );
+        return light_tree_importance(
+            normal,
+            has_transmission,
+            point_to_centroid,
+            cos_theta_u,
+            axis,
+            theta_o,
+            theta_e,
+            max_distance,
+            min_param_distance,
+            spot_energy,
+        );
+    }
+    // Area light.
+    let basis = area_basis(light.direction.xyz);
+    let extent_u = basis.tangent * light.params2.z;
+    let extent_v = basis.bitangent * light.params2.w;
+    var bound_cos = 3.402823466e+38;
+    for (var corner = 0u; corner < 4u; corner = corner + 1u) {
+        let su = select(-0.5, 0.5, (corner & 1u) != 0u);
+        let sv = select(-0.5, 0.5, (corner & 2u) != 0u);
+        let corner_point = centroid + extent_u * su + extent_v * sv;
+        let corner_unit = unit_len(corner_point - point);
+        bound_cos = min(bound_cos, dot(point_to_centroid, corner_unit.direction));
+        max_distance = max(max_distance, corner_unit.distance);
+    }
+    let front_facing = dot(axis, point_to_centroid) < 0.0;
+    let above_surface = dot(normal, centroid - point)
+        + abs(dot(normal, extent_u))
+        + abs(dot(normal, extent_v))
+        > 0.0;
+    if !(front_facing && above_surface) {
+        return vec2f(0.0);
+    }
+    return light_tree_importance(
+        normal,
+        has_transmission,
+        point_to_centroid,
+        bound_cos,
+        axis,
+        theta_o,
+        theta_e,
+        max_distance,
+        min_param_distance,
+        energy,
+    );
+}
+
+fn light_tree_child_importance(
+    node_index: u32,
+    point: vec3f,
+    normal: vec3f,
+    has_transmission: bool,
+) -> vec2f {
+    let node = light_tree_nodes[node_index];
+    if node.link.x == 0u {
+        return light_tree_node_importance(node, point, normal, has_transmission);
+    }
+    let first = node.link.y;
+    let count = node.link.z;
+    if count == 1u {
+        return light_tree_emitter_importance(first, point, normal, has_transmission);
+    }
+    if count != 0u {
+        return light_tree_node_importance(node, point, normal, has_transmission);
+    }
+    return vec2f(0.0);
+}
+
+fn light_tree_left_probability(
+    left_index: u32,
+    right_index: u32,
+    point: vec3f,
+    normal: vec3f,
+    has_transmission: bool,
+) -> f32 {
+    let left = light_tree_child_importance(left_index, point, normal, has_transmission);
+    let right = light_tree_child_importance(right_index, point, normal, has_transmission);
+    let total_max = left.x + right.x;
+    if total_max == 0.0 {
+        return -1.0;
+    }
+    let probability_max = left.x / total_max;
+    let total_min = left.y + right.y;
+    var probability_min = 0.0;
+    if total_min > 0.0 {
+        probability_min = left.y / total_min;
+    } else {
+        probability_min = 0.5
+            * (select(0.0, 1.0, left.x > 0.0) + select(0.0, 1.0, right.x == 0.0));
+    }
+    return 0.5 * (probability_max + probability_min);
+}
+
+fn sample_reservoir(
+    current_index: i32,
+    current_weight: f32,
+    selected_index: ptr<function, i32>,
+    selected_weight: ptr<function, f32>,
+    total_weight: ptr<function, f32>,
+    rand: ptr<function, f32>,
+) {
+    if !(current_weight > 0.0) {
+        return;
+    }
+    *total_weight = *total_weight + current_weight;
+    if *selected_index == -1 {
+        *selected_index = current_index;
+        *selected_weight = current_weight;
+        return;
+    }
+    let threshold = current_weight / *total_weight;
+    if *rand <= threshold {
+        *selected_index = current_index;
+        *selected_weight = current_weight;
+        *rand = *rand / threshold;
+    } else {
+        *rand = (*rand - threshold) / (1.0 - threshold);
+    }
+    *rand = clamp(*rand, 0.0, 1.0);
+}
+
+fn popcount_bits(value: u32) -> u32 {
+    var bits = value;
+    var count = 0u;
+    loop {
+        if bits == 0u {
+            break;
+        }
+        count = count + (bits & 1u);
+        bits = bits >> 1u;
+    }
+    return count;
+}
+
+struct EmitterSelection {
+    index: i32,
+    factor: f32,
+};
+
+fn light_tree_cluster_select_emitter(
+    first: u32,
+    count: u32,
+    point: vec3f,
+    normal: vec3f,
+    has_transmission: bool,
+    rand: ptr<function, f32>,
+) -> EmitterSelection {
+    var selected_max = 0.0;
+    var selected_min = 0.0;
+    var total_max = 0.0;
+    var total_min = 0.0;
+    var selected_index = -1;
+    let sample_max = *rand > 0.5;
+    if count > 1u {
+        *rand = *rand * 2.0 - select(0.0, 1.0, sample_max);
+    }
+    var has_importance = 0u;
+    for (var offset = 0u; offset < count; offset = offset + 1u) {
+        let current = first + offset;
+        let importance = light_tree_emitter_importance(current, point, normal, has_transmission);
+        let current_i = i32(current);
+        if sample_max {
+            sample_reservoir(
+                current_i,
+                importance.x,
+                &selected_index,
+                &selected_max,
+                &total_max,
+                rand,
+            );
+        } else {
+            sample_reservoir(
+                current_i,
+                importance.y,
+                &selected_index,
+                &selected_min,
+                &total_min,
+                rand,
+            );
+        }
+        if selected_index == current_i {
+            if sample_max {
+                selected_min = importance.y;
+            } else {
+                selected_max = importance.x;
+            }
+        }
+        if sample_max {
+            total_min = total_min + importance.y;
+        } else {
+            total_max = total_max + importance.x;
+        }
+        if importance.x > 0.0 {
+            has_importance = has_importance | (1u << offset);
+        }
+    }
+    if has_importance == 0u {
+        return EmitterSelection(-1, 0.0);
+    }
+    if total_min == 0.0 {
+        if sample_max {
+            selected_min = 1.0;
+            total_min = f32(popcount_bits(has_importance));
+        } else {
+            selected_index = -1;
+            var bits = has_importance;
+            for (var offset = 0u; offset < count; offset = offset + 1u) {
+                let current = first + offset;
+                let weight = f32(bits & 1u);
+                sample_reservoir(
+                    i32(current),
+                    weight,
+                    &selected_index,
+                    &selected_min,
+                    &total_min,
+                    rand,
+                );
+                bits = bits >> 1u;
+            }
+            let importance = light_tree_emitter_importance(
+                u32(selected_index),
+                point,
+                normal,
+                has_transmission,
+            );
+            selected_max = importance.x;
+        }
+    }
+    let factor = 0.5
+        * (selected_max / total_max + selected_min / total_min);
+    return EmitterSelection(selected_index, factor);
+}
+
+struct LightTreeSelection {
+    light_index: u32,
+    emitter_index: u32,
+    pdf: f32,
+    valid: u32,
+};
+
+fn invalid_tree_selection() -> LightTreeSelection {
+    return LightTreeSelection(0u, 0u, 0.0, 0u);
+}
+
+fn light_tree_sample(
+    root: u32,
+    rand: f32,
+    point: vec3f,
+    normal: vec3f,
+    has_transmission: bool,
+) -> LightTreeSelection {
+    if root == NO_TREE_ROOT {
+        return invalid_tree_selection();
+    }
+    var node_index = root;
+    var rand_selection = rand;
+    var pdf_leaf = 1.0;
+    var pdf_selection = 1.0;
+    loop {
+        let node = light_tree_nodes[node_index];
+        if node.link.x == 0u {
+            let left = node.link.y;
+            let right = node.link.z;
+            let left_probability = light_tree_left_probability(
+                left,
+                right,
+                point,
+                normal,
+                has_transmission,
+            );
+            if left_probability < 0.0 {
+                return invalid_tree_selection();
+            }
+            var selected = i32(left);
+            var discarded_weight = 0.0;
+            var total = left_probability;
+            sample_reservoir(
+                i32(right),
+                1.0 - left_probability,
+                &selected,
+                &discarded_weight,
+                &total,
+                &rand_selection,
+            );
+            let go_left = selected == i32(left);
+            node_index = select(right, left, go_left);
+            pdf_leaf = pdf_leaf * select(1.0 - left_probability, left_probability, go_left);
+        } else {
+            let first = node.link.y;
+            let count = node.link.z;
+            let choice = light_tree_cluster_select_emitter(
+                first,
+                count,
+                point,
+                normal,
+                has_transmission,
+                &rand_selection,
+            );
+            if choice.index < 0 {
+                return invalid_tree_selection();
+            }
+            pdf_selection = pdf_selection * choice.factor;
+            let emitter = light_tree_emitters[u32(choice.index)];
+            return LightTreeSelection(
+                emitter.info.x,
+                u32(choice.index),
+                pdf_selection * pdf_leaf,
+                1u,
+            );
+        }
+    }
+    return invalid_tree_selection();
+}
+
+fn light_tree_pdf(
+    root: u32,
+    point: vec3f,
+    normal: vec3f,
+    has_transmission: bool,
+    target_emitter: u32,
+) -> f32 {
+    if root == NO_TREE_ROOT {
+        return 0.0;
+    }
+    let target_data = light_tree_emitters[target_emitter];
+    var bit_trail = target_data.info.y;
+    var node_index = root;
+    var pdf = 1.0;
+    loop {
+        let node = light_tree_nodes[node_index];
+        if node.link.x == 0u {
+            let left = node.link.y;
+            let right = node.link.z;
+            let left_probability = light_tree_left_probability(
+                left,
+                right,
+                point,
+                normal,
+                has_transmission,
+            );
+            if left_probability < 0.0 {
+                return 0.0;
+            }
+            let go_left = (bit_trail & 1u) == 0u;
+            bit_trail = bit_trail >> 1u;
+            node_index = select(right, left, go_left);
+            pdf = pdf * select(1.0 - left_probability, left_probability, go_left);
+            if pdf == 0.0 {
+                return 0.0;
+            }
+        } else {
+            let first = node.link.y;
+            let count = node.link.z;
+            var target_max = 0.0;
+            var target_min = 0.0;
+            var total_max = 0.0;
+            var total_min = 0.0;
+            var num_has = 0u;
+            for (var offset = 0u; offset < count; offset = offset + 1u) {
+                let emitter = first + offset;
+                let importance = light_tree_emitter_importance(
+                    emitter,
+                    point,
+                    normal,
+                    has_transmission,
+                );
+                if importance.x > 0.0 {
+                    num_has = num_has + 1u;
+                }
+                if emitter == target_emitter {
+                    target_max = importance.x;
+                    target_min = importance.y;
+                }
+                total_max = total_max + importance.x;
+                total_min = total_min + importance.y;
+            }
+            if target_max > 0.0 {
+                let min_factor = select(
+                    1.0 / f32(num_has),
+                    target_min / total_min,
+                    total_min > 0.0,
+                );
+                pdf = pdf * 0.5 * (target_max / total_max + min_factor);
+            } else {
+                return 0.0;
+            }
+            return pdf;
+        }
+    }
+    return 0.0;
+}
+
+struct EmitterSample {
+    position: vec3f,
+    direction: vec3f,
+    distance: f32,
+    emitter_normal: vec3f,
+    pdf: f32,
+    eval_fac: f32,
+    attenuation: f32,
+    valid: u32,
+};
+
+fn invalid_emitter_sample() -> EmitterSample {
+    return EmitterSample(
+        vec3f(0.0),
+        vec3f(0.0),
+        0.0,
+        vec3f(0.0),
+        0.0,
+        0.0,
+        0.0,
+        0u,
+    );
+}
+
+fn sample_delta_light(
+    light: Light,
+    point: vec3f,
+    kind: u32,
+) -> EmitterSample {
+    let delta = light.position.xyz - point;
+    let distance_squared = dot(delta, delta);
+    if distance_squared < 1e-12 {
+        return invalid_emitter_sample();
+    }
+    let distance = sqrt(distance_squared);
+    let direction = delta / distance;
+    var attenuation = 1.0;
+    if kind == 1u {
+        let cone_cosine = dot(-direction, light.direction.xyz);
+        attenuation = spot_attenuation(cone_cosine, light.params.y, light.params.z);
+        if attenuation <= 0.0 {
+            return invalid_emitter_sample();
+        }
+    }
+    return EmitterSample(
+        light.position.xyz,
+        direction,
+        distance,
+        -direction,
+        distance_squared,
+        1.0 / (4.0 * PI),
+        attenuation,
+        1u,
+    );
+}
+
+fn sample_sphere_light(
+    light: Light,
+    point: vec3f,
+    normal: vec3f,
+    u1: f32,
+    u2: f32,
+    has_transmission: bool,
+    kind: u32,
+) -> EmitterSample {
+    let radius = light.position.w;
+    if radius <= 0.0 {
+        return invalid_emitter_sample();
+    }
+    let r_sq = radius * radius;
+    let light_to_point = point - light.position.xyz;
+    let d_sq = dot(light_to_point, light_to_point);
+    if d_sq < 1e-12 {
+        return invalid_emitter_sample();
+    }
+    let d = sqrt(d_sq);
+    let light_n = light_to_point / d;
+    let eval_fac = 1.0 / (4.0 * PI * PI * r_sq);
+    if d_sq > r_sq {
+        let one_minus_cos = sin_sqr_to_one_minus_cos(r_sq / d_sq);
+        let cone = sample_uniform_cone(-light_n, one_minus_cos, u1, u2);
+        let inside = max(r_sq - d_sq + d_sq * cone.cos_theta * cone.cos_theta, 0.0);
+        let t = d * cone.cos_theta - sqrt(inside);
+        if !(t > 0.0) {
+            return invalid_emitter_sample();
+        }
+        let hit = point + cone.direction * t;
+        let emitter_normal = safe_normalize_or(hit - light.position.xyz, cone.direction);
+        let position = light.position.xyz + emitter_normal * radius;
+        var attenuation = 1.0;
+        if kind == 1u {
+            let cone_cosine = dot(-cone.direction, light.direction.xyz);
+            attenuation = spot_attenuation(cone_cosine, light.params.y, light.params.z);
+            if attenuation <= 0.0 {
+                return invalid_emitter_sample();
+            }
+        }
+        return EmitterSample(
+            position,
+            cone.direction,
+            t,
+            emitter_normal,
+            cone.pdf,
+            eval_fac,
+            attenuation,
+            1u,
+        );
+    }
+    var direction: vec3f;
+    var pdf: f32;
+    if has_transmission {
+        direction = sample_uniform_sphere(u1, u2);
+        pdf = 1.0 / (4.0 * PI);
+    } else {
+        let sampled = sample_cosine_hemisphere(normal, u1, u2);
+        direction = sampled.direction;
+        pdf = sampled.pdf;
+    }
+    let cos_theta = -dot(direction, light_n);
+    let inside = max(r_sq - d_sq + d_sq * cos_theta * cos_theta, 0.0);
+    let t = d * cos_theta + sqrt(inside);
+    if !(t > 0.0) {
+        return invalid_emitter_sample();
+    }
+    let hit = point + direction * t;
+    let emitter_normal = safe_normalize_or(hit - light.position.xyz, direction);
+    let position = light.position.xyz + emitter_normal * radius;
+    return EmitterSample(
+        position,
+        direction,
+        t,
+        emitter_normal,
+        pdf,
+        eval_fac,
+        1.0,
+        1u,
+    );
+}
+
+fn sample_rectangle_light(
+    light: Light,
+    point: vec3f,
+    u1: f32,
+    u2: f32,
+) -> EmitterSample {
+    let area = light.params2.z * light.params2.w;
+    if area <= 0.0 {
+        return invalid_emitter_sample();
+    }
+    let basis = area_basis(light.direction.xyz);
+    let position = light.position.xyz
+        + basis.tangent * ((u1 - 0.5) * light.params2.z)
+        + basis.bitangent * ((u2 - 0.5) * light.params2.w);
+    let delta = position - point;
+    let distance_squared = dot(delta, delta);
+    if distance_squared < 1e-12 {
+        return invalid_emitter_sample();
+    }
+    let distance = sqrt(distance_squared);
+    let direction = delta / distance;
+    let emitter_normal = safe_normalize_or(light.direction.xyz, vec3f(0.0, -1.0, 0.0));
+    let emitter_cosine = dot(emitter_normal, -direction);
+    if emitter_cosine <= 0.0 {
+        return invalid_emitter_sample();
+    }
+    let pdf = distance_squared / (area * emitter_cosine);
+    return EmitterSample(
+        position,
+        direction,
+        distance,
+        emitter_normal,
+        pdf,
+        1.0 / (PI * area),
+        1.0,
+        1u,
+    );
+}
+
+fn sample_emitter(
+    index: u32,
+    point: vec3f,
+    normal: vec3f,
+    u1: f32,
+    u2: f32,
+    has_transmission: bool,
+) -> EmitterSample {
     let light = lights[index];
+    let kind = u32(light.params.x);
     let extent = u32(light.params3.z);
-    if extent == 1u {
-        let z = 1.0 - 2.0 * u1;
-        let radius = sqrt(max(1.0 - z * z, 0.0));
-        let phi = 2.0 * PI * u2;
-        return light.position.xyz
-            + light.position.w * vec3f(radius * cos(phi), radius * sin(phi), z);
+    if light.params.w <= 0.0 {
+        return invalid_emitter_sample();
     }
-    if extent == 2u {
-        let normal = normalize(light.direction.xyz);
-        let helper = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(normal.x) > 0.9);
-        let u = normalize(cross(helper, normal));
-        let v = cross(normal, u);
-        return light.position.xyz
-            + u * ((u1 - 0.5) * light.params2.z)
-            + v * ((u2 - 0.5) * light.params2.w);
+    if kind == 3u && extent == 0u {
+        return invalid_emitter_sample();
     }
-    return light.position.xyz;
+    let clamped_u1 = clamp(u1, 0.0, 1.0);
+    let clamped_u2 = clamp(u2, 0.0, 1.0);
+    if kind == 2u {
+        let direction = safe_normalize_or(light.direction.xyz, vec3f(0.0, 0.0, 1.0));
+        return EmitterSample(
+            light.position.xyz,
+            direction,
+            1e30,
+            -direction,
+            1.0,
+            1.0,
+            1.0,
+            1u,
+        );
+    }
+    if (kind == 0u || kind == 1u) && extent == 1u {
+        return sample_sphere_light(
+            light,
+            point,
+            normal,
+            clamped_u1,
+            clamped_u2,
+            has_transmission,
+            kind,
+        );
+    }
+    if kind == 3u && extent == 2u {
+        return sample_rectangle_light(light, point, clamped_u1, clamped_u2);
+    }
+    if kind == 0u || kind == 1u {
+        return sample_delta_light(light, point, kind);
+    }
+    return invalid_emitter_sample();
+}
+
+fn light_emitted(index: u32, sample: EmitterSample) -> vec3f {
+    let light = lights[index];
+    return light.color.rgb * (light.params.w * sample.eval_fac * sample.attenuation);
 }
 
 /// One emitter sample's irradiance over pi at a white receiver.
-fn light_contribution(point: vec3f, normal: vec3f, index: u32, emitter: vec3f) -> vec3f {
+fn light_contribution(
+    point: vec3f,
+    normal: vec3f,
+    index: u32,
+    sample: EmitterSample,
+) -> vec3f {
     let light = lights[index];
-    let kind = u32(light.params.x);
     let watts = light.params.w;
-    if watts <= 0.0 {
+    if watts <= 0.0 || sample.valid == 0u || sample.pdf <= 0.0 {
         return vec3f(0.0);
     }
-    let extent = u32(light.params3.z);
-    if kind == 3u && extent == 0u {
-        return vec3f(0.0);
-    }
-
-    if kind == 2u {
-        let cosine = max(dot(normal, light.direction.xyz), 0.0);
-        return light.color.rgb * (watts / PI) * cosine;
-    }
-
-    let delta = emitter - point;
-    let distance_squared = dot(delta, delta);
-    if distance_squared < 1e-8 {
-        return vec3f(0.0);
-    }
-    let distance = sqrt(distance_squared);
-    let to_light = delta / distance;
-    let cosine = max(dot(normal, to_light), 0.0);
+    let cosine = max(dot(normal, sample.direction), 0.0);
     if cosine <= 0.0 {
         return vec3f(0.0);
     }
-
-    var spot = 1.0;
-    if kind == 1u {
-        let cone_cosine = dot(-to_light, light.direction.xyz);
-        spot = spot_attenuation(cone_cosine, light.params.y, light.params.z);
-        if spot <= 0.0 {
-            return vec3f(0.0);
-        }
-    }
-
-    let window = range_window(length(light.position.xyz - point), light.params2.y);
-    if window <= 0.0 {
-        return vec3f(0.0);
-    }
-
-    var value = 0.0;
-    if extent == 0u {
-        value = watts / (4.0 * PI * PI * distance_squared) * cosine * spot * window;
-    } else {
-        let emitter_normal = select(
-            light.direction.xyz,
-            normalize(emitter - light.position.xyz),
-            extent == 1u,
-        );
-        let emitter_cosine = dot(emitter_normal, -delta / distance);
-        if emitter_cosine <= 0.0 {
-            return vec3f(0.0);
-        }
-        value = watts / (PI * PI) * cosine * emitter_cosine / distance_squared * spot * window;
-    }
+    let value = watts * sample.eval_fac * sample.attenuation * cosine / (PI * sample.pdf);
     return light.color.rgb * value;
+}
+
+fn emitter_pdf_solid(
+    index: u32,
+    point: vec3f,
+    normal: vec3f,
+    emitter_point: vec3f,
+    has_transmission: bool,
+) -> f32 {
+    let light = lights[index];
+    if light.params.w <= 0.0 {
+        return 0.0;
+    }
+    let delta = emitter_point - point;
+    let distance_squared = dot(delta, delta);
+    if distance_squared < 1e-12 {
+        return 0.0;
+    }
+    let distance = sqrt(distance_squared);
+    let direction = delta / distance;
+    let kind = u32(light.params.x);
+    let extent = u32(light.params3.z);
+    if kind == 2u {
+        return 1.0;
+    }
+    if (kind == 0u || kind == 1u) && extent == 1u {
+        let radius = light.position.w;
+        let r_sq = radius * radius;
+        let offset = point - light.position.xyz;
+        let d_sq = dot(offset, offset);
+        if d_sq > r_sq {
+            let one_minus_cos = sin_sqr_to_one_minus_cos(r_sq / d_sq);
+            return 1.0 / (2.0 * PI * one_minus_cos);
+        }
+        if has_transmission {
+            return 1.0 / (4.0 * PI);
+        }
+        return max(dot(normal, direction), 0.0) / PI;
+    }
+    if kind == 3u && extent == 2u {
+        let area = light.params2.z * light.params2.w;
+        if area <= 0.0 {
+            return 0.0;
+        }
+        let emitter_normal = safe_normalize_or(light.direction.xyz, vec3f(0.0, -1.0, 0.0));
+        let emitter_cosine = dot(emitter_normal, -direction);
+        if emitter_cosine <= 0.0 {
+            return 0.0;
+        }
+        return distance_squared / (area * emitter_cosine);
+    }
+    return distance_squared;
+}
+
+struct LampHit {
+    hit: u32,
+    light_index: u32,
+    distance: f32,
+    point: vec3f,
+};
+
+fn intersect_finite_lights(origin: vec3f, direction: vec3f, t_max: f32) -> LampHit {
+    var best = LampHit(0u, 0u, t_max, vec3f(0.0));
+    if uniforms.finite_light_count == 0u {
+        return best;
+    }
+    for (var index = 0u; index < uniforms.light_count; index = index + 1u) {
+        let light = lights[index];
+        let extent = u32(light.params3.z);
+        if extent != 1u && extent != 2u {
+            continue;
+        }
+        if light.params.w <= 0.0
+            || (light.color.r == 0.0 && light.color.g == 0.0 && light.color.b == 0.0)
+        {
+            continue;
+        }
+        if extent == 1u {
+            let radius = light.position.w;
+            if radius <= 0.0 {
+                continue;
+            }
+            let oc = origin - light.position.xyz;
+            let b = dot(oc, direction);
+            let c = dot(oc, oc) - radius * radius;
+            let discriminant = b * b - c;
+            if discriminant < 0.0 {
+                continue;
+            }
+            let root = sqrt(discriminant);
+            var t = -b - root;
+            if t <= PATH_T_MIN {
+                t = -b + root;
+            }
+            if t > PATH_T_MIN && t < best.distance {
+                best = LampHit(
+                    1u,
+                    index,
+                    t,
+                    origin + direction * t,
+                );
+            }
+        } else {
+            let area_u = light.params2.z;
+            let area_v = light.params2.w;
+            if area_u <= 0.0 || area_v <= 0.0 {
+                continue;
+            }
+            let emitter_normal = safe_normalize_or(light.direction.xyz, vec3f(0.0, -1.0, 0.0));
+            let denominator = dot(direction, emitter_normal);
+            if denominator >= 0.0 {
+                continue;
+            }
+            let t = dot(light.position.xyz - origin, emitter_normal) / denominator;
+            if !(t > PATH_T_MIN) || !(t < best.distance) {
+                continue;
+            }
+            let hit_point = origin + direction * t;
+            let basis = area_basis(light.direction.xyz);
+            let relative = hit_point - light.position.xyz;
+            let u = dot(relative, basis.tangent);
+            let v = dot(relative, basis.bitangent);
+            if abs(u) <= 0.5 * area_u && abs(v) <= 0.5 * area_v {
+                best = LampHit(1u, index, t, hit_point);
+            }
+        }
+    }
+    return best;
 }
 
 /// A shadow ray's starting point and whether it ignores the surface it leaves.
@@ -967,51 +2016,6 @@ fn clamp_contribution(value: vec3f) -> vec3f {
     }
     return value;
 }
-
-/// The expected contribution of one light at a point, used to select it.
-///
-/// The value mirrors `LightRecord::selection_weight`: a sun's irradiance, a
-/// point's or spot's inverse square, and an area light's divided square. A spot
-/// that does not reach the point weighs little.
-fn selection_weight_at(point: vec3f, index: u32) -> f32 {
-    let light = lights[index];
-    let watts = light.params.w;
-    if watts <= 0.0 {
-        return 0.0;
-    }
-    let luminance = dot(light.color.rgb, vec3f(0.2126, 0.7152, 0.0722));
-    if luminance <= 0.0 {
-        return 0.0;
-    }
-    let kind = u32(light.params.x);
-    if kind == 3u && u32(light.params3.z) == 0u {
-        return 0.0;
-    }
-    if kind == 2u {
-        return watts * luminance / PI;
-    }
-    let offset = light.position.xyz - point;
-    let distance_squared = max(
-        dot(offset, offset),
-        max(light.position.w * light.position.w, 1e-4),
-    );
-    if kind == 3u {
-        return watts * luminance / (PI * PI * distance_squared);
-    }
-    var weight = watts * luminance / (4.0 * PI * PI * distance_squared);
-    if kind == 1u {
-        let offset_length = length(offset);
-        let to_point = select(normalize(-offset), light.direction.xyz, offset_length < 1e-12);
-        let cone_cosine = dot(to_point, light.direction.xyz);
-        weight = weight * max(spot_attenuation(cone_cosine, light.params.y, light.params.z), 1e-4);
-    }
-    return weight;
-}
-
-struct Choice {
-    index: u32,
-    inverse: f32,
-};
 
 /// Fold one texture coordinate into the unit interval by its wrap mode.
 fn wrap_coordinate(value: f32, mode: u32) -> f32 {
@@ -1680,114 +2684,39 @@ fn ggx_visible_pdf(
         / (4.0 * n_dot_v * GGX_TRUNCATION);
 }
 
-/// The unit direction from a surface point toward a light or its sample.
-fn light_toward(index: u32, point: vec3f, emitter: vec3f) -> vec3f {
-    let light = lights[index];
-    if u32(light.params.x) == 2u {
-        return light.direction.xyz;
-    }
-    return normalize(emitter - point);
-}
-
-/// The expected value of one light at the hit, used to select it.
-///
-/// The diffuse part is the light's irradiance weight. The specular part is
-/// the GGX distribution toward the light times the lobe's energy. The
-/// distribution is a cheap proxy for the full lobe value, so a light near the
-/// mirror direction is chosen often and one sample no longer dominates a
-/// glint.
-fn light_choice_weight(
-    index: u32,
-    point: vec3f,
-    normal: vec3f,
+/// The full BSDF sampling density for a direction at a vertex.
+fn bsdf_direction_pdf(
+    closure: PrincipledClosure,
+    hit_normal: vec3f,
+    spec_normal: vec3f,
+    face_normal: vec3f,
     view: vec3f,
-    diffuse_albedo: vec3f,
-    specular_energy: vec3f,
+    direction: vec3f,
     roughness: f32,
+    specular_pick: f32,
 ) -> f32 {
-    let base = selection_weight_at(point, index);
-    if base <= 0.0 {
-        return 0.0;
-    }
-    let light = lights[index];
-    let incoming = light_toward(index, point, light.position.xyz);
-    let half_sum = incoming + view;
-    var distribution = 0.0;
-    if dot(half_sum, half_sum) > 1e-12 {
-        let half = normalize(half_sum);
-        let n_dot_h = max(dot(normal, half), 0.0);
-        let limited = clamp(roughness, 1e-3, 1.0);
-        let alpha = limited * limited;
-        distribution = ggx_distribution(n_dot_h, alpha * alpha);
-    }
-    let diffuse = dot(diffuse_albedo, LIGHT_LUMA);
-    let specular = PI * distribution * dot(specular_energy, LIGHT_LUMA);
-    return base * max(diffuse + specular, 1e-6);
-}
-
-/// Choose a light of a kind where the light is evaluated.
-///
-/// The choice and the reciprocal density are read at the hit point, so a light
-/// that reaches the hit is sampled in proportion to what it gives there. An
-/// inflated inverse from a distant reference point would let the clamp remove
-/// a light that the scene does see.
-fn choose_light_at_hit(
-    kind: u32,
-    point: vec3f,
-    normal: vec3f,
-    view: vec3f,
-    diffuse_albedo: vec3f,
-    specular_energy: vec3f,
-    roughness: f32,
-    u: f32,
-) -> Choice {
-    let start = kind_info[2u * kind];
-    let count = kind_info[2u * kind + 1u];
-    var total = 0.0;
-    for (var slot = 0u; slot < count; slot = slot + 1u) {
-        total = total
-            + light_choice_weight(
-                kind_order[start + slot],
-                point,
-                normal,
-                view,
-                diffuse_albedo,
-                specular_energy,
-                roughness,
-            );
-    }
-    if total <= 0.0 {
-        return Choice(NO_LIGHT, 0.0);
-    }
-    let threshold = clamp(u, 0.0, 0.999999) * total;
-    var accumulated = 0.0;
-    var chosen = NO_LIGHT;
-    var chosen_weight = 0.0;
-    for (var slot = 0u; slot < count; slot = slot + 1u) {
-        let index = kind_order[start + slot];
-        let weight = light_choice_weight(
-            index,
-            point,
-            normal,
-            view,
-            diffuse_albedo,
-            specular_energy,
-            roughness,
-        );
-        if weight <= 0.0 {
-            continue;
-        }
-        accumulated = accumulated + weight;
-        chosen = index;
-        chosen_weight = weight;
-        if accumulated >= threshold {
-            return Choice(index, total / weight);
+    let diffuse_pick = 1.0 - specular_pick;
+    let face_cosine = dot(face_normal, direction);
+    var pdf = 0.0;
+    if diffuse_pick > 0.0 && face_cosine > 0.0 {
+        let cosine = dot(hit_normal, direction);
+        if cosine > 0.0 {
+            pdf = pdf + diffuse_pick * cosine / PI;
         }
     }
-    if chosen == NO_LIGHT {
-        return Choice(NO_LIGHT, 0.0);
+    if specular_pick > 0.0 && face_cosine >= 0.0 {
+        let next_cosine = dot(spec_normal, direction);
+        if next_cosine > 0.0 {
+            let half_sum = direction + view;
+            if dot(half_sum, half_sum) > 1e-12 {
+                let half = normalize(half_sum);
+                let pdf_cos = next_cosine / PI;
+                let pdf_ggx = ggx_visible_pdf(spec_normal, view, half, roughness);
+                pdf = pdf + specular_pick * (MULTIPLE_SAMPLE_MIX * pdf_cos + (1.0 - MULTIPLE_SAMPLE_MIX) * pdf_ggx);
+            }
+        }
     }
-    return Choice(chosen, total / chosen_weight);
+    return pdf;
 }
 
 /// A surface's alpha at a point.
@@ -1980,9 +2909,9 @@ fn surface_from_weights(triangle: Triangle, weights: vec3f) -> Surface {
 ///
 /// The sample is a shifted Halton (2, 3) point in the light-map UV square the
 /// texel covers. The per-texel shift is a Cranley-Patterson rotation drawn from
-/// the page seed, page texel index and stream slot, so neighbouring texels and
-/// light-kind streams get independent patterns and a global sample index is
-/// pure across batches and paths.
+/// the page seed, page texel index and stream slot, so neighbouring texels get
+/// independent patterns and a global sample index is pure across batches and
+/// paths.
 fn primary_weights(texel: Texel, triangle: Triangle, sample: u32, stream: u32) -> vec3f {
     var shift_state = sample_state(uniforms.seed ^ (texel.page * 2654435761u), stream);
     let shift = vec2f(random(&shift_state), random(&shift_state));
@@ -1995,62 +2924,86 @@ fn primary_weights(texel: Texel, triangle: Triangle, sample: u32, stream: u32) -
     return chart_weights(uv, triangle.uv0.xy, triangle.uv1.xy, triangle.uv2.xy);
 }
 
-/// Direct light from every light that the bake owns.
+/// Direct light from the direct light tree.
 ///
-/// Each such light is sampled on its emitter; a light without an extent needs
-/// one sample. The primary surface is averaged over the accepted footprint
-/// samples, and the per-light means add, so the estimate covers the whole set.
-/// A rejected primary sample does not advance the emitter random state.
-fn direct_lighting(texel: Texel, triangle: Triangle, state: ptr<function, u32>) -> vec3f {
-    let direct_count = uniforms.direct_count;
-    if direct_count == 0u {
+/// One sample per footprint sample selects a light from the tree with its
+/// selection PDF and samples the emitter in solid angle. The accepted
+/// footprint samples are averaged, and each selected light's contribution is
+/// divided by the selection density, so the estimate is unbiased over the
+/// direct set. Each attempt's three random dimensions come from a stream
+/// keyed by the global sample index, so batch boundaries do not change a
+/// sample.
+fn direct_lighting(texel: Texel, triangle: Triangle, seed: u32) -> vec3f {
+    let root = uniforms.direct_tree_root;
+    if root == NO_TREE_ROOT || uniforms.direct_count == 0u {
         return vec3f(0.0);
     }
-    let per_light = max(1u, uniforms.total_samples / direct_count);
-
-    var total = vec3f(0.0);
-    for (var slot = 0u; slot < direct_count; slot = slot + 1u) {
-        let index = kind_order[uniforms.light_count + slot];
+    let attempts = max(uniforms.total_samples, 1u);
+    var accumulated = vec3f(0.0);
+    var accepted = 0u;
+    for (var attempt = 0u; attempt < attempts; attempt = attempt + 1u) {
+        let weights = primary_weights(texel, triangle, attempt, 0u);
+        if weights.x < -1e-6 || weights.y < -1e-6 || weights.z < -1e-6 {
+            continue;
+        }
+        accepted = accepted + 1u;
+        let primary = surface_from_weights(triangle, normalized_weights(weights));
+        var light_rng = sample_state(seed, attempt);
+        let u_emitter_x = random(&light_rng);
+        let u_emitter_y = random(&light_rng);
+        let u_selection = random(&light_rng);
+        let selection = light_tree_sample(
+            root,
+            u_selection,
+            primary.point,
+            primary.normal,
+            false,
+        );
+        if selection.valid == 0u || !(selection.pdf > 0.0) {
+            continue;
+        }
+        let index = selection.light_index;
+        let sample = sample_emitter(
+            index,
+            primary.point,
+            primary.normal,
+            u_emitter_x,
+            u_emitter_y,
+            false,
+        );
+        if sample.valid == 0u {
+            continue;
+        }
         let light = lights[index];
-        var accumulated = vec3f(0.0);
-        var accepted = 0u;
-        for (var attempt = 0u; attempt < per_light; attempt = attempt + 1u) {
-            let weights = primary_weights(texel, triangle, attempt, 0u);
-            if weights.x < -1e-6 || weights.y < -1e-6 || weights.z < -1e-6 {
-                continue;
-            }
-            let primary = surface_from_weights(triangle, normalized_weights(weights));
-            let emitter = sample_emitter(index, random(state), random(state));
-            var value = light_contribution(primary.point, primary.normal, index, emitter);
-            if light.params2.x > 0.5 && any(value > vec3f(0.0)) {
-                let raw_geometric = normalize(cross(
-                    triangle.p1.xyz - triangle.p0.xyz,
-                    triangle.p2.xyz - triangle.p0.xyz,
-                ));
-                let face_normal = select(
-                    raw_geometric,
-                    -raw_geometric,
-                    dot(raw_geometric, primary.normal) < 0.0,
-                );
-                value = value * shadow_transmission(
-                    primary.point,
-                    triangle,
-                    primary.weights,
-                    primary.normal,
-                    face_normal,
-                    texel.triangle,
-                    index,
-                    emitter,
-                );
-            }
-            accumulated = accumulated + value;
-            accepted = accepted + 1u;
+        var value = light_contribution(primary.point, primary.normal, index, sample)
+            / selection.pdf;
+        if light.params2.x > 0.5 && any(value > vec3f(0.0)) {
+            let raw_geometric = normalize(cross(
+                triangle.p1.xyz - triangle.p0.xyz,
+                triangle.p2.xyz - triangle.p0.xyz,
+            ));
+            let face_normal = select(
+                raw_geometric,
+                -raw_geometric,
+                dot(raw_geometric, primary.normal) < 0.0,
+            );
+            value = value * shadow_transmission(
+                primary.point,
+                triangle,
+                primary.weights,
+                primary.normal,
+                face_normal,
+                texel.triangle,
+                index,
+                sample.position,
+            );
         }
-        if accepted > 0u {
-            total = total + accumulated / f32(accepted);
-        }
+        accumulated = accumulated + value;
     }
-    return total;
+    if accepted > 0u {
+        return accumulated / f32(accepted);
+    }
+    return vec3f(0.0);
 }
 
 /// The shading normal of a secondary hit from the interpolated vertex normal.
@@ -2112,56 +3065,37 @@ fn ensure_valid_specular_reflection(ng: vec3f, i: vec3f, n: vec3f) -> vec3f {
 
 /// Indirect light from diffuse paths.
 ///
-/// The camera samples take turns over the light kinds, so every kind is sampled
-/// at least once. At each hit, one light of the kind is chosen by its expected
-/// contribution there and weighted by the reciprocal of that density, which
-/// keeps the mean exact before the clamp. Each hit adds one light sample and
-/// clamps it as Cycles clamps indirect light. Every kind advances through the
-/// full-footprint sequence, so the estimate covers the whole texel square. A
-/// primary footprint sample outside the triangle is rejected before any path
-/// draws, so the accepted paths are averaged over the covered part of the
-/// texel.
+/// Each accepted footprint path selects one light from the light tree at every
+/// secondary hit, samples the emitter in solid angle, and divides by the
+/// selection density. Finite emitters use power-heuristic MIS against the
+/// BSDF direction density, and a gather ray that meets a finite emitter adds
+/// the forward-sampled radiance with its matching MIS weight. Delta emitters
+/// have no forward sample and always carry weight one. Every accepted path
+/// advances through the full-footprint sequence, so the estimate covers the
+/// whole texel square.
 fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u32) -> vec3f {
-    // The kinds that hold any light that can emit. The per-hit choice reads the
-    // weights again at the hit; this list only decides which kinds take turns.
-    var kind_present = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
-    for (var index = 0u; index < uniforms.light_count; index = index + 1u) {
-        let light = lights[index];
-        let kind = u32(light.params.x);
-        kind_present[kind] = kind_present[kind] + light.params3.x;
-    }
-    var used = array<u32, 4>(0u, 0u, 0u, 0u);
-    var used_count = 0u;
-    for (var kind = 0u; kind < 4u; kind = kind + 1u) {
-        if kind_present[kind] > 0.0 {
-            used[used_count] = kind;
-            used_count = used_count + 1u;
-        }
-    }
-    if used_count == 0u {
+    let root = uniforms.light_tree_root;
+    if root == NO_TREE_ROOT || uniforms.light_count == 0u {
         return vec3f(0.0);
     }
-
-    var sums = array<vec3f, 4>(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
-    var counts = array<u32, 4>(0u, 0u, 0u, 0u);
+    let batch_slot = array_index * 4u;
+    var total_sum = vec3f(0.0);
+    var accepted_paths = 0u;
 
     for (var offset = 0u; offset < uniforms.samples; offset = offset + 1u) {
-        // The global sample index keeps the light-kind turns and the random
-        // stream continuous across a batch boundary. The footprint index counts
-        // complete turns through the kind slots, so each kind covers the whole
-        // footprint square with its own stream shift.
         let path = uniforms.sample_start + offset;
-        let slot = path % used_count;
-        let weights = primary_weights(texel, triangle, path / used_count, slot);
+        let weights = primary_weights(texel, triangle, path, 0u);
         if weights.x < -1e-6 || weights.y < -1e-6 || weights.z < -1e-6 {
             continue;
         }
-        let kind = used[slot];
         var path_state = sample_state(seed, path);
         let primary = surface_from_weights(triangle, normalized_weights(weights));
 
         var origin = primary.point;
         let shading_normal = primary.normal;
+        var prev_point = primary.point;
+        var prev_normal = shading_normal;
+        var mis_ray_pdf = 0.0;
         let raw_geometric = normalize(cross(
             triangle.p1.xyz - triangle.p0.xyz,
             triangle.p2.xyz - triangle.p0.xyz,
@@ -2182,7 +3116,11 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
         // True once the path has taken a specular continuation, recorded in
         // the per-path diagnostic record.
         var taken_specular = false;
-        for (var bounce = 0u; bounce < uniforms.bounces; bounce = bounce + 1u) {
+        // One extra pass after the last surface bounce looks only for a
+        // forward finite-emitter hit along the continuation ray; a lamp hit
+        // ends the path without adding another surface bounce.
+        for (var bounce = 0u; bounce <= uniforms.bounces; bounce = bounce + 1u) {
+            let lamp_only = bounce == uniforms.bounces;
             var ray_origin = path_ray_origin(
                 origin,
                 direction,
@@ -2191,7 +3129,68 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
             );
             var transparent_hits = 0u;
             loop {
+                var lamp = LampHit(0u, 0u, 1e30, vec3f(0.0));
+                if bounce > 0u && uniforms.finite_light_count > 0u {
+                    lamp = intersect_finite_lights(ray_origin, direction, 1e30);
+                }
                 let hit = trace_path(ray_origin, direction, 1e30, GATHER_CULL, source_triangle);
+                if lamp.hit != 0u {
+                    var triangle_distance = 1e30;
+                    if hit.hit != 0u {
+                        let triangle_at_hit = triangles[hit.triangle];
+                        let th1 = hit.bary.x;
+                        let th2 = hit.bary.y;
+                        let th0 = 1.0 - th1 - th2;
+                        let point_at_hit = triangle_point(triangle_at_hit, vec3f(th0, th1, th2));
+                        triangle_distance = dot(point_at_hit - ray_origin, direction);
+                    }
+                    if lamp.distance < triangle_distance {
+                        let light = lights[lamp.light_index];
+                        let extent = u32(light.params3.z);
+                        var eval_fac = 1.0 / (4.0 * PI);
+                        if extent == 1u {
+                            let radius = light.position.w;
+                            eval_fac = 1.0 / (4.0 * PI * PI * radius * radius);
+                        } else if extent == 2u {
+                            let area = light.params2.z * light.params2.w;
+                            eval_fac = 1.0 / (PI * area);
+                        }
+                        var attenuation = 1.0;
+                        if u32(light.params.x) == 1u {
+                            attenuation = spot_attenuation(
+                                dot(-direction, light.direction.xyz),
+                                light.params.y,
+                                light.params.z,
+                            );
+                        }
+                        let emitted = light.color.rgb
+                            * (light.params.w * eval_fac * attenuation);
+                        let emitter_index = u32(light.params3.x);
+                        let selection_pdf = light_tree_pdf(
+                            root,
+                            prev_point,
+                            prev_normal,
+                            false,
+                            emitter_index,
+                        );
+                        let emitter_pdf = emitter_pdf_solid(
+                            lamp.light_index,
+                            prev_point,
+                            prev_normal,
+                            lamp.point,
+                            false,
+                        );
+                        let mis_weight = power_heuristic(mis_ray_pdf, selection_pdf * emitter_pdf);
+                        let forward = clamp_contribution(throughput * emitted * mis_weight);
+                        if uniforms.batched != 0u {
+                            batch_sums[batch_slot] = batch_sums[batch_slot] + vec4f(forward, 0.0);
+                        } else {
+                            total_sum = total_sum + forward;
+                        }
+                        ended = true;
+                        break;
+                    }
+                }
                 if hit.hit == 0u {
                     ended = true;
                     break;
@@ -2222,6 +3221,25 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 // applied, so the mean is alpha times the surface contribution
                 // plus (1 - alpha) times the pass-through contribution.
                 let alpha = material_alpha(material, material_uv);
+                if lamp_only {
+                    var lamp_surface = alpha >= 1.0;
+                    if alpha > 0.0 && alpha < 1.0 {
+                        lamp_surface = random(&path_state) < alpha;
+                    }
+                    if lamp_surface {
+                        ended = true;
+                        break;
+                    }
+                    if transparent_hits >= TRANSPARENT_HIT_LIMIT {
+                        ended = true;
+                        break;
+                    }
+                    transparent_hits = transparent_hits + 1u;
+                    source_triangle = hit.triangle;
+                    ray_geometric = face_normal;
+                    ray_origin = hit_point + direction * 1e-4;
+                    continue;
+                }
                 // The engine samples the page for any target surface that
                 // shades light, whether this sample takes the surface branch
                 // or passes the light through. A fully clear surface shades
@@ -2263,107 +3281,137 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 let specular_energy = closure.specular_energy;
                 let specular_pick = closure_specular_pick(closure);
                 let path_throughput = throughput;
-                let choice = choose_light_at_hit(
-                    kind,
+                let u_emitter_x = random(&path_state);
+                let u_emitter_y = random(&path_state);
+                let u_selection = random(&path_state);
+                let selection = light_tree_sample(
+                    root,
+                    u_selection,
                     hit_point,
                     hit_normal,
-                    view,
-                    diffuse_albedo,
-                    specular_energy,
-                    hit_surface.roughness,
-                    random(&path_state),
+                    false,
                 );
-                if choice.index != NO_LIGHT {
-                    let emitter = sample_emitter(choice.index, random(&path_state), random(&path_state));
-                    let diffuse_contribution =
-                        light_contribution(hit_point, hit_normal, choice.index, emitter)
-                        * choice.inverse;
-                    let spec_contribution =
-                        light_contribution(hit_point, spec_normal, choice.index, emitter)
-                        * choice.inverse;
-                    var value = path_throughput * (diffuse_albedo * diffuse_contribution);
-                    var specular_lobe_value = vec3f(0.0);
-                    if any(spec_contribution > vec3f(0.0)) && uniforms.specular_transport != 0u {
-                        // The specular reflection of this light travels back
-                        // toward the previous vertex, opposite the traced ray.
-                        let incoming = light_toward(choice.index, hit_point, emitter);
-                        let specular = specular_lobe(
-                            closure,
-                            spec_normal,
-                            incoming,
-                            view,
-                            half_vector(incoming, view),
-                        );
-                        specular_lobe_value = specular;
-                        // The contribution is the incident E/pi, so the lobe's
-                        // radiance term is pi times it.
-                        value = value + path_throughput * (spec_contribution * specular) * PI;
-                    }
-                    let value_before_shadow = value;
-                    if lights[choice.index].params2.x > 0.5 && any(value > vec3f(0.0)) {
-                        value = value * shadow_transmission(
-                            hit_point,
-                            triangle,
-                            vec3f(h0, h1, h2),
-                            hit_normal,
-                            face_normal,
-                            hit.triangle,
-                            choice.index,
-                            emitter,
-                        );
-                    }
-                    let sampled = clamp_contribution(value);
-                    if uniforms.debug_dump != 0u && path < uniforms.debug_path_limit {
-                        var listed = false;
-                        for (var entry = 0u; entry < uniforms.debug_texel_count; entry = entry + 1u) {
-                            if debug_texels[entry] == texel.page {
-                                listed = true;
-                                break;
+                if selection.valid != 0u && selection.pdf > 0.0 {
+                    let index = selection.light_index;
+                    let sample = sample_emitter(
+                        index,
+                        hit_point,
+                        hit_normal,
+                        u_emitter_x,
+                        u_emitter_y,
+                        false,
+                    );
+                    if sample.valid != 0u {
+                        let inverse = 1.0 / selection.pdf;
+                        let diffuse_contribution =
+                            light_contribution(hit_point, hit_normal, index, sample) * inverse;
+                        let spec_contribution =
+                            light_contribution(hit_point, spec_normal, index, sample) * inverse;
+                        var value = path_throughput * (diffuse_albedo * diffuse_contribution);
+                        var specular_lobe_value = vec3f(0.0);
+                        if any(spec_contribution > vec3f(0.0)) && uniforms.specular_transport != 0u {
+                            // The specular reflection of this light travels back
+                            // toward the previous vertex, opposite the traced ray.
+                            let incoming = sample.direction;
+                            let specular = specular_lobe(
+                                closure,
+                                spec_normal,
+                                incoming,
+                                view,
+                                half_vector(incoming, view),
+                            );
+                            specular_lobe_value = specular;
+                            // The contribution is the incident E/pi, so the lobe's
+                            // radiance term is pi times it.
+                            value = value + path_throughput * (spec_contribution * specular) * PI;
+                        }
+                        let extent = u32(lights[index].params3.z);
+                        if extent != 0u {
+                            let nee_pdf = selection.pdf
+                                * emitter_pdf_solid(
+                                    index,
+                                    hit_point,
+                                    hit_normal,
+                                    sample.position,
+                                    false,
+                                );
+                            let bsdf_pdf = bsdf_direction_pdf(
+                                closure,
+                                hit_normal,
+                                spec_normal,
+                                face_normal,
+                                view,
+                                sample.direction,
+                                hit_surface.roughness,
+                                specular_pick,
+                            );
+                            value = value * power_heuristic(nee_pdf, bsdf_pdf);
+                        }
+                        let value_before_shadow = value;
+                        if lights[index].params2.x > 0.5 && any(value > vec3f(0.0)) {
+                            value = value * shadow_transmission(
+                                hit_point,
+                                triangle,
+                                vec3f(h0, h1, h2),
+                                hit_normal,
+                                face_normal,
+                                hit.triangle,
+                                index,
+                                sample.position,
+                            );
+                        }
+                        let sampled = clamp_contribution(value);
+                        if uniforms.debug_dump != 0u && path < uniforms.debug_path_limit {
+                            var listed = false;
+                            for (var entry = 0u; entry < uniforms.debug_texel_count; entry = entry + 1u) {
+                                if debug_texels[entry] == texel.page {
+                                    listed = true;
+                                    break;
+                                }
+                            }
+                            if listed {
+                                let slot = atomicAdd(&debug_counter, 1u);
+                                if slot < uniforms.debug_record_limit {
+                                    let base = slot * 32u;
+                                    debug_records[base + 0u] = f32(texel.page);
+                                    debug_records[base + 1u] = f32(path);
+                                    debug_records[base + 2u] = f32(bounce);
+                                    debug_records[base + 3u] = 0.0;
+                                    debug_records[base + 4u] = f32(index);
+                                    debug_records[base + 5u] = inverse;
+                                    debug_records[base + 6u] = diffuse_contribution.x;
+                                    debug_records[base + 7u] = diffuse_contribution.y;
+                                    debug_records[base + 8u] = diffuse_contribution.z;
+                                    debug_records[base + 9u] = diffuse_albedo.x;
+                                    debug_records[base + 10u] = diffuse_albedo.y;
+                                    debug_records[base + 11u] = diffuse_albedo.z;
+                                    debug_records[base + 12u] = specular_lobe_value.x;
+                                    debug_records[base + 13u] = specular_lobe_value.y;
+                                    debug_records[base + 14u] = specular_lobe_value.z;
+                                    debug_records[base + 15u] = path_throughput.x;
+                                    debug_records[base + 16u] = path_throughput.y;
+                                    debug_records[base + 17u] = path_throughput.z;
+                                    debug_records[base + 18u] = value_before_shadow.x;
+                                    debug_records[base + 19u] = value_before_shadow.y;
+                                    debug_records[base + 20u] = value_before_shadow.z;
+                                    debug_records[base + 21u] = sampled.x;
+                                    debug_records[base + 22u] = sampled.y;
+                                    debug_records[base + 23u] = sampled.z;
+                                    debug_records[base + 24u] = hit_point.x;
+                                    debug_records[base + 25u] = hit_point.y;
+                                    debug_records[base + 26u] = hit_point.z;
+                                    debug_records[base + 27u] = hit_normal.x;
+                                    debug_records[base + 28u] = hit_normal.y;
+                                    debug_records[base + 29u] = hit_normal.z;
+                                    debug_records[base + 30u] = select(0.0, 1.0, taken_specular);
+                                }
                             }
                         }
-                        if listed {
-                            let slot = atomicAdd(&debug_counter, 1u);
-                            if slot < uniforms.debug_record_limit {
-                                let base = slot * 32u;
-                                debug_records[base + 0u] = f32(texel.page);
-                                debug_records[base + 1u] = f32(path);
-                                debug_records[base + 2u] = f32(bounce);
-                                debug_records[base + 3u] = f32(kind);
-                                debug_records[base + 4u] = f32(choice.index);
-                                debug_records[base + 5u] = choice.inverse;
-                                debug_records[base + 6u] = diffuse_contribution.x;
-                                debug_records[base + 7u] = diffuse_contribution.y;
-                                debug_records[base + 8u] = diffuse_contribution.z;
-                                debug_records[base + 9u] = diffuse_albedo.x;
-                                debug_records[base + 10u] = diffuse_albedo.y;
-                                debug_records[base + 11u] = diffuse_albedo.z;
-                                debug_records[base + 12u] = specular_lobe_value.x;
-                                debug_records[base + 13u] = specular_lobe_value.y;
-                                debug_records[base + 14u] = specular_lobe_value.z;
-                                debug_records[base + 15u] = path_throughput.x;
-                                debug_records[base + 16u] = path_throughput.y;
-                                debug_records[base + 17u] = path_throughput.z;
-                                debug_records[base + 18u] = value_before_shadow.x;
-                                debug_records[base + 19u] = value_before_shadow.y;
-                                debug_records[base + 20u] = value_before_shadow.z;
-                                debug_records[base + 21u] = sampled.x;
-                                debug_records[base + 22u] = sampled.y;
-                                debug_records[base + 23u] = sampled.z;
-                                debug_records[base + 24u] = hit_point.x;
-                                debug_records[base + 25u] = hit_point.y;
-                                debug_records[base + 26u] = hit_point.z;
-                                debug_records[base + 27u] = hit_normal.x;
-                                debug_records[base + 28u] = hit_normal.y;
-                                debug_records[base + 29u] = hit_normal.z;
-                                debug_records[base + 30u] = select(0.0, 1.0, taken_specular);
-                            }
+                        if uniforms.batched != 0u {
+                            batch_sums[batch_slot] = batch_sums[batch_slot] + vec4f(sampled, 0.0);
+                        } else {
+                            total_sum = total_sum + sampled;
                         }
-                    }
-                    if uniforms.batched != 0u {
-                        let batch_slot = array_index * 4u + kind;
-                        batch_sums[batch_slot] = batch_sums[batch_slot] + vec4f(sampled, 0.0);
-                    } else {
-                        sums[kind] = sums[kind] + sampled;
                     }
                 }
 
@@ -2445,6 +3493,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                     * specular
                                     * (next_cosine / (specular_pick * pdf));
                                 direction = normalize(next_direction);
+                                mis_ray_pdf = specular_pick * pdf;
                                 carried = true;
                                 taken_specular = true;
                             }
@@ -2465,6 +3514,8 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                         );
                         if dot(face_normal, direction) <= 0.0 {
                             ended = true;
+                        } else {
+                            mis_ray_pdf = diffuse_pick * max(dot(hit_normal, direction), 0.0) / PI;
                         }
                     } else {
                         ended = true;
@@ -2474,6 +3525,8 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 origin = hit_point;
                 source_triangle = hit.triangle;
                 ray_geometric = face_normal;
+                prev_point = hit_point;
+                prev_normal = hit_normal;
                 break;
             }
             if ended {
@@ -2481,24 +3534,19 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
             }
         }
         if uniforms.batched != 0u {
-            let batch_slot = array_index * 4u + kind;
             batch_counts[batch_slot] = batch_counts[batch_slot] + 1u;
         } else {
-            counts[kind] = counts[kind] + 1u;
+            accepted_paths = accepted_paths + 1u;
         }
     }
 
     if uniforms.batched != 0u {
         return vec3f(0.0);
     }
-    var total = vec3f(0.0);
-    for (var slot = 0u; slot < used_count; slot = slot + 1u) {
-        let kind = used[slot];
-        if counts[kind] > 0u {
-            total = total + sums[kind] / f32(counts[kind]);
-        }
+    if accepted_paths > 0u {
+        return total_sum / f32(accepted_paths);
     }
-    return total;
+    return vec3f(0.0);
 }
 
 /// The representative surface point and normal of one valid texel.
@@ -2548,8 +3596,7 @@ fn shade(index: u32) {
     // with the total sample count, and only the first batch stores it.
     var direct = vec3f(0.0);
     if uniforms.batched == 0u || uniforms.sample_start == 0u {
-        var state = seed;
-        direct = direct_lighting(texel, triangle, &state);
+        direct = direct_lighting(texel, triangle, seed);
     }
     var indirect = vec3f(0.0);
     if uniforms.bounces > 0u {
