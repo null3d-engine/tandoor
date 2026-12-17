@@ -241,6 +241,11 @@ const PI: f32 = 3.141592653589793;
 const SHADOW_CULL: u32 = 0xFEu;
 const GATHER_CULL: u32 = 0xFFu;
 const T_MIN: f32 = 1e-4;
+/// The minimum distance for a gather ray: a small positive guard that rejects
+/// coplanar zero-distance hits on overlapping triangles, as the hardware ray
+/// queries do.
+const PATH_T_MIN: f32 = 1e-5;
+const NO_TRIANGLE: u32 = 0xFFFFFFFFu;
 const NO_LIGHT: u32 = 0xFFFFFFFFu;
 const NO_TEXTURE: u32 = 0xFFFFFFFFu;
 const NO_TARGET: u32 = 0xFFFFFFFFu;
@@ -462,62 +467,13 @@ fn box_hit_from(
     return near <= far;
 }
 
-fn box_hit(node: BvhNode, origin: vec3f, inverse: vec3f, t_max: f32) -> bool {
-    return box_hit_from(node, origin, inverse, t_max, T_MIN);
-}
-
-fn software_trace_ray(origin: vec3f, direction: vec3f, t_max: f32, cull_mask: u32) -> Hit {
-    if bvh[0] == 0u {
-        return miss();
-    }
-    let inverse = 1.0 / direction;
-    let order_base = 1u + bvh[0] * 8u;
-    var best = miss();
-    var best_t = t_max;
-    var stack: array<u32, STACK_SIZE>;
-    var top = 0u;
-    stack[0] = 0u;
-    top = 1u;
-    loop {
-        if top == 0u {
-            break;
-        }
-        top = top - 1u;
-        let node = bvh_node(stack[top]);
-        if !box_hit(node, origin, inverse, best_t) {
-            continue;
-        }
-        if (node.left & LEAF_FLAG) != 0u {
-            let first = node.left & ~LEAF_FLAG;
-            let count = node.right;
-            for (var index = 0u; index < count; index = index + 1u) {
-                let triangle_id = bvh[order_base + first + index];
-                let triangle = triangles[triangle_id];
-                if (triangle.info.z & cull_mask) == 0u {
-                    continue;
-                }
-                let result = intersect_triangle(origin, direction, triangle);
-                if result.hit != 0u && result.t < best_t {
-                    best_t = result.t;
-                    best = Hit(1u, triangle_id, result.bary, result.front);
-                }
-            }
-        } else {
-            stack[top] = node.left;
-            top = top + 1u;
-            stack[top] = node.right;
-            top = top + 1u;
-        }
-    }
-    return best;
-}
-
-fn software_trace_shadow(
+fn software_trace(
     origin: vec3f,
     direction: vec3f,
     t_max: f32,
     cull_mask: u32,
     excluded_triangle: u32,
+    t_min: f32,
 ) -> Hit {
     if bvh[0] == 0u {
         return miss();
@@ -536,7 +492,7 @@ fn software_trace_shadow(
         }
         top = top - 1u;
         let node = bvh_node(stack[top]);
-        if !box_hit_from(node, origin, inverse, best_t, 0.0) {
+        if !box_hit_from(node, origin, inverse, best_t, t_min) {
             continue;
         }
         if (node.left & LEAF_FLAG) != 0u {
@@ -551,7 +507,7 @@ fn software_trace_shadow(
                 if (triangle.info.z & cull_mask) == 0u {
                     continue;
                 }
-                let result = intersect_triangle_from(origin, direction, triangle, 0.0);
+                let result = intersect_triangle_from(origin, direction, triangle, t_min);
                 if result.hit != 0u && result.t < best_t {
                     best_t = result.t;
                     best = Hit(1u, triangle_id, result.bary, result.front);
@@ -567,14 +523,36 @@ fn software_trace_shadow(
     return best;
 }
 
+fn software_trace_ray(origin: vec3f, direction: vec3f, t_max: f32, cull_mask: u32) -> Hit {
+    return software_trace(origin, direction, t_max, cull_mask, NO_TRIANGLE, T_MIN);
+}
+
+fn software_trace_shadow(
+    origin: vec3f,
+    direction: vec3f,
+    t_max: f32,
+    cull_mask: u32,
+    excluded_triangle: u32,
+) -> Hit {
+    return software_trace(origin, direction, t_max, cull_mask, excluded_triangle, 0.0);
+}
+
+fn software_trace_path(
+    origin: vec3f,
+    direction: vec3f,
+    t_max: f32,
+    cull_mask: u32,
+    excluded_triangle: u32,
+) -> Hit {
+    return software_trace(origin, direction, t_max, cull_mask, excluded_triangle, PATH_T_MIN);
+}
+
 // INSERT: trace_ray
 
 fn trace(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
     atomicAdd(&rays, 1u);
     return trace_ray(origin, direction, t_max, mask);
 }
-
-const NO_TRIANGLE: u32 = 0xFFFFFFFFu;
 
 fn trace_shadow(
     origin: vec3f,
@@ -585,6 +563,17 @@ fn trace_shadow(
 ) -> Hit {
     atomicAdd(&rays, 1u);
     return trace_shadow_ray(origin, direction, t_max, mask, excluded_triangle);
+}
+
+fn trace_path(
+    origin: vec3f,
+    direction: vec3f,
+    t_max: f32,
+    mask: u32,
+    excluded_triangle: u32,
+) -> Hit {
+    atomicAdd(&rays, 1u);
+    return trace_path_ray(origin, direction, t_max, mask, excluded_triangle);
 }
 
 /// Sample a point on a light's emitter.
@@ -757,6 +746,69 @@ fn shadow_ray_start(
         start.skip_self = ngl > 0.0;
     }
     return start;
+}
+
+/// Whether a ray leaving a surface point meets its own source triangle, as in
+/// Cycles `ray_triangle_intersect_self`. The test uses the triangle's edge
+/// half-spaces and ignores the hit distance.
+fn ray_triangle_intersect_self(
+    origin: vec3f,
+    direction: vec3f,
+    triangle: Triangle,
+) -> bool {
+    let v0 = triangle.p0.xyz - origin;
+    let v1 = triangle.p1.xyz - origin;
+    let v2 = triangle.p2.xyz - origin;
+    let e0 = v2 - v0;
+    let e1 = v0 - v1;
+    let e2 = v1 - v2;
+    let u = dot(cross(v2 + v0, e0), direction);
+    let v = dot(cross(v0 + v1, e1), direction);
+    let w = dot(cross(v1 + v2, e2), direction);
+    let eps = 1.1920929e-7 * abs(u + v + w);
+    return min(u, min(v, w)) >= eps || max(u, max(v, w)) <= -eps;
+}
+
+/// The Cycles integer-bit offset along a geometric normal, from `ray_offset`.
+///
+/// Each coordinate moves a few hundred float steps in the normal's direction;
+/// small coordinates use a tiny linear offset instead so the result stays
+/// representable near zero.
+fn ray_offset(point: vec3f, geometric: vec3f) -> vec3f {
+    let int_scale = 256.0;
+    let float_scale = 1.0 / 65536.0;
+    let origin_limit = 1.0 / 32.0;
+    let of_x = i32(int_scale * geometric.x);
+    let of_y = i32(int_scale * geometric.y);
+    let of_z = i32(int_scale * geometric.z);
+    let shifted_x = bitcast<f32>(
+        bitcast<i32>(point.x) + select(of_x, -of_x, point.x < 0.0),
+    );
+    let shifted_y = bitcast<f32>(
+        bitcast<i32>(point.y) + select(of_y, -of_y, point.y < 0.0),
+    );
+    let shifted_z = bitcast<f32>(
+        bitcast<i32>(point.z) + select(of_z, -of_z, point.z < 0.0),
+    );
+    return vec3f(
+        select(shifted_x, point.x + float_scale * geometric.x, abs(point.x) < origin_limit),
+        select(shifted_y, point.y + float_scale * geometric.y, abs(point.y) < origin_limit),
+        select(shifted_z, point.z + float_scale * geometric.z, abs(point.z) < origin_limit),
+    );
+}
+
+/// The start of a gather ray leaving a surface, following Cycles
+/// `integrate_surface_ray_offset`.
+fn path_ray_origin(
+    point: vec3f,
+    direction: vec3f,
+    geometric: vec3f,
+    triangle: Triangle,
+) -> vec3f {
+    if ray_triangle_intersect_self(point, direction, triangle) {
+        return point;
+    }
+    return ray_offset(point, geometric);
 }
 
 /// The share of a light that reaches a point through transparent surfaces.
@@ -2077,7 +2129,17 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
         let primary = surface_from_weights(triangle, normalized_weights(weights));
 
         var origin = primary.point;
-        var shading_normal = primary.normal;
+        let shading_normal = primary.normal;
+        let raw_geometric = normalize(cross(
+            triangle.p1.xyz - triangle.p0.xyz,
+            triangle.p2.xyz - triangle.p0.xyz,
+        ));
+        var ray_geometric = select(
+            raw_geometric,
+            -raw_geometric,
+            dot(raw_geometric, primary.normal) < 0.0,
+        );
+        var source_triangle = texel.triangle;
         var throughput = vec3f(1.0);
         // The primary surface's own BSDF is excluded: the stored value is the
         // incident light, so the first direction is cosine-weighted.
@@ -2089,10 +2151,15 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
         // the per-path diagnostic record.
         var taken_specular = false;
         for (var bounce = 0u; bounce < uniforms.bounces; bounce = bounce + 1u) {
-            var ray_origin = origin + shading_normal * 1e-4;
+            var ray_origin = path_ray_origin(
+                origin,
+                direction,
+                ray_geometric,
+                triangles[source_triangle],
+            );
             var transparent_hits = 0u;
             loop {
-                let hit = trace(ray_origin, direction, 1e30, GATHER_CULL);
+                let hit = trace_path(ray_origin, direction, 1e30, GATHER_CULL, source_triangle);
                 if hit.hit == 0u {
                     ended = true;
                     break;
@@ -2143,6 +2210,8 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                         break;
                     }
                     transparent_hits = transparent_hits + 1u;
+                    source_triangle = hit.triangle;
+                    ray_geometric = face_normal;
                     ray_origin = hit_point + direction * 1e-4;
                     continue;
                 }
@@ -2394,7 +2463,8 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 }
 
                 origin = hit_point;
-                shading_normal = hit_normal;
+                source_triangle = hit.triangle;
+                ray_geometric = face_normal;
                 break;
             }
             if ended {
