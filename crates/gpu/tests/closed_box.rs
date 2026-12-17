@@ -63,17 +63,24 @@ const WATTS: f32 = 100.0;
 /// The samples for each box probe.
 ///
 /// GitHub's hosted macOS runner exposes an Apple Paravirtual device whose long
-/// Metal command buffers are unreliable: the second full-size batch of a long
-/// trace is dropped, and the cumulative batch check names the lost batch
-/// (https://github.com/actions/runner-images/issues/14836). The high-sample box
-/// checks therefore use one dispatch at the batch size that runner completes.
-/// The 0.005 bounce-series tolerance is about 2.5 standard errors at this
-/// total, against about 5 at four times as many. Production pages stay
-/// single-dispatch at their own sample counts, and the tiny-batch tests keep
-/// the batching mechanics covered. The high-sample batched path is validated
-/// on a real Apple GPU by the full-metal box at 262,144 samples, the batch
-/// boundary identity and the two-light-kind estimator test.
+/// Metal command buffers are unreliable
+/// (https://github.com/actions/runner-images/issues/14836). The light-tree
+/// sampling made a 65,536-sample dispatch run too long for that device, so the
+/// closed-box series traces its total in smaller batches at [`TRACE_BATCH`].
+/// The per-path stream depends only on the global sample index and the sums
+/// accumulate in path order, so the batched estimate is bit for bit the single
+/// dispatch's; the batch-boundary test checks that identity. The 0.005
+/// bounce-series tolerance is about 2.5 standard errors at this total, against
+/// about 5 at four times as many. Production pages stay single-dispatch at
+/// their own sample counts, and the tiny-batch tests keep the batching
+/// mechanics covered.
 const SAMPLES: u32 = 65_536;
+/// The sample batch for the closed-box bounce and reflectance series.
+///
+/// Shorter commands finish inside the hosted runner's Metal limit, and the
+/// batch boundary leaves the estimate unchanged because each path's stream is
+/// keyed by its global sample index and the sums accumulate in path order.
+const TRACE_BATCH: u32 = 4_096;
 /// About 2.5 standard errors of the 65,536-sample estimate, and far below the
 /// 6 per cent that one extra or missing bounce changes at three bounces.
 const TOLERANCE: f32 = 0.005;
@@ -797,8 +804,16 @@ fn assert_series(
             footprint_distance: false,
             rows: None,
         };
-        let report =
-            trace_page(device, queue, &inputs, SAMPLES, software, |_, _| true).expect("trace");
+        let report = trace_page_with_batch(
+            device,
+            queue,
+            &inputs,
+            SAMPLES,
+            software,
+            TRACE_BATCH,
+            |_, _| true,
+        )
+        .expect("trace");
         assert_eq!(report.light_count, 1, "bounces {bounces}");
         assert_eq!(
             report.direct_count, 0,

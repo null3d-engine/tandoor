@@ -716,8 +716,10 @@ fn chunk_texels(samples: u32, bounces: u32) -> Result<usize> {
 /// A long-running command can exceed a slow adapter's execution limit and be
 /// dropped with no error. Each dispatch traces at most this many samples, so
 /// the command finishes well inside the limit; the batches accumulate the
-/// weighted estimate of one page.
-pub const SAMPLE_BATCH: u32 = 65_536;
+/// weighted estimate of one page. The light-tree sampling adds work per path,
+/// so the batch stays small enough for a slow adapter to finish a dispatch
+/// while other tests run on the same device.
+pub const SAMPLE_BATCH: u32 = 4_096;
 
 pub fn trace_page(
     device: &Device,

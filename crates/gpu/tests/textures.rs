@@ -2310,9 +2310,14 @@ fn the_demo_page_draws_a_textured_bounce() {
     bake.pages[0].height = 128;
     bake.settings.bounces = 1;
     bake.settings.diffuse_bounces = 1;
+    // The demo's indirect clamp compresses the light tree's high-weight
+    // samples nonlinearly and hides the texture darkening in the page mean.
+    // This check isolates the texture response, so disable the clamp.
+    bake.settings.indirect_clamp = 0.0;
     let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let samples = 64_u32;
     let started = Instant::now();
-    let textured = trace(&device, &queue, &bake, &scene, &raster, 8, true, None);
+    let textured = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
     let textured_seconds = started.elapsed().as_secs_f64();
 
     // The same scene with factor-only materials: the indirect light is brighter
@@ -2323,7 +2328,7 @@ fn the_demo_page_draws_a_textured_bounce() {
         material.metallic_roughness_texture = None;
     }
     let plain_started = Instant::now();
-    let factor_only = trace(&device, &queue, &bake, &plain, &raster, 8, true, None);
+    let factor_only = trace(&device, &queue, &bake, &plain, &raster, samples, true, None);
     let plain_seconds = plain_started.elapsed().as_secs_f64();
 
     let mean = |radiance: &[[f32; 4]]| {
@@ -2346,7 +2351,7 @@ fn the_demo_page_draws_a_textured_bounce() {
          factor-only mean {plain_mean:.6} in {plain_seconds:.3} s; \
          textures {} bytes ({} base bucket(s) and {} metallic bucket(s); largest base side {})",
         raster.texels.len(),
-        8,
+        samples,
         textured.rays,
         memory.bytes(),
         memory.base.buckets.len(),
@@ -2364,7 +2369,7 @@ fn the_demo_page_draws_a_textured_bounce() {
             &bake,
             &scene,
             &raster,
-            8,
+            samples,
             false,
             Some(&uploaded),
         );
