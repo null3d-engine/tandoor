@@ -53,6 +53,14 @@ const VARIANT_MARKER: &str = "// INSERT: trace_ray";
 /// another surface at the same hit distance. The ray masks use the low
 /// eight bits, so the flag never selects a surface.
 const AMBIGUOUS_FLAG: u32 = 0x8000_0000;
+/// The high bit below the ambiguity flag marks a surface that takes part in a
+/// coplanar overlap. Shadow rays from it use the deterministic hierarchy, so
+/// they skip only the source and meet another overlapping plane at zero
+/// distance as Cycles does.
+const COPLANAR_OVERLAP_FLAG: u32 = 0x4000_0000;
+/// Marks a repeated triangle that the hardware structure collapses. The
+/// software hierarchy must ignore it too, so the two paths see one surface.
+const DUPLICATE_FLAG: u32 = 0x2000_0000;
 /// The most ray-accounting work one direction dispatch may hold, so its 32-bit
 /// counter cannot wrap.
 const DIRECTION_MAX_TEXELS: usize = 1 << 20;
@@ -70,6 +78,25 @@ const EDGE_TIE: f32 = 0.00001;
 /// on an edge that another triangle may also claim. The world-space check
 /// protects thin triangles as well as large ones.
 const EDGE_TIE_DISTANCE: f32 = 1e-5;
+/// The relative and absolute bounds of the hit-distance window whose
+/// candidates are compared together. The window covers the float distance
+/// rounding of a tie, so every surface that any structure build could commit
+/// is compared, and the choice does not depend on the build.
+const TIE_WINDOW_RELATIVE: f32 = 1e-4;
+const TIE_WINDOW_ABSOLUTE: f32 = 1e-4;
+
+/// The deterministic choice over the candidates in one tie window.
+struct TieChoice {
+    hit: Hit,
+    t: f32,
+    /// One when a candidate failed the watertight test; the caller then takes
+    /// the deterministic hierarchy.
+    fallback: u32,
+};
+
+fn tie_window(t: f32) -> f32 {
+    return max(TIE_WINDOW_ABSOLUTE, TIE_WINDOW_RELATIVE * t);
+}
 
 fn near_edge_tie(triangle: Triangle, bary: vec2f, t: f32) -> bool {
     let edge_a = triangle.p1.xyz - triangle.p0.xyz;
@@ -89,6 +116,69 @@ fn near_edge_tie(triangle: Triangle, bary: vec2f, t: f32) -> bool {
     return smallest < EDGE_TIE || edge_distance < EDGE_TIE_DISTANCE * max(1.0, t);
 }
 
+/// Choose the nearest surface among every hardware candidate within the tie
+/// window of the committed hit.
+///
+/// A hardware ray query commits one triangle when surfaces tie, and the choice
+/// can differ between acceleration-structure builds. Enumerating every
+/// candidate in the window and comparing the watertight hit distance, then
+/// the flat triangle index, makes the choice independent of the build.
+fn nearest_tied_candidate(
+    origin: vec3f,
+    direction: vec3f,
+    t_min: f32,
+    t_max: f32,
+    committed_t: f32,
+    mask: u32,
+    excluded_triangle: u32,
+) -> TieChoice {
+    let window_end = min(t_max, committed_t + tie_window(committed_t));
+    var query: ray_query;
+    rayQueryInitialize(
+        &query,
+        accel,
+        RayDesc(RAY_FLAG_FORCE_NO_OPAQUE, mask, t_min, window_end, origin, direction),
+    );
+    var best = miss();
+    var best_t = window_end;
+    var fallback = 0u;
+    while rayQueryProceed(&query) {
+        let candidate = rayQueryGetCandidateIntersection(&query);
+        if candidate.kind != RAY_QUERY_INTERSECTION_TRIANGLE {
+            continue;
+        }
+        let triangle_id =
+            triangle_starts[candidate.instance_index] + candidate.primitive_index;
+        if triangle_id == excluded_triangle {
+            continue;
+        }
+        let triangle = triangles[triangle_id];
+        if (triangle.info.z & mask) == 0u {
+            continue;
+        }
+        let recomputed = intersect_triangle_from(origin, direction, triangle, t_min);
+        if recomputed.hit == 0u {
+            fallback = 1u;
+            continue;
+        }
+        if !(recomputed.t <= window_end) {
+            continue;
+        }
+        if best.hit == 0u {
+            best_t = recomputed.t;
+            best = Hit(1u, triangle_id, recomputed.bary, recomputed.front);
+            continue;
+        }
+        if recomputed.t < best_t
+            || (recomputed.t == best_t && triangle_id < best.triangle)
+        {
+            best_t = recomputed.t;
+            best = Hit(1u, triangle_id, recomputed.bary, recomputed.front);
+        }
+    }
+    return TieChoice(best, best_t, fallback);
+}
+
 fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
     var query: ray_query;
     rayQueryInitialize(&query, accel, RayDesc(0u, mask, T_MIN, t_max, origin, direction));
@@ -97,30 +187,39 @@ fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
     if intersection.kind == RAY_QUERY_INTERSECTION_NONE {
         return miss();
     }
-    // The hardware's barycentrics are not stable between acceleration-structure
-    // builds, so recompute them from the committed triangle with the same
-    // watertight test the software path uses.
     let triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
-    // Two surfaces that can tie carry the same hit distance, and the
-    // structure build may commit either one. Walk the deterministic hierarchy
-    // instead, so the choice does not depend on the build.
+    // A surface that can tie with another is resolved through the
+    // deterministic hierarchy, which also covers structure misses at a
+    // boundary.
     if (triangles[triangle].info.z & AMBIGUOUS_FLAG) != 0u {
         return software_trace_ray(origin, direction, t_max, mask);
     }
-    let recomputed = intersect_triangle(origin, direction, triangles[triangle]);
+    // The hardware's barycentrics and distance rounding are not stable between
+    // structure builds, so recompute from the committed triangle with the
+    // watertight test the software path uses.
+    let recomputed = intersect_triangle_from(origin, direction, triangles[triangle], T_MIN);
     if recomputed.hit == 0u {
-        // A boundary triangle that our watertight test rejects can still be
-        // the committed one in another build, whose neighbour answers a hit.
-        // Walk the hierarchy so both builds answer the same way.
         return software_trace_ray(origin, direction, t_max, mask);
     }
-    // A hit near a triangle edge belongs to either neighbouring triangle, and
-    // the structure build may commit either one. Walk the deterministic
-    // hierarchy so the choice does not depend on the build.
-    if near_edge_tie(triangles[triangle], recomputed.bary, recomputed.t) {
+    let choice = nearest_tied_candidate(
+        origin,
+        direction,
+        T_MIN,
+        t_max,
+        intersection.t,
+        mask,
+        NO_TRIANGLE,
+    );
+    if choice.fallback != 0u || choice.hit.hit == 0u {
         return software_trace_ray(origin, direction, t_max, mask);
     }
-    return Hit(1u, triangle, recomputed.bary, recomputed.front);
+    let chosen = triangles[choice.hit.triangle];
+    if (chosen.info.z & AMBIGUOUS_FLAG) != 0u
+        || near_edge_tie(chosen, choice.hit.bary, choice.t)
+    {
+        return software_trace_ray(origin, direction, t_max, mask);
+    }
+    return choice.hit;
 }
 
 /// A shadow ray skips the triangle it starts from, as Cycles does with
@@ -163,10 +262,25 @@ fn trace_shadow_ray(
     if recomputed.hit == 0u {
         return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
     }
-    if near_edge_tie(triangles[triangle], recomputed.bary, recomputed.t) {
+    let choice = nearest_tied_candidate(
+        origin,
+        direction,
+        0.0,
+        t_max,
+        intersection.t,
+        mask,
+        excluded_triangle,
+    );
+    if choice.fallback != 0u || choice.hit.hit == 0u {
         return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
     }
-    return Hit(1u, triangle, recomputed.bary, recomputed.front);
+    let chosen = triangles[choice.hit.triangle];
+    if (chosen.info.z & AMBIGUOUS_FLAG) != 0u
+        || near_edge_tie(chosen, choice.hit.bary, choice.t)
+    {
+        return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
+    }
+    return choice.hit;
 }
 
 /// A gather ray skips its source triangle and uses the small positive path
@@ -222,10 +336,25 @@ fn trace_path_ray(
     if recomputed.hit == 0u {
         return software_trace_path(origin, direction, t_max, mask, excluded_triangle);
     }
-    if near_edge_tie(triangles[triangle], recomputed.bary, recomputed.t) {
+    let choice = nearest_tied_candidate(
+        origin,
+        direction,
+        PATH_T_MIN,
+        t_max,
+        intersection.t,
+        mask,
+        excluded_triangle,
+    );
+    if choice.fallback != 0u || choice.hit.hit == 0u {
         return software_trace_path(origin, direction, t_max, mask, excluded_triangle);
     }
-    return Hit(1u, triangle, recomputed.bary, recomputed.front);
+    let chosen = triangles[choice.hit.triangle];
+    if (chosen.info.z & AMBIGUOUS_FLAG) != 0u
+        || near_edge_tie(chosen, choice.hit.bary, choice.t)
+    {
+        return software_trace_path(origin, direction, t_max, mask, excluded_triangle);
+    }
+    return choice.hit;
 }
 "#;
 
@@ -1957,11 +2086,17 @@ impl GpuTrace {
         }
         let (target_indices, target_meshes) = target_order(inputs.scene);
         let (bvh, bvh_seconds) = build_hierarchy(inputs.raster);
-        let ambiguous = ambiguous_triangles(inputs.raster, &bvh);
+        let (ambiguous, coplanar_overlap, duplicate) = tie_triangle_flags(inputs.raster, &bvh);
         let mut triangles = triangle_records(inputs.scene, inputs.raster, &target_indices)?;
-        for (record, &can_tie) in triangles.iter_mut().zip(&ambiguous) {
-            if can_tie {
+        for (index, record) in triangles.iter_mut().enumerate() {
+            if ambiguous[index] {
                 record.info[2] |= AMBIGUOUS_FLAG;
+            }
+            if coplanar_overlap[index] {
+                record.info[2] |= COPLANAR_OVERLAP_FLAG;
+            }
+            if duplicate[index] {
+                record.info[2] |= DUPLICATE_FLAG;
             }
         }
         let textures = upload_textures(device, queue, inputs.scene)?;
@@ -2650,6 +2785,29 @@ fn clip_polygon(polygon: &[[f32; 2]], a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]>
 /// The smallest coplanar overlap area, in square metres, treated as a shared
 /// patch rather than float clipping noise.
 const COPLANAR_OVERLAP_FLOOR: f32 = 1e-14;
+/// The smallest shared area as a fraction of the larger triangle that counts
+/// as an overlap for the shadow rule rather than a seam sliver.
+const COPLANAR_OVERLAP_SHARE: f32 = 0.25;
+
+/// The area of one triangle.
+fn triangle_area(positions: [[f32; 3]; 3]) -> f32 {
+    let first = [
+        positions[1][0] - positions[0][0],
+        positions[1][1] - positions[0][1],
+        positions[1][2] - positions[0][2],
+    ];
+    let second = [
+        positions[2][0] - positions[0][0],
+        positions[2][1] - positions[0][1],
+        positions[2][2] - positions[0][2],
+    ];
+    let cross = [
+        first[1] * second[2] - first[2] * second[1],
+        first[2] * second[0] - first[0] * second[2],
+        first[0] * second[1] - first[1] * second[0],
+    ];
+    0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt()
+}
 
 /// The area that two coplanar triangles share.
 ///
@@ -2887,19 +3045,23 @@ fn corner_meets_surface(
         .any(|&point| point_meets_triangle(point, surface, normal, tolerance))
 }
 
-/// Mark the triangles whose surface can tie with another surface.
+/// Mark the triangles whose surface can tie with another surface, the subset
+/// that takes part in a coplanar overlap, and the exact repeats collapsed by
+/// the hardware structure.
 ///
-/// A ray that meets such a triangle takes the deterministic hierarchy,
+/// A ray that meets a tied triangle takes the deterministic hierarchy,
 /// because the hardware structure build can commit either surface at the same
 /// distance and the choice can differ between processes. Two shapes make a
 /// tie: a corner that two meshes share, and two coplanar surfaces that overlap
 /// in area, in one mesh or across meshes. The set over-approximates the ties,
-/// so a flagged ray still takes the exact nearest hit.
-fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
+/// so a flagged ray still takes the exact nearest hit. A coplanar overlap
+/// pair is marked in both vectors; other tie kinds are marked only ambiguous.
+fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
     let triangles = &raster.triangles;
     let mut flagged = vec![false; triangles.len()];
+    let mut coplanar_overlap = vec![false; triangles.len()];
     if triangles.is_empty() {
-        return flagged;
+        return (flagged, coplanar_overlap, vec![false; triangles.len()]);
     }
 
     // A triangle that repeats an earlier one exactly is collapsed from the
@@ -2909,6 +3071,7 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
     for (index, triangle) in triangles.iter().enumerate() {
         present[index] = seen.insert(canonical_vertices(triangle.positions));
     }
+    let duplicate: Vec<bool> = present.iter().map(|present| !present).collect();
 
     // Every triangle at a corner that two meshes share can return the same
     // distance to a ray through the contact, so flag both sides.
@@ -2967,6 +3130,7 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
         .map(|axis| scene_max[axis] - scene_min[axis])
         .fold(0.0_f32, f32::max);
     let tolerance = (extent * 1e-4).max(1e-6);
+    let coincident_tolerance = (extent * 1e-6).max(1e-6);
 
     let node_overlaps = |first: usize, second: usize| -> bool {
         let a = &bvh.nodes()[first];
@@ -3105,14 +3269,41 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
         // a corner share no area, and the edge check in the shader covers a
         // ray that lands there. Overlap at or below the roundoff floor is
         // float clipping noise, not a shared patch.
-        if coplanar_overlap_area(
+        let overlap = coplanar_overlap_area(
             normal,
             triangles[index].positions,
             triangles[other].positions,
-        ) > COPLANAR_OVERLAP_FLOOR
-        {
+        );
+        if overlap > COPLANAR_OVERLAP_FLOOR {
             flagged[index] = true;
             flagged[other] = true;
+            let coincident = triangle_coplanar(
+                triangles[other].positions,
+                triangles[index].positions[0],
+                normal,
+                coincident_tolerance,
+            ) && triangle_coplanar(
+                triangles[index].positions,
+                triangles[other].positions[0],
+                other_normal,
+                coincident_tolerance,
+            );
+            // A shared corner or edge is ordinary mesh adjacency, not a
+            // shadow tie, and a tiny shared sliver is clipping noise. Only a
+            // real overlapping patch marks the pair for the shadow rule.
+            let shares_vertex = triangles[index].positions.iter().any(|first| {
+                triangles[other].positions.iter().any(|second| {
+                    distance_squared(*first, *second) <= coincident_tolerance * coincident_tolerance
+                })
+            });
+            if coincident && !shares_vertex {
+                let larger = triangle_area(triangles[index].positions)
+                    .max(triangle_area(triangles[other].positions));
+                if overlap > larger * COPLANAR_OVERLAP_SHARE {
+                    coplanar_overlap[index] = true;
+                    coplanar_overlap[other] = true;
+                }
+            }
         }
     };
     while let Some((first, second)) = stack.pop() {
@@ -3155,7 +3346,7 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
         }
     }
 
-    flagged
+    (flagged, coplanar_overlap, duplicate)
 }
 
 /// Build the deterministic hierarchy over the flat triangle list.
@@ -5312,7 +5503,7 @@ mod tests {
         }
     }
 
-    fn ambiguous_set(triangles: Vec<Triangle>) -> Vec<bool> {
+    fn tie_sets(triangles: Vec<Triangle>) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
         let raster = Rasterised {
             width: 1,
             height: 1,
@@ -5333,7 +5524,11 @@ mod tests {
             .map(|triangle| triangle.positions)
             .collect();
         let bvh = Bvh::build(&positions);
-        ambiguous_triangles(&raster, &bvh)
+        tie_triangle_flags(&raster, &bvh)
+    }
+
+    fn ambiguous_set(triangles: Vec<Triangle>) -> Vec<bool> {
+        tie_sets(triangles).0
     }
 
     #[test]
@@ -5352,6 +5547,66 @@ mod tests {
             raster_triangle(0, [[0.05, 0.05, 0.0], [0.3, 0.05, 0.0], [0.05, 0.3, 0.0]]),
         ]);
         assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn coincident_coplanar_sheets_are_flagged_for_shadow_ties() {
+        let inner = [
+            [-1.2_f32, 1.0, 1.2],
+            [1.2, 1.0, 1.2],
+            [-1.2, 1.0, -1.2],
+            [1.2, 1.0, -1.2],
+        ];
+        let outer = [
+            [-1.3_f32, 1.0, 1.3],
+            [1.3, 1.0, 1.3],
+            [-1.3, 1.0, -1.3],
+            [1.3, 1.0, -1.3],
+        ];
+        let triangle = |corners: &[[f32; 3]; 4], ids: [usize; 3]| {
+            raster_triangle(0, [corners[ids[0]], corners[ids[1]], corners[ids[2]]])
+        };
+        let (ambiguous, coplanar, duplicate) = tie_sets(vec![
+            triangle(&inner, [0, 2, 1]),
+            triangle(&inner, [1, 2, 3]),
+            triangle(&outer, [0, 2, 3]),
+            triangle(&outer, [0, 3, 1]),
+        ]);
+        assert_eq!(ambiguous, vec![true; 4]);
+        assert_eq!(coplanar, vec![true; 4]);
+        assert_eq!(duplicate, vec![false; 4]);
+    }
+
+    #[test]
+    fn shared_vertex_coplanar_neighbours_are_not_shadow_ties() {
+        let corners = [
+            [-1.2_f32, 1.0, 1.2],
+            [1.2, 1.0, 1.2],
+            [-1.2, 1.0, -1.2],
+            [1.2, 1.0, -1.2],
+        ];
+        let triangle = |ids: [usize; 3]| {
+            raster_triangle(0, [corners[ids[0]], corners[ids[1]], corners[ids[2]]])
+        };
+        let (ambiguous, coplanar, duplicate) = tie_sets(vec![
+            triangle([0, 2, 1]),
+            triangle([1, 2, 3]),
+            triangle([0, 2, 3]),
+            triangle([0, 3, 1]),
+        ]);
+        assert_eq!(ambiguous, vec![true; 4]);
+        assert_eq!(coplanar, vec![false; 4]);
+        assert_eq!(duplicate, vec![false; 4]);
+    }
+
+    #[test]
+    fn repeated_triangles_are_flagged_for_duplicate_collapse() {
+        let first = raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let second = raster_triangle(1, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let (ambiguous, coplanar, duplicate) = tie_sets(vec![first, second]);
+        assert_eq!(ambiguous, vec![false, false]);
+        assert_eq!(coplanar, vec![false, false]);
+        assert_eq!(duplicate, vec![false, true]);
     }
 
     #[test]
@@ -5569,6 +5824,18 @@ mod tests {
             ),
         ]);
         assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn a_crossing_inside_the_shared_corner_tolerance_is_not_ambiguous() {
+        // The contact lies within the seam tolerance of the shared corner, so
+        // the scanner treats the pair as adjacency; the tie window resolves
+        // the hit.
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            raster_triangle(0, [[0.0, 0.0, 0.0], [5e-7, 5e-7, 1.0], [5e-7, -5e-7, -1.0]]),
+        ]);
+        assert_eq!(flagged, vec![false, false]);
     }
 
     #[test]

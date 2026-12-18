@@ -1,0 +1,356 @@
+//! Deterministic surface choice at tied hit distances.
+//!
+//! Each scene pairs a tiny blocker mesh of tied triangles with a target floor
+//! that keeps the page rasterisable. A probe ray meets the tie; the hardware
+//! path, the software path, and a second hardware upload with the tie triangles
+//! in reversed order must all report the same hit point and distance. The
+//! hardware tests skip when the machine has no adapter with ray queries.
+
+use std::collections::BTreeMap;
+
+use tandoor_core::bake::{
+    BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SceneRef, Settings,
+};
+use tandoor_core::raster::{Triangle, rasterise};
+use tandoor_core::scene::{Material, Mesh, Scene};
+use tandoor_gpu::{ProbeHit, ProbeRay, TraceInputs, probe_ray_hits, skip_without_ray_query_device};
+
+const GATHER_CULL: u32 = 0xFF;
+const HIT_EPSILON: f32 = 1e-6;
+
+fn page() -> Page {
+    Page {
+        name: "ties".to_owned(),
+        width: 8,
+        height: 8,
+        uv_set: 1,
+        sampled_sizes: Vec::new(),
+        targets: vec!["floor".to_owned()],
+        blockers: Vec::new(),
+        no_shadow_cast: Vec::new(),
+        light_groups: Vec::new(),
+        placement: None,
+        filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
+        chart_margin_texels: Default::default(),
+    }
+}
+
+fn bake() -> BakeDescription {
+    BakeDescription {
+        schema_version: tandoor_core::bake::SCHEMA_VERSION,
+        scene: SceneRef {
+            file: "ties.glb".to_owned(),
+            unit_scale: 1.0,
+        },
+        pages: vec![page()],
+        lights: vec![Light {
+            name: "key".to_owned(),
+            kind: LightKind::Point,
+            group: Some("bake".to_owned()),
+            mode: None,
+            position: Some([0.0, 2.0, 0.0]),
+            target: None,
+            direction: None,
+            color: [1.0; 3],
+            watts: 100.0,
+            radius: 0.0,
+            spot_size_deg: None,
+            spot_blend: None,
+            range: None,
+            cast_shadows: true,
+            area: None,
+        }],
+        groups: vec![LightGroup {
+            name: "bake".to_owned(),
+            mode: LightMode::DirectIndirect,
+        }],
+        direction: None,
+        settings: Settings {
+            samples: 1,
+            bounces: 0,
+            diffuse_bounces: 0,
+            glossy_bounces: 0,
+            specular_transport: true,
+            indirect_clamp: 0.0,
+            seed: 0,
+            gain: 1.0,
+            denoise: false,
+            max_outside_chart_share: 0.01,
+            ..Settings::default()
+        },
+        sources: BTreeMap::new(),
+        materials: BTreeMap::new(),
+    }
+}
+
+fn white_material() -> Material {
+    Material {
+        name: "white".to_owned(),
+        base_color: [1.0; 3],
+        base_color_alpha: 1.0,
+        metallic: 0.0,
+        roughness: 1.0,
+        emissive: [0.0; 3],
+        alpha_mode: tandoor_core::scene::AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        specular_factor: 1.0,
+        ior: 1.5,
+        ..Material::default()
+    }
+}
+
+/// A target plane at a height that the probe rays along z do not meet. Its
+/// extent sets the scene bounds used by the tie scanner.
+fn floor_mesh() -> Mesh {
+    let corners = [
+        [-1.0_f32, 1.5, 1.0],
+        [1.0, 1.5, 1.0],
+        [-1.0, 1.5, -1.0],
+        [1.0, 1.5, -1.0],
+    ];
+    Mesh {
+        name: "floor".to_owned(),
+        positions: corners.to_vec(),
+        normals: vec![[0.0, 1.0, 0.0]; 4],
+        light_uvs: vec![[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]],
+        material_uvs: vec![[0.0, 0.0]; 4],
+        indices: vec![0, 1, 3, 0, 3, 2],
+        material: 0,
+        target: true,
+        blocker: false,
+        casts_shadow: true,
+        group: 0,
+    }
+}
+
+fn tie_scene(triangles: Vec<[[f32; 3]; 3]>) -> Scene {
+    let positions: Vec<[f32; 3]> = triangles.iter().flatten().copied().collect();
+    let normals = vec![[0.0, 0.0, 1.0]; positions.len()];
+    let material_uvs = vec![[0.0, 0.0]; positions.len()];
+    let indices: Vec<u32> = (0..positions.len() as u32).collect();
+    let ties = Mesh {
+        name: "ties".to_owned(),
+        positions,
+        normals,
+        light_uvs: Vec::new(),
+        material_uvs,
+        indices,
+        material: 1,
+        target: false,
+        blocker: false,
+        casts_shadow: true,
+        group: 0,
+    };
+    Scene {
+        meshes: vec![floor_mesh(), ties],
+        materials: vec![white_material(), white_material()],
+        images: Vec::new(),
+        triangle_count: (2 + triangles.len()) as u64,
+    }
+}
+
+struct Hits {
+    triangles: Vec<Triangle>,
+    hardware: ProbeHit,
+    software: ProbeHit,
+}
+
+fn probe(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bake: &BakeDescription,
+    scene: &Scene,
+    ray: ProbeRay,
+) -> Hits {
+    let raster = rasterise(scene, &bake.pages[0]).expect("raster");
+    let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
+    let uploaded = tandoor_gpu::upload_scene(device, queue, scene).expect("structures");
+    let rays = [ray];
+    let hardware_inputs = TraceInputs {
+        uploaded: Some(&uploaded),
+        scene,
+        raster: &raster,
+        bake,
+        page_name: bake.pages[0].name.as_str(),
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+        rows: None,
+    };
+    let software_inputs = TraceInputs {
+        uploaded: None,
+        ..hardware_inputs
+    };
+    let hardware = probe_ray_hits(device, queue, &hardware_inputs, false, GATHER_CULL, &rays)
+        .expect("hardware hits")[0];
+    let software = probe_ray_hits(device, queue, &software_inputs, true, GATHER_CULL, &rays)
+        .expect("software hits")[0];
+    Hits {
+        triangles: raster.triangles,
+        hardware,
+        software,
+    }
+}
+
+fn hit_point(triangle: &Triangle, bary: [f32; 2]) -> [f32; 3] {
+    std::array::from_fn(|axis| {
+        triangle.positions[0][axis]
+            + bary[0] * (triangle.positions[1][axis] - triangle.positions[0][axis])
+            + bary[1] * (triangle.positions[2][axis] - triangle.positions[0][axis])
+    })
+}
+
+fn point_of(hit: &ProbeHit, triangles: &[Triangle]) -> Option<[f32; 3]> {
+    (hit.triangle != u32::MAX).then(|| hit_point(&triangles[hit.triangle as usize], hit.bary))
+}
+
+fn assert_same_hit(label: &str, left: &Hits, right: &Hits) {
+    let first = point_of(&left.hardware, &left.triangles);
+    match (
+        first,
+        point_of(&right.hardware, &right.triangles),
+        point_of(&left.software, &left.triangles),
+        point_of(&right.software, &right.triangles),
+    ) {
+        (Some(a), Some(b), Some(c), Some(d)) => {
+            for (name, other) in [
+                ("reversed hardware", b),
+                ("software", c),
+                ("reversed software", d),
+            ] {
+                let separation = ((a[0] - other[0]).powi(2)
+                    + (a[1] - other[1]).powi(2)
+                    + (a[2] - other[2]).powi(2))
+                .sqrt();
+                assert!(
+                    separation <= HIT_EPSILON,
+                    "{label}: {name} hit differs by {separation}: {a:?} against {other:?}"
+                );
+            }
+        }
+        (None, None, None, None) => {}
+        _ => panic!("{label}: the paths disagree on a hit against a miss"),
+    }
+}
+
+fn ray(origin: [f32; 3], direction: [f32; 3]) -> ProbeRay {
+    ProbeRay {
+        origin: [origin[0], origin[1], origin[2], 1e30],
+        direction: [direction[0], direction[1], direction[2], 0.0],
+    }
+}
+
+fn forward_and_reversed(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    triangles: Vec<[[f32; 3]; 3]>,
+    probe_ray: ProbeRay,
+) -> (Hits, Hits) {
+    let bake = bake();
+    let forward = probe(
+        device,
+        queue,
+        &bake,
+        &tie_scene(triangles.clone()),
+        probe_ray,
+    );
+    let mut reversed_triangles = triangles;
+    reversed_triangles.reverse();
+    let reversed = probe(
+        device,
+        queue,
+        &bake,
+        &tie_scene(reversed_triangles),
+        probe_ray,
+    );
+    (forward, reversed)
+}
+
+#[test]
+fn duplicate_triangles_keep_the_first_surface() {
+    let Ok((_adapter, device, queue)) = tandoor_gpu::open_device(true) else {
+        skip_without_ray_query_device("tie determinism: no adapter with ray queries is available");
+        return;
+    };
+    let triangle = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let (forward, reversed) = forward_and_reversed(
+        &device,
+        &queue,
+        vec![triangle, triangle],
+        ray([0.25, 0.25, 1.0], [0.0, 0.0, -1.0]),
+    );
+    assert_same_hit("duplicate triangles", &forward, &reversed);
+    for (label, hits) in [("forward", &forward), ("reversed", &reversed)] {
+        assert_eq!(
+            hits.hardware.triangle, 2,
+            "{label}: the first copy is the surface that remains"
+        );
+        assert_eq!(
+            hits.software.triangle, 2,
+            "{label}: the software path also keeps the first copy"
+        );
+    }
+}
+
+#[test]
+fn sub_threshold_coplanar_overlap_resolves_to_one_surface() {
+    let Ok((_adapter, device, queue)) = tandoor_gpu::open_device(true) else {
+        skip_without_ray_query_device("tie determinism: no adapter with ray queries is available");
+        return;
+    };
+    // The second triangle cuts a sliver of about 7e-15 square metres from the
+    // first, below the scanner's overlap floor, so only the tie window sees it.
+    let c = 1.2e-7_f32;
+    let first = [[0.0_f32, 0.0, 0.0], [0.05, 0.0, 0.0], [0.0, 0.05, 0.0]];
+    let second = [
+        [0.05_f32, -0.05, 0.0],
+        [-0.05, -0.05, 0.0],
+        [-0.05, 0.05 + 2.0 * c, 0.0],
+    ];
+    let point = [0.3 * c, 0.2 * c, 0.0];
+    let probe_ray = ray([point[0], point[1], 1.0], [0.0, 0.0, -1.0]);
+    let (forward, reversed) = forward_and_reversed(&device, &queue, vec![first, second], probe_ray);
+    assert_same_hit("sub-threshold coplanar overlap", &forward, &reversed);
+    assert!(
+        forward.hardware.triangle != u32::MAX && forward.software.triangle != u32::MAX,
+        "both paths hit the overlapping sliver"
+    );
+}
+
+#[test]
+fn near_corner_crossing_resolves_to_one_surface() {
+    let Ok((_adapter, device, queue)) = tandoor_gpu::open_device(true) else {
+        skip_without_ray_query_device("tie determinism: no adapter with ray queries is available");
+        return;
+    };
+    // The second triangle shares the origin corner and crosses the first
+    // inside the corner tolerance, so the scanner leaves the pair unflagged.
+    let first = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let second = [[0.0_f32, 0.0, 0.0], [1e-6, 1e-6, 1.0], [1e-6, -1e-6, -1.0]];
+    let probe_ray = ray([1e-6, 0.0, 3.0], [0.0, 0.0, -1.0]);
+    let (forward, reversed) = forward_and_reversed(&device, &queue, vec![first, second], probe_ray);
+    assert_same_hit("near-corner crossing", &forward, &reversed);
+    assert!(
+        forward.hardware.triangle != u32::MAX && forward.software.triangle != u32::MAX,
+        "both paths hit the crossing line"
+    );
+}
+
+#[test]
+fn shared_edge_hit_resolves_to_one_surface() {
+    let Ok((_adapter, device, queue)) = tandoor_gpu::open_device(true) else {
+        skip_without_ray_query_device("tie determinism: no adapter with ray queries is available");
+        return;
+    };
+    // Two coplanar neighbours share the x-axis edge. The ray meets the shared
+    // edge, where the boundary margin hands the choice to the hierarchy.
+    let first = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let second = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, -1.0, 0.0]];
+    let probe_ray = ray([0.5, 0.0, 1.0], [0.0, 0.0, -1.0]);
+    let (forward, reversed) = forward_and_reversed(&device, &queue, vec![first, second], probe_ray);
+    assert_same_hit("shared edge hit", &forward, &reversed);
+    assert!(
+        forward.hardware.triangle != u32::MAX && forward.software.triangle != u32::MAX,
+        "both paths hit the shared edge"
+    );
+}
