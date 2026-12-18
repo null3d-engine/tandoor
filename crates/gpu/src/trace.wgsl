@@ -652,7 +652,8 @@ fn trace_shadow(
 ) -> Hit {
     atomicAdd(&rays, 1u);
     if excluded_triangle != NO_TRIANGLE
-        && (triangles[excluded_triangle].info.z & COPLANAR_OVERLAP_FLAG) != 0u
+        && (triangles[excluded_triangle].info.z
+            & (AMBIGUOUS_FLAG | COPLANAR_OVERLAP_FLAG)) != 0u
     {
         return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
     }

@@ -3863,6 +3863,73 @@ fn coincident_ceiling_bake() -> BakeDescription {
     bake
 }
 
+/// A ceiling with a second coplanar sheet that shares one corner vertex and
+/// covers the first, the shape of the stacked ceiling panels.
+fn shared_corner_ceiling_scene() -> Scene {
+    let corners = vec![
+        [-1.2_f32, 1.0, 1.2],
+        [1.2, 1.0, 1.2],
+        [-1.2, 1.0, -1.2],
+        [1.2, 1.0, -1.2],
+        [-1.2, 1.0, 1.2],
+        [2.0, 1.0, 1.4],
+        [2.0, 1.0, -1.4],
+        [-1.4, 1.0, -1.2],
+    ];
+    let indices = vec![0, 2, 1, 1, 2, 3, 4, 5, 6, 4, 6, 7];
+    let normals = vec![[0.0, -1.0, 0.0]; corners.len()];
+    let ceiling = Mesh {
+        name: "ceiling".to_owned(),
+        positions: corners.clone(),
+        normals,
+        light_uvs: Vec::new(),
+        material_uvs: vec![[0.0, 0.0]; corners.len()],
+        indices,
+        material: 1,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    Scene {
+        meshes: vec![floor_mesh(), ceiling],
+        materials: vec![white_material(), white_material()],
+        images: Vec::new(),
+        triangle_count: 6,
+    }
+}
+
+#[test]
+fn a_shared_corner_coplanar_overlap_blocks_the_secondary_light() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = coincident_ceiling_bake();
+    let scene = shared_corner_ceiling_scene();
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let software = trace(&device, &queue, &bake, &scene, &raster, 16, true, None);
+    let software_max = software
+        .radiance
+        .iter()
+        .flat_map(|value| value[..3].iter().copied())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        software_max <= 1e-3,
+        "the overlapping sheets block the shadow in the software traversal: {software_max}"
+    );
+    if let Some(hardware) = hardware_report(&scene, &bake, 16, &raster) {
+        let hardware_max = hardware
+            .radiance
+            .iter()
+            .flat_map(|value| value[..3].iter().copied())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            hardware_max <= 1e-3,
+            "the overlapping sheets block the shadow on the hardware path: {hardware_max}"
+        );
+    }
+}
+
 #[test]
 fn a_coincident_coplanar_shadow_tie_blocks_the_secondary_light() {
     let Some((_adapter, device, queue)) = open() else {

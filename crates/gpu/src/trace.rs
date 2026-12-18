@@ -2785,29 +2785,6 @@ fn clip_polygon(polygon: &[[f32; 2]], a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]>
 /// The smallest coplanar overlap area, in square metres, treated as a shared
 /// patch rather than float clipping noise.
 const COPLANAR_OVERLAP_FLOOR: f32 = 1e-14;
-/// The smallest shared area as a fraction of the larger triangle that counts
-/// as an overlap for the shadow rule rather than a seam sliver.
-const COPLANAR_OVERLAP_SHARE: f32 = 0.25;
-
-/// The area of one triangle.
-fn triangle_area(positions: [[f32; 3]; 3]) -> f32 {
-    let first = [
-        positions[1][0] - positions[0][0],
-        positions[1][1] - positions[0][1],
-        positions[1][2] - positions[0][2],
-    ];
-    let second = [
-        positions[2][0] - positions[0][0],
-        positions[2][1] - positions[0][1],
-        positions[2][2] - positions[0][2],
-    ];
-    let cross = [
-        first[1] * second[2] - first[2] * second[1],
-        first[2] * second[0] - first[0] * second[2],
-        first[0] * second[1] - first[1] * second[0],
-    ];
-    0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt()
-}
 
 /// The area that two coplanar triangles share.
 ///
@@ -3277,33 +3254,25 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
         if overlap > COPLANAR_OVERLAP_FLOOR {
             flagged[index] = true;
             flagged[other] = true;
-            let coincident = triangle_coplanar(
-                triangles[other].positions,
-                triangles[index].positions[0],
-                normal,
-                coincident_tolerance,
-            ) && triangle_coplanar(
-                triangles[index].positions,
-                triangles[other].positions[0],
-                other_normal,
-                coincident_tolerance,
-            );
-            // A shared corner or edge is ordinary mesh adjacency, not a
-            // shadow tie, and a tiny shared sliver is clipping noise. Only a
-            // real overlapping patch marks the pair for the shadow rule.
-            let shares_vertex = triangles[index].positions.iter().any(|first| {
-                triangles[other].positions.iter().any(|second| {
-                    distance_squared(*first, *second) <= coincident_tolerance * coincident_tolerance
-                })
-            });
-            if coincident && !shares_vertex {
-                let larger = triangle_area(triangles[index].positions)
-                    .max(triangle_area(triangles[other].positions));
-                if overlap > larger * COPLANAR_OVERLAP_SHARE {
-                    coplanar_overlap[index] = true;
-                    coplanar_overlap[other] = true;
-                }
-            }
+        }
+        // A shadow ray leaves a surface on its plane, so any other triangle
+        // of the same plane that covers the origin can block it at zero
+        // distance. Mark both sides so the shadow takes the deterministic
+        // hierarchy rather than the hardware's zero-distance choice.
+        let coincident = triangle_coplanar(
+            triangles[other].positions,
+            triangles[index].positions[0],
+            normal,
+            coincident_tolerance,
+        ) && triangle_coplanar(
+            triangles[index].positions,
+            triangles[other].positions[0],
+            other_normal,
+            coincident_tolerance,
+        );
+        if coincident && overlap > COPLANAR_OVERLAP_FLOOR {
+            coplanar_overlap[index] = true;
+            coplanar_overlap[other] = true;
         }
     };
     while let Some((first, second)) = stack.pop() {
@@ -5588,15 +5557,24 @@ mod tests {
         let triangle = |ids: [usize; 3]| {
             raster_triangle(0, [corners[ids[0]], corners[ids[1]], corners[ids[2]]])
         };
-        let (ambiguous, coplanar, duplicate) = tie_sets(vec![
-            triangle([0, 2, 1]),
-            triangle([1, 2, 3]),
-            triangle([0, 2, 3]),
-            triangle([0, 3, 1]),
-        ]);
-        assert_eq!(ambiguous, vec![true; 4]);
-        assert_eq!(coplanar, vec![false; 4]);
-        assert_eq!(duplicate, vec![false; 4]);
+        // The two halves of one square share the diagonal corners and an edge
+        // but cover no common area.
+        let (ambiguous, coplanar, duplicate) =
+            tie_sets(vec![triangle([0, 2, 1]), triangle([1, 2, 3])]);
+        assert_eq!(ambiguous, vec![false, false]);
+        assert_eq!(coplanar, vec![false, false]);
+        assert_eq!(duplicate, vec![false, false]);
+    }
+
+    #[test]
+    fn overlapping_shared_vertex_coplanar_sheets_are_flagged_for_shadow_ties() {
+        let first = [[0.0_f32, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0]];
+        let second = [[0.0_f32, 1.0, 0.0], [1.0, 1.0, 0.5], [0.5, 1.0, 1.0]];
+        let (ambiguous, coplanar, duplicate) =
+            tie_sets(vec![raster_triangle(1, first), raster_triangle(2, second)]);
+        assert_eq!(ambiguous, vec![true, true]);
+        assert_eq!(coplanar, vec![true, true]);
+        assert_eq!(duplicate, vec![false, false]);
     }
 
     #[test]
