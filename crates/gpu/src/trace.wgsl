@@ -6347,7 +6347,11 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
         var direction = cosine_hemisphere(shading_normal, random(&path_state), random(&path_state));
         var ended = false;
         var specular_depth = 0u;
-        var diffuse_depth = 0u;
+        // The primary receiver's cosine continuation counts as the first
+        // diffuse bounce, matching Cycles' path state at the first secondary
+        // surface. A surface is shaded while both depths are within their
+        // limits, and a continuation is allowed only when it keeps them so.
+        var diffuse_depth = 1u;
         // True once the path has taken a specular continuation, recorded in
         // the per-path diagnostic record.
         var taken_specular = false;
@@ -6361,6 +6365,11 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
         // forward finite-emitter hit along the continuation ray; a lamp hit
         // ends the path without adding another surface bounce.
         for (var bounce = 0u; bounce <= uniforms.bounces; bounce = bounce + 1u) {
+            if diffuse_depth > uniforms.diffuse_bounces
+                || specular_depth > uniforms.glossy_bounces
+            {
+                break;
+            }
             let lamp_only = bounce == uniforms.bounces;
             var ray_origin = path_ray_origin(
                 origin,

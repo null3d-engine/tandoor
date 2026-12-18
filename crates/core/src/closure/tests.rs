@@ -2139,3 +2139,369 @@ fn the_homogeneous_random_walk_coefficients_and_moments_match_cycles() {
     .expect("skin diffuse entry");
     assert!(dot([0.0, 0.0, -1.0], wo) > 0.0);
 }
+
+// ---------------------------------------------------------------------------
+// Legacy Principled path oracles: directional reflectance, the continuation
+// mixture, the NEE cosine convention and the lobe pick weights.
+// ---------------------------------------------------------------------------
+
+const LEGACY_GGX_DRAW_FLOOR: f32 = 1.0e-6;
+const LEGACY_GGX_TRUNCATION: f32 = 1.0 - 2.0 * LEGACY_GGX_DRAW_FLOOR;
+const LEGACY_MULTIPLE_SAMPLE_MIX: f32 = 0.5;
+
+fn legacy_view(view_cosine: f32) -> [f32; 3] {
+    let sine = (1.0 - view_cosine * view_cosine).max(0.0).sqrt();
+    [sine, 0.0, view_cosine]
+}
+
+fn legacy_smith_g1(cosine: f32, alpha_sq: f32) -> f32 {
+    2.0 * cosine / (cosine + (alpha_sq + (1.0 - alpha_sq) * cosine * cosine).sqrt())
+}
+
+fn legacy_smith_lambda(cosine: f32, alpha_sq: f32) -> f32 {
+    let c = cosine.max(1.0e-6);
+    0.5 * ((1.0 + alpha_sq * (1.0 - c * c) / (c * c)).sqrt() - 1.0)
+}
+
+fn legacy_ggx_distribution(n_dot_h_sq: f32, alpha_sq: f32) -> f32 {
+    let denominator = n_dot_h_sq * alpha_sq + (1.0 - n_dot_h_sq);
+    alpha_sq / (PI * denominator * denominator)
+}
+
+/// The legacy specular lobe at one direction pair without the outgoing
+/// cosine, following the shader's GGX geometry, Fresnel and energy terms.
+fn legacy_specular_lobe(
+    closure: &PrincipledClosure,
+    normal: [f32; 3],
+    incoming: [f32; 3],
+    outgoing: [f32; 3],
+    half: [f32; 3],
+) -> f32 {
+    let n_dot_i = dot(normal, incoming);
+    let n_dot_o = dot(normal, outgoing);
+    if n_dot_i <= 0.0 || n_dot_o <= 0.0 {
+        return 0.0;
+    }
+    let n_dot_h = dot(normal, half).max(0.0);
+    if n_dot_h <= 0.0 {
+        return 0.0;
+    }
+    let limited = clamp(closure.roughness, 1e-3, 1.0);
+    let alpha = limited * limited;
+    let alpha_sq = alpha * alpha;
+    let distribution = legacy_ggx_distribution(n_dot_h * n_dot_h, alpha_sq);
+    let geometry = 1.0
+        / (1.0 + legacy_smith_lambda(n_dot_i, alpha_sq) + legacy_smith_lambda(n_dot_o, alpha_sq));
+    let lobe_geometry = distribution * geometry / (4.0 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4));
+    let cosine = clamp(dot(half, outgoing), 0.0, 1.0);
+    closure.specular_fresnel_weighted(cosine)[0] * lobe_geometry
+}
+
+fn legacy_ggx_visible_pdf(normal: [f32; 3], view: [f32; 3], half: [f32; 3], roughness: f32) -> f32 {
+    let n_dot_h = dot(normal, half).max(0.0);
+    let n_dot_v = dot(normal, view).max(0.0);
+    if n_dot_h <= 0.0 || n_dot_v <= 0.0 {
+        return 0.0;
+    }
+    let limited = clamp(roughness, 1e-3, 1.0);
+    let alpha = limited * limited;
+    let alpha_sq = alpha * alpha;
+    legacy_ggx_distribution(n_dot_h * n_dot_h, alpha_sq) * legacy_smith_g1(n_dot_v, alpha_sq)
+        / (4.0 * n_dot_v * LEGACY_GGX_TRUNCATION)
+}
+
+fn legacy_sample_ggx_visible(
+    normal: [f32; 3],
+    view: [f32; 3],
+    roughness: f32,
+    u1_in: f32,
+    u2: f32,
+) -> [f32; 3] {
+    let limited = clamp(roughness, 1e-3, 1.0);
+    let alpha = limited * limited;
+    let u1 = LEGACY_GGX_DRAW_FLOOR + LEGACY_GGX_TRUNCATION * clamp(u1_in, 0.0, 1.0);
+    let helper = if normal[0].abs() > 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let tangent = normalize(cross(helper, normal));
+    let bitangent = cross(normal, tangent);
+    let view_x = dot(view, tangent);
+    let view_y = dot(view, bitangent);
+    let view_z = dot(view, normal).max(0.0);
+    let stretched = normalize([alpha * view_x, alpha * view_y, view_z.max(1e-8)]);
+    let lensq = stretched[0] * stretched[0] + stretched[1] * stretched[1];
+    let t1 = if lensq > 0.0 {
+        let inverse_length = 1.0 / lensq.max(1e-20).sqrt();
+        [
+            -stretched[1] * inverse_length,
+            stretched[0] * inverse_length,
+            0.0,
+        ]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let t2 = cross(stretched, t1);
+    let radius = u1.sqrt();
+    let phi = 2.0 * PI * u2;
+    let first = radius * phi.cos();
+    let second = radius * phi.sin();
+    let skew = 0.5 * (1.0 + stretched[2]);
+    let warped = (1.0 - skew) * (1.0 - first * first).max(0.0).sqrt() + skew * second;
+    let height = (1.0 - first * first - warped * warped).max(0.0).sqrt();
+    let local = add(
+        add(scale(t1, first), scale(t2, warped)),
+        scale(stretched, height),
+    );
+    let local = [alpha * local[0], alpha * local[1], local[2].max(1e-8)];
+    normalize(add(
+        add(scale(tangent, local[0]), scale(bitangent, local[1])),
+        scale(normal, local[2]),
+    ))
+}
+
+/// The Cycles microfacet BSDF at the legacy dielectric layer's weight and
+/// energy scale, used as the CPU oracle for the shader's lobe.
+fn legacy_oracle_bsdf(closure: &PrincipledClosure) -> MicrofacetBsdf {
+    let mut bsdf = MicrofacetBsdf::new(
+        [0.0, 0.0, 1.0],
+        None,
+        closure.roughness * closure.roughness,
+        closure.roughness * closure.roughness,
+        closure.eta,
+        MicrofacetKind::Reflective,
+        FresnelModel::GeneralizedSchlick {
+            thin_film: FresnelThinFilm::default(),
+            tint_reflectance: [1.0; 3],
+            tint_transmittance: [0.0; 3],
+            f0: [closure.f0; 3],
+            f90: [1.0; 3],
+        },
+    );
+    bsdf.energy_scale = closure.energy_scale * closure.dielectric_weight;
+    bsdf
+}
+
+/// The legacy directional reflectance matches the Cycles-source microfacet
+/// oracle, its table layer albedo matches Cycles' `estimate_albedo`, the
+/// combined energy stays within one, and the continuation mixture estimator
+/// converges to the same reflectance.
+#[test]
+fn legacy_principled_reflectance_matches_the_cycles_oracle() {
+    // Direct Cycles CPU render measurements of the same Principled closure.
+    let anchors = [(0.728_f32, 0.5_f32, 0.043_29_f64), (0.848, 0.5, 0.033_87)];
+    for &roughness in &[0.5_f32, 0.728, 0.848, 0.977, 1.0] {
+        for &view_cosine in &[0.05_f32, 0.25, 0.5, 0.6, 1.0] {
+            let closure =
+                PrincipledClosure::new([0.5; 3], 0.0, roughness, 1.5, 1.0, view_cosine, true);
+            let normal = [0.0_f32, 0.0, 1.0];
+            let view = legacy_view(view_cosine);
+            let bsdf = legacy_oracle_bsdf(&closure);
+            let mut oracle_sum = 0.0_f64;
+            let mut shader_sum = 0.0_f64;
+            const SAMPLES: u32 = 40_000;
+            const GOLDEN_ANGLE: f32 = 2.399_963;
+            for index in 0..SAMPLES {
+                let cosine = (index as f32 + 0.5) / SAMPLES as f32;
+                let azimuth = index as f32 * GOLDEN_ANGLE;
+                let sine = (1.0 - cosine * cosine).max(0.0).sqrt();
+                let direction = [sine * azimuth.cos(), sine * azimuth.sin(), cosine];
+                let half = normalize(add(view, direction));
+                let (evaluated, _) = bsdf.eval(view, direction);
+                oracle_sum += f64::from(evaluated[0]);
+                let lobe = legacy_specular_lobe(&closure, normal, direction, view, half);
+                shader_sum += f64::from(lobe) * f64::from(cosine);
+            }
+            let lattice_scale = 2.0 * std::f64::consts::PI / f64::from(SAMPLES);
+            let oracle_integral = oracle_sum * lattice_scale;
+            let shader_integral = shader_sum * lattice_scale;
+            let relative = (shader_integral - oracle_integral).abs() / oracle_integral;
+            assert!(
+                relative < 2e-4,
+                "reflectance at roughness {roughness} view {view_cosine}: {shader_integral} against {oracle_integral}"
+            );
+            for &(anchor_roughness, anchor_view, expected) in &anchors {
+                if (anchor_roughness - roughness).abs() < 1e-6
+                    && (anchor_view - view_cosine).abs() < 1e-6
+                {
+                    let anchor_relative = (oracle_integral - expected).abs() / expected;
+                    assert!(
+                        anchor_relative < 3e-3,
+                        "Cycles anchor at roughness {roughness} view {view_cosine}: {oracle_integral} against {expected}"
+                    );
+                }
+            }
+
+            // Cycles' layer albedo is its lookup-table estimate, not the
+            // integrated reflectance; the engine must reproduce that table
+            // value exactly for layering and sample weights.
+            let estimate = f64::from(bsdf.estimate_albedo(view, true, false)[0])
+                * f64::from(closure.dielectric_weight);
+            let layer_relative = (estimate - f64::from(closure.dielectric_layer_albedo)).abs()
+                / f64::from(closure.dielectric_layer_albedo).max(1e-12);
+            assert!(
+                layer_relative < 1e-4,
+                "Cycles layer estimate at roughness {roughness} view {view_cosine}: {layer_relative}"
+            );
+
+            // A room-coloured base keeps the combined directional reflectance
+            // within one; the diffuse share is the unabsorbed remainder.
+            let combined = f64::from(closure.diffuse_albedo[0]) + oracle_integral;
+            assert!(
+                combined <= 1.0 + 1e-6,
+                "combined reflectance at roughness {roughness} view {view_cosine}: {combined}"
+            );
+
+            // The shader's 50/50 cosine/GGX continuation mixture, weighted by
+            // the branch pick probability, estimates the same integral.
+            let specular_pick = closure.specular_pick();
+            assert!(specular_pick > 0.0);
+            const GRID: u32 = 512;
+            let mut arm_average = 0.0_f64;
+            for arm in 0..2 {
+                let mut arm_sum = 0.0_f64;
+                for row in 0..GRID {
+                    for column in 0..GRID {
+                        let u1 = (row as f32 + 0.5) / GRID as f32;
+                        let u2 = (column as f32 + 0.5) / GRID as f32;
+                        let (half, direction) = if arm == 0 {
+                            let (direction, _) = sample_cos_hemisphere(normal, [u1, u2]);
+                            (normalize(add(view, direction)), direction)
+                        } else {
+                            let half = legacy_sample_ggx_visible(normal, view, roughness, u1, u2);
+                            let direction =
+                                normalize(sub(scale(half, 2.0 * dot(view, half)), view));
+                            (half, direction)
+                        };
+                        let direction_cosine = dot(normal, direction);
+                        if direction_cosine <= 0.0 {
+                            continue;
+                        }
+                        let pdf_ggx = legacy_ggx_visible_pdf(normal, view, half, roughness);
+                        let pdf_cosine = direction_cosine / PI;
+                        let pdf = LEGACY_MULTIPLE_SAMPLE_MIX * pdf_cosine
+                            + (1.0 - LEGACY_MULTIPLE_SAMPLE_MIX) * pdf_ggx;
+                        if !(pdf > 0.0) {
+                            continue;
+                        }
+                        let lobe = legacy_specular_lobe(&closure, normal, direction, view, half);
+                        arm_sum += f64::from(lobe * direction_cosine)
+                            / (f64::from(specular_pick) * f64::from(pdf));
+                    }
+                }
+                arm_average += 0.5 * arm_sum / f64::from(GRID * GRID);
+            }
+            let mixture_integral = f64::from(specular_pick) * arm_average;
+            let mixture_relative = (mixture_integral - oracle_integral).abs() / oracle_integral;
+            assert!(
+                mixture_relative < 5e-4,
+                "continuation mixture at roughness {roughness} view {view_cosine}: {mixture_integral} against {oracle_integral} ({:.4}%)",
+                mixture_relative * 100.0
+            );
+        }
+    }
+}
+
+/// Next-event estimation multiplies the lobe (without an outgoing cosine) by
+/// the light's irradiance over pi and by pi, matching Cycles' `bsdf_eval`
+/// convention where the evaluated BSDF carries the outgoing cosine.
+#[test]
+fn legacy_nee_specular_term_uses_the_cycles_eval_cosine_convention() {
+    let closure = PrincipledClosure::new([0.5; 3], 0.0, 0.62, 1.5, 1.0, 0.7, true);
+    let normal = [0.0_f32, 0.0, 1.0];
+    let view = normalize([0.4, 0.1, 0.9]);
+    let light_position = [1.1_f32, 2.0, 1.3];
+    let delta = sub(light_position, [0.0; 3]);
+    let distance = length(delta);
+    let direction = scale(delta, 1.0 / distance);
+    let light_cosine = dot(normal, direction);
+    assert!(light_cosine > 0.0 && light_cosine < 0.99, "oblique light");
+    let half = normalize(add(view, direction));
+    let lobe = legacy_specular_lobe(&closure, normal, direction, view, half);
+    assert!(lobe > 0.0);
+    let watts = 100.0_f32;
+    let eval_fac = 1.0 / (4.0 * PI);
+    let selection_pdf = distance * distance;
+    let light_contribution = watts * eval_fac * light_cosine / (PI * selection_pdf);
+    let engine_nee = light_contribution * lobe * PI;
+
+    let bsdf = legacy_oracle_bsdf(&closure);
+    let (cycles_eval, _) = bsdf.eval(view, direction);
+    let cycles_nee = watts / (4.0 * PI * distance * distance) * cycles_eval[0];
+    let relative = (engine_nee - cycles_nee).abs() / cycles_nee;
+    assert!(
+        relative < 2e-4,
+        "NEE specular term {engine_nee} against Cycles {cycles_nee}"
+    );
+    assert!(
+        (lobe * light_cosine - cycles_eval[0]).abs() <= 2e-4 * cycles_eval[0],
+        "the lobe carries no outgoing cosine while Cycles bsdf_eval does"
+    );
+    // A missing cosine in the light term or a missing pi would move the
+    // value by clearly more than the tolerance.
+    assert!((engine_nee - cycles_nee / light_cosine).abs() > 0.2 * cycles_nee);
+    assert!((engine_nee - cycles_nee / PI).abs() > 0.2 * cycles_nee);
+}
+
+/// The specular continuation pick probability is the ratio of Cycles closure
+/// sample weights, and the 50/50 cosine/GGX direction mixture is a normalized
+/// density in solid angle.
+#[test]
+fn legacy_specular_pick_and_mixture_density_match_the_cycles_weights() {
+    for &(metallic, roughness, view_cosine) in &[
+        (0.0_f32, 1.0_f32, 1.0_f32),
+        (0.0, 0.5, 0.5),
+        (0.35, 0.5, 0.7),
+        (1.0, 0.6, 0.4),
+    ] {
+        let closure =
+            PrincipledClosure::new([0.5; 3], metallic, roughness, 1.5, 1.0, view_cosine, true);
+        let mut specular_weight = 0.0_f64;
+        let mut total_weight = 0.0_f64;
+        for layer in &closure.layers {
+            total_weight += f64::from(layer.sample_weight);
+            if matches!(layer.kind, LayerKind::Microfacet(_)) {
+                specular_weight += f64::from(layer.sample_weight);
+            }
+        }
+        assert!(
+            (f64::from(closure.total_sample_weight) - total_weight).abs() < 1e-4,
+            "the closure sample weights sum to the layer weights"
+        );
+        let expected_pick = (specular_weight / total_weight) as f32;
+        assert!(
+            (closure.specular_pick() - expected_pick).abs() < 1e-5,
+            "specular pick {} against Cycles closure weights {expected_pick}",
+            closure.specular_pick()
+        );
+
+        let normal = [0.0_f32, 0.0, 1.0];
+        let view = legacy_view(view_cosine);
+        const SAMPLES: u32 = 40_000;
+        const GOLDEN_ANGLE: f32 = 2.399_963;
+        let mut density_sum = 0.0_f64;
+        for index in 0..SAMPLES {
+            let cosine = -1.0 + 2.0 * (index as f32 + 0.5) / SAMPLES as f32;
+            let azimuth = index as f32 * GOLDEN_ANGLE;
+            let sine = (1.0 - cosine * cosine).max(0.0).sqrt();
+            let direction = [sine * azimuth.cos(), sine * azimuth.sin(), cosine];
+            let sum = add(view, direction);
+            if dot(sum, sum) < 1e-10 {
+                continue;
+            }
+            let half = normalize(sum);
+            let pdf_ggx = legacy_ggx_visible_pdf(normal, view, half, roughness);
+            let pdf_cosine = cosine.max(0.0) / PI;
+            density_sum += f64::from(
+                LEGACY_MULTIPLE_SAMPLE_MIX * pdf_cosine
+                    + (1.0 - LEGACY_MULTIPLE_SAMPLE_MIX) * pdf_ggx,
+            );
+        }
+        let density = 4.0 * std::f64::consts::PI / f64::from(SAMPLES) * density_sum;
+        assert!(
+            (density - 1.0).abs() < 1e-3,
+            "the continuation mixture integrates to {density}"
+        );
+    }
+}

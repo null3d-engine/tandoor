@@ -5793,4 +5793,47 @@ mod tests {
             );
         }
     }
+
+    /// The diffuse depth counts the primary receiver's cosine continuation
+    /// as the first bounce, matching Cycles' path state. An all-diffuse path
+    /// with `diffuseBounces = D` therefore shades D secondary surfaces.
+    #[test]
+    fn the_shader_diffuse_depth_matches_the_cycles_bounce_limits() {
+        for software in [false, true] {
+            let source = shader_source(software);
+            assert!(source.contains("var specular_depth = 0u;"));
+            assert!(
+                source.contains("var diffuse_depth = 1u;"),
+                "the primary cosine continuation is the first diffuse bounce"
+            );
+            assert_eq!(
+                source
+                    .matches("diffuse_depth > uniforms.diffuse_bounces")
+                    .count(),
+                1,
+                "the depth gate ends a path whose diffuse depth exceeds its limit"
+            );
+            assert_eq!(
+                source
+                    .matches("diffuse_depth < uniforms.diffuse_bounces")
+                    .count(),
+                1,
+                "the legacy continuation allows the remaining diffuse depth"
+            );
+            assert_eq!(
+                source
+                    .matches("diffuse_depth >= uniforms.diffuse_bounces")
+                    .count(),
+                1,
+                "the general continuation stops at the diffuse depth limit"
+            );
+            assert_eq!(
+                source
+                    .matches("specular_depth >= uniforms.glossy_bounces")
+                    .count(),
+                2,
+                "both continuations stop at the glossy depth limit"
+            );
+        }
+    }
 }

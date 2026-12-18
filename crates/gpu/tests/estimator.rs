@@ -3848,3 +3848,100 @@ fn an_empty_row_band_succeeds_and_scopes_its_progress() {
     assert!(report.radiance.iter().all(|pixel| *pixel == [0.0; 4]));
     assert_eq!(events, vec![((256, 512), 0, 1.0)]);
 }
+
+#[test]
+fn the_shadow_origin_and_light_tree_pdf_match_the_cpu_oracle() {
+    // A smooth normal tilts from the geometric normal at a grazing light.
+    let scene = terminator_scene(true);
+    let mut bake = direct_bake_for_scene();
+    bake.settings.samples = 4;
+    bake.settings.bounces = 0;
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["wall_near".to_owned()];
+    let bake = single_point_bake(bake, [2.0, 0.05, -0.2]);
+    let raster = raster(&bake, &scene);
+    let source = source_triangle(&raster);
+    let world = CpuWorld::new(&scene, &raster, &bake);
+    let light = &world.lights.lights[0];
+    let weights = [0.3_f32, 0.4, 0.3];
+    let point = [-0.4_f32, 0.0, -0.2];
+    let normal = [0.6_f32, 0.8, 0.0];
+
+    let (origin, skip_self) =
+        world.shadow_ray_start(point, source, weights, normal, light, light.position);
+    assert!(skip_self, "a light over the geometric face keeps self-skip");
+    assert!(
+        length(sub(origin, point)) > 0.1,
+        "the smooth-normal offset lifts the shadow ray start"
+    );
+    assert!(
+        !world.shadowed(point, source, weights, normal, light, light.position),
+        "the lifted shadow ray clears the upright wall"
+    );
+    let direction = normalize(sub(light.position, point));
+    let unlifted = world
+        .bvh
+        .intersect_excluding(
+            &world.triangles,
+            &world.masks,
+            &Ray {
+                origin: point,
+                direction,
+                t_min: 0.0,
+                t_max: length(sub(light.position, point)),
+            },
+            SHADOW_CULL,
+            Some(source),
+        )
+        .expect("the unlifted grazing ray meets the wall");
+    assert_ne!(unlifted.triangle, source, "the source triangle is excluded");
+
+    // The reversed smooth normal turns the ray toward the back of the face,
+    // so Cycles does not skip the source triangle.
+    let reversed = [-0.6_f32, 0.8, 0.0];
+    let (back_origin, back_skip) =
+        world.shadow_ray_start(point, source, weights, reversed, light, light.position);
+    assert!(
+        !back_skip,
+        "a light behind the geometric face must not skip the source"
+    );
+    assert!(length(sub(back_origin, point)) > 0.1);
+    assert!(back_origin[1] < point[1]);
+
+    // Away from the terminator the shadow ray starts at the exact point.
+    let overhead_bake = single_point_bake(bake.clone(), [-0.4, 2.0, -0.2]);
+    let overhead_world = CpuWorld::new(&scene, &raster, &overhead_bake);
+    let overhead_light = &overhead_world.lights.lights[0];
+    let (exact_origin, exact_skip) = overhead_world.shadow_ray_start(
+        point,
+        source,
+        weights,
+        normal,
+        overhead_light,
+        overhead_light.position,
+    );
+    assert_eq!(
+        exact_origin, point,
+        "away from the terminator the shadow ray starts at the exact point"
+    );
+    assert!(exact_skip);
+
+    // The selection density the shader divides by equals the sampled density.
+    let tree = &world.lights.tree;
+    let lights = &world.lights.lights;
+    let pdf = tree.pdf_for_light(lights, point, normal, false, 0);
+    assert!(pdf > 0.0);
+    let mut rng = tandoor_core::light::Random::new(0x51AD);
+    let draws = 10_000_u32;
+    for _ in 0..draws {
+        let sample = tree
+            .sample(lights, point, normal, false, rng.uniform())
+            .expect("the single light is selectable");
+        assert_eq!(sample.light_index, 0);
+        assert!(
+            (sample.pdf_selection - pdf).abs() <= 1e-5 * pdf.max(1e-6),
+            "sampled density {} against PDF {pdf}",
+            sample.pdf_selection
+        );
+    }
+}
