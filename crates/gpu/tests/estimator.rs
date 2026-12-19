@@ -2246,6 +2246,31 @@ struct CpuWorld {
     page_seed: u32,
 }
 
+/// A Cycles shadow ray after the smooth-surface lift and the gather-ray origin
+/// offset.
+struct ShadowRay {
+    origin: [f32; 3],
+    direction: [f32; 3],
+    t_max: f32,
+    skip_self: bool,
+}
+
+/// A shadow ray whose smooth-lifted point and bit-offset origin straddle a
+/// small shield, so the shield separates the Cycles offset from the lifted
+/// start alone.
+struct ShadowOffsetProbe {
+    scene: Scene,
+    bake: BakeDescription,
+    raster: Rasterised,
+    world: CpuWorld,
+    source: u32,
+    point: [f32; 3],
+    weights: [f32; 3],
+    normal: [f32; 3],
+    lifted: [f32; 3],
+    ray: ShadowRay,
+}
+
 impl CpuWorld {
     fn new(scene: &Scene, raster: &Rasterised, bake: &BakeDescription) -> Self {
         let triangles: Vec<[[f32; 3]; 3]> = raster
@@ -2297,7 +2322,23 @@ impl CpuWorld {
         }
     }
 
-    /// The Cycles shadow-ray start and self-skip flag for one primary sample.
+    /// The geometric normal of a primary triangle, oriented toward its shading
+    /// normal like the kernel's face normal.
+    fn primary_geometric(&self, triangle: u32, normal: [f32; 3]) -> [f32; 3] {
+        let positions = &self.triangles[triangle as usize];
+        let geometric = normalize(cross(
+            sub(positions[1], positions[0]),
+            sub(positions[2], positions[0]),
+        ));
+        if dot(geometric, normal) < 0.0 {
+            mul(geometric, -1.0)
+        } else {
+            geometric
+        }
+    }
+
+    /// The Cycles shadow-ray start and self-skip flag for one primary sample,
+    /// before the gather-ray origin offset.
     fn shadow_ray_start(
         &self,
         point: [f32; 3],
@@ -2309,15 +2350,7 @@ impl CpuWorld {
     ) -> ([f32; 3], bool) {
         let positions = &self.triangles[triangle as usize];
         let normals = &self.normals[triangle as usize];
-        let geometric = normalize(cross(
-            sub(positions[1], positions[0]),
-            sub(positions[2], positions[0]),
-        ));
-        let geometric = if dot(geometric, normal) < 0.0 {
-            mul(geometric, -1.0)
-        } else {
-            geometric
-        };
+        let geometric = self.primary_geometric(triangle, normal);
         let toward_light = if light.kind == LightKind::Sun {
             light.direction
         } else {
@@ -2389,6 +2422,45 @@ impl CpuWorld {
         (point, true)
     }
 
+    /// The final shadow ray: the smooth-surface lift sets the point and the ray
+    /// direction and length, then a self-skipping ray applies the Cycles
+    /// gather-ray origin offset along the geometric normal.
+    fn shadow_ray(
+        &self,
+        point: [f32; 3],
+        triangle: u32,
+        weights: [f32; 3],
+        normal: [f32; 3],
+        light: &LightRecord,
+        emitter: [f32; 3],
+    ) -> ShadowRay {
+        let (lifted, skip_self) =
+            self.shadow_ray_start(point, triangle, weights, normal, light, emitter);
+        let (direction, t_max) = if light.kind == LightKind::Sun {
+            (light.direction, 1e30)
+        } else {
+            let delta = sub(emitter, lifted);
+            let distance = length(delta);
+            (div(delta, distance), distance)
+        };
+        let origin = if skip_self {
+            path_ray_origin(
+                lifted,
+                direction,
+                self.primary_geometric(triangle, normal),
+                self.triangles[triangle as usize],
+            )
+        } else {
+            lifted
+        };
+        ShadowRay {
+            origin,
+            direction,
+            t_max,
+            skip_self,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn shadowed(
         &self,
@@ -2399,21 +2471,17 @@ impl CpuWorld {
         light: &LightRecord,
         emitter: [f32; 3],
     ) -> bool {
-        let (origin, skip_self) =
-            self.shadow_ray_start(point, triangle, weights, normal, light, emitter);
-        let excluded = if skip_self { Some(triangle) } else { None };
-        let (direction, t_max) = if light.kind == LightKind::Sun {
-            (light.direction, 1e30)
+        let ray_start = self.shadow_ray(point, triangle, weights, normal, light, emitter);
+        let excluded = if ray_start.skip_self {
+            Some(triangle)
         } else {
-            let delta = sub(emitter, origin);
-            let distance = length(delta);
-            (div(delta, distance), distance)
+            None
         };
         let ray = Ray {
-            origin,
-            direction,
+            origin: ray_start.origin,
+            direction: ray_start.direction,
             t_min: 0.0,
-            t_max,
+            t_max: ray_start.t_max,
         };
         self.bvh
             .intersect_excluding(&self.triangles, &self.masks, &ray, SHADOW_CULL, excluded)
@@ -2923,6 +2991,52 @@ fn a_grazing_wall_patch_uses_the_cycles_smooth_shadow_offset() {
 
 fn direct_bake_for_scene() -> BakeDescription {
     fixture_bake(0.0, 1, 0, true)
+}
+
+/// Whether a ray leaving a surface point meets its own source triangle, using
+/// the edge half-spaces and ignoring the hit distance.
+fn ray_hits_self(origin: [f32; 3], direction: [f32; 3], positions: [[f32; 3]; 3]) -> bool {
+    let v0 = sub(positions[0], origin);
+    let v1 = sub(positions[1], origin);
+    let v2 = sub(positions[2], origin);
+    let e0 = sub(v2, v0);
+    let e1 = sub(v0, v1);
+    let e2 = sub(v1, v2);
+    let u = dot(cross(add(v2, v0), e0), direction);
+    let v = dot(cross(add(v0, v1), e1), direction);
+    let w = dot(cross(add(v1, v2), e2), direction);
+    let eps = f32::EPSILON * (u + v + w).abs();
+    u.min(v).min(w) >= eps || u.max(v).max(w) <= -eps
+}
+
+/// The integer-bit offset along a geometric normal, from Cycles `ray_offset`.
+fn ray_offset_bits(point: [f32; 3], normal: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|axis| {
+        let of = (256.0 * normal[axis]) as i32;
+        let step = if point[axis] < 0.0 { -of } else { of };
+        let bits = (point[axis].to_bits() as i32).wrapping_add(step);
+        let shifted = f32::from_bits(bits as u32);
+        if point[axis].abs() < 1.0 / 32.0 {
+            point[axis] + (1.0 / 65536.0) * normal[axis]
+        } else {
+            shifted
+        }
+    })
+}
+
+/// The start of a ray leaving a surface, following Cycles
+/// `integrate_surface_ray_offset`.
+fn path_ray_origin(
+    point: [f32; 3],
+    direction: [f32; 3],
+    geometric: [f32; 3],
+    positions: [[f32; 3]; 3],
+) -> [f32; 3] {
+    if ray_hits_self(point, direction, positions) {
+        point
+    } else {
+        ray_offset_bits(point, geometric)
+    }
 }
 
 fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -3944,4 +4058,323 @@ fn the_shadow_origin_and_light_tree_pdf_match_the_cpu_oracle() {
             sample.pdf_selection
         );
     }
+}
+
+/// Build a grazing floor scene with a small shield between the smooth-lifted
+/// point and the bit-offset origin of one accepted primary shadow ray.
+fn shadow_offset_probe() -> ShadowOffsetProbe {
+    let mut scene = terminator_scene(false);
+    let mut bake = direct_bake_for_scene();
+    bake.settings.samples = 4;
+    bake.settings.bounces = 0;
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = Vec::new();
+    let mut bake = single_point_bake(bake, [2.0, 0.05, -0.2]);
+    let base_raster = raster(&bake, &scene);
+    let base_source = source_triangle(&base_raster);
+    let base_world = CpuWorld::new(&scene, &base_raster, &bake);
+    let light = &base_world.lights.lights[0];
+    let emitter = light.position;
+    let mut chosen = None;
+    for (index, texel) in base_raster.texels.iter().enumerate() {
+        if texel.triangle != base_source {
+            continue;
+        }
+        for sample in 0..bake.settings.samples {
+            let uvs = base_raster.triangles[base_source as usize].uvs;
+            let Some(weights) = primary_weights(
+                bake.settings.seed,
+                base_raster.width,
+                base_raster.height,
+                texel.page,
+                uvs,
+                sample,
+                0,
+            ) else {
+                continue;
+            };
+            let Some((point, normal)) =
+                primary_surface(&base_raster, bake.settings.seed, index, sample)
+            else {
+                continue;
+            };
+            let (lifted, skip_self) =
+                base_world.shadow_ray_start(point, base_source, weights, normal, light, emitter);
+            if !skip_self || lifted[1] <= emitter[1] + 0.01 {
+                continue;
+            }
+            let ray = base_world.shadow_ray(point, base_source, weights, normal, light, emitter);
+            if ray.origin == lifted || ray.origin[1] <= lifted[1] {
+                continue;
+            }
+            if ray_hits_self(
+                lifted,
+                ray.direction,
+                base_world.triangles[base_source as usize],
+            ) {
+                continue;
+            }
+            if !(ray.direction[1] < -1e-3) {
+                continue;
+            }
+            chosen = Some((point, normal, weights, lifted, ray));
+            break;
+        }
+        if chosen.is_some() {
+            break;
+        }
+    }
+    let (point, normal, weights, lifted, ray) =
+        chosen.expect("a grazing sample with a downward offset shadow ray");
+
+    let shield_y = 0.5 * (lifted[1] + ray.origin[1]);
+    let t_shield = (ray.origin[1] - shield_y) / (-ray.direction[1]);
+    assert!(t_shield > 0.0, "the shield lies ahead of the offset ray");
+    let center = add(ray.origin, mul(ray.direction, t_shield));
+    let half = 0.02_f32;
+    let shield = Mesh {
+        name: "shield".to_owned(),
+        positions: vec![
+            [center[0] - half, shield_y, center[2] - half],
+            [center[0], shield_y, center[2] + half],
+            [center[0] + half, shield_y, center[2] - half],
+        ],
+        normals: vec![[0.0, 1.0, 0.0]; 3],
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices: vec![0, 1, 2],
+        material: 0,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    scene.meshes.push(shield);
+    scene.triangle_count += 1;
+    bake.pages[0].blockers = vec!["shield".to_owned()];
+    let raster = raster(&bake, &scene);
+    let source = source_triangle(&raster);
+    assert_eq!(source, base_source, "the floor triangle keeps its index");
+    let world = CpuWorld::new(&scene, &raster, &bake);
+    ShadowOffsetProbe {
+        scene,
+        bake,
+        raster,
+        world,
+        source,
+        point,
+        weights,
+        normal,
+        lifted,
+        ray,
+    }
+}
+
+/// The shield must miss the smooth-lifted ray and meet the bit-offset ray.
+fn assert_shadow_offset_shield(probe: &ShadowOffsetProbe) {
+    let smooth_ray = Ray {
+        origin: probe.lifted,
+        direction: probe.ray.direction,
+        t_min: 0.0,
+        t_max: probe.ray.t_max,
+    };
+    assert!(
+        probe
+            .world
+            .bvh
+            .intersect_excluding(
+                &probe.world.triangles,
+                &probe.world.masks,
+                &smooth_ray,
+                SHADOW_CULL,
+                Some(probe.source),
+            )
+            .is_none(),
+        "the smooth-lifted ray misses the shield"
+    );
+    let offset_ray = Ray {
+        origin: probe.ray.origin,
+        direction: probe.ray.direction,
+        t_min: 0.0,
+        t_max: probe.ray.t_max,
+    };
+    let hit = probe
+        .world
+        .bvh
+        .intersect_excluding(
+            &probe.world.triangles,
+            &probe.world.masks,
+            &offset_ray,
+            SHADOW_CULL,
+            Some(probe.source),
+        )
+        .expect("the bit-offset ray meets the shield");
+    assert_ne!(hit.triangle, probe.source);
+    let light = &probe.world.lights.lights[0];
+    assert!(
+        probe.world.shadowed(
+            probe.point,
+            probe.source,
+            probe.weights,
+            probe.normal,
+            light,
+            light.position,
+        ),
+        "the CPU oracle blocks the offset ray"
+    );
+}
+
+#[test]
+fn the_shadow_offset_shield_separates_the_lifted_and_offset_origins() {
+    let probe = shadow_offset_probe();
+    assert_shadow_offset_shield(&probe);
+}
+
+#[test]
+fn the_gpu_shadow_ray_starts_at_the_cycles_offset() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter(
+            "the shadow origin offset run: no GPU adapter is available",
+        );
+        return;
+    };
+    let probe = shadow_offset_probe();
+    assert_shadow_offset_shield(&probe);
+    let checked = assert_direct_matches_cpu(
+        &device,
+        &queue,
+        &probe.scene,
+        &probe.bake,
+        &probe.raster,
+        &probe.world,
+        probe.source,
+        "shadow origin offset",
+    );
+    assert!(checked > 0, "the shield scene has a source texel");
+}
+
+#[test]
+fn a_shadow_ray_applies_the_cycles_offset_after_the_smooth_lift() {
+    let scene = terminator_scene(true);
+    let mut bake = direct_bake_for_scene();
+    bake.settings.samples = 4;
+    bake.settings.bounces = 0;
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["wall_near".to_owned()];
+    let bake = single_point_bake(bake, [2.0, 0.05, -0.2]);
+    let raster = raster(&bake, &scene);
+    let source = source_triangle(&raster);
+    let world = CpuWorld::new(&scene, &raster, &bake);
+    let light = &world.lights.lights[0];
+    let emitter = light.position;
+    let weights = [0.3_f32, 0.4, 0.3];
+    let point = [-0.4_f32, 0.0, -0.2];
+    let normal = [0.6_f32, 0.8, 0.0];
+    let geometric = world.primary_geometric(source, normal);
+    assert!(
+        (geometric[1] - 1.0).abs() < 1e-6,
+        "the floor face normal points up"
+    );
+
+    let (lifted, skip_self) =
+        world.shadow_ray_start(point, source, weights, normal, light, emitter);
+    assert!(skip_self, "a light over the geometric face keeps self-skip");
+    assert!(lifted[1] > 0.1, "the smooth normal lifts the start upward");
+    let ray = world.shadow_ray(point, source, weights, normal, light, emitter);
+    let positions = world.triangles[source as usize];
+    assert!(
+        !ray_hits_self(lifted, ray.direction, positions),
+        "the lifted ray misses its source triangle"
+    );
+    let expected_origin = ray_offset_bits(lifted, geometric);
+    assert_eq!(
+        ray.origin, expected_origin,
+        "the self-skipping shadow ray starts at the integer-bit offset along the geometric normal"
+    );
+    assert_ne!(ray.origin, lifted);
+    assert_eq!(ray.origin[0], lifted[0]);
+    assert_eq!(ray.origin[2], lifted[2]);
+    assert!(ray.origin[1] > lifted[1]);
+
+    // Direction and length come from the lifted point, before the origin
+    // offset, as Cycles orders shadow_ray_setup before integrate_surface_ray_offset.
+    let expected_direction = normalize(sub(emitter, lifted));
+    let expected_distance = length(sub(emitter, lifted));
+    assert!(
+        length(sub(ray.direction, expected_direction)) < 1e-6,
+        "the shadow direction uses the lifted point"
+    );
+    assert!(
+        (ray.t_max - expected_distance).abs() < 1e-5,
+        "the shadow length uses the lifted point"
+    );
+    let offset_direction = normalize(sub(emitter, ray.origin));
+    assert!(
+        length(sub(ray.direction, offset_direction)) > 1e-7,
+        "the offset origin must be distinguishable from the direction source"
+    );
+    assert!(
+        (ray.t_max - length(sub(emitter, ray.origin))).abs() > 1e-8,
+        "the offset origin must be distinguishable from the length source"
+    );
+
+    // A ray that hits its source triangle keeps the lifted point without the
+    // bit offset, even though the source triangle is skipped.
+    let overhead_bake = single_point_bake(bake.clone(), [-0.4, 2.0, -0.2]);
+    let overhead_world = CpuWorld::new(&scene, &raster, &overhead_bake);
+    let overhead_light = &overhead_world.lights.lights[0];
+    let (overhead_lifted, overhead_skip) = overhead_world.shadow_ray_start(
+        point,
+        source,
+        weights,
+        normal,
+        overhead_light,
+        overhead_light.position,
+    );
+    assert!(overhead_skip);
+    assert_eq!(overhead_lifted, point);
+    let overhead_ray = overhead_world.shadow_ray(
+        point,
+        source,
+        weights,
+        normal,
+        overhead_light,
+        overhead_light.position,
+    );
+    assert!(
+        ray_hits_self(
+            overhead_lifted,
+            overhead_ray.direction,
+            overhead_world.triangles[source as usize]
+        ),
+        "an interior point's overhead ray meets its source triangle"
+    );
+    assert_eq!(
+        overhead_ray.origin, overhead_lifted,
+        "a self-hitting ray keeps the lifted point without the bit offset"
+    );
+    assert_ne!(
+        overhead_ray.origin,
+        ray_offset_bits(
+            overhead_lifted,
+            overhead_world.primary_geometric(source, normal)
+        )
+    );
+
+    // A light behind the face turns off self-skip, so the ray keeps the lifted
+    // point and does not apply the offset.
+    let reversed = [-0.6_f32, 0.8, 0.0];
+    let (back_lifted, back_skip) =
+        world.shadow_ray_start(point, source, weights, reversed, light, emitter);
+    assert!(!back_skip);
+    assert!(back_lifted[1] < point[1]);
+    let back_ray = world.shadow_ray(point, source, weights, reversed, light, emitter);
+    assert_eq!(
+        back_ray.origin, back_lifted,
+        "a ray that does not skip its source skips the gather-ray offset"
+    );
+    assert_ne!(
+        back_ray.origin,
+        ray_offset_bits(back_lifted, world.primary_geometric(source, reversed))
+    );
 }

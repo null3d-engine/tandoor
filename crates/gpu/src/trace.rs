@@ -6081,4 +6081,59 @@ mod tests {
             );
         }
     }
+
+    /// A shadow ray applies the gather-ray origin offset after the smooth lift
+    /// and the direction setup, and only when it skips its source triangle.
+    #[test]
+    fn the_shader_shadow_ray_origin_follows_the_cycles_offset_order() {
+        for software in [false, true] {
+            let source = shader_source(software);
+            let helper_start = source
+                .find("fn shadow_ray_origin(")
+                .expect("the shader has a shadow origin helper");
+            let helper = &source[helper_start..];
+            assert!(
+                helper.contains("if start.skip_self {"),
+                "the shadow offset applies only to a self-skipping ray"
+            );
+            assert!(
+                helper.contains(
+                    "return path_ray_origin(start.origin, direction, geometric, triangle);"
+                ),
+                "the self-skipping shadow ray uses the Cycles gather-ray offset"
+            );
+            assert!(
+                helper.contains("return start.origin;"),
+                "a shadow ray that keeps its source starts at the lifted point"
+            );
+            let body_start = source
+                .find("fn shadow_transmission(")
+                .expect("the shader has a shadow transmission function");
+            let body = &source[body_start..];
+            let body_end = body.find("\n}\n").expect("the shadow function ends");
+            let body = &body[..body_end];
+            let delta = body
+                .find("let delta = emitter - start.origin;")
+                .expect("the finite shadow direction starts at the lifted point");
+            let direction = body
+                .find("direction = delta / distance;")
+                .expect("the finite shadow direction is set from the lifted point");
+            let origin = body
+                .find("let origin = shadow_ray_origin(start, direction, geometric, triangle);")
+                .expect("the shadow ray applies the origin offset after direction setup");
+            assert!(
+                delta < direction && direction < origin,
+                "direction and length precede the origin offset"
+            );
+            assert_eq!(
+                body.matches("shadow_ray_origin(").count(),
+                1,
+                "the shadow ray uses the origin helper once"
+            );
+            assert!(
+                body.contains("let is_distant = u32(light.params.x) == 2u;"),
+                "a distant light keeps its direction and length"
+            );
+        }
+    }
 }

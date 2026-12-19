@@ -1987,6 +1987,23 @@ fn path_ray_origin(
     return ray_offset(point, geometric);
 }
 
+/// The final origin of a shadow ray leaving a surface.
+///
+/// Cycles applies `integrate_surface_ray_offset` after the smooth-surface
+/// lift and after the direction and length are set from the lifted point. Only
+/// a ray that skips its source triangle gets the offset.
+fn shadow_ray_origin(
+    start: ShadowStart,
+    direction: vec3f,
+    geometric: vec3f,
+    triangle: Triangle,
+) -> vec3f {
+    if start.skip_self {
+        return path_ray_origin(start.origin, direction, geometric, triangle);
+    }
+    return start.origin;
+}
+
 /// The share of a light that reaches a point through transparent surfaces.
 ///
 /// The ray marches through transparent hits, multiplying the transmission by
@@ -2056,10 +2073,11 @@ fn march_transmission(
 
 /// The share of a light that reaches a point through transparent surfaces.
 ///
-/// The ray starts at the exact point, skips the source triangle when the light
-/// lies in front of the geometric face (`ray.self.prim`), and lifts near a
-/// smooth-normal shadow terminator. Other triangles on the same mesh still
-/// cast shadows.
+/// The ray lifts near a smooth-normal shadow terminator, sets its direction
+/// and length from the lifted point, then applies the gather-ray origin offset
+/// when it skips the source triangle. The source triangle is skipped when the
+/// light lies in front of the geometric face (`ray.self.prim`). Other
+/// triangles on the same mesh still cast shadows.
 fn shadow_transmission(
     point: vec3f,
     triangle: Triangle,
@@ -2073,28 +2091,25 @@ fn shadow_transmission(
     let light = lights[index];
     let start = shadow_ray_start(point, triangle, weights, normal, geometric, light, emitter);
     let excluded_triangle = select(NO_TRIANGLE, source_triangle, start.skip_self);
-    if u32(light.params.x) == 2u {
-        return march_transmission(
-            start.origin,
-            light.direction.xyz,
-            1e30,
-            emitter,
-            false,
-            true,
-            excluded_triangle,
-        );
+    let is_distant = u32(light.params.x) == 2u;
+    var direction = light.direction.xyz;
+    var t_max = 1e30;
+    if !is_distant {
+        let delta = emitter - start.origin;
+        let distance = length(delta);
+        if !(distance > 0.0) {
+            return 1.0;
+        }
+        direction = delta / distance;
+        t_max = distance;
     }
-    let delta = emitter - start.origin;
-    let distance = length(delta);
-    if !(distance > 0.0) {
-        return 1.0;
-    }
+    let origin = shadow_ray_origin(start, direction, geometric, triangle);
     return march_transmission(
-        start.origin,
-        delta / distance,
-        distance,
+        origin,
+        direction,
+        t_max,
         emitter,
-        true,
+        !is_distant,
         true,
         excluded_triangle,
     );

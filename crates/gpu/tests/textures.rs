@@ -1125,15 +1125,25 @@ impl<'a> Mirror<'a> {
         light: &LightRecord,
         emitter: [f32; 3],
     ) -> f32 {
-        let (mut origin, skip_self) =
+        let (smooth_origin, skip_self) =
             self.shadow_ray_start(point, triangle, weights, normal, geometric, light, emitter);
         let excluded = if skip_self { Some(triangle) } else { None };
         let (mut direction, mut t_max) = if light.kind == LightKind::Sun {
             (light.direction, 1e30)
         } else {
-            let delta = sub(emitter, origin);
+            let delta = sub(emitter, smooth_origin);
             let distance = length(delta);
             (div(delta, distance), distance)
+        };
+        let mut origin = if skip_self {
+            path_ray_origin(
+                smooth_origin,
+                direction,
+                geometric,
+                self.triangles[triangle as usize],
+            )
+        } else {
+            smooth_origin
         };
         let mut transmission = 1.0_f32;
         let mut transparent_hits = 0_u32;
