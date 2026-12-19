@@ -19,7 +19,9 @@ use tandoor_core::closure::{PrincipledClosure, dielectric_specular, generalized_
 use tandoor_core::light::{LightRecord, LightSet, Random};
 use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
-use tandoor_core::texture::{MaterialTextureRef, TextureImage, TextureTransform, WrapMode};
+use tandoor_core::texture::{
+    MaterialTextureRef, TextureFilter, TextureImage, TextureTransform, UvDerivatives, WrapMode,
+};
 use tandoor_gpu::trace::{DEBUG_STRIDE, DebugInputs, trace_page_debug};
 use tandoor_gpu::{TraceInputs, TraceReport, open_device, texture_memory, trace_page};
 
@@ -45,6 +47,7 @@ fn page(width: u32, height: u32) -> Page {
         no_shadow_cast: Vec::new(),
         light_groups: Vec::new(),
         placement: None,
+        filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
         chart_margin_texels: Default::default(),
     }
 }
@@ -67,6 +70,8 @@ fn white_material() -> Material {
         metallic_roughness_texture: None,
         specular_factor: 1.0,
         ior: 1.5,
+
+        ..Material::default()
     }
 }
 
@@ -141,6 +146,7 @@ fn textured_scene(
             uv_set: 0,
             wrap,
             transform,
+            filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
         }
     });
     let metallic_texture = metallic.map(|image| {
@@ -151,6 +157,7 @@ fn textured_scene(
             uv_set: 0,
             wrap,
             transform,
+            filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
         }
     });
     let material = Material {
@@ -166,6 +173,8 @@ fn textured_scene(
         metallic_roughness_texture: metallic_texture,
         specular_factor: 0.0,
         ior: 1.5,
+
+        ..Material::default()
     };
     Scene {
         meshes: vec![floor_mesh(), ceiling_mesh(1)],
@@ -219,6 +228,8 @@ fn furnace_bake(samples: u32, bounces: u32) -> BakeDescription {
             ..Settings::default()
         },
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     }
 }
 
@@ -237,6 +248,8 @@ fn continuation_material(name: &str, base_color: [f32; 3], specular_factor: f32)
         metallic_roughness_texture: None,
         specular_factor,
         ior: 1.5,
+
+        ..Material::default()
     }
 }
 
@@ -335,6 +348,8 @@ fn continuation_bake(samples: u32, bounces: u32) -> BakeDescription {
             ..Settings::default()
         },
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     }
 }
 
@@ -605,6 +620,7 @@ struct Mirror<'a> {
     set: LightSet,
     seed: u32,
     specular_transport: bool,
+    mip_filtering: bool,
 }
 
 impl<'a> Mirror<'a> {
@@ -656,6 +672,13 @@ impl<'a> Mirror<'a> {
             set,
             seed: bake.settings.seed,
             specular_transport: bake.settings.specular_transport,
+            mip_filtering: scene.materials.iter().any(|material| {
+                material
+                    .base_color_texture
+                    .into_iter()
+                    .chain(material.metallic_roughness_texture)
+                    .any(|texture| texture.filter.uses_mips())
+            }),
         }
     }
 
@@ -665,7 +688,18 @@ impl<'a> Mirror<'a> {
         let triangle = &raster.triangles[texel.triangle as usize];
         let (_, _, primary_uv) = texel_point(raster, &self.material_uvs, index);
         let primary_material = &self.scene.materials[triangle.material as usize];
-        let primary_alpha = primary_material.alpha_at(primary_uv, &self.scene.images);
+        let primary_differential = tandoor_core::differential::primary_differentials(
+            triangle.uvs,
+            self.material_uvs[texel.triangle as usize],
+            triangle.positions,
+            raster.width,
+            raster.height,
+        );
+        let primary_alpha = primary_material.alpha_at_with(
+            primary_uv,
+            &self.scene.images,
+            &primary_differential.uv,
+        );
         let seed = self.seed ^ texel.page.wrapping_mul(747_796_405).wrapping_add(1);
         let mut sum = [0.0_f32; 3];
         let mut count = 0_u32;
@@ -692,6 +726,12 @@ impl<'a> Mirror<'a> {
             // estimate unchanged.
             let mut rng = Random::new(sample_state(seed, path));
             let mut origin = point;
+            let mut ray_d_p = if self.mip_filtering {
+                primary_differential.d_p_compact
+            } else {
+                0.0
+            };
+            let mut ray_d_d = 0.0_f32;
             let shading_normal = normal;
             let primary_positions = self.triangles[texel.triangle as usize];
             let primary_geometric = normalize(cross(
@@ -762,7 +802,26 @@ impl<'a> Mirror<'a> {
                         uv[0][1] * h0 + uv[1][1] * h1 + uv[2][1] * h2,
                     ];
                     let material = &self.scene.materials[triangle.material as usize];
-                    let alpha = material.alpha_at(material_uv, &self.scene.images);
+                    let mut hit_derivatives = UvDerivatives::ZERO;
+                    let mut transferred_d_p = 0.0_f32;
+                    if self.mip_filtering {
+                        let hit_distance = dot(sub(hit_point, ray_origin), direction);
+                        transferred_d_p = tandoor_core::differential::transfer_compact(
+                            ray_d_p,
+                            hit_distance,
+                            ray_d_d,
+                        );
+                        let (d_p_du, d_p_dv) =
+                            tandoor_core::differential::triangle_dpdu_dpdv(triangle.positions, uv);
+                        hit_derivatives = tandoor_core::differential::differential_dudv_compact(
+                            d_p_du,
+                            d_p_dv,
+                            transferred_d_p,
+                            face_normal,
+                        );
+                    }
+                    let alpha =
+                        material.alpha_at_with(material_uv, &self.scene.images, &hit_derivatives);
                     let mut surface = alpha >= 1.0;
                     if alpha > 0.0 && alpha < 1.0 {
                         surface = rng.uniform() < alpha;
@@ -773,13 +832,21 @@ impl<'a> Mirror<'a> {
                             break;
                         }
                         transparent_hits += 1;
+                        if self.mip_filtering {
+                            ray_d_p = transferred_d_p;
+                        }
                         source_triangle = hit.triangle;
                         ray_geometric = face_normal;
                         ray_origin = add(hit_point, mul(direction, 1e-4));
                         continue;
                     }
 
-                    let hit_surface = material_sample(material, material_uv, &self.scene.images);
+                    let hit_surface = material_sample(
+                        material,
+                        material_uv,
+                        &self.scene.images,
+                        &hit_derivatives,
+                    );
                     let view = mul(direction, -1.0);
                     let spec_normal =
                         ensure_valid_specular_reflection(face_normal, view, hit_normal);
@@ -793,6 +860,13 @@ impl<'a> Mirror<'a> {
                         view_cosine_spec,
                         self.specular_transport,
                     );
+                    if self.mip_filtering {
+                        ray_d_p = transferred_d_p;
+                        ray_d_d = tandoor_core::differential::widen_dd(
+                            ray_d_d,
+                            closure.average_roughness_squared(),
+                        );
+                    }
                     let diffuse = closure.diffuse_albedo;
                     let path_throughput = throughput;
                     let specular_pick = closure.specular_pick();
@@ -1051,15 +1125,25 @@ impl<'a> Mirror<'a> {
         light: &LightRecord,
         emitter: [f32; 3],
     ) -> f32 {
-        let (mut origin, skip_self) =
+        let (smooth_origin, skip_self) =
             self.shadow_ray_start(point, triangle, weights, normal, geometric, light, emitter);
         let excluded = if skip_self { Some(triangle) } else { None };
         let (mut direction, mut t_max) = if light.kind == LightKind::Sun {
             (light.direction, 1e30)
         } else {
-            let delta = sub(emitter, origin);
+            let delta = sub(emitter, smooth_origin);
             let distance = length(delta);
             (div(delta, distance), distance)
+        };
+        let mut origin = if skip_self {
+            path_ray_origin(
+                smooth_origin,
+                direction,
+                geometric,
+                self.triangles[triangle as usize],
+            )
+        } else {
+            smooth_origin
         };
         let mut transmission = 1.0_f32;
         let mut transparent_hits = 0_u32;
@@ -1143,18 +1227,35 @@ struct MaterialSample {
     roughness: f32,
 }
 
-fn material_sample(material: &Material, uv: [f32; 2], images: &[TextureImage]) -> MaterialSample {
+fn material_sample(
+    material: &Material,
+    uv: [f32; 2],
+    images: &[TextureImage],
+    derivatives: &UvDerivatives,
+) -> MaterialSample {
     let mut base = material.base_color;
     let mut metallic = material.metallic;
     let mut roughness = material.roughness;
     if let Some(texture) = material.base_color_texture {
-        let sample =
-            images[texture.image as usize].sample_base(uv, texture.wrap, &texture.transform);
+        let sample = images[texture.image as usize].sample_base_filtered(
+            uv,
+            texture.wrap,
+            &texture.transform,
+            derivatives,
+            texture.filter,
+            0.0,
+        );
         base = cmul(base, sample);
     }
     if let Some(texture) = material.metallic_roughness_texture {
-        let sample =
-            images[texture.image as usize].sample_linear(uv, texture.wrap, &texture.transform);
+        let sample = images[texture.image as usize].sample_linear_filtered(
+            uv,
+            texture.wrap,
+            &texture.transform,
+            derivatives,
+            texture.filter,
+            0.0,
+        );
         metallic *= sample[1];
         roughness *= sample[0];
     }
@@ -2422,10 +2523,13 @@ fn alpha_material(
             uv_set: 0,
             wrap: [WrapMode::Repeat; 2],
             transform: TextureTransform::default(),
+            filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
         }),
         metallic_roughness_texture: None,
         specular_factor: 0.0,
         ior: 1.5,
+
+        ..Material::default()
     }
 }
 
@@ -2448,6 +2552,7 @@ fn direct_bake() -> BakeDescription {
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
             placement: None,
+            filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
             chart_margin_texels: Default::default(),
         }],
         lights: vec![Light {
@@ -2486,6 +2591,8 @@ fn direct_bake() -> BakeDescription {
             ..Settings::default()
         },
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     }
 }
 
@@ -2901,6 +3008,7 @@ fn padded_rectangle_scene() -> Scene {
         uv_set: 0,
         wrap: [WrapMode::Repeat; 2],
         transform: TextureTransform::default(),
+        filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
     });
     Scene {
         meshes: vec![floor_mesh(), ceiling_mesh(1), plane_mesh(1.0, 2)],
@@ -2972,6 +3080,7 @@ fn warm_bounce_scene() -> Scene {
         uv_set: 0,
         wrap: [WrapMode::Repeat; 2],
         transform: TextureTransform::default(),
+        filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
     });
     Scene {
         meshes: vec![floor_mesh(), ceiling_mesh(1)],
@@ -3697,6 +3806,202 @@ fn a_coplanar_hit_point_stays_on_the_plane_and_blocks_shadow_at_zero_distance() 
     );
 }
 
+/// A ceiling above the floor with either one sheet or two coincident
+/// coplanar sheets of the same square.
+fn coincident_ceiling_scene(two_sheets: bool) -> Scene {
+    let corners = if two_sheets {
+        // Two near-equal overlapping squares have distinct vertices, so they
+        // are a coplanar overlap rather than ordinary mesh neighbours.
+        vec![
+            [-1.2_f32, 1.0, 1.2],
+            [1.2, 1.0, 1.2],
+            [-1.2, 1.0, -1.2],
+            [1.2, 1.0, -1.2],
+            [-1.20001, 1.0, 1.20001],
+            [1.20001, 1.0, 1.20001],
+            [-1.20001, 1.0, -1.20001],
+            [1.20001, 1.0, -1.20001],
+        ]
+    } else {
+        vec![
+            [-1.2_f32, 1.0, 1.2],
+            [1.2, 1.0, 1.2],
+            [-1.2, 1.0, -1.2],
+            [1.2, 1.0, -1.2],
+        ]
+    };
+    let indices = if two_sheets {
+        vec![0, 2, 1, 1, 2, 3, 4, 6, 7, 4, 7, 5]
+    } else {
+        vec![0, 2, 1, 1, 2, 3]
+    };
+    let normals = vec![[0.0, -1.0, 0.0]; corners.len()];
+    let ceiling = Mesh {
+        name: "ceiling".to_owned(),
+        positions: corners.to_vec(),
+        normals,
+        light_uvs: Vec::new(),
+        material_uvs: vec![[0.0, 0.0]; corners.len()],
+        indices,
+        material: 1,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    Scene {
+        meshes: vec![floor_mesh(), ceiling],
+        materials: vec![white_material(), white_material()],
+        images: Vec::new(),
+        triangle_count: 2 + if two_sheets { 4 } else { 2 },
+    }
+}
+
+fn coincident_ceiling_bake() -> BakeDescription {
+    let mut bake = direct_bake();
+    bake.pages[0].width = 8;
+    bake.pages[0].height = 8;
+    bake.pages[0].blockers = vec!["ceiling".to_owned()];
+    bake.lights[0].position = Some([0.0, 0.5, 0.0]);
+    bake.lights[0].watts = 100.0;
+    bake.settings.samples = 16;
+    bake.settings.bounces = 1;
+    bake.settings.diffuse_bounces = 1;
+    bake.settings.glossy_bounces = 0;
+    bake.settings.specular_transport = false;
+    bake.groups[0].mode = LightMode::Indirect;
+    bake
+}
+
+/// A ceiling with a second coplanar sheet that shares one corner vertex and
+/// covers the first, the shape of the stacked ceiling panels.
+fn shared_corner_ceiling_scene() -> Scene {
+    let corners = vec![
+        [-1.2_f32, 1.0, 1.2],
+        [1.2, 1.0, 1.2],
+        [-1.2, 1.0, -1.2],
+        [1.2, 1.0, -1.2],
+        [-1.2, 1.0, 1.2],
+        [2.0, 1.0, 1.4],
+        [2.0, 1.0, -1.4],
+        [-1.4, 1.0, -1.2],
+    ];
+    let indices = vec![0, 2, 1, 1, 2, 3, 4, 5, 6, 4, 6, 7];
+    let normals = vec![[0.0, -1.0, 0.0]; corners.len()];
+    let ceiling = Mesh {
+        name: "ceiling".to_owned(),
+        positions: corners.clone(),
+        normals,
+        light_uvs: Vec::new(),
+        material_uvs: vec![[0.0, 0.0]; corners.len()],
+        indices,
+        material: 1,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    Scene {
+        meshes: vec![floor_mesh(), ceiling],
+        materials: vec![white_material(), white_material()],
+        images: Vec::new(),
+        triangle_count: 6,
+    }
+}
+
+#[test]
+fn a_shared_corner_coplanar_overlap_blocks_the_secondary_light() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = coincident_ceiling_bake();
+    let scene = shared_corner_ceiling_scene();
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    let software = trace(&device, &queue, &bake, &scene, &raster, 16, true, None);
+    let software_max = software
+        .radiance
+        .iter()
+        .flat_map(|value| value[..3].iter().copied())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        software_max <= 1e-3,
+        "the overlapping sheets block the shadow in the software traversal: {software_max}"
+    );
+    if let Some(hardware) = hardware_report(&scene, &bake, 16, &raster) {
+        let hardware_max = hardware
+            .radiance
+            .iter()
+            .flat_map(|value| value[..3].iter().copied())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            hardware_max <= 1e-3,
+            "the overlapping sheets block the shadow on the hardware path: {hardware_max}"
+        );
+    }
+}
+
+#[test]
+fn a_coincident_coplanar_shadow_tie_blocks_the_secondary_light() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = coincident_ceiling_bake();
+    let single = coincident_ceiling_scene(false);
+    let single_raster = rasterise(&single, &bake.pages[0]).expect("single raster");
+    let single_report = trace(
+        &device,
+        &queue,
+        &bake,
+        &single,
+        &single_raster,
+        16,
+        true,
+        None,
+    );
+    let single_max = single_report
+        .radiance
+        .iter()
+        .flat_map(|value| value[..3].iter().copied())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        single_max > 1e-4,
+        "the single ceiling sends secondary light to the floor: {single_max}"
+    );
+
+    let double = coincident_ceiling_scene(true);
+    let double_raster = rasterise(&double, &bake.pages[0]).expect("double raster");
+    let software = trace(
+        &device,
+        &queue,
+        &bake,
+        &double,
+        &double_raster,
+        16,
+        true,
+        None,
+    );
+    let software_max = software
+        .radiance
+        .iter()
+        .flat_map(|value| value[..3].iter().copied())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        software_max <= 1e-3,
+        "the coincident ceiling blocks the shadow ray in the software traversal: {software_max}"
+    );
+    if let Some(hardware) = hardware_report(&double, &bake, 16, &double_raster) {
+        let hardware_max = hardware
+            .radiance
+            .iter()
+            .flat_map(|value| value[..3].iter().copied())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            hardware_max <= 1e-3,
+            "the coincident ceiling blocks the shadow ray on the hardware path: {hardware_max}"
+        );
+    }
+}
+
 /// A floor with tilted smooth normals under a grazing emitter, with an
 /// optional vertical transparent screen between the points and the light.
 fn reaim_scene(with_screen: bool) -> Scene {
@@ -3992,6 +4297,7 @@ fn a_mixed_size_scene_uses_a_bucket_per_side() {
                 uv_set: 0,
                 wrap: [WrapMode::Repeat; 2],
                 transform: TextureTransform::default(),
+                filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
             });
         }
         materials.push(material);
@@ -4394,4 +4700,515 @@ fn cosine_hemisphere(normal: [f32; 3], u1: f32, u2: f32) -> [f32; 3] {
     let tangent = normalize(cross(helper, normal));
     let bitangent = cross(normal, tangent);
     normalize(add(add(mul(tangent, x), mul(bitangent, y)), mul(normal, z)))
+}
+
+/// Set every sampled material texture slot to one filter mode.
+fn set_texture_filter(scene: &mut Scene, filter: TextureFilter) {
+    for material in &mut scene.materials {
+        if let Some(texture) = &mut material.base_color_texture {
+            texture.filter = filter;
+        }
+        if let Some(texture) = &mut material.metallic_roughness_texture {
+            texture.filter = filter;
+        }
+    }
+}
+
+/// The same furnace page at a smaller size, for quick unit probes.
+fn small_furnace_bake(samples: u32, bounces: u32) -> BakeDescription {
+    let mut bake = furnace_bake(samples, bounces);
+    bake.pages[0].width = 8;
+    bake.pages[0].height = 8;
+    bake
+}
+
+/// A sixteen-by-sixteen checkerboard with strongly different sRGB colours.
+fn checker_image() -> TextureImage {
+    let mut rgba = Vec::new();
+    for y in 0..16_u32 {
+        for x in 0..16_u32 {
+            if (x + y) % 2 == 0 {
+                rgba.extend([230, 40, 20, 255]);
+            } else {
+                rgba.extend([30, 200, 240, 255]);
+            }
+        }
+    }
+    TextureImage {
+        name: "checker".to_owned(),
+        width: 16,
+        height: 16,
+        rgba,
+    }
+}
+
+/// A sixteen-by-sixteen linear metallic-roughness ramp.
+fn metallic_checker() -> TextureImage {
+    let mut rgba = Vec::new();
+    for y in 0..16_u32 {
+        for x in 0..16_u32 {
+            rgba.extend([0, (x * 17) as u8, (y * 17) as u8, 255]);
+        }
+    }
+    TextureImage {
+        name: "metallic-checker".to_owned(),
+        width: 16,
+        height: 16,
+        rgba,
+    }
+}
+
+/// A sixteen-by-sixteen white image whose alpha varies along u and v.
+fn alpha_ramp_image() -> TextureImage {
+    let mut rgba = Vec::new();
+    for y in 0..16_u32 {
+        for x in 0..16_u32 {
+            let alpha = ((x + y) * 8) as u8;
+            rgba.extend([255, 255, 255, alpha]);
+        }
+    }
+    TextureImage {
+        name: "alpha-ramp".to_owned(),
+        width: 16,
+        height: 16,
+        rgba,
+    }
+}
+
+/// Compare one software trace against the CPU mirror over a spread of texels.
+fn assert_matches_mirror(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &Scene,
+    bake: &BakeDescription,
+    samples: u32,
+    label: &str,
+) {
+    let raster = rasterise(scene, &bake.pages[0]).expect("raster");
+    let mirror = Mirror::new(scene, &raster, bake);
+    let software = trace(device, queue, bake, scene, &raster, samples, true, None);
+    let stride = (raster.texels.len() / 12).max(1);
+    let mut checked = 0;
+    for index in (0..raster.texels.len()).step_by(stride).take(12) {
+        let expected = mirror.radiance(&raster, index, samples, bake.settings.bounces);
+        let actual = software.radiance[raster.texels[index].page as usize];
+        let error = relative_error(&actual[..3], &expected[..3]);
+        assert!(
+            error < 2e-2,
+            "{label} texel {index}: software {actual:?} against mirror {expected:?} ({error})"
+        );
+        checked += 1;
+    }
+    assert!(checked >= 10, "{label}: too few texels were checked");
+}
+
+/// Trace one scene and return the software radiance.
+fn trace_radiance(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &Scene,
+    bake: &BakeDescription,
+    samples: u32,
+) -> Vec<[f32; 4]> {
+    let raster = rasterise(scene, &bake.pages[0]).expect("raster");
+    trace(device, queue, bake, scene, &raster, samples, true, None).radiance
+}
+
+#[test]
+fn the_filter_modes_agree_with_the_cpu_mirror_across_wraps_and_transforms() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = small_furnace_bake(64, 1);
+    for filter in [
+        TextureFilter::Trilinear,
+        TextureFilter::Anisotropic,
+        TextureFilter::Nearest,
+    ] {
+        for wrap in [
+            [WrapMode::Repeat; 2],
+            [WrapMode::MirroredRepeat; 2],
+            [WrapMode::ClampToEdge; 2],
+        ] {
+            // Nearest sampling compares texel indices directly, so an extreme
+            // repeat scale makes a one-ULP transform difference jump a texel.
+            // Keep the transform moderate for nearest and stretched for the
+            // filtering modes that interpolate across the footprint.
+            let scale = if filter == TextureFilter::Nearest {
+                [2.0, 1.5]
+            } else {
+                [6000.0, 1500.0]
+            };
+            let transform = TextureTransform {
+                offset: [0.17, 0.31],
+                rotation: 0.35,
+                scale,
+            };
+            let mut scene = textured_scene(
+                Some(checker_image()),
+                Some(metallic_checker()),
+                0.4,
+                transform,
+                wrap,
+            );
+            set_texture_filter(&mut scene, filter);
+            assert_matches_mirror(
+                &device,
+                &queue,
+                &scene,
+                &bake,
+                64,
+                &format!("{filter} wrap {wrap:?}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn trilinear_and_anisotropic_differ_on_a_stretched_footprint() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = small_furnace_bake(128, 1);
+    let transform = TextureTransform {
+        offset: [0.0, 0.0],
+        rotation: 0.0,
+        scale: [6000.0, 1500.0],
+    };
+    let mut reference = textured_scene(
+        Some(checker_image()),
+        Some(metallic_checker()),
+        0.4,
+        transform,
+        [WrapMode::Repeat; 2],
+    );
+    set_texture_filter(&mut reference, TextureFilter::Level0EncodedBilinear);
+    let level_zero = trace_radiance(&device, &queue, &reference, &bake, 128);
+
+    let mut trilinear_scene = reference.clone();
+    set_texture_filter(&mut trilinear_scene, TextureFilter::Trilinear);
+    let trilinear = trace_radiance(&device, &queue, &trilinear_scene, &bake, 128);
+
+    let mut anisotropic_scene = reference.clone();
+    set_texture_filter(&mut anisotropic_scene, TextureFilter::Anisotropic);
+    let anisotropic = trace_radiance(&device, &queue, &anisotropic_scene, &bake, 128);
+    assert_matches_mirror(
+        &device,
+        &queue,
+        &anisotropic_scene,
+        &bake,
+        128,
+        "anisotropic stretched",
+    );
+
+    let max_relative = |a: &[[f32; 4]], b: &[[f32; 4]]| -> f32 {
+        a.iter()
+            .zip(b)
+            .filter(|(first, second)| first[0] > 1e-6 && second[0] > 1e-6)
+            .map(|(first, second)| relative_error(&first[..3], &second[..3]))
+            .fold(0.0_f32, f32::max)
+    };
+    assert!(
+        max_relative(&trilinear, &level_zero) > 0.05,
+        "trilinear did not change a mip-selected pixel"
+    );
+    assert!(
+        max_relative(&anisotropic, &trilinear) > 0.02,
+        "anisotropic and trilinear samples agree on a four-to-one footprint"
+    );
+}
+
+#[test]
+fn trilinear_leaves_a_level_zero_footprint_exactly_unchanged() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = small_furnace_bake(64, 1);
+    // No transform scale and a huge ceiling: the footprint is far below one
+    // texel, so the differential selects level zero everywhere.
+    let transform = TextureTransform::default();
+    let mut reference = textured_scene(
+        Some(checker_image()),
+        Some(metallic_checker()),
+        0.4,
+        transform,
+        [WrapMode::Repeat; 2],
+    );
+    set_texture_filter(&mut reference, TextureFilter::Level0EncodedBilinear);
+    let level_zero = trace_radiance(&device, &queue, &reference, &bake, 64);
+    let mut trilinear_scene = reference.clone();
+    set_texture_filter(&mut trilinear_scene, TextureFilter::Trilinear);
+    let trilinear = trace_radiance(&device, &queue, &trilinear_scene, &bake, 64);
+    for (index, (first, second)) in level_zero.iter().zip(&trilinear).enumerate() {
+        for channel in 0..4 {
+            assert!(
+                (first[channel] - second[channel]).abs() <= 1e-5,
+                "texel {index} channel {channel}: level-zero mode {first:?} against \
+                 trilinear {second:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn primary_alpha_filters_with_the_primary_footprint_and_agrees_with_the_mirror() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = small_furnace_bake(96, 1);
+    for filter in [TextureFilter::Trilinear, TextureFilter::Anisotropic] {
+        let transform = TextureTransform {
+            offset: [0.2, 0.1],
+            rotation: 0.2,
+            scale: [1.5, 1.0],
+        };
+        let mut floor = white_material();
+        floor.name = "blend floor".to_owned();
+        floor.alpha_mode = AlphaMode::Blend;
+        floor.base_color_texture = Some(MaterialTextureRef {
+            image: 0,
+            uv_set: 0,
+            wrap: [WrapMode::Repeat; 2],
+            transform,
+            filter,
+        });
+        let scene = Scene {
+            meshes: vec![floor_mesh(), ceiling_mesh(1)],
+            materials: vec![floor, white_material()],
+            images: vec![alpha_ramp_image()],
+            triangle_count: 4,
+        };
+        assert_matches_mirror(
+            &device,
+            &queue,
+            &scene,
+            &bake,
+            96,
+            &format!("primary alpha {filter}"),
+        );
+    }
+}
+
+#[test]
+fn filtered_mips_propagate_across_secondary_bounces() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = small_furnace_bake(64, 2);
+    for filter in [TextureFilter::Trilinear, TextureFilter::Anisotropic] {
+        let transform = TextureTransform {
+            offset: [0.1, 0.2],
+            rotation: 0.25,
+            scale: [6000.0, 1500.0],
+        };
+        let mut scene = textured_scene(
+            Some(checker_image()),
+            Some(metallic_checker()),
+            0.4,
+            transform,
+            [WrapMode::Repeat; 2],
+        );
+        // Give the bounce surface a second textured material so the second
+        // bounce reads a filtered image through the widened direction spread.
+        let floor_image = scene.images.len() as u32;
+        scene.images.push(checker_image());
+        scene.materials[0].base_color_texture = Some(MaterialTextureRef {
+            image: floor_image,
+            uv_set: 0,
+            wrap: [WrapMode::MirroredRepeat; 2],
+            transform: TextureTransform {
+                offset: [0.3, 0.4],
+                rotation: -0.2,
+                scale: [2.0, 1.0],
+            },
+            filter,
+        });
+        set_texture_filter(&mut scene, filter);
+        assert_matches_mirror(
+            &device,
+            &queue,
+            &scene,
+            &bake,
+            64,
+            &format!("two-bounce propagation {filter}"),
+        );
+    }
+}
+
+/// A sixteen-by-sixteen image with strong differences in every channel, for
+/// testing extension-slot filtering in both encoded and scalar roles.
+fn extension_channels_image() -> TextureImage {
+    let mut rgba = Vec::new();
+    for y in 0..16_u32 {
+        for x in 0..16_u32 {
+            if (x + y) % 2 == 0 {
+                rgba.extend([230, 120, 40, 200]);
+            } else {
+                rgba.extend([20, 200, 240, 60]);
+            }
+        }
+    }
+    TextureImage {
+        name: "extension-channels".to_owned(),
+        width: 16,
+        height: 16,
+        rgba,
+    }
+}
+
+/// An extension material whose emissive slot (encoded) and coat weight slot
+/// (scalar) read the given filter mode.
+fn extension_filtered_scene(
+    image: &TextureImage,
+    filter: TextureFilter,
+    emissive: bool,
+    coat_weight: bool,
+) -> (Scene, Material) {
+    let transform = TextureTransform {
+        offset: [0.17, 0.31],
+        rotation: 0.35,
+        scale: [6000.0, 1500.0],
+    };
+    let wrap = [WrapMode::Repeat; 2];
+    let slot = |enabled: bool| {
+        enabled.then_some(MaterialTextureRef {
+            image: 0,
+            uv_set: 0,
+            wrap,
+            transform,
+            filter,
+        })
+    };
+    let material = Material {
+        name: "extension".to_owned(),
+        base_color: [0.0; 3],
+        metallic: 0.0,
+        roughness: 1.0,
+        specular_factor: 0.0,
+        emissive: [1.0; 3],
+        emission_strength: 1.0,
+        coat_weight: 1.0,
+        coat_roughness: 0.2,
+        emissive_texture: slot(emissive),
+        coat_weight_texture: slot(coat_weight),
+        ..Material::default()
+    };
+    let mut scene = textured_scene(None, None, 0.0, transform, wrap);
+    scene.images = vec![image.clone()];
+    scene.materials[1] = material.clone();
+    (scene, material)
+}
+
+/// Extension texture slots respect their own filter modes on the GPU, and
+/// the CPU sampler produces the same per-slot values.
+#[test]
+fn extension_slot_filters_drive_the_traced_emission_and_match_the_cpu_samples() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = small_furnace_bake(64, 1);
+    let image = extension_channels_image();
+    let derivatives = UvDerivatives {
+        du: [1.0 / 16.0, 0.0],
+        dv: [0.0, 1.0 / 16.0],
+    };
+    let uv = [0.3, 0.3];
+
+    let mut emitted = Vec::new();
+    let mut coated = Vec::new();
+    for filter in [
+        TextureFilter::Nearest,
+        TextureFilter::Trilinear,
+        TextureFilter::Anisotropic,
+    ] {
+        let (emissive_scene, emissive_material) =
+            extension_filtered_scene(&image, filter, true, false);
+        emitted.push(trace_radiance(&device, &queue, &emissive_scene, &bake, 64));
+        let cpu =
+            emissive_material.principled_at_with(uv, std::slice::from_ref(&image), &derivatives);
+        assert!(cpu.emission_color.iter().all(|value| value.is_finite()));
+        assert!(
+            cpu.emission_color.iter().any(|value| *value > 0.0),
+            "the sRGB extension slot must produce an emission sample for {filter}"
+        );
+
+        let (scalar_scene, scalar_material) = extension_filtered_scene(&image, filter, false, true);
+        coated.push(trace_radiance(&device, &queue, &scalar_scene, &bake, 64));
+        let cpu =
+            scalar_material.principled_at_with(uv, std::slice::from_ref(&image), &derivatives);
+        assert!(cpu.coat_weight.is_finite());
+        assert!(
+            cpu.coat_weight > 0.0 && cpu.coat_weight <= 1.0,
+            "the scalar extension slot must produce a bounded coat weight for {filter}"
+        );
+    }
+
+    let max_relative = |a: &[[f32; 4]], b: &[[f32; 4]]| -> f32 {
+        a.iter()
+            .zip(b)
+            .filter(|(first, second)| first[0] > 1e-6 || second[0] > 1e-6)
+            .map(|(first, second)| relative_error(&first[..3], &second[..3]))
+            .fold(0.0_f32, f32::max)
+    };
+    let nearest = &emitted[0];
+    let trilinear = &emitted[1];
+    let anisotropic = &emitted[2];
+    for values in [nearest, trilinear, anisotropic] {
+        assert!(
+            values
+                .iter()
+                .all(|value| value[..3].iter().all(|channel| channel.is_finite())),
+            "the traced extension emission must be finite"
+        );
+        assert!(
+            values.iter().any(|value| value[0] > 0.0),
+            "the emissive extension slot must contribute radiance"
+        );
+    }
+    assert!(
+        max_relative(nearest, trilinear) > 0.01,
+        "the sRGB extension slot must follow its nearest and trilinear filters"
+    );
+    let nearest_scalar = &coated[0];
+    let trilinear_scalar = &coated[1];
+    assert!(
+        max_relative(nearest_scalar, trilinear_scalar) > 1e-3,
+        "the scalar extension slot must follow its nearest and trilinear filters"
+    );
+}
+
+/// A very dark legacy diffuse material has no active closure layer, so both
+/// the GPU and the mirror keep the mip footprint unwidened.
+#[test]
+fn a_dark_legacy_diffuse_material_agrees_with_the_mirror_under_mip_filtering() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = small_furnace_bake(64, 2);
+    let transform = TextureTransform {
+        offset: [0.1, 0.2],
+        rotation: 0.25,
+        scale: [6000.0, 1500.0],
+    };
+    for specular_factor in [0.0, 0.5] {
+        let mut scene = textured_scene(
+            Some(checker_image()),
+            None,
+            0.0,
+            transform,
+            [WrapMode::Repeat; 2],
+        );
+        let ceiling = &mut scene.materials[1];
+        ceiling.base_color = [1.0e-6; 3];
+        ceiling.specular_factor = specular_factor;
+        set_texture_filter(&mut scene, TextureFilter::Trilinear);
+        assert_matches_mirror(
+            &device,
+            &queue,
+            &scene,
+            &bake,
+            64,
+            &format!("dark legacy diffuse specular {specular_factor}"),
+        );
+    }
 }

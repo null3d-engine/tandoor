@@ -126,7 +126,8 @@ pub fn bake(
     let scene_hash = hash(&scene_path)?;
     let bake_hash = hash(&options.bake)?;
 
-    let mut scene = Scene::load(&scene_path, &page).map_err(BakeError::scene)?;
+    let mut scene = Scene::load_with_materials(&scene_path, &page, &description.materials)
+        .map_err(BakeError::scene)?;
     scene.scale(description.scene.unit_scale);
     let load_seconds = load_started.elapsed().as_secs_f64();
     let scene_summary = SceneSummary {
@@ -1143,6 +1144,8 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         "footprintLoadedSize": inputs.description.settings.footprint_loaded_size,
         "footprintEpsilon": inputs.description.settings.footprint_epsilon,
         "footprintTargetEpsilon": inputs.description.settings.footprint_target_epsilon,
+        "textureFilter": inputs.page.filter.label(),
+        "textureMaxLevel": inputs.traced.texture_max_level,
         "denoise": false,
     });
     manifest.trace = Some(TraceRecord {
@@ -1156,6 +1159,8 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         width: inputs.page.width,
         height: inputs.page.height,
         uv_set: inputs.page.uv_set,
+        filter: inputs.page.filter,
+        texture_max_level: inputs.traced.texture_max_level,
         light_rig: Some(LightRigRecord {
             groups: inputs
                 .lights
@@ -1758,6 +1763,7 @@ mod tests {
             uv_set: 0,
             wrap: [WrapMode::Repeat; 2],
             transform: TextureTransform::default(),
+            filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
         };
         scene.materials.push(Material {
             name: "metal".to_owned(),
@@ -1772,6 +1778,8 @@ mod tests {
             ior: 1.5,
             base_color_texture: None,
             metallic_roughness_texture: None,
+
+            ..Material::default()
         });
         let warnings = target_material_warnings(&scene);
         assert_eq!(warnings.len(), 2, "{warnings:?}");
@@ -1884,6 +1892,7 @@ mod tests {
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
             placement: None,
+            filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
         };
         assert!(ensure_page_has_texels(&page, &raster).is_err());
     }
@@ -1901,6 +1910,7 @@ mod tests {
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
             placement: None,
+            filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
         }
     }
 
@@ -1960,6 +1970,7 @@ mod tests {
                 buckets: page_buckets,
                 beyond_band_hits: page_beyond,
             }),
+            texture_max_level: 0,
         }
     }
 
@@ -2680,6 +2691,7 @@ mod report_tests {
                 buckets: [0; 6],
                 beyond_band_hits: 0,
             }),
+            texture_max_level: 0,
         }
     }
 
@@ -3903,5 +3915,27 @@ mod report_tests {
         assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
 
         let _ = std::fs::remove_dir_all(&folder);
+    }
+    #[test]
+    fn the_manifest_records_the_page_texture_filter() {
+        let mut description = description();
+        let default_manifest = manifest(&description, TraceMode::Software, None, 0.0);
+        let page = default_manifest.page.as_ref().expect("page record");
+        assert_eq!(
+            page.filter,
+            tandoor_core::texture::TextureFilter::Level0EncodedBilinear
+        );
+        assert_eq!(page.texture_max_level, 0);
+        assert_eq!(
+            default_manifest.settings["textureFilter"],
+            "level0_encoded_bilinear"
+        );
+        description.pages[0].filter = tandoor_core::texture::TextureFilter::Anisotropic;
+        let anisotropic = manifest(&description, TraceMode::Software, None, 0.0);
+        assert_eq!(
+            anisotropic.page.as_ref().expect("page record").filter,
+            tandoor_core::texture::TextureFilter::Anisotropic
+        );
+        assert_eq!(anisotropic.settings["textureFilter"], "anisotropic");
     }
 }

@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::bake::LightMode;
+use crate::texture::TextureFilter;
 
 /// The manifest's format name.
 pub const FORMAT: &str = "tandoor.manifest";
@@ -173,6 +174,12 @@ pub struct PageRecord {
     pub width: u32,
     pub height: u32,
     pub uv_set: u32,
+    /// The page's texture filtering default.
+    #[serde(default)]
+    pub filter: TextureFilter,
+    /// The largest mip level index any material texture bucket allocated.
+    #[serde(default)]
+    pub texture_max_level: u32,
     /// The light rig the page traced with, when this manifest comes from a
     /// trace.
     #[serde(default)]

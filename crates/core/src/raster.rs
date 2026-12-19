@@ -1677,6 +1677,7 @@ mod tests {
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
             placement: None,
+            filter: crate::texture::TextureFilter::Level0EncodedBilinear,
         };
 
         let raster = rasterise(&scene, &page).expect("a blocker needs no light-map coordinates");
@@ -1761,6 +1762,7 @@ mod tests {
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
             placement: None,
+            filter: crate::texture::TextureFilter::Level0EncodedBilinear,
         };
 
         let raster = rasterise(&scene, &page).expect("raster");
@@ -1780,6 +1782,7 @@ mod tests {
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
             placement: None,
+            filter: crate::texture::TextureFilter::Level0EncodedBilinear,
         }
     }
 

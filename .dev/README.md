@@ -21,6 +21,7 @@ the rules and links here.
 - [Code conventions](code.md)
 - [Commands](commands.md)
 - [Documentation conventions](documentation.md)
+- [Light-map baking: Bob and the field](lightmap-baking.md)
 
 ## Adding a guide
 

@@ -676,6 +676,8 @@ mod tests {
             direction,
             settings: Settings::default(),
             sources: BTreeMap::new(),
+
+            materials: BTreeMap::new(),
         }
     }
 
@@ -741,6 +743,7 @@ mod tests {
             light_groups: Vec::new(),
             chart_margin_texels: BTreeMap::new(),
             placement: None,
+            filter: crate::texture::TextureFilter::Level0EncodedBilinear,
         }];
         let page_lights = bake
             .lights_for_page(&bake.pages[0])

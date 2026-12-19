@@ -7,11 +7,16 @@
 
 # tandoor
 
-**A fast, engine-agnostic light-map baker for glTF scenes.**
+**Blender Cycles is the reference. tandoor is the replacement.**
 
-tandoor traces the light that falls on a scene's surfaces and writes linear
-OpenEXR maps plus a JSON manifest. A consumer's encoder turns them into a light
-map. It uses GPU ray queries where the adapter supports them.
+tandoor is the light-map baker that replaces Blender. It has one-to-one parity
+with Blender Cycles' light-mapping model: the same Principled closures,
+light-tree sampling with MIS, multi-scatter GGX and bounce depth, measured
+against converged Cycles references at the reference's settings, without a
+denoiser in the comparison. It bakes the same scene in a fraction of the time,
+headless and engine-agnostic. The output is linear OpenEXR radiance plus a
+JSON manifest for your engine's encoder. It uses GPU ray queries where the
+adapter supports them.
 
 <div align="center">
 
@@ -40,6 +45,16 @@ map. It uses GPU ray queries where the adapter supports them.
 
 ## Why
 
+- **One-to-one parity with Blender Cycles.** The same closures, light sampling,
+  multi-scatter energy and bounce depth as the Cycles 5.3 reference. No
+  denoiser in the comparison, no calibration and no compensation. Cycles is
+  the reference; tandoor is measured against it. The [fidelity
+  page](docs/concepts/fidelity-limits.md) lists the scene features the bake
+  carries today.
+- **The only alternative with that parity.** Engine lightmappers, preview
+  renderers and agent tools target an in-engine frame, a preview or one
+  platform. tandoor is the only alternative to Blender's own lightmapper with
+  Cycles one-to-one parity, and it writes the map for any engine.
 - **33.7 times faster than Blender.** On the earlier demo scene (fixture
   4083f1ff), before the daylight change, the same bake took 17 min 27 s in
   Blender and 31.1 s in tandoor on a shared Apple M3 Max. The [performance
@@ -50,6 +65,8 @@ map. It uses GPU ray queries where the adapter supports them.
   state; there is no bake per light.
 - **No Blender at bake time.** The input is a glTF scene and a versioned JSON
   bake description. The output is an EXR and a manifest, for any engine.
+- **Deterministic, bit for bit.** The same inputs, seed and GPU give the same
+  EXR, so a map can be cached, hashed and compared in CI.
 
 ## Install
 
@@ -96,7 +113,7 @@ consumer.
 | [Direction maps](docs/concepts/direction-maps.md) | One aggregate direction per texel, in the same pass |
 | [Light groups](docs/concepts/light-groups.md) | Select the lights a page bakes; [direct and indirect passes](docs/concepts/light-groups.md) |
 | [Materials and alpha](docs/concepts/materials.md) | glTF metallic-roughness, alpha modes and texture transforms |
-| [Determinism](docs/reference/manifest.md) | The same inputs, seed and GPU give the same output |
+| [Determinism](docs/reference/manifest.md) | The same inputs, seed and GPU give the same EXR, bit for bit |
 | [GPU paths](docs/getting-started/install.md) | Hardware ray queries, with a software fallback |
 | [Engine-agnostic](docs/concepts/light-maps.md) | The consumer chooses its light-map format |
 | [glTF scenes](docs/getting-started/first-bake.md) | A glTF scene and a JSON bake description are the input |

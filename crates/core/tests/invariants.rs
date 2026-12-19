@@ -182,6 +182,7 @@ proptest! {
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
             placement: None,
+            filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
         };
         let raster = rasterise(&scene, &page).expect("raster");
         prop_assume!(!raster.texels.is_empty());
@@ -571,6 +572,8 @@ fn bake_with(lights: Vec<Light>) -> BakeDescription {
         direction: None,
         settings: Settings::default(),
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     }
 }
 

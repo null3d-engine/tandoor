@@ -47,12 +47,15 @@ fn minimal() -> BakeDescription {
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
             placement: None,
+            filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
         }],
         lights: vec![point_light("key")],
         groups: Vec::new(),
         direction: None,
         settings: Settings::default(),
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     }
 }
 
