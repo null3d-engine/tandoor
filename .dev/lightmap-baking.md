@@ -4,7 +4,8 @@ Positioning note for replacing Blender as the light-map baker. It records the
 comparison with Bob and the case for tandoor against the other options. The
 public claim lives in the [README](../README.md) and in the docs; this note
 holds the reasoning behind it. Facts about Bob were checked on 2026-12-20 at
-Bob's `main` commit `e2f321e`.
+Bob's `main` commit `e2f321e` and its 19 December update, with the repository
+at `main` commit `38c5000`.
 
 ## What replacing Blender means
 
@@ -38,13 +39,15 @@ Main features:
 | --- | --- |
 | Modeling | Boxes, cylinders, spheres, tori, revolve, extrude, tubes and terrain; booleans, bevel, shell, solidify, subdivision, mirror, array and radial copies |
 | Geometry checks | Watertight, non-manifold, genus, volume, almost-touching warnings; kernel contracts proved in Rattle |
-| Rendering | CPU path tracer on all cores, BVH, Principled-style BSDF (diffuse, GGX, metal, clearcoat, sheen, subsurface scattering, rough glass, emission), procedural shaders, sky and HDRI, point, spot, area and sun lights |
+| Rendering | CPU path tracer on all cores, BVH, Principled-style BSDF (diffuse, GGX, metal, clearcoat, sheen, subsurface scattering, rough glass, emission), procedural shaders, sky and HDRI, point, spot, area and sun lights; the 19 December update adds a Sobol sampler |
 | Look | Depth of field, bloom, lens effects, AgX and ACES tone mapping, edge-aware denoiser |
-| Output | GLB, STL, OBJ, PNG frames, GIF and Y4M animation |
+| Output | GLB, STL, OBJ, PNG frames, GIF and Y4M animation; a Blender add-on imports Bob scenes with editable node materials |
 | Agent surface | `bob spec` one-screen language summary, MCP server, shell CLI |
 
-Bob's own comparison material states its choices. Its renderer samples every
-light at every vertex with plain random numbers and no light tree, and
+Bob's own comparison material states its choices. At the revision first
+checked, its renderer sampled every light at every vertex with plain random
+numbers and no light tree; the 19 December update adds a scrambled Sobol
+sampler for the first dimensions and keeps random numbers deeper on the path.
 `src/render.rt` notes that single-scatter GGX loses energy, so it includes the
 Turquin multi-scatter term. It applies Cycles-style Filter Glossy roughness blur
 after diffuse bounces, clamps indirect light (default 10), and runs an
@@ -58,6 +61,19 @@ separate render timing in the same comparison gave Bob 2.4 s and Cycles 8.1 s
 at 640 x 480 and 16 samples per pixel, without denoising, Blender on CPU with
 four threads and six bounces, on a loaded shared four-core machine; the 64
 sample run was stopped before it finished.
+
+The 19 December 2026 update adds translucency through subsurface scattering,
+a Sobol sampler and a Blender add-on that imports Bob scenes as editable node
+materials. The post reports up to 30% less render noise from the sampler, raw
+renders up to 36% less noisy than Cycles at equal render time, a 1.02 MB
+binary and up to 497 times faster than Blender. The Sobol commit reports 22 to
+30% lower error at equal samples with about 20% more time in a light scene.
+The same repository on 20 December, after its 0.1.7 benchmark rerun, lists a
+1.11 MB binary and 407 times faster on its 31-part modeling benchmark, so the
+headline numbers follow the build and rerun of the day. The noise comparison
+measures noise at equal render time, not bias or parity at equal samples
+against a converged reference. The add-on brings Bob scenes into Blender to
+finish by hand, which keeps Blender in the pipeline.
 
 What to learn from Bob:
 
@@ -82,7 +98,11 @@ Where Bob is not a light-map baker:
   repeatable bit pattern across builds or devices.
 - **The speed figures are a different job.** Modeling a part and saving a GLB
   is not tracing millions of rays at a page's sample count, and the 16-sample
-  preview timing is not a light-map bake.
+  preview timing is not a light-map bake. A noise win at equal render time is
+  not an accuracy or parity result.
+- **The Blender add-on keeps Blender.** Importing a Bob scene into Blender for
+  hand editing and final frames is a bridge to Blender, not a replacement for
+  its bake; tandoor writes the light map the engine loads without Blender.
 
 ## The field by what a baker must prove
 
