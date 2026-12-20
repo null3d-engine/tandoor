@@ -1162,15 +1162,16 @@ fn the_direct_pass_averages_the_accepted_footprint_samples() {
 }
 
 #[test]
-fn the_direct_pass_rejects_footprint_samples_outside_the_triangle() {
+fn the_direct_pass_retries_footprint_samples_outside_the_triangle() {
     let Ok((_adapter, device, queue)) = open_device(false) else {
-        tandoor_gpu::skip_without_adapter("the footprint rejection run: no GPU adapter");
+        tandoor_gpu::skip_without_adapter("the footprint retry run: no GPU adapter");
         return;
     };
     let samples = 256_u32;
     let scene = fixture_scene();
     // Row 15, column 16 straddles the floor's chart diagonal, so the texel's
-    // owning triangle covers about half its square.
+    // owning triangle covers about half its square and many unretried filter
+    // positions fall outside it.
     let bake = direct_footprint_bake(samples, [0.02, 0.08, 0.04]);
     let raster = raster(&bake, &scene);
     let page = 15 * 32 + 16;
@@ -1181,9 +1182,9 @@ fn the_direct_pass_rejects_footprint_samples_outside_the_triangle() {
     let light = &set.lights[0];
     let (expected, accepted) =
         direct_footprint_mean(&raster, light, index, bake.settings.seed, samples);
-    assert!(
-        accepted > samples / 4 && accepted < samples * 3 / 4,
-        "a diagonal texel accepts about half its samples: {accepted} of {samples}"
+    assert_eq!(
+        accepted, samples,
+        "retries and the centre fallback keep a diagonal texel covered"
     );
     let actual = report.radiance[page as usize];
     for channel in 0..3 {
@@ -1193,15 +1194,38 @@ fn the_direct_pass_rejects_footprint_samples_outside_the_triangle() {
             "channel {channel}: {actual:?} against accepted mean {expected:?}"
         );
     }
-    let biased = mul(expected, accepted as f32 / samples as f32);
-    let gap = (expected[0] - biased[0]).abs() / expected[0].max(1e-4);
+
+    // Count how many raw filter positions lie outside the owning triangle.
+    let texel = raster.texels[index];
+    let triangle = raster.triangles[texel.triangle as usize];
+    let page_x = page % raster.width;
+    let page_y = page / raster.width;
+    let rng_pixel =
+        tandoor_core::path_rng::page_rng_pixel(page_x, page_y, raster.height, bake.settings.seed);
+    let sequence_length = tandoor_core::path_rng::blue_noise_sequence_length(samples);
+    let (u0, u1, u2) = (triangle.uvs[0], triangle.uvs[1], triangle.uvs[2]);
+    let denominator = (u1[0] - u0[0]) * (u2[1] - u0[1]) - (u2[0] - u0[0]) * (u1[1] - u0[1]);
+    let mut outside = 0_u32;
+    for sample in 0..samples {
+        let rng_index =
+            tandoor_core::path_rng::blue_noise_index(rng_pixel, sample, sequence_length);
+        let offset = tandoor_core::path_rng::page_footprint_offset(rng_index, sample);
+        let point = [
+            (page_x as f32 + offset[0]) / raster.width as f32,
+            (page_y as f32 + offset[1]) / raster.height as f32,
+        ];
+        let l1 = ((point[0] - u0[0]) * (u2[1] - u0[1]) - (u2[0] - u0[0]) * (point[1] - u0[1]))
+            / denominator;
+        let l2 = ((u1[0] - u0[0]) * (point[1] - u0[1]) - (point[0] - u0[0]) * (u1[1] - u0[1]))
+            / denominator;
+        let l0 = 1.0 - l1 - l2;
+        if l0 <= 0.0 || l1 <= 0.0 || l2 <= 0.0 {
+            outside += 1;
+        }
+    }
     assert!(
-        gap > 0.1,
-        "the rejection must change the estimate: accepted {expected:?} against {biased:?}"
-    );
-    assert!(
-        (actual[0] - expected[0]).abs() < (actual[0] - biased[0]).abs(),
-        "the estimate did not divide by its accepted count: {actual:?} against          accepted {expected:?} and zero-filled {biased:?}"
+        outside > samples / 4,
+        "the fixture must place many filter positions outside the triangle: {outside} of {samples}"
     );
 }
 
