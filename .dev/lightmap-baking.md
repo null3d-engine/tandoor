@@ -100,7 +100,7 @@ of 2026-12-20; they are not a benchmark run by tandoor.
 
 The hard rules in [AGENTS.md](../AGENTS.md) shape the product:
 
-- **Parity is the product.** D-0011 sets the parity target as the Cycles
+- **Parity is the product.** D-0011 sets the parity reference as the Cycles
   `DIFFUSE` pass with `INDIRECT` and caustics on, at the reference's bounce
   depth, at high sample count and without a denoiser, and puts it ahead of
   speed. The core follows Cycles 5.3: principled closure terms, light tree
@@ -108,7 +108,9 @@ The hard rules in [AGENTS.md](../AGENTS.md) shape the product:
   GGX, VNDF sampling, transparent stacks, shadow-ray origin offset and the
   primary continuation counted at the reference's bounce depth. Calibration,
   compensation and workarounds are forbidden (rule 11), so the model has to be
-  right rather than tuned. The [fidelity
+  right rather than tuned. Physics is the standard and the Cycles reference is
+  the check: where a Cycles artifact conflicts with physics, the bake follows
+  physics and records the difference. The [fidelity
   page](../docs/concepts/fidelity-limits.md) lists the scene features the bake
   carries today.
 - **Parity is measured, not asserted.** Exactness has a definition (rule 9): no

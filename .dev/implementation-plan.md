@@ -1,14 +1,15 @@
 # Implementation plan
 
-Living document, updated 11 December 2026. It records the current Phase 1
+Living document, updated 20 December 2026. It records the current Phase 1
 program: the estimator parity gate that must pass before denoise, speed work and
 the public deliverables.
 
 ## Goal
 
 The baker must replace a production Blender Cycles light-map bake with no change to
-the scene, lights, bake settings, map meaning or shader. Byte equality is not
-the target; no systematic bias is. The acceptance bars are below.
+the scene, lights, bake settings, map meaning or shader, and it must carry the
+same physical light transport. Byte equality is not the target; no systematic
+bias is. The acceptance bars are below.
 
 ## Rules the program obeys
 
@@ -17,14 +18,30 @@ the target; no systematic bias is. The acceptance bars are below.
   independent cross-checks stated. A Blender reference is a diagnostic: its
   glossy filter, its diffuse-pass specular deficit and its glossy depth limit are
   recorded, never imitated, fitted or used to scale the model.
+- **Cycles is a reference, not the target.** At the physical settings a Cycles
+  render is a Monte Carlo estimate of the same physical light transport. It
+  gives the compatibility check and an independent estimator to compare with.
+  Where a Cycles result and physics disagree, the bake follows physics and the
+  difference is recorded. A ray-intersection quirk, a self-intersection guard, a
+  pass split or a sampling heuristic is not copied, even when that would move a
+  sum closer to the reference.
+- **Parity has a defined meaning.** Parity is the same scene, lights, bake
+  settings and light-map meaning, with results that agree within the
+  reference's measured error. It is not pixel equality, bit equality or a match
+  to a Cycles defect.
 - **No fitted scales, tables or partitions.** A factor that makes a test fit is
-  not a model.
+  not a model. A change whose only support is a closer reference sum is
+  rejected.
 - **One domain per comparison.** The physical settings: no glossy filter, both
   sample clamps zero, caustics on, a converged glossy depth, no denoise, a fixed
   seed. Every artifact stamps its effective settings.
 - **The reference's own error is measured.** On every metric its standard error
   must be at most half the acceptance bar, from independent runs or a sample
   split. A non-monotone ladder is not convergence.
+- **A reference gap is judged against the reference's error.** Every comparison
+  states the reference's measured error beside the gap. A gap inside that error
+  is sampling noise. A larger systematic gap sends the search to the physical
+  cause; it never becomes a reason to tune a rule, threshold or kernel.
 - **Raw to raw.** The filtered companion is a look diagnostic only.
 - **A change is not accepted until an adversarial review closes it.** Nothing is
   pushed before the review verdict.
@@ -129,6 +146,9 @@ the target; no systematic bias is. The acceptance bars are below.
   cent; the box total within 1.5 per cent and 0.5 per cent per face of the
   physical level.
 - Room: the body within 3 per cent of the physical target, depth-matched.
+- Cycles parity: the same scene, lights, bake settings and light-map meaning,
+  with the result within the reference's measured error. Where a recorded Cycles
+  artifact contributes to a gap, its measured size is stated with the gap.
 - Encoded file: the same encoder options, zero masks and metadata; the diff
   tool's defaults.
 - Determinism: the same inputs, seed and GPU give the same EXR.
