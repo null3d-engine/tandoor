@@ -3873,28 +3873,28 @@ fn coincident_ceiling_bake() -> BakeDescription {
     bake
 }
 
-/// A ceiling with a second coplanar sheet that shares one corner vertex and
-/// covers the first, the shape of the stacked ceiling panels.
+/// A ceiling with a second coplanar sheet in another mesh that shares one
+/// corner vertex and covers the first, the shape of overlapping rails.
 fn shared_corner_ceiling_scene() -> Scene {
-    let corners = vec![
+    let first = vec![
         [-1.2_f32, 1.0, 1.2],
         [1.2, 1.0, 1.2],
         [-1.2, 1.0, -1.2],
         [1.2, 1.0, -1.2],
-        [-1.2, 1.0, 1.2],
+    ];
+    let second = vec![
+        [-1.2_f32, 1.0, 1.2],
         [2.0, 1.0, 1.4],
         [2.0, 1.0, -1.4],
         [-1.4, 1.0, -1.2],
     ];
-    let indices = vec![0, 2, 1, 1, 2, 3, 4, 5, 6, 4, 6, 7];
-    let normals = vec![[0.0, -1.0, 0.0]; corners.len()];
-    let ceiling = Mesh {
-        name: "ceiling".to_owned(),
-        positions: corners.clone(),
-        normals,
+    let sheet = |name: &str, positions: Vec<[f32; 3]>| Mesh {
+        name: name.to_owned(),
+        normals: vec![[0.0, -1.0, 0.0]; positions.len()],
         light_uvs: Vec::new(),
-        material_uvs: vec![[0.0, 0.0]; corners.len()],
-        indices,
+        material_uvs: vec![[0.0, 0.0]; positions.len()],
+        positions,
+        indices: vec![0, 2, 1, 1, 2, 3],
         material: 1,
         target: false,
         blocker: true,
@@ -3902,15 +3902,35 @@ fn shared_corner_ceiling_scene() -> Scene {
         group: 0,
     };
     Scene {
-        meshes: vec![floor_mesh(), ceiling],
+        meshes: vec![
+            floor_mesh(),
+            sheet("ceiling", first),
+            sheet("ceiling_overlap", second),
+        ],
         materials: vec![white_material(), white_material()],
         images: Vec::new(),
         triangle_count: 6,
     }
 }
 
+fn max_radiance(report: &TraceReport) -> f32 {
+    report
+        .radiance
+        .iter()
+        .flat_map(|value| value[..3].iter().copied())
+        .fold(0.0_f32, f32::max)
+}
+
+fn assert_paths_agree(software_max: f32, hardware_max: f32, label: &str) {
+    let allowance = 1e-3 * software_max.max(1.0);
+    assert!(
+        (software_max - hardware_max).abs() <= allowance,
+        "{label}: software {software_max} and hardware {hardware_max} disagree"
+    );
+}
+
 #[test]
-fn a_shared_corner_coplanar_overlap_blocks_the_secondary_light() {
+fn a_shared_corner_coplanar_overlap_leaves_shadow_rays_clear() {
     let Some((_adapter, device, queue)) = open() else {
         return;
     };
@@ -3918,30 +3938,23 @@ fn a_shared_corner_coplanar_overlap_blocks_the_secondary_light() {
     let scene = shared_corner_ceiling_scene();
     let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
     let software = trace(&device, &queue, &bake, &scene, &raster, 16, true, None);
-    let software_max = software
-        .radiance
-        .iter()
-        .flat_map(|value| value[..3].iter().copied())
-        .fold(0.0_f32, f32::max);
+    let software_max = max_radiance(&software);
     assert!(
-        software_max <= 1e-3,
-        "the overlapping sheets block the shadow in the software traversal: {software_max}"
+        software_max > 1e-4,
+        "the overlapping sheets leave the shadow ray clear in the software traversal: {software_max}"
     );
     if let Some(hardware) = hardware_report(&scene, &bake, 16, &raster) {
-        let hardware_max = hardware
-            .radiance
-            .iter()
-            .flat_map(|value| value[..3].iter().copied())
-            .fold(0.0_f32, f32::max);
+        let hardware_max = max_radiance(&hardware);
         assert!(
-            hardware_max <= 1e-3,
-            "the overlapping sheets block the shadow on the hardware path: {hardware_max}"
+            hardware_max > 1e-4,
+            "the overlapping sheets leave the shadow ray clear on the hardware path: {hardware_max}"
         );
+        assert_paths_agree(software_max, hardware_max, "the shared-corner overlap");
     }
 }
 
 #[test]
-fn a_coincident_coplanar_shadow_tie_blocks_the_secondary_light() {
+fn a_coincident_coplanar_overlap_matches_the_single_sheet() {
     let Some((_adapter, device, queue)) = open() else {
         return;
     };
@@ -3958,11 +3971,7 @@ fn a_coincident_coplanar_shadow_tie_blocks_the_secondary_light() {
         true,
         None,
     );
-    let single_max = single_report
-        .radiance
-        .iter()
-        .flat_map(|value| value[..3].iter().copied())
-        .fold(0.0_f32, f32::max);
+    let single_max = max_radiance(&single_report);
     assert!(
         single_max > 1e-4,
         "the single ceiling sends secondary light to the floor: {single_max}"
@@ -3980,25 +3989,437 @@ fn a_coincident_coplanar_shadow_tie_blocks_the_secondary_light() {
         true,
         None,
     );
-    let software_max = software
-        .radiance
-        .iter()
-        .flat_map(|value| value[..3].iter().copied())
-        .fold(0.0_f32, f32::max);
+    let software_max = max_radiance(&software);
     assert!(
-        software_max <= 1e-3,
-        "the coincident ceiling blocks the shadow ray in the software traversal: {software_max}"
+        (software_max - single_max).abs() <= 1e-3 * single_max,
+        "the coincident sheets match the single sheet in the software traversal: {software_max} against {single_max}"
     );
     if let Some(hardware) = hardware_report(&double, &bake, 16, &double_raster) {
-        let hardware_max = hardware
-            .radiance
-            .iter()
-            .flat_map(|value| value[..3].iter().copied())
-            .fold(0.0_f32, f32::max);
+        let hardware_max = max_radiance(&hardware);
         assert!(
-            hardware_max <= 1e-3,
-            "the coincident ceiling blocks the shadow ray on the hardware path: {hardware_max}"
+            (hardware_max - single_max).abs() <= 1e-3 * single_max,
+            "the coincident sheets match the single sheet on the hardware path: {hardware_max} against {single_max}"
         );
+        assert_paths_agree(software_max, hardware_max, "the coincident ceiling");
+    }
+}
+
+/// A square blocker over the floor, coplanar with it at an optional vertical
+/// separation. A positive separation sits between the floor and the light.
+fn coplanar_blocker_scene(offset: f32) -> Scene {
+    let corners = vec![
+        [-1.1_f32, offset, 1.1],
+        [1.1, offset, 1.1],
+        [-1.1, offset, -1.1],
+        [1.1, offset, -1.1],
+    ];
+    let blocker = Mesh {
+        name: "blocker".to_owned(),
+        positions: corners.clone(),
+        normals: vec![[0.0, 1.0, 0.0]; corners.len()],
+        light_uvs: Vec::new(),
+        material_uvs: vec![[0.0, 0.0]; corners.len()],
+        indices: vec![0, 1, 3, 0, 3, 2],
+        material: 0,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    Scene {
+        meshes: vec![floor_mesh(), blocker],
+        materials: vec![white_material()],
+        images: Vec::new(),
+        triangle_count: 4,
+    }
+}
+
+/// Two overlapping rail-top triangles from the clean scene in separate meshes,
+/// enlarged and moved to the ceiling plane so a floor bounce reaches them.
+fn rail_pair_ceiling_scene() -> Scene {
+    let first = [
+        [-0.13720012_f32, 0.59358174],
+        [-0.12730244, 0.5853771],
+        [-0.45718145, 0.55711651],
+    ];
+    let second = [
+        [-0.13720012_f32, 0.59358174],
+        [-0.1289, 0.5852],
+        [-0.45718145, 0.55711651],
+    ];
+    let center = [-0.28_f32, 0.58];
+    let scale = 4.0;
+    let place = |corners: &[[f32; 2]; 3]| -> Vec<[f32; 3]> {
+        corners
+            .iter()
+            .map(|[x, z]| {
+                [
+                    center[0] + (x - center[0]) * scale,
+                    1.0,
+                    center[1] + (z - center[1]) * scale,
+                ]
+            })
+            .collect()
+    };
+    let mesh = |name: &str, positions: Vec<[f32; 3]>| Mesh {
+        normals: vec![[0.0, 1.0, 0.0]; positions.len()],
+        light_uvs: Vec::new(),
+        material_uvs: vec![[0.0, 0.0]; positions.len()],
+        positions,
+        indices: vec![0, 1, 2],
+        material: 1,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+        name: name.to_owned(),
+    };
+    Scene {
+        meshes: vec![
+            floor_mesh(),
+            mesh("rail", place(&first)),
+            mesh("rail_lod", place(&second)),
+        ],
+        materials: vec![white_material(), white_material()],
+        images: Vec::new(),
+        triangle_count: 4,
+    }
+}
+
+/// A ceiling whose vertex normals point opposite its winding, so a light above
+/// it is on the shading-normal side while the geometric face is behind the ray.
+/// An optional parallel blocker sits just above the ceiling.
+fn inverted_ceiling_scene(with_blocker: bool) -> Scene {
+    let mut scene = coincident_ceiling_scene(false);
+    scene.meshes[1].normals = vec![[0.0, 1.0, 0.0]; scene.meshes[1].positions.len()];
+    if with_blocker {
+        let corners = vec![
+            [-1.3_f32, 1.00001, 1.3],
+            [1.3, 1.00001, 1.3],
+            [-1.3, 1.00001, -1.3],
+            [1.3, 1.00001, -1.3],
+        ];
+        scene.meshes.push(Mesh {
+            name: "blocker".to_owned(),
+            positions: corners.clone(),
+            normals: vec![[0.0, -1.0, 0.0]; corners.len()],
+            light_uvs: Vec::new(),
+            material_uvs: vec![[0.0, 0.0]; corners.len()],
+            indices: vec![0, 1, 3, 0, 3, 2],
+            material: 2,
+            target: false,
+            blocker: true,
+            casts_shadow: true,
+            group: 0,
+        });
+        scene.triangle_count = 6;
+        let mut black = white_material();
+        black.name = "black".to_owned();
+        black.base_color = [0.0; 3];
+        scene.materials.push(black);
+    }
+    scene
+}
+
+#[test]
+fn coplanar_shadow_hits_ignore_only_exact_zero_distance() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let mut bake = direct_bake();
+    bake.pages[0].width = 16;
+    bake.pages[0].height = 16;
+    bake.settings.samples = 4;
+    let cases = [
+        (0.0_f32, true, "exact zero"),
+        (-1e-7, true, "negative separation 1e-7"),
+        (-1e-5, true, "negative separation 1e-5"),
+        (1e-14, false, "positive separation 1e-14"),
+        (1e-10, false, "positive separation 1e-10"),
+        (1e-7, false, "positive separation 1e-7"),
+        (1e-5, false, "positive separation 1e-5"),
+    ];
+    for (offset, lit, label) in cases {
+        let scene = coplanar_blocker_scene(offset);
+        let raster = rasterise(&scene, &bake.pages[0]).expect("coplanar blocker raster");
+        let software = trace(&device, &queue, &bake, &scene, &raster, 4, true, None);
+        let software_max = max_radiance(&software);
+        if lit {
+            assert!(
+                software_max > 1e-4,
+                "{label}: the software shadow lets the light through: {software_max}"
+            );
+        } else {
+            assert!(
+                software_max <= 1e-3,
+                "{label}: the software shadow blocks the light: {software_max}"
+            );
+        }
+        if let Some(hardware) = hardware_report(&scene, &bake, 4, &raster) {
+            let hardware_max = max_radiance(&hardware);
+            if lit {
+                assert!(
+                    hardware_max > 1e-4,
+                    "{label}: the hardware shadow lets the light through: {hardware_max}"
+                );
+            } else {
+                assert!(
+                    hardware_max <= 1e-3,
+                    "{label}: the hardware shadow blocks the light: {hardware_max}"
+                );
+            }
+            if lit {
+                assert_paths_agree(software_max, hardware_max, label);
+            }
+        }
+    }
+}
+
+/// A receiver sheet on `z = 0` and a larger parallel sheet at `z = delta`. In
+/// the same-mesh form the blocker carries degenerate light-map coordinates so
+/// it contributes no target texels.
+fn parallel_sheet_scene(delta: f32, same_mesh: bool) -> Scene {
+    let receiver_positions = vec![
+        [-0.35_f32, -0.35, 0.0],
+        [0.35, -0.35, 0.0],
+        [-0.35, 0.35, 0.0],
+        [0.35, 0.35, 0.0],
+    ];
+    let receiver_uvs = vec![[0.0_f32, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+    let blocker_positions = vec![
+        [-0.5_f32, -0.5, delta],
+        [0.5, -0.5, delta],
+        [-0.5, 0.5, delta],
+        [0.5, 0.5, delta],
+    ];
+    let receiver_indices = vec![0, 1, 2, 1, 3, 2];
+    let blocker_indices = vec![0, 1, 2, 1, 3, 2];
+    if same_mesh {
+        let mut positions = receiver_positions.clone();
+        positions.extend_from_slice(&blocker_positions);
+        let mut light_uvs = receiver_uvs.clone();
+        light_uvs.extend_from_slice(&[[0.0_f32, 0.0]; 4]);
+        let mut indices = receiver_indices.clone();
+        indices.extend(blocker_indices.iter().map(|index| index + 4));
+        let receiver = Mesh {
+            name: "receiver".to_owned(),
+            normals: vec![[0.0, 0.0, 1.0]; positions.len()],
+            light_uvs: light_uvs.clone(),
+            material_uvs: light_uvs,
+            positions,
+            indices,
+            material: 0,
+            target: true,
+            blocker: false,
+            casts_shadow: true,
+            group: 0,
+        };
+        Scene {
+            meshes: vec![receiver],
+            materials: vec![white_material()],
+            images: Vec::new(),
+            triangle_count: 4,
+        }
+    } else {
+        let receiver = Mesh {
+            name: "receiver".to_owned(),
+            normals: vec![[0.0, 0.0, 1.0]; receiver_positions.len()],
+            light_uvs: receiver_uvs.clone(),
+            material_uvs: receiver_uvs,
+            positions: receiver_positions,
+            indices: receiver_indices,
+            material: 0,
+            target: true,
+            blocker: false,
+            casts_shadow: true,
+            group: 0,
+        };
+        let blocker = Mesh {
+            name: "blocker".to_owned(),
+            normals: vec![[0.0, 0.0, 1.0]; blocker_positions.len()],
+            light_uvs: Vec::new(),
+            material_uvs: Vec::new(),
+            positions: blocker_positions,
+            indices: blocker_indices,
+            material: 0,
+            target: false,
+            blocker: true,
+            casts_shadow: true,
+            group: 0,
+        };
+        Scene {
+            meshes: vec![receiver, blocker],
+            materials: vec![white_material()],
+            images: Vec::new(),
+            triangle_count: 4,
+        }
+    }
+}
+
+fn parallel_sheet_bake(light_position: [f32; 3]) -> BakeDescription {
+    let mut bake = direct_bake();
+    bake.pages[0].name = "parallel".to_owned();
+    bake.pages[0].width = 8;
+    bake.pages[0].height = 8;
+    bake.pages[0].targets = vec!["receiver".to_owned()];
+    bake.lights[0].position = Some(light_position);
+    bake.settings.samples = 4;
+    bake
+}
+
+#[test]
+fn parallel_sheet_shadow_matches_the_cycles_gpu_probe_matrix() {
+    let Some((_adapter, device, queue)) = open_hardware() else {
+        return;
+    };
+    let vertical = [0.0_f32, 0.0, 1.0];
+    let oblique = [0.6_f32, 0.3, 1.0];
+    let cases = [
+        (vertical, "single control", None, true),
+        (
+            vertical,
+            "separate exact zero",
+            Some((0.0_f32, false)),
+            true,
+        ),
+        (
+            vertical,
+            "same-mesh exact zero",
+            Some((0.0_f32, true)),
+            true,
+        ),
+        (vertical, "separate +1e-14", Some((1e-14, false)), false),
+        (vertical, "separate +1e-7", Some((1e-7, false)), false),
+        (vertical, "separate +1e-5", Some((1e-5, false)), false),
+        (vertical, "separate -1e-7", Some((-1e-7, false)), true),
+        (vertical, "separate -1e-5", Some((-1e-5, false)), true),
+        (oblique, "oblique exact zero", Some((0.0_f32, false)), true),
+        (oblique, "oblique +1e-5", Some((1e-5, false)), false),
+    ];
+    for (light, label, sheet, lit) in cases {
+        let bake = parallel_sheet_bake(light);
+        let scene = match sheet {
+            Some((delta, same_mesh)) => parallel_sheet_scene(delta, same_mesh),
+            None => {
+                let mut scene = parallel_sheet_scene(0.0, false);
+                scene.meshes.truncate(1);
+                scene.triangle_count = 2;
+                scene.meshes[0].light_uvs =
+                    vec![[0.0_f32, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+                scene
+            }
+        };
+        let raster = rasterise(&scene, &bake.pages[0]).expect("parallel sheet raster");
+        let software = trace(&device, &queue, &bake, &scene, &raster, 4, true, None);
+        let software_max = max_radiance(&software);
+        let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("structures");
+        let hardware = trace(
+            &device,
+            &queue,
+            &bake,
+            &scene,
+            &raster,
+            4,
+            false,
+            Some(&uploaded),
+        );
+        let hardware_max = max_radiance(&hardware);
+        if lit {
+            assert!(
+                software_max > 1e-4,
+                "{label}: software lets the light through: {software_max}"
+            );
+            assert!(
+                hardware_max > 1e-4,
+                "{label}: hardware lets the light through: {hardware_max}"
+            );
+            assert_paths_agree(software_max, hardware_max, label);
+        } else {
+            assert!(
+                software_max <= 1e-3,
+                "{label}: software should block the light, got {software_max}"
+            );
+            assert!(
+                hardware_max <= 1e-3,
+                "{label}: hardware should block the light, got {hardware_max}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_rail_pair_coplanar_overlap_leaves_shadow_rays_clear() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    let bake = coincident_ceiling_bake();
+    let scene = rail_pair_ceiling_scene();
+    let raster = rasterise(&scene, &bake.pages[0]).expect("rail pair raster");
+    let software = trace(&device, &queue, &bake, &scene, &raster, 16, true, None);
+    let software_max = max_radiance(&software);
+    assert!(
+        software_max > 1e-4,
+        "the rail pair leaves the shadow ray clear in the software traversal: {software_max}"
+    );
+    if let Some(hardware) = hardware_report(&scene, &bake, 16, &raster) {
+        let hardware_max = max_radiance(&hardware);
+        assert!(
+            hardware_max > 1e-4,
+            "the rail pair leaves the shadow ray clear on the hardware path: {hardware_max}"
+        );
+        assert_paths_agree(software_max, hardware_max, "the rail pair");
+    }
+}
+
+#[test]
+fn a_skip_self_shadow_ray_agrees_on_both_paths() {
+    let Some((_adapter, device, queue)) = open_hardware() else {
+        return;
+    };
+    let mut bake = coincident_ceiling_bake();
+    bake.lights[0].position = Some([0.0, 2.0, 0.0]);
+    for (with_blocker, lit) in [(false, true), (true, false)] {
+        let label = if with_blocker {
+            "the skip-self shadow with a positive blocker"
+        } else {
+            "the skip-self shadow at exact zero"
+        };
+        let scene = inverted_ceiling_scene(with_blocker);
+        let raster = rasterise(&scene, &bake.pages[0]).expect("inverted ceiling raster");
+        let software = trace(&device, &queue, &bake, &scene, &raster, 16, true, None);
+        let software_max = max_radiance(&software);
+        let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("structures");
+        let hardware = trace(
+            &device,
+            &queue,
+            &bake,
+            &scene,
+            &raster,
+            16,
+            false,
+            Some(&uploaded),
+        );
+        let hardware_max = max_radiance(&hardware);
+        if lit {
+            assert!(
+                software_max > 1e-5,
+                "{label}: software lets the light through: {software_max}"
+            );
+            assert!(
+                hardware_max > 1e-5,
+                "{label}: hardware lets the light through: {hardware_max}"
+            );
+            assert_paths_agree(software_max, hardware_max, label);
+        } else {
+            assert!(
+                software_max <= 1e-3,
+                "{label}: software should block the light, got {software_max}"
+            );
+            assert!(
+                hardware_max <= 1e-3,
+                "{label}: hardware should block the light, got {hardware_max}"
+            );
+        }
     }
 }
 
