@@ -16,6 +16,7 @@ pub mod hash;
 pub mod light;
 pub mod light_tree;
 pub mod manifest;
+pub mod path_rng;
 pub mod placement;
 pub mod raster;
 pub mod scene;

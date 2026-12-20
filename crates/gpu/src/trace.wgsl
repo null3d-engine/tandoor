@@ -355,38 +355,317 @@ fn miss() -> Hit {
     return Hit(0u, 0u, vec2f(0.0), 0u);
 }
 
-fn next_u32(state: ptr<function, u32>) -> u32 {
-    *state = *state * 747796405u + 2891336453u;
-    let word = ((*state >> ((*state >> 28u) + 4u)) ^ *state) * 277803737u;
-    return (word >> 22u) ^ word;
+// Cycles' path dimension block. The primary receiver uses the first block;
+// every surface continuation and transparent pass advances by one block.
+const PRNG_BOUNCE_NUM: u32 = 16u;
+const PRNG_TERMINATE: u32 = 0u;
+const PRNG_LIGHT: u32 = 1u;
+const PRNG_SURFACE_BSDF: u32 = 3u;
+// Engine-only slots inside a bounce block for the transparent pre-branch and
+// the legacy multiple-scatter mixture.
+const PRNG_SURFACE_ALPHA: u32 = 4u;
+const PRNG_SURFACE_MIX: u32 = 5u;
+const PRNG_WAVELENGTH: u32 = 12u;
+const PRNG_SUBSURFACE_BSDF: u32 = 0u;
+const PRNG_SUBSURFACE_DISK: u32 = 0u;
+const PRNG_SUBSURFACE_DISK_RESAMPLE: u32 = 1u;
+const PRNG_SUBSURFACE_COLOR_CHANNEL: u32 = 1u;
+const PRNG_SUBSURFACE_SCATTER_DISTANCE: u32 = 2u;
+const PRNG_SUBSURFACE_GUIDE_STRATEGY: u32 = 3u;
+const PRNG_SUBSURFACE_GUIDE_DIRECTION: u32 = 4u;
+const MAX_SAMPLES: u32 = 16777216u;
+
+/// The path sampler state: the per-texel key, global sample index,
+/// Sobol-Burley sequence index and current bounce dimension offset.
+struct PathRng {
+    pixel: u32,
+    sample: u32,
+    index: u32,
+    offset: u32,
 }
 
-fn random(state: ptr<function, u32>) -> f32 {
-    return f32(next_u32(state)) / 4294967295.0;
+/// Cycles `uint_to_float_excl`.
+fn uint_to_float_excl(n: u32) -> f32 {
+    let scale = bitcast<f32>(0x2f7ffffeu);
+    return f32(n) * scale;
 }
 
-/// The state of one sample path, from the texel seed and its global index.
-///
-/// The index is the page's sample number, so a batch boundary does not change
-/// a path's draws: sample `i` uses the same stream whoever dispatches it.
-fn sample_state(seed: u32, index: u32) -> u32 {
-    var h = seed ^ (index * 747796405u);
-    h = (h ^ (h >> 16u)) * 2246822519u;
-    h = (h ^ (h >> 13u)) * 3266489917u;
-    return (h ^ (h >> 16u)) | 1u;
+/// Cycles `uint_to_float_incl`.
+fn uint_to_float_incl(n: u32) -> f32 {
+    let scale = bitcast<f32>(0x2f800000u);
+    return f32(n) * scale;
 }
 
-fn cosine_hemisphere(normal: vec3f, u1: f32, u2: f32) -> vec3f {
-    let radius = sqrt(u1);
-    let phi = 2.0 * PI * u2;
-    let x = radius * cos(phi);
-    let y = radius * sin(phi);
-    let z = sqrt(max(1.0 - u1, 0.0));
-    let helper = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(normal.x) > 0.9);
-    let tangent = normalize(cross(helper, normal));
-    let bitangent = cross(normal, tangent);
-    return normalize(tangent * x + bitangent * y + normal * z);
+fn hash_hp_uint(i_in: u32) -> u32 {
+    var i = i_in;
+    i = i ^ (i >> 16u);
+    i = i * 0x21f0aaadu;
+    i = i ^ (i >> 15u);
+    i = i * 0xd35a2d97u;
+    i = i ^ (i >> 15u);
+    return i ^ 0xe6fe3bebu;
 }
+
+fn hash_hp_seeded_uint(i: u32, seed_in: u32) -> u32 {
+    let seed = seed_in ^ (seed_in << 19u);
+    return hash_hp_uint(i ^ seed);
+}
+
+/// Cycles' Jenkins lookup3 finaliser.
+fn jenkins_final(a_in: u32, b_in: u32, c_in: u32) -> u32 {
+    var a = a_in;
+    var b = b_in;
+    var c = c_in;
+    c = c ^ b;
+    c = c - ((b << 14u) | (b >> 18u));
+    a = a ^ c;
+    a = a - ((c << 11u) | (c >> 21u));
+    b = b ^ a;
+    b = b - ((a << 25u) | (a >> 7u));
+    c = c ^ b;
+    c = c - ((b << 16u) | (b >> 16u));
+    a = a ^ c;
+    a = a - ((c << 4u) | (c >> 28u));
+    b = b ^ a;
+    b = b - ((a << 14u) | (a >> 18u));
+    c = c ^ b;
+    c = c - ((b << 24u) | (b >> 8u));
+    return c;
+}
+
+/// Cycles' Jenkins lookup3 one-word hash, used to hash the scene seed for the
+/// blue-noise pattern.
+fn hash_uint(kx: u32) -> u32 {
+    let start = 0xdeadbeefu + ((1u << 2u) + 13u);
+    return jenkins_final(start + kx, start, start);
+}
+
+/// Cycles' Jenkins lookup3 two-word hash.
+fn hash_uint2(kx: u32, ky: u32) -> u32 {
+    let start = 0xdeadbeefu + ((2u << 2u) + 13u);
+    return jenkins_final(start + kx, start + ky, start);
+}
+
+/// Cycles' Jenkins lookup3 three-word hash.
+fn hash_uint3(kx: u32, ky: u32, kz: u32) -> u32 {
+    let start = 0xdeadbeefu + ((3u << 2u) + 13u);
+    return jenkins_final(start + kx, start + ky, start + kz);
+}
+
+/// Cycles' `hash_float2_to_float2`.
+fn hash_float2_to_float2(value: vec2f) -> vec2f {
+    let x = bitcast<u32>(value.x);
+    let y = bitcast<u32>(value.y);
+    return vec2f(
+        uint_to_float_incl(hash_uint2(x, y)),
+        uint_to_float_incl(hash_uint3(x, y, bitcast<u32>(1.0))),
+    );
+}
+
+fn reverse_integer_bits(value: u32) -> u32 {
+    var v = value;
+    v = ((v & 0x55555555u) << 1u) | ((v & 0xaaaaaaaau) >> 1u);
+    v = ((v & 0x33333333u) << 2u) | ((v & 0xccccccccu) >> 2u);
+    v = ((v & 0x0f0f0f0fu) << 4u) | ((v & 0xf0f0f0f0u) >> 4u);
+    v = ((v & 0x00ff00ffu) << 8u) | ((v & 0xff00ff00u) >> 8u);
+    return (v << 16u) | (v >> 16u);
+}
+
+fn reversed_bit_owen(n_in: u32, seed: u32) -> u32 {
+    var n = n_in;
+    n = n ^ (n * 0x3d20adeau);
+    n = n + seed;
+    n = n * ((seed >> 16u) | 1u);
+    n = n ^ (n * 0x05526c56u);
+    n = n ^ (n * 0x53a22864u);
+    return n;
+}
+
+fn reversed_bit_owen_base4(n_in: u32, seed: u32) -> u32 {
+    var n = n_in;
+    n = n ^ (n * 0x3d20adeau);
+    n = n ^ ((n >> 1u) & (n << 1u) & 0x55555555u);
+    n = n + seed;
+    n = n * ((seed >> 16u) | 1u);
+    n = n ^ ((n >> 1u) & (n << 1u) & 0x55555555u);
+    n = n ^ (n * 0x05526c56u);
+    n = n ^ (n * 0x53a22864u);
+    return n;
+}
+
+fn nested_uniform_scramble_base4(i: u32, seed: u32) -> u32 {
+    return reverse_integer_bits(
+        reversed_bit_owen_base4(reverse_integer_bits(i), seed),
+    );
+}
+
+fn expand_bits(x_in: u32) -> u32 {
+    var x = x_in & 0x0000ffffu;
+    x = (x ^ (x << 8u)) & 0x00ff00ffu;
+    x = (x ^ (x << 4u)) & 0x0f0f0f0fu;
+    x = (x ^ (x << 2u)) & 0x33333333u;
+    x = (x ^ (x << 1u)) & 0x55555555u;
+    return x;
+}
+
+fn morton2d(x: u32, y: u32) -> u32 {
+    return (expand_bits(x) << 1u) | expand_bits(y);
+}
+
+fn blue_noise_sequence_length(samples: u32) -> u32 {
+    var clamped = samples;
+    if (clamped > MAX_SAMPLES) {
+        clamped = MAX_SAMPLES;
+    }
+    return clamped;
+}
+
+fn blue_noise_index(pixel: u32, sample: u32, sequence_length: u32) -> u32 {
+    return sample + pixel * sequence_length;
+}
+
+fn page_rng_pixel(page_x: u32, page_y: u32, height: u32, scene_seed: u32) -> u32 {
+    // Engine page row zero is the top row; Cycles film row zero is the bottom.
+    let film_y = height - 1u - page_y;
+    return nested_uniform_scramble_base4(
+        morton2d(page_x, film_y),
+        hash_uint(scene_seed),
+    );
+}
+
+fn per_texel_rng_pixel(texel: Texel) -> u32 {
+    let page_x = texel.page % uniforms.width;
+    let page_y = texel.page / uniforms.width;
+    return page_rng_pixel(page_x, page_y, uniforms.height, uniforms.seed);
+}
+
+/// The four reversed-direction-vector rows of Cycles' Sobol-Burley table.
+const SOBOL_BURLEY_TABLE: array<u32, 128> = array<u32, 128>(
+    0x00000001u, 0x00000002u, 0x00000004u, 0x00000008u,
+    0x00000010u, 0x00000020u, 0x00000040u, 0x00000080u,
+    0x00000100u, 0x00000200u, 0x00000400u, 0x00000800u,
+    0x00001000u, 0x00002000u, 0x00004000u, 0x00008000u,
+    0x00010000u, 0x00020000u, 0x00040000u, 0x00080000u,
+    0x00100000u, 0x00200000u, 0x00400000u, 0x00800000u,
+    0x01000000u, 0x02000000u, 0x04000000u, 0x08000000u,
+    0x10000000u, 0x20000000u, 0x40000000u, 0x80000000u,
+    0x00000001u, 0x00000003u, 0x00000005u, 0x0000000fu,
+    0x00000011u, 0x00000033u, 0x00000055u, 0x000000ffu,
+    0x00000101u, 0x00000303u, 0x00000505u, 0x00000f0fu,
+    0x00001111u, 0x00003333u, 0x00005555u, 0x0000ffffu,
+    0x00010001u, 0x00030003u, 0x00050005u, 0x000f000fu,
+    0x00110011u, 0x00330033u, 0x00550055u, 0x00ff00ffu,
+    0x01010101u, 0x03030303u, 0x05050505u, 0x0f0f0f0fu,
+    0x11111111u, 0x33333333u, 0x55555555u, 0xffffffffu,
+    0x00000001u, 0x00000003u, 0x00000006u, 0x00000009u,
+    0x00000017u, 0x0000003au, 0x00000071u, 0x000000a3u,
+    0x00000116u, 0x00000339u, 0x00000677u, 0x000009aau,
+    0x00001601u, 0x00003903u, 0x00007706u, 0x0000aa09u,
+    0x00010117u, 0x0003033au, 0x00060671u, 0x000909a3u,
+    0x00171616u, 0x003a3939u, 0x00717777u, 0x00a3aaaau,
+    0x01170001u, 0x033a0003u, 0x06710006u, 0x09a30009u,
+    0x16160017u, 0x3939003au, 0x77770071u, 0xaaaa00a3u,
+    0x00000001u, 0x00000003u, 0x00000004u, 0x0000000au,
+    0x0000001fu, 0x0000002eu, 0x00000045u, 0x000000c9u,
+    0x0000011bu, 0x000002a4u, 0x0000079au, 0x00000b67u,
+    0x0000101eu, 0x0000302du, 0x00004041u, 0x0000a0c3u,
+    0x0001f104u, 0x0002e28au, 0x000457dfu, 0x000c9baeu,
+    0x0011a105u, 0x002a7289u, 0x0079e7dbu, 0x00b6dba4u,
+    0x0100011au, 0x030002a7u, 0x0400079eu, 0x0a000b6du,
+    0x1f001001u, 0x2e003003u, 0x45004004u, 0xc900a00au,
+);
+
+fn count_leading_zeros(value: u32) -> u32 {
+    if (value == 0u) {
+        return 32u;
+    }
+    var v = value;
+    var n = 0u;
+    if ((v & 0xffff0000u) == 0u) {
+        n = n + 16u;
+        v = v << 16u;
+    }
+    if ((v & 0xff000000u) == 0u) {
+        n = n + 8u;
+        v = v << 8u;
+    }
+    if ((v & 0xf0000000u) == 0u) {
+        n = n + 4u;
+        v = v << 4u;
+    }
+    if ((v & 0xc0000000u) == 0u) {
+        n = n + 2u;
+        v = v << 2u;
+    }
+    if ((v & 0x80000000u) == 0u) {
+        n = n + 1u;
+    }
+    return n;
+}
+
+fn sobol_burley(rev_bit_index_in: u32, dimension: u32, scramble_seed: u32) -> f32 {
+    var result = 0u;
+    if (dimension == 0u) {
+        result = reverse_integer_bits(rev_bit_index_in);
+    } else {
+        var i = 0u;
+        var index = rev_bit_index_in;
+        loop {
+            if (index == 0u) {
+                break;
+            }
+            let j = count_leading_zeros(index);
+            result = result ^ SOBOL_BURLEY_TABLE[dimension * 32u + (i + j)];
+            i = i + j + 1u;
+            index = index << j;
+            index = index << 1u;
+        }
+    }
+    let scrambled = reverse_integer_bits(reversed_bit_owen(result, scramble_seed));
+    return uint_to_float_excl(scrambled);
+}
+
+fn path_rng_1d(index: u32, dimension: u32) -> f32 {
+    let seed = hash_hp_uint(dimension);
+    let shuffled = reversed_bit_owen(reverse_integer_bits(index), seed ^ 0xbff95bfeu);
+    return sobol_burley(shuffled, 0u, seed ^ 0x635c77bdu);
+}
+
+fn path_rng_2d(index: u32, dimension: u32) -> vec2f {
+    let seed = hash_hp_uint(dimension);
+    let shuffled = reversed_bit_owen(reverse_integer_bits(index), seed ^ 0xf8ade99au);
+    return vec2f(
+        sobol_burley(shuffled, 0u, seed ^ 0xe0aaaf76u),
+        sobol_burley(shuffled, 1u, seed ^ 0x94964d4eu),
+    );
+}
+
+fn path_rng_3d(index: u32, dimension: u32) -> vec3f {
+    let seed = hash_hp_uint(dimension);
+    let shuffled = reversed_bit_owen(reverse_integer_bits(index), seed ^ 0xcaa726acu);
+    return vec3f(
+        sobol_burley(shuffled, 0u, seed ^ 0x9e78e391u),
+        sobol_burley(shuffled, 1u, seed ^ 0x67c33241u),
+        sobol_burley(shuffled, 2u, seed ^ 0x78c395c5u),
+    );
+}
+
+fn path_rng_4d(index: u32, dimension: u32) -> vec4f {
+    let seed = hash_hp_uint(dimension);
+    let shuffled = reversed_bit_owen(reverse_integer_bits(index), seed ^ 0xc2c1a055u);
+    return vec4f(
+        sobol_burley(shuffled, 0u, seed ^ 0x39468210u),
+        sobol_burley(shuffled, 1u, seed ^ 0xe9d8a845u),
+        sobol_burley(shuffled, 2u, seed ^ 0x5f32b482u),
+        sobol_burley(shuffled, 3u, seed ^ 0x1524cc56u),
+    );
+}
+
+/// The dimension offset Cycles uses for a subsurface random walk.
+fn subsurface_walk_offset(offset: u32) -> u32 {
+    return hash_hp_seeded_uint(offset, 0xdeadbeefu) & ~3u;
+}
+
 
 /// The spot cone's attenuation, as Cycles computes it. A zero width is a hard
 /// edge at the outer cosine.
@@ -5426,19 +5705,6 @@ fn count_footprint(triangle: Triangle, bary: vec2f) {
     add_distance_bucket(target_index, bucket);
 }
 
-/// The base-`base` radical inverse of an index, the van der Corput sequence.
-fn radical_inverse(index: u32, base: u32) -> f32 {
-    var value = index;
-    var result = 0.0;
-    var denominator = 1.0;
-    while value > 0u {
-        denominator = denominator * f32(base);
-        result = result + f32(value % base) / denominator;
-        value = value / base;
-    }
-    return result;
-}
-
 /// The barycentric weights of a point in a triangle's light-map chart.
 fn chart_weights(point: vec2f, a: vec2f, b: vec2f, c: vec2f) -> vec3f {
     let first = b - a;
@@ -5481,21 +5747,42 @@ fn surface_from_weights(triangle: Triangle, weights: vec3f) -> Surface {
 
 /// The barycentric weights of one primary sample in the texel's footprint.
 ///
-/// The sample is a shifted Halton (2, 3) point in the light-map UV square the
-/// texel covers. The per-texel shift is a Cranley-Patterson rotation drawn from
-/// the page seed, page texel index and stream slot, so neighbouring texels get
-/// independent patterns and a global sample index is pure across batches and
-/// paths.
-fn primary_weights(texel: Texel, triangle: Triangle, sample: u32, stream: u32) -> vec3f {
-    var shift_state = sample_state(uniforms.seed ^ (texel.page * 2654435761u), stream);
-    let shift = vec2f(random(&shift_state), random(&shift_state));
-    let halton = vec2f(radical_inverse(sample, 2u), radical_inverse(sample, 3u));
-    let offset = fract(halton + shift);
+/// The initial offset is Cycles' pixel filter sample: the first sample sits at
+/// the texel centre, later samples use path dimension zero in the film frame.
+/// A point outside the triangle is retried up to ten times by hashing the
+/// filter offset, then falls back to the texel centre. The blue-noise index is
+/// keyed by the page and global sample index, so batches and paths do not
+/// change it.
+fn primary_weights(
+    texel: Texel,
+    triangle: Triangle,
+    sample: u32,
+    rng_pixel: u32,
+    sequence_length: u32,
+) -> vec3f {
     let page_x = texel.page % uniforms.width;
     let page_y = texel.page / uniforms.width;
-    let uv = (vec2f(f32(page_x), f32(page_y)) + offset)
+    let index = blue_noise_index(rng_pixel, sample, sequence_length);
+    var pixel_filter = vec2f(0.5, 0.5);
+    if (sample > 0u) {
+        pixel_filter = path_rng_2d(index, 0u);
+    }
+    for (var attempt = 0u; attempt < 10u; attempt = attempt + 1u) {
+        // The film y offset points up; the page row offset points down.
+        let offset = vec2f(pixel_filter.x, 1.0 - pixel_filter.y);
+        let uv = (vec2f(f32(page_x), f32(page_y)) + offset)
+            / vec2f(f32(uniforms.width), f32(uniforms.height));
+        let weights = chart_weights(uv, triangle.uv0.xy, triangle.uv1.xy, triangle.uv2.xy);
+        if weights.x > 0.0 && weights.y > 0.0 && weights.z > 0.0 {
+            return weights;
+        }
+        if attempt < 9u {
+            pixel_filter = hash_float2_to_float2(pixel_filter);
+        }
+    }
+    let centre = (vec2f(f32(page_x), f32(page_y)) + vec2f(0.5, 0.5))
         / vec2f(f32(uniforms.width), f32(uniforms.height));
-    return chart_weights(uv, triangle.uv0.xy, triangle.uv1.xy, triangle.uv2.xy);
+    return chart_weights(centre, triangle.uv0.xy, triangle.uv1.xy, triangle.uv2.xy);
 }
 
 /// Direct light from the direct light tree.
@@ -5504,28 +5791,31 @@ fn primary_weights(texel: Texel, triangle: Triangle, sample: u32, stream: u32) -
 /// selection PDF and samples the emitter in solid angle. The accepted
 /// footprint samples are averaged, and each selected light's contribution is
 /// divided by the selection density, so the estimate is unbiased over the
-/// direct set. Each attempt's three random dimensions come from a stream
-/// keyed by the global sample index, so batch boundaries do not change a
-/// sample.
-fn direct_lighting(texel: Texel, triangle: Triangle, seed: u32) -> vec3f {
+/// direct set. Each attempt reads the Cycles light dimension keyed by the
+/// per-texel hash and global sample index, so batch boundaries do not change
+/// a sample.
+fn direct_lighting(texel: Texel, triangle: Triangle) -> vec3f {
     let root = uniforms.direct_tree_root;
     if root == NO_TREE_ROOT || uniforms.direct_count == 0u {
         return vec3f(0.0);
     }
     let attempts = max(uniforms.total_samples, 1u);
+    let rng_pixel = per_texel_rng_pixel(texel);
+    let sequence_length = blue_noise_sequence_length(uniforms.total_samples);
     var accumulated = vec3f(0.0);
     var accepted = 0u;
     for (var attempt = 0u; attempt < attempts; attempt = attempt + 1u) {
-        let weights = primary_weights(texel, triangle, attempt, 0u);
+        let weights = primary_weights(texel, triangle, attempt, rng_pixel, sequence_length);
         if weights.x < -1e-6 || weights.y < -1e-6 || weights.z < -1e-6 {
             continue;
         }
         accepted = accepted + 1u;
         let primary = surface_from_weights(triangle, normalized_weights(weights));
-        var light_rng = sample_state(seed, attempt);
-        let u_emitter_x = random(&light_rng);
-        let u_emitter_y = random(&light_rng);
-        let u_selection = random(&light_rng);
+        let path_index = blue_noise_index(rng_pixel, attempt, sequence_length);
+        let light_rand = path_rng_3d(path_index, PRNG_BOUNCE_NUM + PRNG_LIGHT);
+        let u_emitter_x = light_rand.x;
+        let u_emitter_y = light_rand.y;
+        let u_selection = light_rand.z;
         let selection = light_tree_sample(
             root,
             u_selection,
@@ -5928,7 +6218,7 @@ fn gsubsurface_random_walk(
     anisotropy_org: f32,
     method: u32,
     throughput_in: vec3f,
-    state: ptr<function, u32>,
+    rng: PathRng,
 ) -> GSubsurfaceExit {
     let medium = grandom_walk_coefficients(albedo, radius, anisotropy_org, method, throughput_in);
     var throughput = medium.throughput;
@@ -5948,7 +6238,9 @@ fn gsubsurface_random_walk(
     var final_hit = empty_local_hit();
     var have_opposite = false;
     var opposite_distance = 0.0;
+    let walk_offset = subsurface_walk_offset(rng.offset);
     for (var bounce = 0u; bounce < 256u; bounce = bounce + 1u) {
+        let step_offset = walk_offset + PRNG_BOUNCE_NUM * (bounce + 1u);
         var anisotropy = anisotropy_org;
         var guided_fraction = guided_fraction_org;
         var sigma_t = medium.sigma_t;
@@ -5959,26 +6251,41 @@ fn gsubsurface_random_walk(
             sigma_t = sigma_t_star;
             sigma_s = sigma_s_star;
         }
-        let rand_channel = random(state);
+        let rand_channel = path_rng_1d(
+            rng.index,
+            step_offset + PRNG_SUBSURFACE_COLOR_CHANNEL,
+        );
         let channel_sample = gvolume_sample_channel(medium.alpha, throughput, rand_channel);
         let channel = channel_sample.channel;
         let channel_pdf = channel_sample.pdf;
         var sample_sigma_t = sigma_t[channel];
-        let randt = random(state);
+        let randt = path_rng_1d(
+            rng.index,
+            step_offset + PRNG_SUBSURFACE_SCATTER_DISTANCE,
+        );
         var backward_fraction = 0.0;
         var forward_pdf_factor = 0.0;
         var forward_stretching = 1.0;
         var backward_pdf_factor = 0.0;
         var backward_stretching = 1.0;
         if bounce > 0u {
-            let guided = random(state) < guided_fraction;
+            let guided = path_rng_1d(
+                rng.index,
+                step_offset + PRNG_SUBSURFACE_GUIDE_STRATEGY,
+            ) < guided_fraction;
             var guide_backward = false;
             if have_opposite {
                 let x = clamp(dot(origin - entry_point, -normal), 0.0, opposite_distance);
                 backward_fraction = 1.0 / (1.0 + exp((opposite_distance - 2.0 * x) / diffusion_length));
-                guide_backward = random(state) < backward_fraction;
+                guide_backward = path_rng_1d(
+                    rng.index,
+                    step_offset + PRNG_SUBSURFACE_GUIDE_DIRECTION,
+                ) < backward_fraction;
             }
-            let rand_scatter = vec2f(random(state), random(state));
+            let rand_scatter = path_rng_2d(
+                rng.index,
+                step_offset + PRNG_SUBSURFACE_BSDF,
+            );
             var cos_theta = 0.0;
             var hg_pdf = 0.0;
             if guided {
@@ -6134,10 +6441,11 @@ fn gsubsurface_disk(
     mesh_index: u32,
     radius: vec3f,
     throughput_in: vec3f,
-    state: ptr<function, u32>,
+    rng: PathRng,
 ) -> GSubsurfaceExit {
-    let rand_x = random(state);
-    let rand_y = random(state);
+    let disk_rand = path_rng_2d(rng.index, rng.offset + PRNG_SUBSURFACE_DISK);
+    let rand_x = disk_rand.x;
+    let rand_y = disk_rand.y;
     let base_basis = gmake_orthonormals(normalize(disk_normal_in));
     var disk_n = base_basis[2];
     var disk_t = base_basis[0];
@@ -6180,7 +6488,7 @@ fn gsubsurface_disk(
     var hit_weights: array<vec3f, 4>;
     var hit_times: array<f32, 4>;
     var num_hits = 0u;
-    var lcg_state = *state ^ 0x68bc21ebu;
+    var lcg_state = hash_uint3(rng.pixel ^ 0x68bc21ebu, rng.offset, rng.sample);
     if bvh[0] != 0u {
         let inverse = 1.0 / ray_direction;
         let order_base = 1u + bvh[0] * 8u;
@@ -6228,8 +6536,8 @@ fn gsubsurface_disk(
                         slot = num_hits - 1u;
                         record = true;
                     } else {
-                        lcg_state = lcg_state * 1664525u + 1013904223u;
-                        let candidate = (lcg_state >> 8u) % num_hits;
+                        lcg_state = lcg_state * 1103515245u + 12345u;
+                        let candidate = lcg_state % num_hits;
                         if candidate < 4u {
                             slot = candidate;
                             record = true;
@@ -6280,7 +6588,7 @@ fn gsubsurface_disk(
     for (var i = 0u; i < hit_count; i = i + 1u) {
         sum_weights = sum_weights + average3(abs(hit_weights[i]));
     }
-    let rand_resample = random(state);
+    let rand_resample = path_rng_1d(rng.index, rng.offset + PRNG_SUBSURFACE_DISK_RESAMPLE);
     let threshold = rand_resample * sum_weights;
     var partial_sum = 0.0;
     for (var i = 0u; i < hit_count; i = i + 1u) {
@@ -6357,7 +6665,7 @@ fn general_nee(
     return sum;
 }
 
-fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u32) -> vec3f {
+fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3f {
     let root = uniforms.light_tree_root;
     if root == NO_TREE_ROOT || uniforms.light_count == 0u {
         return vec3f(0.0);
@@ -6366,14 +6674,17 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
     var total_sum = vec3f(0.0);
     var accepted_paths = 0u;
     let primary_differential = primary_differentials(texel, triangle);
+    let rng_pixel = per_texel_rng_pixel(texel);
+    let sequence_length = blue_noise_sequence_length(uniforms.total_samples);
 
     for (var offset = 0u; offset < uniforms.samples; offset = offset + 1u) {
         let path = uniforms.sample_start + offset;
-        let weights = primary_weights(texel, triangle, path, 0u);
+        let weights = primary_weights(texel, triangle, path, rng_pixel, sequence_length);
         if weights.x < -1e-6 || weights.y < -1e-6 || weights.z < -1e-6 {
             continue;
         }
-        var path_state = sample_state(seed, path);
+        let index = blue_noise_index(rng_pixel, path, sequence_length);
+        var rng = PathRng(rng_pixel, path, index, PRNG_BOUNCE_NUM);
         let primary = surface_from_weights(triangle, normalized_weights(weights));
 
         var origin = primary.point;
@@ -6397,7 +6708,14 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
         var throughput = vec3f(1.0);
         // The primary surface's own BSDF is excluded: the stored value is the
         // incident light, so the first direction is cosine-weighted.
-        var direction = cosine_hemisphere(shading_normal, random(&path_state), random(&path_state));
+        let primary_direction = path_rng_3d(rng.index, PRNG_BOUNCE_NUM + PRNG_SURFACE_BSDF);
+        var direction = gsample_cos_hemisphere(
+            shading_normal,
+            vec2f(primary_direction.x, primary_direction.y),
+        );
+        // The primary surface's continuation starts the first secondary bounce
+        // block, as Cycles' path_state_next does after the primary BSDF draw.
+        rng.offset = rng.offset + PRNG_BOUNCE_NUM;
         var ended = false;
         var specular_depth = 0u;
         // The primary receiver's cosine continuation counts as the first
@@ -6412,8 +6730,10 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
         var path_wavelength_weight = vec3f(0.0);
         var wavelength_ready = false;
         var spectral = false;
-        var wavelength_state = sample_state(seed, (path * 2654435761u) ^ 0x9e3779b9u);
-        let wavelength_rand = random(&wavelength_state);
+        let wavelength_rand = path_rng_1d(
+            rng.index,
+            PRNG_BOUNCE_NUM + PRNG_WAVELENGTH,
+        );
         // One extra pass after the last surface bounce looks only for a
         // forward finite-emitter hit along the continuation ray; a lamp hit
         // ends the path without adding another surface bounce.
@@ -6536,7 +6856,10 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 if lamp_only {
                     var lamp_surface = alpha >= 1.0;
                     if alpha > 0.0 && alpha < 1.0 {
-                        lamp_surface = random(&path_state) < alpha;
+                        lamp_surface = path_rng_1d(
+                            rng.index,
+                            rng.offset + PRNG_SURFACE_ALPHA,
+                        ) < alpha;
                     }
                     if lamp_surface {
                         ended = true;
@@ -6547,6 +6870,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                         break;
                     }
                     transparent_hits = transparent_hits + 1u;
+                    rng.offset = rng.offset + PRNG_BOUNCE_NUM;
                     if uniforms.texture_mip_filtering != 0u {
                         ray_dP = transferred_dP;
                     }
@@ -6564,7 +6888,10 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 }
                 var surface = alpha >= 1.0;
                 if alpha > 0.0 && alpha < 1.0 {
-                    surface = random(&path_state) < alpha;
+                    surface = path_rng_1d(
+                        rng.index,
+                        rng.offset + PRNG_SURFACE_ALPHA,
+                    ) < alpha;
                 }
                 if !surface {
                     // The cap bounds pass-through crossings, not surfaces: this
@@ -6575,6 +6902,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                         break;
                     }
                     transparent_hits = transparent_hits + 1u;
+                    rng.offset = rng.offset + PRNG_BOUNCE_NUM;
                     if uniforms.texture_mip_filtering != 0u {
                         ray_dP = transferred_dP;
                     }
@@ -6658,9 +6986,10 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                     }
                     let path_throughput = throughput * dispersion_multiplier;
                     let emitted = path_throughput * closure.emission;
-                    let u_emitter_x = random(&path_state);
-                    let u_emitter_y = random(&path_state);
-                    let u_selection = random(&path_state);
+                    let light_rand = path_rng_3d(rng.index, rng.offset + PRNG_LIGHT);
+                    let u_emitter_x = light_rand.x;
+                    let u_emitter_y = light_rand.y;
+                    let u_selection = light_rand.z;
                     let selection = light_tree_sample(
                         root,
                         u_selection,
@@ -6727,7 +7056,8 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                     if total_weight <= 0.0 {
                         ended = true;
                     } else {
-                        let selection = random(&path_state);
+                        let bsdf_rand = path_rng_3d(rng.index, rng.offset + PRNG_SURFACE_BSDF);
+                        let selection = bsdf_rand.z;
                         let selection_target = clamp(selection, 0.0, 0.999999) * total_weight;
                         if selection_target < transparent_average {
                             if transparent_hits >= TRANSPARENT_HIT_LIMIT {
@@ -6746,16 +7076,21 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                 prev_point = hit_point;
                                 prev_normal = light_normal;
                                 mis_has_transmission = has_transmission;
+                                rng.offset = rng.offset + PRNG_BOUNCE_NUM;
                                 continue;
                             }
                         } else {
                             var partial = transparent_average;
                             var chosen = 0u;
+                            var chosen_start = transparent_average;
                             var found = false;
                             for (var li = 0u; li < closure.layer_count; li = li + 1u) {
-                                partial = partial + closure.layers[li].sample_weight;
+                                let layer_weight = closure.layers[li].sample_weight;
+                                let previous = partial;
+                                partial = partial + layer_weight;
                                 if selection_target < partial {
                                     chosen = li;
+                                    chosen_start = previous;
                                     found = true;
                                     break;
                                 }
@@ -6779,6 +7114,12 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                         } else {
                                             let entry_backfacing = hit.front_face == 0u;
                                             let walk_throughput = path_throughput * lobe.weight / pick_probability;
+                                            let subsurface_rng = PathRng(
+                                                rng.pixel,
+                                                rng.sample,
+                                                rng.index,
+                                                rng.offset + PRNG_BOUNCE_NUM,
+                                            );
                                             var exit_state: GSubsurfaceExit;
                                             if lobe.ss_method == 1u {
                                                 exit_state = gsubsurface_disk(
@@ -6788,16 +7129,21 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                                     triangle.info.y,
                                                     lobe.ss_radius,
                                                     walk_throughput,
-                                                    &path_state,
+                                                    subsurface_rng,
                                                 );
                                             } else {
+                                                let entry_rand = path_rng_2d(
+                                                    subsurface_rng.index,
+                                                    subsurface_rng.offset
+                                                        + PRNG_SUBSURFACE_BSDF,
+                                                );
                                                 let entry = gsubsurface_entry_bounce(
                                                     lobe.normal,
                                                     view,
                                                     lobe.ss_ior,
                                                     lobe.ss_alpha,
                                                     lobe.ss_method,
-                                                    vec2f(random(&path_state), random(&path_state)),
+                                                    entry_rand,
                                                 );
                                                 if !entry.valid || dot(face_normal, entry.direction) >= 0.0 {
                                                     ended = true;
@@ -6815,7 +7161,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                                         lobe.ss_anisotropy,
                                                         lobe.ss_method,
                                                         walk_throughput,
-                                                        &path_state,
+                                                        subsurface_rng,
                                                     );
                                                 }
                                             }
@@ -6823,9 +7169,19 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                                 ended = true;
                                             } else {
                                                 let exit_triangle = triangles[exit_state.triangle_id];
+                                                let exit_rng = PathRng(
+                                                    rng.pixel,
+                                                    rng.sample,
+                                                    rng.index,
+                                                    rng.offset + 2u * PRNG_BOUNCE_NUM,
+                                                );
+                                                let exit_light = path_rng_3d(
+                                                    exit_rng.index,
+                                                    exit_rng.offset + PRNG_LIGHT,
+                                                );
                                                 let exit_selection = light_tree_sample(
                                                     root,
-                                                    random(&path_state),
+                                                    exit_light.z,
                                                     exit_state.point,
                                                     exit_state.normal,
                                                     false,
@@ -6838,8 +7194,8 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                                         exit_index,
                                                         exit_state.point,
                                                         exit_state.normal,
-                                                        random(&path_state),
-                                                        random(&path_state),
+                                                        exit_light.x,
+                                                        exit_light.y,
                                                         false,
                                                     );
                                                     if exit_emitter.valid != 0u {
@@ -6902,13 +7258,18 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                                         }
                                                     }
                                                 }
+                                                let exit_direction = path_rng_3d(
+                                                    exit_rng.index,
+                                                    exit_rng.offset + PRNG_SURFACE_BSDF,
+                                                );
                                                 direction = gsample_cos_hemisphere(
                                                     exit_state.normal,
-                                                    vec2f(random(&path_state), random(&path_state)),
+                                                    vec2f(exit_direction.x, exit_direction.y),
                                                 );
                                                 if dot(exit_state.geometric, direction) <= 0.0 {
                                                     ended = true;
                                                 } else {
+                                                    rng.offset = exit_rng.offset;
                                                     throughput = exit_state.throughput;
                                                     origin = exit_state.point;
                                                     source_triangle = exit_state.triangle_id;
@@ -6939,10 +7300,16 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                                             }
                                         }
                                     } else {
+                                        let z_lobe = clamp(
+                                            (selection_target - chosen_start)
+                                                / max(lobe.sample_weight, 1.0e-30),
+                                            0.0,
+                                            1.0,
+                                        );
                                         let selection_rand = vec3f(
-                                            random(&path_state),
-                                            random(&path_state),
-                                            random(&path_state),
+                                            bsdf_rand.x,
+                                            bsdf_rand.y,
+                                            z_lobe,
                                         );
                                         let sample = lobe_sample(lobe, view, hit_normal, selection_rand);
                                         if !sample.valid || pick_probability <= 0.0 || sample.pdf <= 0.0 {
@@ -6983,6 +7350,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                             }
                         }
                     }
+                    rng.offset = rng.offset + PRNG_BOUNCE_NUM;
                     if ended {
                         break;
                     }
@@ -7006,9 +7374,10 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 let specular_energy = closure.specular_energy;
                 let specular_pick = closure_specular_pick(closure);
                 let path_throughput = throughput;
-                let u_emitter_x = random(&path_state);
-                let u_emitter_y = random(&path_state);
-                let u_selection = random(&path_state);
+                let light_rand = path_rng_3d(rng.index, rng.offset + PRNG_LIGHT);
+                let u_emitter_x = light_rand.x;
+                let u_emitter_y = light_rand.y;
+                let u_selection = light_rand.z;
                 let selection = light_tree_sample(
                     root,
                     u_selection,
@@ -7143,7 +7512,8 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 // The continuation samples one lobe with its own probability
                 // and its matching direction density. The light NEE above reads
                 // the pre-hit throughput, so it does not depend on this split.
-                let lobe_pick = random(&path_state);
+                let bsdf_rand = path_rng_3d(rng.index, rng.offset + PRNG_SURFACE_BSDF);
+                let lobe_pick = bsdf_rand.z;
                 if specular_pick > 0.0 && lobe_pick < specular_pick {
                     if specular_depth >= uniforms.glossy_bounces {
                         ended = true;
@@ -7153,22 +7523,24 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                         // by the GGX half-vector, the multiple scatter by a
                         // cosine. The mixture density covers both lobes and
                         // bounds the per-bounce weight.
-                        let use_cosine = random(&path_state) < MULTIPLE_SAMPLE_MIX;
+                        let use_cosine = path_rng_1d(
+                            rng.index,
+                            rng.offset + PRNG_SURFACE_MIX,
+                        ) < MULTIPLE_SAMPLE_MIX;
                         var half = vec3f(0.0);
                         var next_direction = vec3f(0.0);
                         if use_cosine {
-                            next_direction = cosine_hemisphere(
+                            next_direction = gsample_cos_hemisphere(
                                 spec_normal,
-                                random(&path_state),
-                                random(&path_state),
+                                vec2f(bsdf_rand.x, bsdf_rand.y),
                             );
                         } else {
                             half = sample_ggx_visible(
                                 spec_normal,
                                 view,
                                 hit_surface.roughness,
-                                random(&path_state),
-                                random(&path_state),
+                                bsdf_rand.x,
+                                bsdf_rand.y,
                             );
                             let view_dot_half = dot(view, half);
                             next_direction = 2.0 * view_dot_half * half - view;
@@ -7232,10 +7604,9 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                     if diffuse_pick > 0.0 && diffuse_depth < uniforms.diffuse_bounces {
                         diffuse_depth = diffuse_depth + 1u;
                         throughput = path_throughput * diffuse_albedo / diffuse_pick;
-                        direction = cosine_hemisphere(
+                        direction = gsample_cos_hemisphere(
                             hit_normal,
-                            random(&path_state),
-                            random(&path_state),
+                            vec2f(bsdf_rand.x, bsdf_rand.y),
                         );
                         if dot(face_normal, direction) <= 0.0 {
                             ended = true;
@@ -7253,6 +7624,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32, seed: u
                 prev_point = hit_point;
                 prev_normal = hit_normal;
                 mis_has_transmission = false;
+                rng.offset = rng.offset + PRNG_BOUNCE_NUM;
                 break;
                 }
             }
@@ -7319,16 +7691,15 @@ fn shade(index: u32) {
     let primary = material_surface(material, material_uv, primary_differential.uv);
     let presence = select(1.0, 0.0, primary.metallic >= 1.0);
 
-    let seed = uniforms.seed ^ (texel.page * 747796405u) + 1u;
     // The direct light is the page's, not the batch's: it is computed once,
     // with the total sample count, and only the first batch stores it.
     var direct = vec3f(0.0);
     if uniforms.batched == 0u || uniforms.sample_start == 0u {
-        direct = direct_lighting(texel, triangle, seed);
+        direct = direct_lighting(texel, triangle);
     }
     var indirect = vec3f(0.0);
     if uniforms.bounces > 0u {
-        indirect = indirect_lighting(texel, triangle, index, seed);
+        indirect = indirect_lighting(texel, triangle, index);
     }
 
     // Principled's alpha mixes the surface with a transparent BSDF, so the

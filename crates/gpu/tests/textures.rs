@@ -15,8 +15,14 @@ use tandoor_core::bake::{
     BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SceneRef, Settings,
 };
 use tandoor_core::bvh::{Bvh, Hit, Ray};
-use tandoor_core::closure::{PrincipledClosure, dielectric_specular, generalized_schlick_fresnel};
-use tandoor_core::light::{LightRecord, LightSet, Random};
+use tandoor_core::closure::{
+    PrincipledClosure, dielectric_specular, generalized_schlick_fresnel, sample_cos_hemisphere,
+};
+use tandoor_core::light::{LightRecord, LightSet};
+use tandoor_core::path_rng::{
+    PRNG_BOUNCE_NUM, PRNG_LIGHT, PRNG_SURFACE_ALPHA, PRNG_SURFACE_BSDF, PRNG_SURFACE_MIX,
+    blue_noise_index, blue_noise_sequence_length, page_rng_pixel, path_rng_1d, path_rng_3d,
+};
 use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_core::texture::{
@@ -514,18 +520,6 @@ fn chart_weights(point: [f32; 2], uvs: [[f32; 2]; 3]) -> Option<[f32; 3]> {
     }
 }
 
-fn radical_inverse(index: u32, base: u32) -> f32 {
-    let mut value = index;
-    let mut result = 0.0_f32;
-    let mut denominator = 1.0_f32;
-    while value > 0 {
-        denominator *= base as f32;
-        result += (value % base) as f32 / denominator;
-        value /= base;
-    }
-    result
-}
-
 /// The barycentric weights of one primary sample in the texel's footprint,
 /// mirroring `primary_weights` in the kernel.
 fn primary_weights(
@@ -535,24 +529,18 @@ fn primary_weights(
     page: u32,
     uvs: [[f32; 2]; 3],
     sample: u32,
-    stream: u32,
+    samples: u32,
 ) -> Option<[f32; 3]> {
-    let mut shift_rng = Random::new(sample_state(
-        seed ^ page.wrapping_mul(2_654_435_761),
-        stream,
-    ));
-    let shift = [shift_rng.uniform(), shift_rng.uniform()];
-    let offset = [
-        (radical_inverse(sample, 2) + shift[0]).fract(),
-        (radical_inverse(sample, 3) + shift[1]).fract(),
-    ];
     let page_x = page % width;
     let page_y = page / width;
-    let point = [
-        (page_x as f32 + offset[0]) / width as f32,
-        (page_y as f32 + offset[1]) / height as f32,
-    ];
-    chart_weights(point, uvs)
+    tandoor_core::path_rng::primary_footprint_weights(
+        uvs,
+        [page_x, page_y],
+        [width, height],
+        sample,
+        samples,
+        seed,
+    )
 }
 
 /// The minimum distance for a gather ray in the mirror.
@@ -725,7 +713,10 @@ impl<'a> Mirror<'a> {
             &self.scene.images,
             &primary_differential.uv,
         );
-        let seed = self.seed ^ texel.page.wrapping_mul(747_796_405).wrapping_add(1);
+        let page_x = texel.page % raster.width;
+        let page_y = texel.page / raster.width;
+        let rng_pixel = page_rng_pixel(page_x, page_y, raster.height, self.seed);
+        let sequence_length = blue_noise_sequence_length(samples);
         let mut sum = [0.0_f32; 3];
         let mut count = 0_u32;
         for path in 0..samples {
@@ -736,7 +727,7 @@ impl<'a> Mirror<'a> {
                 texel.page,
                 triangle.uvs,
                 path,
-                0,
+                samples,
             ) else {
                 continue;
             };
@@ -746,10 +737,11 @@ impl<'a> Mirror<'a> {
                     + triangle.normals[1][axis] * weights[1]
                     + triangle.normals[2][axis] * weights[2]
             }));
-            // Each path's stream is a function of its global index, as the
-            // kernel's sample batches are, so a batch boundary leaves the
+            // Each path's dimensions are keyed by the global sample index, as
+            // the kernel's sample batches are, so a batch boundary leaves the
             // estimate unchanged.
-            let mut rng = Random::new(sample_state(seed, path));
+            let index = blue_noise_index(rng_pixel, path, sequence_length);
+            let mut rng_offset = PRNG_BOUNCE_NUM;
             let mut origin = point;
             let mut ray_d_p = if self.mip_filtering {
                 primary_differential.d_p_compact
@@ -772,7 +764,11 @@ impl<'a> Mirror<'a> {
             let mut throughput = [1.0_f32; 3];
             // The primary surface's own BSDF is excluded, so the first
             // direction is cosine-weighted.
-            let mut direction = cosine_hemisphere(shading_normal, rng.uniform(), rng.uniform());
+            let primary_direction = path_rng_3d(index, PRNG_BOUNCE_NUM + PRNG_SURFACE_BSDF);
+            let mut direction =
+                sample_cos_hemisphere(shading_normal, [primary_direction[0], primary_direction[1]])
+                    .0;
+            rng_offset += PRNG_BOUNCE_NUM;
             let mut ended = false;
             for _ in 0..bounces {
                 let mut ray_origin = path_ray_origin(
@@ -849,7 +845,7 @@ impl<'a> Mirror<'a> {
                         material.alpha_at_with(material_uv, &self.scene.images, &hit_derivatives);
                     let mut surface = alpha >= 1.0;
                     if alpha > 0.0 && alpha < 1.0 {
-                        surface = rng.uniform() < alpha;
+                        surface = path_rng_1d(index, rng_offset + PRNG_SURFACE_ALPHA) < alpha;
                     }
                     if !surface {
                         if transparent_hits >= 16 {
@@ -857,6 +853,7 @@ impl<'a> Mirror<'a> {
                             break;
                         }
                         transparent_hits += 1;
+                        rng_offset += PRNG_BOUNCE_NUM;
                         if self.mip_filtering {
                             ray_d_p = transferred_d_p;
                         }
@@ -896,9 +893,10 @@ impl<'a> Mirror<'a> {
                     let path_throughput = throughput;
                     let specular_pick = closure.specular_pick();
 
-                    let ux = rng.uniform();
-                    let uy = rng.uniform();
-                    let usel = rng.uniform();
+                    let light_rand = path_rng_3d(index, rng_offset + PRNG_LIGHT);
+                    let ux = light_rand[0];
+                    let uy = light_rand[1];
+                    let usel = light_rand[2];
                     if let Some(selection) =
                         self.set
                             .tree
@@ -954,22 +952,24 @@ impl<'a> Mirror<'a> {
                         }
                     }
 
-                    let lobe_pick = rng.uniform();
+                    let bsdf_rand = path_rng_3d(index, rng_offset + PRNG_SURFACE_BSDF);
+                    let lobe_pick = bsdf_rand[2];
                     if specular_pick > 0.0 && lobe_pick < specular_pick {
                         // The specular lobe is the GGX single scatter sampled
                         // by its half-vector and the multiple scatter sampled
                         // by a cosine, mixed half and half.
-                        let use_cosine = rng.uniform() < MULTIPLE_SAMPLE_MIX;
+                        let use_cosine =
+                            path_rng_1d(index, rng_offset + PRNG_SURFACE_MIX) < MULTIPLE_SAMPLE_MIX;
                         let mut half = [0.0_f32; 3];
                         let next_direction = if use_cosine {
-                            cosine_hemisphere(spec_normal, rng.uniform(), rng.uniform())
+                            sample_cos_hemisphere(spec_normal, [bsdf_rand[0], bsdf_rand[1]]).0
                         } else {
                             half = sample_ggx_visible(
                                 spec_normal,
                                 view,
                                 hit_surface.roughness,
-                                rng.uniform(),
-                                rng.uniform(),
+                                bsdf_rand[0],
+                                bsdf_rand[1],
                             );
                             sub(mul(half, 2.0 * dot(view, half)), view)
                         };
@@ -1026,7 +1026,8 @@ impl<'a> Mirror<'a> {
                         if diffuse_pick > 0.0 {
                             throughput = mul(path_throughput, 1.0 / diffuse_pick);
                             throughput = cmul(throughput, diffuse);
-                            direction = cosine_hemisphere(hit_normal, rng.uniform(), rng.uniform());
+                            direction =
+                                sample_cos_hemisphere(hit_normal, [bsdf_rand[0], bsdf_rand[1]]).0;
                             if dot(face_normal, direction) <= 0.0 {
                                 ended = true;
                             }
@@ -1038,6 +1039,7 @@ impl<'a> Mirror<'a> {
                     origin = hit_point;
                     source_triangle = hit.triangle;
                     ray_geometric = face_normal;
+                    rng_offset += PRNG_BOUNCE_NUM;
                     break;
                 }
                 if ended {
@@ -1518,15 +1520,6 @@ fn open_hardware() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
             None
         }
     }
-}
-
-/// The kernel's per-path state, from the texel seed and the global sample
-/// index.
-fn sample_state(seed: u32, index: u32) -> u32 {
-    let mut h = seed ^ index.wrapping_mul(747_796_405);
-    h = (h ^ (h >> 16)).wrapping_mul(2_246_822_519);
-    h = (h ^ (h >> 13)).wrapping_mul(3_266_489_917);
-    (h ^ (h >> 16)) | 1
 }
 
 fn relative_error(actual: &[f32], expected: &[f32]) -> f32 {
@@ -5154,23 +5147,6 @@ fn ensure_valid_specular_reflection(ng: [f32; 3], i: [f32; 3], n: [f32; 3]) -> [
         mul(x_axis, (1.0 - nz2).max(0.0).sqrt()),
         mul(ng, nz2.sqrt()),
     ))
-}
-
-/// Cosine-weighted hemisphere sample, mirroring the kernel.
-fn cosine_hemisphere(normal: [f32; 3], u1: f32, u2: f32) -> [f32; 3] {
-    let radius = u1.sqrt();
-    let phi = 2.0 * std::f32::consts::PI * u2;
-    let x = radius * phi.cos();
-    let y = radius * phi.sin();
-    let z = (1.0 - u1).max(0.0).sqrt();
-    let helper = if normal[0].abs() > 0.9 {
-        [0.0, 1.0, 0.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
-    let tangent = normalize(cross(helper, normal));
-    let bitangent = cross(normal, tangent);
-    normalize(add(add(mul(tangent, x), mul(bitangent, y)), mul(normal, z)))
 }
 
 /// Set every sampled material texture slot to one filter mode.

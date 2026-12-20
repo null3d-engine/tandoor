@@ -12,3 +12,6 @@ bytemuck.workspace = true
 pollster.workspace = true
 tandoor-core.workspace = true
 wgpu.workspace = true
+
+[dev-dependencies]
+naga = { version = "=30.0.2", features = ["wgsl-in"] }

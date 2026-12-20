@@ -559,18 +559,6 @@ fn sample_state(seed: u32, index: u32) -> u32 {
     (h ^ (h >> 16)) | 1
 }
 
-fn radical_inverse(index: u32, base: u32) -> f32 {
-    let mut value = index;
-    let mut result = 0.0_f32;
-    let mut denominator = 1.0_f32;
-    while value > 0 {
-        denominator *= base as f32;
-        result += (value % base) as f32 / denominator;
-        value /= base;
-    }
-    result
-}
-
 /// The barycentric weights of one primary sample in the texel's footprint,
 /// mirroring `primary_weights` in the kernel.
 fn primary_weights(
@@ -580,24 +568,18 @@ fn primary_weights(
     page: u32,
     uvs: [[f32; 2]; 3],
     sample: u32,
-    stream: u32,
+    samples: u32,
 ) -> Option<[f32; 3]> {
-    let mut shift_rng = Random::new(sample_state(
-        page_seed ^ page.wrapping_mul(2_654_435_761),
-        stream,
-    ));
-    let shift = [shift_rng.uniform(), shift_rng.uniform()];
-    let offset = [
-        (radical_inverse(sample, 2) + shift[0]).fract(),
-        (radical_inverse(sample, 3) + shift[1]).fract(),
-    ];
     let page_x = page % width;
     let page_y = page / width;
-    let point = [
-        (page_x as f32 + offset[0]) / width as f32,
-        (page_y as f32 + offset[1]) / height as f32,
-    ];
-    chart_weights(point, uvs)
+    tandoor_core::path_rng::primary_footprint_weights(
+        uvs,
+        [page_x, page_y],
+        [width, height],
+        sample,
+        samples,
+        page_seed,
+    )
 }
 
 /// The surface point and normal of one accepted primary footprint sample.
@@ -606,6 +588,7 @@ fn primary_surface(
     page_seed: u32,
     index: usize,
     sample: u32,
+    samples: u32,
 ) -> Option<([f32; 3], [f32; 3])> {
     let texel = raster.texels[index];
     let triangle = raster.triangles[texel.triangle as usize];
@@ -616,7 +599,7 @@ fn primary_surface(
         texel.page,
         triangle.uvs,
         sample,
-        0,
+        samples,
     )?;
     let point = triangle_point(&triangle.positions, weights);
     let normal = std::array::from_fn(|axis| {
@@ -638,7 +621,7 @@ fn accepted_primary_samples(raster: &Rasterised, page_seed: u32, samples: u32) -
     let mut total = 0_u64;
     for index in 0..raster.texels.len() {
         for sample in 0..samples {
-            if primary_surface(raster, page_seed, index, sample).is_some() {
+            if primary_surface(raster, page_seed, index, sample, samples).is_some() {
                 total += 1;
             }
         }
@@ -667,7 +650,7 @@ fn the_direct_pass_matches_the_core_model() {
 
     let mut checked = 0;
     for (index, texel) in raster.texels.iter().enumerate() {
-        let expected = match primary_surface(&raster, bake.settings.seed, index, 0) {
+        let expected = match primary_surface(&raster, bake.settings.seed, index, 0, 1) {
             Some((point, normal)) => light.contribution_over_pi(point, normal, light.position),
             None => [0.0; 3],
         };
@@ -1037,7 +1020,8 @@ fn the_direct_pass_matches_the_core_model_for_every_kind() {
         assert_eq!(report.bounces, 0);
         for (index, texel) in raster.texels.iter().enumerate() {
             let mut expected = [0.0_f32; 3];
-            if let Some((point, normal)) = primary_surface(&raster, bake.settings.seed, index, 0) {
+            if let Some((point, normal)) = primary_surface(&raster, bake.settings.seed, index, 0, 1)
+            {
                 let light = &set.lights[0];
                 if light.kind == LightKind::Sun {
                     expected = light.contribution_over_pi(point, normal, light.position);
@@ -1080,7 +1064,8 @@ fn direct_footprint_mean(
     let mut total = [0.0_f32; 3];
     let mut accepted = 0_u32;
     for attempt in 0..samples {
-        let Some((point, normal)) = primary_surface(raster, page_seed, index, attempt) else {
+        let Some((point, normal)) = primary_surface(raster, page_seed, index, attempt, samples)
+        else {
             continue;
         };
         let value = light.contribution_over_pi(point, normal, light.position);
@@ -2101,6 +2086,7 @@ fn a_sub_sample_only_texel_traces_its_footprint_sample() {
     let set = LightSet::build(&bake, [0.0; 3]);
     let light = &set.lights[0];
     let mut shading_only = 0;
+    let mut traced_edges = 0;
     for (index, texel) in raster.texels.iter().enumerate() {
         let page_x = texel.page % raster.width;
         let page_y = texel.page / raster.width;
@@ -2108,8 +2094,11 @@ fn a_sub_sample_only_texel_traces_its_footprint_sample() {
             continue;
         }
         shading_only += 1;
-        let expected = match primary_surface(&raster, bake.settings.seed, index, 0) {
-            Some((point, normal)) => light.contribution_over_pi(point, normal, light.position),
+        let expected = match primary_surface(&raster, bake.settings.seed, index, 0, 1) {
+            Some((point, normal)) => {
+                traced_edges += 1;
+                light.contribution_over_pi(point, normal, light.position)
+            }
             None => [0.0; 3],
         };
         let actual = report.radiance[texel.page as usize];
@@ -2126,6 +2115,10 @@ fn a_sub_sample_only_texel_traces_its_footprint_sample() {
     assert!(
         shading_only > 0,
         "the fixture holds no texel that shading alone emits"
+    );
+    assert!(
+        traced_edges > 0,
+        "the centre retry must find a covered footprint sample on at least one edge texel"
     );
 }
 
@@ -2523,13 +2516,16 @@ impl CpuWorld {
     /// footprint attempt, shadows against the same hierarchy, divided by the
     /// selection density. A rejected primary sample leaves the emitter stream
     /// untouched.
-    fn direct(&self, page: u32, triangle: u32, samples: u32, seed: u32) -> [f32; 3] {
+    fn direct(&self, page: u32, triangle: u32, samples: u32, _seed: u32) -> [f32; 3] {
         if self.direct_tree.is_empty() {
             return [0.0; 3];
         }
         let uvs = self.uvs[triangle as usize];
-        // The page seed in the kernel is the uniforms seed; callers pass it.
-        let texel_seed = seed ^ page.wrapping_mul(747_796_405).wrapping_add(1);
+        let page_x = page % self.width;
+        let page_y = page / self.width;
+        let rng_pixel =
+            tandoor_core::path_rng::page_rng_pixel(page_x, page_y, self.height, self.page_seed);
+        let sequence_length = tandoor_core::path_rng::blue_noise_sequence_length(samples.max(1));
         let mut accumulated = [0.0_f32; 3];
         let mut accepted = 0_u32;
         for attempt in 0..samples.max(1) {
@@ -2540,7 +2536,7 @@ impl CpuWorld {
                 page,
                 uvs,
                 attempt,
-                0,
+                samples.max(1),
             ) else {
                 continue;
             };
@@ -2559,10 +2555,15 @@ impl CpuWorld {
             } else {
                 div(normal, magnitude)
             };
-            let mut rng = Random::new(sample_state(texel_seed, attempt));
-            let ux = rng.uniform();
-            let uy = rng.uniform();
-            let usel = rng.uniform();
+            let index =
+                tandoor_core::path_rng::blue_noise_index(rng_pixel, attempt, sequence_length);
+            let light_rand = tandoor_core::path_rng::path_rng_3d(
+                index,
+                tandoor_core::path_rng::PRNG_BOUNCE_NUM + tandoor_core::path_rng::PRNG_LIGHT,
+            );
+            let ux = light_rand[0];
+            let uy = light_rand[1];
+            let usel = light_rand[2];
             let Some(selection) =
                 self.direct_tree
                     .sample(&self.lights.lights, point, normal, false, usel)
@@ -2977,11 +2978,12 @@ fn a_grazing_wall_patch_uses_the_cycles_smooth_shadow_offset() {
             texel.page,
             triangle.uvs,
             0,
-            0,
+            1,
         ) else {
             continue;
         };
-        let Some((sample_point, sample_normal)) = primary_surface(&raster, seed, index, 0) else {
+        let Some((sample_point, sample_normal)) = primary_surface(&raster, seed, index, 0, 1)
+        else {
             continue;
         };
         let unlifted_ray = Ray {
@@ -3543,7 +3545,7 @@ fn a_finite_emitter_combines_nee_and_forward_hits() {
             page,
             triangle.uvs,
             path,
-            0,
+            cpu_samples,
         ) else {
             continue;
         };
@@ -4120,13 +4122,17 @@ fn shadow_offset_probe() -> ShadowOffsetProbe {
                 texel.page,
                 uvs,
                 sample,
-                0,
+                bake.settings.samples,
             ) else {
                 continue;
             };
-            let Some((point, normal)) =
-                primary_surface(&base_raster, bake.settings.seed, index, sample)
-            else {
+            let Some((point, normal)) = primary_surface(
+                &base_raster,
+                bake.settings.seed,
+                index,
+                sample,
+                bake.settings.samples,
+            ) else {
                 continue;
             };
             let (lifted, skip_self) =
