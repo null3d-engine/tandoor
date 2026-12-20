@@ -54,9 +54,8 @@ const VARIANT_MARKER: &str = "// INSERT: trace_ray";
 /// eight bits, so the flag never selects a surface.
 const AMBIGUOUS_FLAG: u32 = 0x8000_0000;
 /// The high bit below the ambiguity flag marks a surface that takes part in a
-/// coplanar overlap. Shadow rays from it use the deterministic hierarchy, so
-/// they skip only the source and meet another overlapping plane at zero
-/// distance as Cycles does.
+/// coplanar overlap. Its rays use the deterministic hierarchy so coincident
+/// sheets resolve to one triangle in every structure build.
 const COPLANAR_OVERLAP_FLAG: u32 = 0x4000_0000;
 /// Marks a repeated triangle that the hardware structure collapses. The
 /// software hierarchy must ignore it too, so the two paths see one surface.
@@ -3255,10 +3254,9 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
             flagged[index] = true;
             flagged[other] = true;
         }
-        // A shadow ray leaves a surface on its plane, so any other triangle
-        // of the same plane that covers the origin can block it at zero
-        // distance. Mark both sides so the shadow takes the deterministic
-        // hierarchy rather than the hardware's zero-distance choice.
+        // Coincident coplanar overlapping triangles can tie at the same hit
+        // distance. Mark both sides so gather and shadow rays take the
+        // deterministic hierarchy rather than a structure-dependent choice.
         let coincident = triangle_coplanar(
             triangles[other].positions,
             triangles[index].positions[0],

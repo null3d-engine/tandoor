@@ -507,8 +507,8 @@ const STACK_SIZE: u32 = 64u;
 /// another surface at the same hit distance.
 const AMBIGUOUS_FLAG: u32 = 0x80000000u;
 /// The high bit below the ambiguity flag marks a triangle in a coplanar
-/// overlap. Its shadow rays use the deterministic hierarchy so the other
-/// overlapping plane blocks at zero distance.
+/// overlap. Its rays use the deterministic hierarchy so coincident sheets
+/// resolve to one triangle in every structure build.
 const COPLANAR_OVERLAP_FLAG: u32 = 0x40000000u;
 /// Marks a repeated triangle that the hardware structure collapses.
 const DUPLICATE_FLAG: u32 = 0x20000000u;
@@ -561,6 +561,7 @@ fn software_trace(
     cull_mask: u32,
     excluded_triangle: u32,
     t_min: f32,
+    reject_zero_distance: bool,
 ) -> Hit {
     if bvh[0] == 0u {
         return miss();
@@ -598,6 +599,13 @@ fn software_trace(
                 }
                 let result = intersect_triangle_from(origin, direction, triangle, t_min);
                 if result.hit != 0u && result.t < best_t {
+                    // A shadow hit at exactly zero distance is a coincident
+                    // sheet at the ray origin; the hardware ray query ignores
+                    // it, even when the sheet is not the excluded source. Keep
+                    // every positive distance, however small.
+                    if reject_zero_distance && result.t <= 0.0 {
+                        continue;
+                    }
                     best_t = result.t;
                     best = Hit(1u, triangle_id, result.bary, result.front);
                 }
@@ -613,7 +621,7 @@ fn software_trace(
 }
 
 fn software_trace_ray(origin: vec3f, direction: vec3f, t_max: f32, cull_mask: u32) -> Hit {
-    return software_trace(origin, direction, t_max, cull_mask, NO_TRIANGLE, T_MIN);
+    return software_trace(origin, direction, t_max, cull_mask, NO_TRIANGLE, T_MIN, false);
 }
 
 fn software_trace_shadow(
@@ -623,7 +631,7 @@ fn software_trace_shadow(
     cull_mask: u32,
     excluded_triangle: u32,
 ) -> Hit {
-    return software_trace(origin, direction, t_max, cull_mask, excluded_triangle, 0.0);
+    return software_trace(origin, direction, t_max, cull_mask, excluded_triangle, 0.0, true);
 }
 
 fn software_trace_path(
@@ -633,7 +641,15 @@ fn software_trace_path(
     cull_mask: u32,
     excluded_triangle: u32,
 ) -> Hit {
-    return software_trace(origin, direction, t_max, cull_mask, excluded_triangle, PATH_T_MIN);
+    return software_trace(
+        origin,
+        direction,
+        t_max,
+        cull_mask,
+        excluded_triangle,
+        PATH_T_MIN,
+        false,
+    );
 }
 
 // INSERT: trace_ray
@@ -2011,8 +2027,9 @@ fn shadow_ray_origin(
 /// shadow rule, not the indirect cap: up to `TRANSPARENT_HIT_LIMIT` transparent
 /// hits are crossed, and the 17th transparent hit blocks the light. `reaim`
 /// turns the ray back toward the emitter after each transparent hit, as a point
-/// or spot light needs; a sun keeps its direction. A shadow rule segment uses
-/// zero minimum distance and ignores the excluded triangle.
+/// or spot light needs; a sun keeps its direction. A shadow rule segment skips
+/// the excluded triangle and ignores hits at exactly zero distance; the GPU
+/// ray query reports none for a coincident sheet at the ray origin.
 fn march_transmission(
     origin_in: vec3f,
     direction_in: vec3f,

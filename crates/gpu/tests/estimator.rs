@@ -10,7 +10,7 @@ use tandoor_core::RowRange;
 use tandoor_core::bake::{
     BakeDescription, Light, LightGroup, LightKind, LightMode, Page, PageLights, SceneRef, Settings,
 };
-use tandoor_core::bvh::{Bvh, Ray};
+use tandoor_core::bvh::{Bvh, Hit, Ray};
 use tandoor_core::light::{LightRecord, LightSet, Random, clamp_indirect, effective_clamp};
 use tandoor_core::light_tree::LightTree;
 use tandoor_core::raster::{Rasterised, rasterise};
@@ -2271,6 +2271,31 @@ struct ShadowOffsetProbe {
     ray: ShadowRay,
 }
 
+/// The nearest hit of a CPU shadow-rule ray: exact zero distance is ignored,
+/// while every positive distance is an occluder.
+fn shadow_rule_hit(
+    bvh: &Bvh,
+    triangles: &[[[f32; 3]; 3]],
+    masks: &[u32],
+    ray: &Ray,
+    cull_mask: u32,
+    excluded: Option<u32>,
+) -> Option<Hit> {
+    let hit = bvh.intersect_excluding(triangles, masks, ray, cull_mask, excluded)?;
+    if hit.t > 0.0 {
+        return Some(hit);
+    }
+    // Retry above zero with the smallest positive float: every positive
+    // distance remains accepted, and only the exact zero hit is dropped.
+    let positive = Ray {
+        origin: ray.origin,
+        direction: ray.direction,
+        t_min: f32::from_bits(1),
+        t_max: ray.t_max,
+    };
+    bvh.intersect_excluding(triangles, masks, &positive, cull_mask, excluded)
+}
+
 impl CpuWorld {
     fn new(scene: &Scene, raster: &Rasterised, bake: &BakeDescription) -> Self {
         let triangles: Vec<[[f32; 3]; 3]> = raster
@@ -2483,9 +2508,15 @@ impl CpuWorld {
             t_min: 0.0,
             t_max: ray_start.t_max,
         };
-        self.bvh
-            .intersect_excluding(&self.triangles, &self.masks, &ray, SHADOW_CULL, excluded)
-            .is_some()
+        shadow_rule_hit(
+            &self.bvh,
+            &self.triangles,
+            &self.masks,
+            &ray,
+            SHADOW_CULL,
+            excluded,
+        )
+        .is_some()
     }
 
     /// The kernel's direct pass: one light-tree sample for each accepted
