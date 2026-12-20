@@ -147,6 +147,16 @@
 					"uniqueItems": true,
 					"description": "The light groups this page bakes. Omit it, or give an empty list, to bake every light, grouped or not. When the page names groups, a light joins it only when it names one of them; every named group must be declared, and ungrouped lights are left out and recorded in the manifest."
 				},
+				"filter": {
+					"enum": [
+						"level0_encoded_bilinear",
+						"trilinear",
+						"anisotropic",
+						"nearest"
+					],
+					"default": "level0_encoded_bilinear",
+					"description": "The page's default texture filtering mode. A glTF sampler that asks for nearest overrides its slot to nearest; a linear sampler keeps the page default."
+				},
 				"chartMarginTexels": {
 					"type": "object",
 					"propertyNames": {
@@ -304,16 +314,14 @@
 		},
 		"direction": {
 			"type": "object",
-			"required": [
-				"lights"
-			],
 			"properties": {
 				"lights": {
 					"type": "array",
 					"items": {
 						"type": "string",
 						"minLength": 1
-					}
+					},
+					"description": "The lights that build the direction map. Omit it or give an empty list to use the page's selected rig."
 				},
 				"weighting": {
 					"enum": [
@@ -325,7 +333,12 @@
 					"type": "integer",
 					"minimum": 1,
 					"maximum": 4096,
-					"default": 1024
+					"description": "The direction map's side in texels. Omitted, it is half the shipped page side, at least 1."
+				},
+				"rangeCut": {
+					"type": "boolean",
+					"default": true,
+					"description": "True when each light's range cuts its effect off in the direction pass. False reads every light as unbounded."
 				}
 			},
 			"additionalProperties": true

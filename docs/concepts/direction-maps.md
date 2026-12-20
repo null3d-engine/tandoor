@@ -71,8 +71,9 @@ exists so that the direction map is in the same frame as the consumer's world.
 
 ## Size and audit
 
-The direction side defaults to half the page side; a 2048 page gives 1024.
-`direction.size` overrides it, from 1 to 4096.
+The direction side defaults to half the shipped page side; a 2048 page with no
+shipped-size override gives 1024. `direction.size` overrides it, from 1 to
+4096.
 
 The input audit includes the direction size in its sampled sizes. Charts that
 are disjoint on the radiance page can share a texel at the direction size, so

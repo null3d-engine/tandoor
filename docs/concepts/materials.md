@@ -172,8 +172,11 @@ on a back face with the inverted IOR. The continuation depth is
 `glossyBounces` in the bake description.
 
 When `specularTransport` is off, sheen, coat, metal, transmission and
-dielectric layers are absent and no layer attenuation is applied. A bounce
-surface then keeps its diffuse albedo times one minus the metalness.
+dielectric layers add no lobes, and sheen, coat and dielectric apply no layer
+attenuation. Metalness and transmission weight still remove their shares from
+the remaining weight, and subsurface still runs; a bounce surface then keeps
+its diffuse albedo times one minus the metalness, one minus the transmission
+weight and one minus the subsurface weight.
 
 ## glTF extensions and overrides
 

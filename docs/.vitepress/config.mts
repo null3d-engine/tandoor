@@ -68,6 +68,7 @@ export default defineConfig({
       {
         text: "Concepts",
         items: [
+          { text: "Light-map baking features", link: "/concepts/features" },
           { text: "Light maps", link: "/concepts/light-maps" },
           { text: "Materials and alpha", link: "/concepts/materials" },
           { text: "Light groups and passes", link: "/concepts/light-groups" },

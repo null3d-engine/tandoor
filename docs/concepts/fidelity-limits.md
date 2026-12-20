@@ -44,9 +44,10 @@ transmission is small. The pass-through branch of an indirect ray also stops
 after the 17th crossing; the surface at the 17th is still shaded when chosen.
 
 Failure mode: a shadow path through 17 or more transparent surfaces drops the
-light beyond the 16th crossing, so the shadow can be too dark. For the indirect
-pass-through, a stack within the bound is exact in the mean; the shadow march is
-conservative at the 17th.
+light beyond the 16th crossing, so the shadow can be too dark. A shadow march
+also stops when its accumulated transmission falls to `1e-4` or below. For the
+indirect pass-through, a stack within the bound is exact in the mean; the
+shadow march is conservative at the 17th.
 
 Detect it: put 17 or more transparent surfaces in one shadow path and compare
 the bake with a reference that has no cap. Two tests pin the cap:
@@ -77,16 +78,20 @@ eight-bit store. A higher-precision texture path is not implemented yet.
 ## Not yet implemented
 
 Each item is unfinished work. The scene feature in the second column is what
-triggers it. Emissive materials and the full light model are planned. These
-items are planned work, not permanent limits.
+triggers it. These items are planned work, not permanent limits.
 
 | Scene feature | What the bake does today |
 | --- | --- |
-| An emissive material that should light the room | The emissive image is not loaded. The emissive factor is read and uploaded but not traced. The bake adds no emitted light; a light in the bake description is the light source. |
-| A normal map whose surface bumps must bend the baked light | The bake reads the base-colour and metallic-roughness images only. A normal map does not change the result. |
+| An emissive surface that should light other surfaces | Emission is collected when a bounce path hits an emissive surface, attenuated by alpha, sheen and coat. Emissive surfaces are not in the light tree and are not directly sampled, and the primary surface's own emission is not added. |
+| A normal map whose surface bumps must bend the baked light | The normal image is not loaded. A constant `normal` or `coatNormal` override in the description replaces the shading normal; a texture map does not change the result. |
 | A sun with a non-zero angular size, so its shadow edge should soften | The input has no sun-angle field, and the sun is a delta directional light with no angular extent. A future sun-angle field, such as `angleDeg`, would express the trigger. |
 | A point or spot light with a non-zero emitter radius, whose direction should spread across the texel | The radiance path uses the radius. The direction pass sums one delta direction per light and does not read a point or spot radius; an area light contributes its rectangle samples. |
-| A glass bounce that should carry a refracted lobe | Transparent surfaces pass a share of the light straight through; the path does not bend at the surface. Glossy reflection is traced to `glossyBounces`. |
+| A denoiser for a low-sample bake | No denoiser runs. `settings.denoise` is accepted, the manifest records `denoise: false`, and a warning states that no denoiser runs. |
+| `KHR_materials_volume` absorption or interior thickness | The volume extension is not read. Transmission uses the Principled thin-wall or closed-glass closure. |
+
+Closed glass refraction with back-face IOR inversion and RGB dispersion, and
+the other general Principled layers, are implemented; see [Materials and
+alpha](materials.md).
 
 ## Next
 

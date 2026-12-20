@@ -34,8 +34,11 @@ an error. `--page` selects the page index (default 0);
 only that page's targets are rasterised, with the page's own `uvSet`.
 `--shipped-size` sets the page side at which each model's texel density is
 reported; it defaults to the bake page's side. `--sampled-size` names a page side
-that the material samples, and repeats for each; the page's own `sampledSizes`
-and the density-report side are always audited. With neither, only that side is
+that the material samples, and repeats for each; the audit always samples the
+shipped (density-report) side, every page `sampledSizes` entry and, when the
+description has a direction block and the direction output is enabled (the
+probe default), the direction side. It does not add the bake page side unless
+one of those sides names it. With no `--sampled-size`, only those sides are
 audited, because Tandoor writes radiance and does not require a map it does not
 write. `--samples` overrides the
 description's sample count, `--software` uses the software hierarchy on any
@@ -64,8 +67,8 @@ more. The distances are in the bake page's texels; at a half-size page they
 halve. The table covers each target and the page, with the checked and outside
 counts, the bucket counts and their shares. Use it without `--out`: the
 diagnostic writes only its own file, and the bake output and manifest do not
-change. A page that fails the footprint check still writes the histogram, then
-the command exits non-zero with the footprint error.
+change. A run that fails the footprint check stops with the footprint error
+before the histogram is written.
 The progress lines name each trace band's row range as it finishes. Ctrl-C stops
 the bake between bands.
 
@@ -92,10 +95,12 @@ The probe stops before tracing when the selected page fails an input audit:
   ring; a pair disjoint at a large page can collide at a coarser one. Pairs whose
   triangles belong to one mesh are not margin pairs.
 
-It also stops on a radiance texel that is not finite. Each audit error names the
-triangle and material indices and the sampled size that caused it. The
-non-finite error names the page, the texel count and the first texel; validation
-rejects the input ranges that would otherwise reach it.
+It also stops on a radiance texel that is not finite. Overlap and margin errors
+name the sampled size and the triangles and materials; zero-area errors name the
+triangle and material; target-coverage errors name the target; UV-set errors
+name the material and texture. The non-finite error names the page, the texel
+count and the first texels (up to 16); validation rejects the input ranges that
+would otherwise reach it.
 
 The manifest records the page identity, the per-size audit counts, the chart
 counts, the density-report, bake and sampled sizes, the coarsest margin, each
@@ -129,7 +134,8 @@ probe's tracing options. It adds a page name and a file target:
 - `--shipped-size <n>` sets the page side for each model's texel density. It
   defaults to the bake page's side.
 - `--sampled-size <n>` adds a page side to the audit; repeat it for each. The
-  page's own `sampledSizes` and the density-report side are always audited.
+  audit always samples the density-report side, the page's own `sampledSizes`
+  and the description's direction side when its direction output is enabled.
 - `--software` uses the software hierarchy instead of hardware ray queries.
 - `--max-outside-chart-share <fraction>` overrides the description's
   `settings.maxOutsideChartShare`; the fraction must be from 0 to 1.
@@ -173,10 +179,13 @@ lights, a zero sample count and an out-of-range index name their own value; the
 audit, footprint and non-finite errors name the page. The audit and footprint
 errors stop a full-page bake; in row-band diagnostic mode they are diagnostics
 and the bake exits 0. Ctrl-C cancels the token between bands. The facade checks
-the token before it writes, so a cancel before the write writes nothing and
-exits with `the bake was cancelled`; files from an earlier bake stay in place. A
-cancel that arrives while the files are written cannot be undone: the command
-reports it and exits non-zero, and the error names any file that survived.
+the token before it writes, so a cancel before the write writes no radiance,
+direction or manifest files and exits with `the bake was cancelled`; files from
+an earlier bake stay in place. A chart mask or raster record requested in the
+same run was written before tracing and remains. A cancel that arrives while
+the files are written cannot be undone: the command exits non-zero with a
+generic message that points to the output folder for a complete radiance and
+manifest pair and names no individual files.
 
 The two files are written to temporary names in the destination folder and
 renamed into place, radiance first and manifest last. If a write or rename
@@ -222,4 +231,6 @@ line names the restriction when one applies.
 0 for success. 1 for a bad input, a failed device, a failed validation or a
 failed or refused bake or probe. The message names the file and the fault. 2 for
 a command-line usage error from the argument parser. Ctrl-C during a probe or a
-bake exits non-zero with `the bake was cancelled`.
+bake exits non-zero: a cancel before the write reports `the bake was cancelled`,
+and a cancel during the write reports the late-cancel message that points to
+the output folder.
