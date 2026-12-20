@@ -14,7 +14,7 @@ use std::time::Instant;
 use tandoor_core::bake::{
     BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SceneRef, Settings,
 };
-use tandoor_core::bvh::{Bvh, Ray};
+use tandoor_core::bvh::{Bvh, Hit, Ray};
 use tandoor_core::closure::{PrincipledClosure, dielectric_specular, generalized_schlick_fresnel};
 use tandoor_core::light::{LightRecord, LightSet, Random};
 use tandoor_core::raster::{Rasterised, rasterise};
@@ -603,6 +603,31 @@ fn path_ray_origin(
     }
 }
 
+/// The nearest hit of a CPU shadow-rule ray: exact zero distance is ignored,
+/// while every positive distance is an occluder.
+fn shadow_rule_hit(
+    bvh: &Bvh,
+    triangles: &[[[f32; 3]; 3]],
+    masks: &[u32],
+    ray: &Ray,
+    cull_mask: u32,
+    excluded: Option<u32>,
+) -> Option<Hit> {
+    let hit = bvh.intersect_excluding(triangles, masks, ray, cull_mask, excluded)?;
+    if hit.t > 0.0 {
+        return Some(hit);
+    }
+    // Retry above zero with the smallest positive float: every positive
+    // distance remains accepted, and only the exact zero hit is dropped.
+    let positive = Ray {
+        origin: ray.origin,
+        direction: ray.direction,
+        t_min: f32::from_bits(1),
+        t_max: ray.t_max,
+    };
+    bvh.intersect_excluding(triangles, masks, &positive, cull_mask, excluded)
+}
+
 /// The CPU mirror of the kernel's indirect path.
 ///
 /// It walks the same hierarchy with the same random sequence, samples the same
@@ -1154,7 +1179,8 @@ impl<'a> Mirror<'a> {
                 t_min: 0.0,
                 t_max,
             };
-            let Some(hit) = self.bvh.intersect_excluding(
+            let Some(hit) = shadow_rule_hit(
+                &self.bvh,
                 &self.triangles,
                 &self.masks,
                 &ray,
@@ -3750,7 +3776,7 @@ fn a_gather_ray_uses_the_cycles_offset_and_ignores_zero_distance_overlaps() {
 }
 
 #[test]
-fn a_coplanar_hit_point_stays_on_the_plane_and_blocks_shadow_at_zero_distance() {
+fn a_coplanar_hit_point_stays_on_the_plane_and_ignores_shadow_at_zero_distance() {
     // Two triangles share an exact plane. The edge-offset point form keeps the
     // shared coordinate at its vertex value for every barycentric weight, as
     // Cycles does, while a sum around the origin can leave the plane by
@@ -3771,7 +3797,7 @@ fn a_coplanar_hit_point_stays_on_the_plane_and_blocks_shadow_at_zero_distance() 
     }
 
     // A shadow ray from an interior point of the first triangle skips that
-    // source and meets the coincident second triangle at zero distance.
+    // source and ignores the coincident second triangle at exact zero distance.
     let weights = [0.5_f32, 0.2, 0.3];
     let point = triangle_point(&first, weights);
     let direction = normalize([-1.0_f32, -0.2, -0.1]);
@@ -3784,13 +3810,29 @@ fn a_coplanar_hit_point_stays_on_the_plane_and_blocks_shadow_at_zero_distance() 
         t_min: 0.0,
         t_max: 10.0,
     };
-    let hit = bvh
-        .intersect_excluding(&triangles, &masks, &shadow_ray, SHADOW_CULL, Some(0))
-        .expect("the coincident second triangle blocks the shadow ray");
+    assert!(
+        shadow_rule_hit(&bvh, &triangles, &masks, &shadow_ray, SHADOW_CULL, Some(0)).is_none(),
+        "the exact zero-distance coplanar hit does not block the shadow ray"
+    );
+
+    // A sheet separated by a positive distance along the ray is an occluder.
+    let separation = 1e-5_f32;
+    let separated_second = second.map(|vertex| [vertex[0] - separation, vertex[1], vertex[2]]);
+    let separated = [first, separated_second];
+    let separated_bvh = Bvh::build(&separated);
+    let hit = shadow_rule_hit(
+        &separated_bvh,
+        &separated,
+        &masks,
+        &shadow_ray,
+        SHADOW_CULL,
+        Some(0),
+    )
+    .expect("a positive-distance coplanar separation blocks the shadow ray");
     assert_eq!(hit.triangle, 1);
     assert!(
-        hit.t.abs() <= 1e-7,
-        "the coincident surface is met at zero distance: {}",
+        hit.t > 0.0 && hit.t < 1e-4,
+        "the separated surface is met at a small positive distance: {}",
         hit.t
     );
 
@@ -4289,6 +4331,7 @@ fn parallel_sheet_shadow_matches_the_cycles_gpu_probe_matrix() {
             true,
         ),
         (vertical, "separate +1e-14", Some((1e-14, false)), false),
+        (vertical, "separate +1e-10", Some((1e-10, false)), false),
         (vertical, "separate +1e-7", Some((1e-7, false)), false),
         (vertical, "separate +1e-5", Some((1e-5, false)), false),
         (vertical, "separate -1e-7", Some((-1e-7, false)), true),
@@ -4373,9 +4416,10 @@ fn a_rail_pair_coplanar_overlap_leaves_shadow_rays_clear() {
 
 #[test]
 fn a_skip_self_shadow_ray_agrees_on_both_paths() {
-    let Some((_adapter, device, queue)) = open_hardware() else {
+    let Some((_adapter, device, queue)) = open() else {
         return;
     };
+    let hardware = open_hardware();
     let mut bake = coincident_ceiling_bake();
     bake.lights[0].position = Some([0.0, 2.0, 0.0]);
     for (with_blocker, lit) in [(false, true), (true, false)] {
@@ -4388,37 +4432,43 @@ fn a_skip_self_shadow_ray_agrees_on_both_paths() {
         let raster = rasterise(&scene, &bake.pages[0]).expect("inverted ceiling raster");
         let software = trace(&device, &queue, &bake, &scene, &raster, 16, true, None);
         let software_max = max_radiance(&software);
-        let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("structures");
-        let hardware = trace(
-            &device,
-            &queue,
-            &bake,
-            &scene,
-            &raster,
-            16,
-            false,
-            Some(&uploaded),
-        );
-        let hardware_max = max_radiance(&hardware);
         if lit {
             assert!(
                 software_max > 1e-5,
                 "{label}: software lets the light through: {software_max}"
             );
-            assert!(
-                hardware_max > 1e-5,
-                "{label}: hardware lets the light through: {hardware_max}"
-            );
-            assert_paths_agree(software_max, hardware_max, label);
         } else {
             assert!(
                 software_max <= 1e-3,
                 "{label}: software should block the light, got {software_max}"
             );
-            assert!(
-                hardware_max <= 1e-3,
-                "{label}: hardware should block the light, got {hardware_max}"
+        }
+        if let Some((_hardware_adapter, hardware_device, hardware_queue)) = hardware.as_ref() {
+            let uploaded = tandoor_gpu::upload_scene(hardware_device, hardware_queue, &scene)
+                .expect("structures");
+            let hardware_report = trace(
+                hardware_device,
+                hardware_queue,
+                &bake,
+                &scene,
+                &raster,
+                16,
+                false,
+                Some(&uploaded),
             );
+            let hardware_max = max_radiance(&hardware_report);
+            if lit {
+                assert!(
+                    hardware_max > 1e-5,
+                    "{label}: hardware lets the light through: {hardware_max}"
+                );
+                assert_paths_agree(software_max, hardware_max, label);
+            } else {
+                assert!(
+                    hardware_max <= 1e-3,
+                    "{label}: hardware should block the light, got {hardware_max}"
+                );
+            }
         }
     }
 }
