@@ -4638,6 +4638,30 @@ fn read_values<T: Pod>(device: &Device, buffer: &Buffer, bytes: u64) -> Result<V
 
 #[cfg(test)]
 mod tests {
+    /// The shader source parses and validates on the CPU for both trace paths.
+    #[test]
+    fn the_shader_source_parses_and_validates_for_both_paths() {
+        for software in [false, true] {
+            let source = shader_source(software);
+            let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|error| {
+                panic!(
+                    "the {} shader does not parse: {error}",
+                    if software { "software" } else { "hardware" }
+                )
+            });
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator.validate(&module).unwrap_or_else(|error| {
+                panic!(
+                    "the {} shader does not validate: {error:?}",
+                    if software { "software" } else { "hardware" }
+                )
+            });
+        }
+    }
+
     use super::*;
     use tandoor_core::raster::Triangle;
     use tandoor_core::scene::AlphaMode;
@@ -4942,6 +4966,36 @@ mod tests {
             (values[TABLE_THIN_FILM_CMF_OFFSET] - 1.0).abs() < 1e-5,
             "the normalized thin-film table starts at its first entry"
         );
+    }
+
+    /// The path sampler uses the Cycles blue-noise-pure coordinates and slots.
+    #[test]
+    fn the_shader_path_sampler_uses_the_cycles_slots() {
+        for software in [false, true] {
+            let source = shader_source(software);
+            for needle in [
+                "let film_y = height - 1u - page_y;",
+                "let primary_direction = path_rng_3d(rng.index, PRNG_BOUNCE_NUM + PRNG_SURFACE_BSDF);",
+                "let exit_direction = path_rng_3d(",
+                "rng.offset + 2u * PRNG_BOUNCE_NUM,",
+                "rng.offset = exit_rng.offset;",
+                "hash_uint3(rng.pixel ^ 0x68bc21ebu, rng.offset, rng.sample)",
+                "lcg_state = lcg_state * 1103515245u + 12345u;",
+                "let offset = vec2f(pixel_filter.x, 1.0 - pixel_filter.y);",
+                "pixel_filter = hash_float2_to_float2(pixel_filter);",
+                "gsample_cos_hemisphere(",
+            ] {
+                assert!(
+                    source.contains(needle),
+                    "the shader must contain {needle:?} for the {} path",
+                    if software { "software" } else { "hardware" }
+                );
+            }
+            assert!(
+                !source.contains("fn cosine_hemisphere("),
+                "the polar cosine helper must not remain"
+            );
+        }
     }
 
     /// A dropped command names the batch that dropped it.

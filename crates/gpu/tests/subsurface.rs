@@ -47,7 +47,14 @@ fn probe_subsurface() {
     var sum_point = vec3f(0.0);
     var sum_normal = vec3f(0.0);
     for (var index = 0u; index < sample_count; index = index + 1u) {
-        var state = sample_state(seed, index * 7919u + 17u);
+        let rng_pixel = seed;
+        let sample = index * 7919u + 17u;
+        let rng_index = blue_noise_index(
+            rng_pixel,
+            sample,
+            blue_noise_sequence_length(sample_count),
+        );
+        let rng = PathRng(rng_pixel, sample, rng_index, 2u * PRNG_BOUNCE_NUM);
         var exit_state: GSubsurfaceExit;
         if mode == 1u {
             exit_state = gsubsurface_disk(
@@ -57,7 +64,7 @@ fn probe_subsurface() {
                 0u,
                 radius,
                 albedo * scale,
-                &state,
+                rng,
             );
         } else {
             let entry = gsubsurface_entry_bounce(
@@ -66,7 +73,7 @@ fn probe_subsurface() {
                 ior,
                 entry_alpha,
                 mode,
-                vec2f(random(&state), random(&state)),
+                path_rng_2d(rng.index, rng.offset + PRNG_SUBSURFACE_BSDF),
             );
             if !entry.valid || dot(normal, entry.direction) >= 0.0 {
                 exit_state = ginvalid_exit(vec3f(0.0));
@@ -83,7 +90,7 @@ fn probe_subsurface() {
                     anisotropy,
                     mode,
                     albedo * scale,
-                    &state,
+                    rng,
                 );
             }
         }
@@ -1035,4 +1042,17 @@ fn the_general_closure_runs_in_a_full_gpu_bake() {
             "hardware and software general bakes differ: {software_sum} against {hardware_sum}"
         );
     }
+}
+
+#[test]
+fn the_subsurface_probe_source_validates() {
+    let source = format!("{}{}", shader_source(true), PROBE);
+    let module = naga::front::wgsl::parse_str(&source).expect("the subsurface probe parses");
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    validator
+        .validate(&module)
+        .expect("the subsurface probe validates");
 }
