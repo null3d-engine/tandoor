@@ -2307,8 +2307,10 @@ fn shadow_ray_origin(
 /// hits are crossed, and the 17th transparent hit blocks the light. `reaim`
 /// turns the ray back toward the emitter after each transparent hit, as a point
 /// or spot light needs; a sun keeps its direction. A shadow rule segment skips
-/// the excluded triangle and ignores hits at exactly zero distance; the GPU
-/// ray query reports none for a coincident sheet at the ray origin.
+/// the excluded triangle and ignores hits at exactly zero distance. The
+/// hardware path checks the recomputed hit distance and takes the software
+/// walk when it is not positive, so a rounded query hit at the origin is
+/// ignored too.
 fn march_transmission(
     origin_in: vec3f,
     direction_in: vec3f,
@@ -6721,8 +6723,12 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
         // The primary receiver's cosine continuation counts as the first
         // diffuse bounce, matching Cycles' path state at the first secondary
         // surface. A surface is shaded while both depths are within their
-        // limits, and a continuation is allowed only when it keeps them so.
+        // limits.
         var diffuse_depth = 1u;
+        // True when a surface at a bounce limit still sampled its continuation:
+        // the next leg then looks only for a forward finite-emitter hit, as
+        // Cycles terminates at the next surface but keeps a lamp hit for MIS.
+        var terminate_after = false;
         // True once the path has taken a specular continuation, recorded in
         // the per-path diagnostic record.
         var taken_specular = false;
@@ -6736,14 +6742,17 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
         );
         // One extra pass after the last surface bounce looks only for a
         // forward finite-emitter hit along the continuation ray; a lamp hit
-        // ends the path without adding another surface bounce.
+        // ends the path without adding another surface bounce. A surface at a
+        // depth limit starts the same pass, because its NEE was weighted
+        // against the continuation it sampled.
         for (var bounce = 0u; bounce <= uniforms.bounces; bounce = bounce + 1u) {
-            if diffuse_depth > uniforms.diffuse_bounces
-                || specular_depth > uniforms.glossy_bounces
+            let lamp_only = bounce == uniforms.bounces || terminate_after;
+            if !lamp_only
+                && (diffuse_depth > uniforms.diffuse_bounces
+                    || specular_depth > uniforms.glossy_bounces)
             {
                 break;
             }
-            let lamp_only = bounce == uniforms.bounces;
             var ray_origin = path_ray_origin(
                 origin,
                 direction,
@@ -7099,12 +7108,22 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
                                 ended = true;
                             } else {
                                 let lobe = closure.layers[chosen];
-                                if lobe.kind == 3u || lobe.kind == 4u {
-                                    if specular_depth >= uniforms.glossy_bounces {
+                                let lobe_specular = lobe.kind == 3u || lobe.kind == 4u;
+                                let over_limit = select(
+                                    diffuse_depth >= uniforms.diffuse_bounces,
+                                    specular_depth >= uniforms.glossy_bounces,
+                                    lobe_specular,
+                                );
+                                if over_limit {
+                                    // A subsurface entry has no NEE at this
+                                    // surface, so there is no forward strategy
+                                    // to pair with; every other lobe samples
+                                    // its continuation for a finite-emitter hit.
+                                    if lobe.kind == 7u || uniforms.finite_light_count == 0u {
                                         ended = true;
+                                    } else {
+                                        terminate_after = true;
                                     }
-                                } else if diffuse_depth >= uniforms.diffuse_bounces {
-                                    ended = true;
                                 }
                                 if !ended {
                                     let pick_probability = lobe.sample_weight / total_weight;
@@ -7516,8 +7535,13 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
                 let lobe_pick = bsdf_rand.z;
                 if specular_pick > 0.0 && lobe_pick < specular_pick {
                     if specular_depth >= uniforms.glossy_bounces {
-                        ended = true;
-                    } else {
+                        if uniforms.finite_light_count == 0u {
+                            ended = true;
+                        } else {
+                            terminate_after = true;
+                        }
+                    }
+                    if !ended {
                         specular_depth = specular_depth + 1u;
                         // The lobe is sampled as a mixture: the single scatter
                         // by the GGX half-vector, the multiple scatter by a
@@ -7601,17 +7625,26 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
                     }
                 } else {
                     let diffuse_pick = 1.0 - specular_pick;
-                    if diffuse_pick > 0.0 && diffuse_depth < uniforms.diffuse_bounces {
-                        diffuse_depth = diffuse_depth + 1u;
-                        throughput = path_throughput * diffuse_albedo / diffuse_pick;
-                        direction = gsample_cos_hemisphere(
-                            hit_normal,
-                            vec2f(bsdf_rand.x, bsdf_rand.y),
-                        );
-                        if dot(face_normal, direction) <= 0.0 {
-                            ended = true;
-                        } else {
-                            mis_ray_pdf = diffuse_pick * max(dot(hit_normal, direction), 0.0) / PI;
+                    if diffuse_pick > 0.0 {
+                        if diffuse_depth >= uniforms.diffuse_bounces {
+                            if uniforms.finite_light_count == 0u {
+                                ended = true;
+                            } else {
+                                terminate_after = true;
+                            }
+                        }
+                        if !ended {
+                            diffuse_depth = diffuse_depth + 1u;
+                            throughput = path_throughput * diffuse_albedo / diffuse_pick;
+                            direction = gsample_cos_hemisphere(
+                                hit_normal,
+                                vec2f(bsdf_rand.x, bsdf_rand.y),
+                            );
+                            if dot(face_normal, direction) <= 0.0 {
+                                ended = true;
+                            } else {
+                                mis_ray_pdf = diffuse_pick * max(dot(hit_normal, direction), 0.0) / PI;
+                            }
                         }
                     } else {
                         ended = true;

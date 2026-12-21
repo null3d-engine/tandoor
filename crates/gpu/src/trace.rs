@@ -258,7 +258,12 @@ fn trace_shadow_ray(
         return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
     }
     let recomputed = intersect_triangle_from(origin, direction, triangles[triangle], 0.0);
-    if recomputed.hit == 0u {
+    // A shadow hit at exact zero distance is a coplanar surface at the ray
+    // origin, including the source triangle when the ray does not skip it.
+    // The hardware query can report it with a tiny rounded distance, so the
+    // zero check runs on the recomputed distance and the software walk
+    // resolves every candidate that remains.
+    if recomputed.hit == 0u || recomputed.t <= 0.0 {
         return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
     }
     let choice = nearest_tied_candidate(
@@ -270,7 +275,7 @@ fn trace_shadow_ray(
         mask,
         excluded_triangle,
     );
-    if choice.fallback != 0u || choice.hit.hit == 0u {
+    if choice.fallback != 0u || choice.hit.hit == 0u || choice.t <= 0.0 {
         return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
     }
     let chosen = triangles[choice.hit.triangle];
@@ -6093,7 +6098,10 @@ mod tests {
 
     /// The diffuse depth counts the primary receiver's cosine continuation
     /// as the first bounce, matching Cycles' path state. An all-diffuse path
-    /// with `diffuseBounces = D` therefore shades D secondary surfaces.
+    /// with `diffuseBounces = D` therefore shades D secondary surfaces. A
+    /// surface at either depth limit still samples its continuation for a
+    /// finite-emitter forward hit, so its MIS-weighted NEE keeps both
+    /// strategies.
     #[test]
     fn the_shader_diffuse_depth_matches_the_cycles_bounce_limits() {
         for software in [false, true] {
@@ -6114,22 +6122,39 @@ mod tests {
                 source
                     .matches("diffuse_depth < uniforms.diffuse_bounces")
                     .count(),
-                1,
-                "the legacy continuation allows the remaining diffuse depth"
+                0,
+                "a diffuse continuation at the depth limit still samples its direction"
             );
             assert_eq!(
                 source
                     .matches("diffuse_depth >= uniforms.diffuse_bounces")
                     .count(),
-                1,
-                "the general continuation stops at the diffuse depth limit"
+                2,
+                "both continuations stop surface shading at the diffuse depth limit"
             );
             assert_eq!(
                 source
                     .matches("specular_depth >= uniforms.glossy_bounces")
                     .count(),
                 2,
-                "both continuations stop at the glossy depth limit"
+                "both continuations stop surface shading at the glossy depth limit"
+            );
+            assert_eq!(
+                source.matches("var terminate_after = false;").count(),
+                1,
+                "the path records a continuation at a depth limit"
+            );
+            assert_eq!(
+                source
+                    .matches("let lamp_only = bounce == uniforms.bounces || terminate_after;")
+                    .count(),
+                1,
+                "the continuation at a depth limit runs the finite-emitter pass"
+            );
+            assert_eq!(
+                source.matches("terminate_after = true;").count(),
+                3,
+                "the general and legacy continuations each set the emitter-only leg"
             );
         }
     }
