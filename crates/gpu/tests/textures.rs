@@ -5189,6 +5189,26 @@ fn checker_image() -> TextureImage {
     }
 }
 
+/// A sixteen-by-sixteen image with eight-row horizontal bands of two greys.
+///
+/// The mip chain keeps the vertical bands through its coarsest levels, so a
+/// filter that preserves the minor axis differs from one that blurs both axes.
+fn banded_image() -> TextureImage {
+    let mut rgba = Vec::new();
+    for y in 0..16_u32 {
+        let value = if y < 8 { 240 } else { 20 };
+        for _ in 0..16_u32 {
+            rgba.extend([value, value, value, 255]);
+        }
+    }
+    TextureImage {
+        name: "bands".to_owned(),
+        width: 16,
+        height: 16,
+        rgba,
+    }
+}
+
 /// A sixteen-by-sixteen linear metallic-roughness ramp.
 fn metallic_checker() -> TextureImage {
     let mut rgba = Vec::new();
@@ -5322,10 +5342,16 @@ fn trilinear_and_anisotropic_differ_on_a_stretched_footprint() {
         rotation: 0.0,
         scale: [6000.0, 1500.0],
     };
+    // The texture carries real detail along the minor axis in its mip chain:
+    // a checker averages to one colour above level zero, and a linear ramp
+    // reads alike at every mip, so neither separates the two filters by more
+    // than the sampling noise. Horizontal bands keep their contrast in the
+    // levels each filter selects, and the four-to-one footprint then makes
+    // the two modes differ by about two fifths of the value.
     let mut reference = textured_scene(
-        Some(checker_image()),
-        Some(metallic_checker()),
-        0.4,
+        Some(banded_image()),
+        None,
+        0.0,
         transform,
         [WrapMode::Repeat; 2],
     );
@@ -5335,6 +5361,14 @@ fn trilinear_and_anisotropic_differ_on_a_stretched_footprint() {
     let mut trilinear_scene = reference.clone();
     set_texture_filter(&mut trilinear_scene, TextureFilter::Trilinear);
     let trilinear = trace_radiance(&device, &queue, &trilinear_scene, &bake, 128);
+    assert_matches_mirror(
+        &device,
+        &queue,
+        &trilinear_scene,
+        &bake,
+        128,
+        "trilinear stretched",
+    );
 
     let mut anisotropic_scene = reference.clone();
     set_texture_filter(&mut anisotropic_scene, TextureFilter::Anisotropic);

@@ -15,6 +15,7 @@ use tandoor_core::light::{LightRecord, LightSet, Random, clamp_indirect, effecti
 use tandoor_core::light_tree::LightTree;
 use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
+use tandoor_gpu::trace::{DEBUG_STRIDE, DebugInputs, trace_page_debug};
 use tandoor_gpu::{TraceInputs, open_device, trace_page, trace_page_with_batch};
 
 const SHADOW_MASK: u32 = 0xFF;
@@ -425,6 +426,111 @@ fn fixture_bake(radius: f32, samples: u32, bounces: u32, cast_shadows: bool) -> 
 
         materials: BTreeMap::new(),
     }
+}
+
+/// The area lamp just below a thin ceiling, for the bounce-limit runs.
+fn finite_lamp() -> Light {
+    Light {
+        name: "panel".to_owned(),
+        kind: LightKind::Area,
+        group: Some("bake".to_owned()),
+        mode: None,
+        position: Some([-0.5, 1.5, -0.5]),
+        target: None,
+        direction: Some([0.0, 1.0, 0.0]),
+        color: [1.0, 1.0, 1.0],
+        watts: 10.0,
+        radius: 0.0,
+        spot_size_deg: None,
+        spot_blend: None,
+        range: None,
+        cast_shadows: false,
+        area: Some([1.0, 1.0]),
+    }
+}
+
+/// A 2x2 indirect page with the finite area lamp.
+fn finite_lamp_bake(samples: u32) -> BakeDescription {
+    let mut bake = fixture_bake(0.0, samples, 1, false);
+    bake.groups = vec![LightGroup {
+        name: "bake".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    bake.pages[0].width = 2;
+    bake.pages[0].height = 2;
+    bake.lights = vec![finite_lamp()];
+    bake
+}
+
+/// Two page results that should agree because they differ only in whether a
+/// limit allowed another surface bounce that no surface was there to take.
+fn assert_page_agrees(limited: [f32; 4], open: [f32; 4], label: &str) {
+    for channel in 0..3 {
+        let tolerance = 1e-4_f32.max(open[channel].abs() * 1e-3);
+        assert!(
+            (limited[channel] - open[channel]).abs() <= tolerance,
+            "{label} channel {channel}: limited {limited:?} against open {open:?}"
+        );
+    }
+}
+
+/// The NEE-only Monte Carlo of one bounce under the finite area lamp.
+fn finite_emitter_nee_reference(
+    bake: &BakeDescription,
+    raster: &Rasterised,
+    page: u32,
+    height: f32,
+    albedo: [f32; 3],
+    cpu_samples: u32,
+) -> [f32; 3] {
+    let index = find_texel(raster, page);
+    let texel = raster.texels[index];
+    let triangle = &raster.triangles[texel.triangle as usize];
+    let set = LightSet::build(bake, [0.0; 3]);
+    let light = &set.lights[0];
+    let ceiling_normal = [0.0, -1.0, 0.0];
+    let floor_normal = [0.0, 1.0, 0.0];
+    let mut sums = [0.0_f64; 3];
+    let mut accepted = 0_u64;
+    for path in 0..cpu_samples {
+        let Some(weights) = primary_weights(
+            bake.settings.seed,
+            raster.width,
+            raster.height,
+            page,
+            triangle.uvs,
+            path,
+            cpu_samples,
+        ) else {
+            continue;
+        };
+        accepted += 1;
+        let point = triangle_point(&triangle.positions, weights);
+        let mut rng = Random::new(sample_state(0x00C0_FFEE, path));
+        let (direction, _) = tandoor_core::light::sample_cosine_hemisphere(
+            floor_normal,
+            rng.uniform(),
+            rng.uniform(),
+        );
+        if direction[1] <= 1e-6 || direction[1].is_nan() {
+            continue;
+        }
+        let t = (height - point[1]) / direction[1];
+        if t <= 0.0 || t.is_nan() {
+            continue;
+        }
+        let hit = add(point, mul(direction, t));
+        let Some(sample) = light.sample(hit, ceiling_normal, rng.uniform(), rng.uniform(), false)
+        else {
+            continue;
+        };
+        let contribution = light.sampled_contribution_over_pi(hit, ceiling_normal, &sample);
+        for channel in 0..3 {
+            sums[channel] += f64::from(albedo[channel]) * f64::from(contribution[channel]);
+        }
+    }
+    assert!(accepted > u64::from(cpu_samples) * 9 / 10);
+    sums.map(|sum| (sum / accepted as f64) as f32)
 }
 
 fn raster(bake: &BakeDescription, scene: &Scene) -> Rasterised {
@@ -3519,93 +3625,257 @@ fn a_finite_emitter_combines_nee_and_forward_hits() {
     let height = 2.0_f32;
     let scene = thin_ceiling_scene(height);
     let samples = 65_536_u32;
-    let mut bake = fixture_bake(0.0, samples, 1, false);
-    bake.groups = vec![LightGroup {
-        name: "bake".to_owned(),
-        mode: LightMode::Indirect,
-    }];
+    let mut bake = finite_lamp_bake(samples);
     bake.settings.specular_transport = false;
-    bake.pages[0].width = 2;
-    bake.pages[0].height = 2;
-    bake.lights = vec![Light {
-        name: "panel".to_owned(),
-        kind: LightKind::Area,
-        group: Some("bake".to_owned()),
-        mode: None,
-        position: Some([-0.5, 1.5, -0.5]),
-        target: None,
-        direction: Some([0.0, 1.0, 0.0]),
-        color: [1.0, 1.0, 1.0],
-        watts: 10.0,
-        radius: 0.0,
-        spot_size_deg: None,
-        spot_blend: None,
-        range: None,
-        cast_shadows: false,
-        area: Some([1.0, 1.0]),
-    }];
     let raster = raster(&bake, &scene);
     let page = 0_u32;
-    let index = find_texel(&raster, page);
-    let texel = raster.texels[index];
-    let triangle = &raster.triangles[texel.triangle as usize];
     let report = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
     let actual = report.radiance[page as usize];
 
     // Independent NEE-only Monte Carlo of the same one-bounce integral.
-    let set = LightSet::build(&bake, [0.0; 3]);
-    let light = &set.lights[0];
-    let albedo = scene.materials[0].base_color;
-    let ceiling_normal = [0.0, -1.0, 0.0];
-    let floor_normal = [0.0, 1.0, 0.0];
-    let cpu_samples = 262_144_u32;
-    let mut sums = [0.0_f64; 3];
-    let mut accepted = 0_u64;
-    for path in 0..cpu_samples {
-        let Some(weights) = primary_weights(
-            bake.settings.seed,
-            raster.width,
-            raster.height,
-            page,
-            triangle.uvs,
-            path,
-            cpu_samples,
-        ) else {
-            continue;
-        };
-        accepted += 1;
-        let point = triangle_point(&triangle.positions, weights);
-        let mut rng = Random::new(sample_state(0x00C0_FFEE, path));
-        let (direction, _) = tandoor_core::light::sample_cosine_hemisphere(
-            floor_normal,
-            rng.uniform(),
-            rng.uniform(),
-        );
-        if direction[1] <= 1e-6 || direction[1].is_nan() {
-            continue;
-        }
-        let t = (height - point[1]) / direction[1];
-        if t <= 0.0 || t.is_nan() {
-            continue;
-        }
-        let hit = add(point, mul(direction, t));
-        let Some(sample) = light.sample(hit, ceiling_normal, rng.uniform(), rng.uniform(), false)
-        else {
-            continue;
-        };
-        let contribution = light.sampled_contribution_over_pi(hit, ceiling_normal, &sample);
-        for channel in 0..3 {
-            sums[channel] += f64::from(albedo[channel]) * f64::from(contribution[channel]);
-        }
-    }
-    assert!(accepted > u64::from(cpu_samples) * 9 / 10);
-    let expected = sums.map(|sum| (sum / accepted as f64) as f32);
+    let expected = finite_emitter_nee_reference(
+        &bake,
+        &raster,
+        page,
+        height,
+        scene.materials[0].base_color,
+        262_144_u32,
+    );
     for channel in 0..3 {
         let tolerance = (expected[channel] * 0.04).max(1e-4);
         assert!(
             (actual[channel] - expected[channel]).abs() <= tolerance,
             "channel {channel}: GPU {actual:?} against NEE-only reference {expected:?}"
         );
+    }
+}
+
+#[test]
+fn a_legacy_glossy_limit_keeps_the_forward_hit() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the glossy limit run: no GPU adapter is available");
+        return;
+    };
+    // A metal ceiling sends its glossy continuation toward the lamp below it.
+    // With no glossy depth left the emitter-only leg still samples the same
+    // continuation and counts its forward hit, so the page equals the run with
+    // room for one more glossy bounce.
+    let mut scene = thin_ceiling_scene(2.0);
+    let mut metal = white_material();
+    metal.name = "metal".to_owned();
+    metal.base_color = [0.8; 3];
+    metal.metallic = 1.0;
+    metal.roughness = 1.0;
+    scene.materials.push(metal);
+    scene.meshes[1].material = 1;
+    let samples = 32_768_u32;
+    let mut limited = finite_lamp_bake(samples);
+    // A broad lamp gives the glossy continuation a large target to meet.
+    limited.lights[0].area = Some([4.0, 4.0]);
+    limited.settings.bounces = 1;
+    limited.settings.diffuse_bounces = 1;
+    limited.settings.glossy_bounces = 0;
+    let mut open = limited.clone();
+    open.settings.glossy_bounces = 1;
+    let raster = raster(&limited, &scene);
+    let page = 0_u32;
+    let _ = find_texel(&raster, page);
+    let lights = limited
+        .lights_for_page(&limited.pages[0])
+        .expect("page lights");
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &limited,
+        page_name: limited.pages[0].name.as_str(),
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+        rows: None,
+    };
+    let debug = DebugInputs {
+        texels: &[page],
+        path_limit: samples,
+        record_limit: samples,
+    };
+    let (report, dump) =
+        trace_page_debug(&device, &queue, &inputs, samples, true, &debug, |_, _| true)
+            .expect("debug trace");
+    let left = report.radiance[page as usize];
+    // The debug records hold each path's NEE value; the page above that NEE
+    // average is the forward-hit contribution the emitter-only leg adds.
+    let stride = DEBUG_STRIDE as usize;
+    let mut nee = 0.0_f64;
+    for record in dump.records.chunks_exact(stride) {
+        if record[0] == page as f32 && record[2] == 0.0 {
+            nee += f64::from(record[21]);
+        }
+    }
+    let nee_average = (nee / f64::from(samples)) as f32;
+    assert!(
+        left[0] > nee_average * 1.05,
+        "the glossy continuation must add a forward hit: {} against NEE {nee_average}",
+        left[0]
+    );
+    let right =
+        trace(&device, &queue, &open, &scene, &raster, samples, true, None).radiance[page as usize];
+    assert!(
+        right[0] > 1e-4,
+        "the glossy fixture must carry light: {right:?}"
+    );
+    assert_page_agrees(left, right, "legacy glossy limit");
+}
+
+#[test]
+fn a_general_closure_limit_keeps_the_forward_hit() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the general limit run: no GPU adapter is available");
+        return;
+    };
+    // A non-neutral specular tint puts the ceiling on the general closure.
+    // With no dielectric or metal layer its only lobe is the same Lambert
+    // diffuse as the legacy closure, so the legacy render and the NEE-only
+    // reference both describe the same integral. The floor is black so the
+    // two-bounce run adds no surface lighting; the two runs differ only in
+    // whether an over-limit continuation is sampled and its forward hit
+    // counted. Without that leg the one-bounce page falls about a fifth below
+    // the NEE-only reference, as the legacy diffuse test also checks.
+    let mut scene = thin_ceiling_scene(2.0);
+    let mut floor = white_material();
+    floor.name = "floor".to_owned();
+    floor.base_color = [0.0; 3];
+    floor.specular_factor = 0.0;
+    let mut general = white_material();
+    general.name = "general".to_owned();
+    general.base_color = [0.8; 3];
+    general.specular_factor = 0.0;
+    general.specular_tint = [0.9, 1.0, 1.0];
+    scene.materials = vec![floor, general];
+    scene.meshes[0].material = 0;
+    scene.meshes[1].material = 1;
+    let samples = 65_536_u32;
+    let mut limited = finite_lamp_bake(samples);
+    limited.settings.bounces = 1;
+    limited.settings.diffuse_bounces = 1;
+    limited.settings.glossy_bounces = 1;
+    let mut open = limited.clone();
+    open.settings.bounces = 2;
+    open.settings.diffuse_bounces = 2;
+    open.settings.glossy_bounces = 2;
+    let raster = raster(&limited, &scene);
+    let page = 0_u32;
+    let _ = find_texel(&raster, page);
+    let left = trace(
+        &device, &queue, &limited, &scene, &raster, samples, true, None,
+    )
+    .radiance[page as usize];
+    let right =
+        trace(&device, &queue, &open, &scene, &raster, samples, true, None).radiance[page as usize];
+    assert!(
+        right[0] > 1e-4,
+        "the general fixture must carry light: {right:?}"
+    );
+    assert_page_agrees(left, right, "general closure limit");
+    let mut legacy_scene = scene.clone();
+    legacy_scene.materials[1].specular_tint = [1.0; 3];
+    let legacy = trace(
+        &device,
+        &queue,
+        &limited,
+        &legacy_scene,
+        &raster,
+        samples,
+        true,
+        None,
+    )
+    .radiance[page as usize];
+    assert_page_agrees(left, legacy, "general against legacy diffuse");
+    let expected =
+        finite_emitter_nee_reference(&limited, &raster, page, 2.0, [0.8; 3], 262_144_u32);
+    for channel in 0..3 {
+        let tolerance = (expected[channel] * 0.04).max(1e-4);
+        assert!(
+            (left[channel] - expected[channel]).abs() <= tolerance,
+            "general closure limit channel {channel}: {} against NEE-only reference {expected:?}",
+            left[channel]
+        );
+    }
+}
+
+#[test]
+fn the_lamp_only_pass_adds_emission_from_an_emissive_surface() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the lamp-emission run: no GPU adapter is available");
+        return;
+    };
+    // The ceiling sends the final continuation back to an emissive general
+    // floor. A terminated path still adds that floor's emission, so the
+    // one-bounce run equals the run that shades the floor as a surface; the
+    // dark floor control shows the fixture reaches it.
+    let mut scene = thin_ceiling_scene(2.0);
+    let mut floor = white_material();
+    floor.name = "emissive".to_owned();
+    floor.base_color = [0.0; 3];
+    floor.specular_factor = 0.0;
+    floor.emissive = [1.0; 3];
+    floor.emission_strength = 4.0;
+    let ceiling = white_material();
+    scene.materials = vec![floor, ceiling];
+    scene.meshes[0].material = 0;
+    scene.meshes[1].material = 1;
+    let samples = 32_768_u32;
+    let mut delta = finite_lamp();
+    delta.name = "delta".to_owned();
+    delta.kind = LightKind::Point;
+    delta.position = Some([-0.1, 1.5, -0.1]);
+    delta.direction = None;
+    delta.area = None;
+    delta.radius = 0.0;
+    delta.watts = 200.0;
+    let page = 0_u32;
+    let mut dark_scene = scene.clone();
+    dark_scene.materials[0].emissive = [0.0; 3];
+    for (label, light) in [("finite", finite_lamp()), ("delta", delta)] {
+        let mut limited = finite_lamp_bake(samples);
+        limited.lights = vec![light];
+        assert_eq!(
+            limited.lights[0].radius == 0.0 && limited.lights[0].area.is_none(),
+            label == "delta",
+            "{label}: the delta light has no finite extent"
+        );
+        limited.settings.bounces = 1;
+        limited.settings.diffuse_bounces = 1;
+        limited.settings.glossy_bounces = 1;
+        let mut deep = limited.clone();
+        deep.settings.bounces = 2;
+        deep.settings.diffuse_bounces = 2;
+        deep.settings.glossy_bounces = 2;
+        let raster = raster(&limited, &scene);
+        let _ = find_texel(&raster, page);
+        let limited_value = trace(
+            &device, &queue, &limited, &scene, &raster, samples, true, None,
+        )
+        .radiance[page as usize];
+        let deep_value = trace(&device, &queue, &deep, &scene, &raster, samples, true, None)
+            .radiance[page as usize];
+        let dark_value = trace(
+            &device,
+            &queue,
+            &deep,
+            &dark_scene,
+            &raster,
+            samples,
+            true,
+            None,
+        )
+        .radiance[page as usize];
+        let gain = deep_value[0] - dark_value[0];
+        assert!(
+            gain > 0.05,
+            "{label}: the final continuation must reach the emissive floor: {deep_value:?} against {dark_value:?}"
+        );
+        assert_page_agrees(limited_value, deep_value, label);
     }
 }
 
