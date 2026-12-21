@@ -186,6 +186,8 @@ struct Uniforms {
     finite_light_count: u32,
     // One when any material slot selects a mip-filtering mode.
     texture_mip_filtering: u32,
+    // One when any scene material has a nonzero emissive colour and strength.
+    has_emissive: u32,
 };
 
 /// The per-texel sample-batch accumulators, one set for each of four kinds.
@@ -7211,8 +7213,13 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
                                     // A subsurface entry has no NEE at this
                                     // surface, so there is no forward strategy
                                     // to pair with; every other lobe samples
-                                    // its continuation for a finite-emitter hit.
-                                    if lobe.kind == 7u || uniforms.finite_light_count == 0u {
+                                    // its continuation for a finite-emitter hit
+                                    // or an emissive surface the emitter-only
+                                    // leg can meet.
+                                    if lobe.kind == 7u
+                                        || (uniforms.finite_light_count == 0u
+                                            && uniforms.has_emissive == 0u)
+                                    {
                                         ended = true;
                                     } else {
                                         terminate_after = true;
@@ -7628,7 +7635,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
                 let lobe_pick = bsdf_rand.z;
                 if specular_pick > 0.0 && lobe_pick < specular_pick {
                     if specular_depth >= uniforms.glossy_bounces {
-                        if uniforms.finite_light_count == 0u {
+                        if uniforms.finite_light_count == 0u && uniforms.has_emissive == 0u {
                             ended = true;
                         } else {
                             terminate_after = true;
@@ -7720,7 +7727,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
                     let diffuse_pick = 1.0 - specular_pick;
                     if diffuse_pick > 0.0 {
                         if diffuse_depth >= uniforms.diffuse_bounces {
-                            if uniforms.finite_light_count == 0u {
+                            if uniforms.finite_light_count == 0u && uniforms.has_emissive == 0u {
                                 ended = true;
                             } else {
                                 terminate_after = true;

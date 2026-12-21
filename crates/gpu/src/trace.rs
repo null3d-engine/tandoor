@@ -602,6 +602,8 @@ struct Uniforms {
     finite_light_count: u32,
     /// One when any material slot selects a mip-filtering mode.
     texture_mip_filtering: u32,
+    /// One when any scene material has a nonzero emissive colour and strength.
+    has_emissive: u32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -1291,6 +1293,7 @@ fn trace_page_batched(
                     direct_tree_root: trace.direct_tree_root,
                     finite_light_count: trace.finite_light_count,
                     texture_mip_filtering: u32::from(trace.texture_mip_filtering),
+                    has_emissive: u32::from(trace.has_emissive),
                 };
 
                 gpu_scope(device, "a trace dispatch", || {
@@ -1722,6 +1725,7 @@ fn trace_direction(
                 direct_tree_root: NO_TREE_ROOT,
                 finite_light_count: 0,
                 texture_mip_filtering: 0,
+                has_emissive: 0,
             };
             expected += (chunk_end - chunk_start) as u64;
 
@@ -2028,6 +2032,8 @@ struct GpuTrace {
     finite_light_count: u32,
     /// True when any material slot selects a mip-filtering mode.
     texture_mip_filtering: bool,
+    /// True when any scene material has a nonzero emissive colour and strength.
+    has_emissive: bool,
     /// The direction page's valid texels, or an empty placeholder.
     direction_texels: Buffer,
     /// The direction lights, or an empty placeholder.
@@ -2106,6 +2112,7 @@ impl GpuTrace {
         let textures = upload_textures(device, queue, inputs.scene)?;
         let textures_memory = texture_memory(inputs.scene)?;
         let texture_mip_filtering = scene_uses_mip_filtering(inputs.scene);
+        let has_emissive = scene_has_emission(inputs.scene);
         let materials = material_records(inputs.scene, &textures);
         let tables = light_records(
             inputs.lights,
@@ -2367,6 +2374,7 @@ impl GpuTrace {
                 })
                 .count() as u32,
             texture_mip_filtering,
+            has_emissive,
             direction_texels,
             direction_lights,
             direction_count: direction_records.len() as u32,
@@ -3888,6 +3896,15 @@ fn mip_chain_bytes(side: u32, mip_levels: u32, layers: u32) -> u64 {
         texels += level_side * level_side;
     }
     texels * 4 * u64::from(layers)
+}
+
+/// True when any scene material can emit light: its emissive colour factor
+/// and its strength are both nonzero. An emissive texture multiplies the
+/// factor, so a zero factor stays dark.
+fn scene_has_emission(scene: &Scene) -> bool {
+    scene.materials.iter().any(|material| {
+        material.emission_strength != 0.0 && material.emissive.iter().any(|channel| *channel != 0.0)
+    })
 }
 
 /// True when any material slot selects a mip-filtering mode.
@@ -6155,6 +6172,11 @@ mod tests {
                 source.matches("terminate_after = true;").count(),
                 3,
                 "the general and legacy continuations each set the emitter-only leg"
+            );
+            assert_eq!(
+                source.matches("uniforms.has_emissive == 0u").count(),
+                3,
+                "the emitter-only leg runs for finite lights or emissive materials"
             );
         }
     }
