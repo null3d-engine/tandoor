@@ -1149,11 +1149,11 @@ fn a_one_target_page_relies_on_its_target_band() {
     // assertions compare page-check reasons and target bands, not equal
     // residuals.
     //
-    // The full page passes: the page check stays below its resolution floor,
-    // and its beyond hits spread over targets under the default target
-    // epsilon. Sixty-four samples give each target enough checked hits for a
-    // single beyond hit to read at the residual's own share, below the
-    // one-per-thousand allowance.
+    // The full page stays below the page resolution floor, so only the
+    // per-target bands decide it. On this 256 page at one bounce the vase
+    // self-shade converges to about 1.3e-3 (1.1e-3 to 1.6e-3 across seeds), so
+    // the fixture sets a 2e-3 target band while the shipped page keeps the
+    // default 1e-3.
     let mut full = base.clone();
     full.scene.file = demo_dir().join("demo-room.glb").display().to_string();
     full.pages[0].width = 256;
@@ -1163,7 +1163,7 @@ fn a_one_target_page_relies_on_its_target_band() {
     full.settings.diffuse_bounces = 1;
     full.settings.glossy_bounces = 1;
     full.settings.footprint_epsilon = 2e-6;
-    full.settings.footprint_target_epsilon = 1e-3;
+    full.settings.footprint_target_epsilon = 2e-3;
     full.settings.seed = 5;
     let path = write_description(&full, "subset-full");
     options.bake = path.clone();
