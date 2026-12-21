@@ -1150,10 +1150,11 @@ fn a_one_target_page_relies_on_its_target_band() {
     // residuals.
     //
     // The full page stays below the page resolution floor, so only the
-    // per-target bands decide it. On this 256 page at one bounce the vase
-    // self-shade converges to about 1.3e-3 (1.1e-3 to 1.6e-3 across seeds), so
-    // the fixture sets a 2e-3 target band while the shipped page keeps the
-    // default 1e-3.
+    // per-target bands decide it. Seed 5 converges to about 1.3e-3
+    // (1.07e-3 to 1.58e-3 over 16 to 128 samples); across the eight seeded
+    // new-sampler runs the worst target spans 6.75e-4 to 1.61e-3, and the old
+    // sampler reached 2.11e-3 on another seed. The fixture sets a 2e-3 target
+    // band for its fixed seed while the shipped page keeps the default 1e-3.
     let mut full = base.clone();
     full.scene.file = demo_dir().join("demo-room.glb").display().to_string();
     full.pages[0].width = 256;
