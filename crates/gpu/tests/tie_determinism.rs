@@ -231,6 +231,12 @@ fn assert_same_hit(label: &str, left: &Hits, right: &Hits) {
         (None, None, None, None) => {}
         _ => panic!("{label}: the paths disagree on a hit against a miss"),
     }
+    for (order, hits) in [("forward", left), ("reversed", right)] {
+        assert_eq!(
+            hits.hardware.triangle, hits.software.triangle,
+            "{label}: {order} hardware and software chose different triangles"
+        );
+    }
 }
 
 fn ray(origin: [f32; 3], direction: [f32; 3]) -> ProbeRay {

@@ -877,14 +877,22 @@ fn software_trace(
                     continue;
                 }
                 let result = intersect_triangle_from(origin, direction, triangle, t_min);
-                if result.hit != 0u && result.t < best_t {
-                    // A shadow hit at exactly zero distance is a coincident
-                    // sheet at the ray origin; the hardware ray query ignores
-                    // it, even when the sheet is not the excluded source. Keep
-                    // every positive distance, however small.
-                    if reject_zero_distance && result.t <= 0.0 {
-                        continue;
-                    }
+                if result.hit == 0u {
+                    continue;
+                }
+                // A shadow hit at exactly zero distance is a coincident sheet
+                // at the ray origin; the hardware ray query ignores it, even
+                // when the sheet is not the excluded source. Keep every
+                // positive distance, however small.
+                if reject_zero_distance && result.t <= 0.0 {
+                    continue;
+                }
+                // An exact distance tie takes the lowest flat triangle id, as
+                // the hardware tie window chooses, so a software fallback
+                // returns the same surface.
+                if result.t < best_t
+                    || (result.t == best_t && best.hit != 0u && triangle_id < best.triangle)
+                {
                     best_t = result.t;
                     best = Hit(1u, triangle_id, result.bary, result.front);
                 }
@@ -6667,6 +6675,51 @@ fn general_nee(
     return sum;
 }
 
+/// The general closure of a surface hit, with its tangent frame taken from
+/// the hit triangle's material coordinates. The surface shading path and the
+/// emitter-only pass share this setup so emission keeps one weighting.
+fn surface_general_closure(
+    material: Material,
+    principled: PrincipledSample,
+    triangle: Triangle,
+    hit: Hit,
+    hit_normal: vec3f,
+    face_normal: vec3f,
+    direction: vec3f,
+    specular_transport: bool,
+    wavelength_um: f32,
+    diffuse_ancestor: bool,
+) -> GeneralClosure {
+    let dp1 = triangle.p1.xyz - triangle.p0.xyz;
+    let dp2 = triangle.p2.xyz - triangle.p0.xyz;
+    let duv1 = triangle.uv1.zw - triangle.uv0.zw;
+    let duv2 = triangle.uv2.zw - triangle.uv0.zw;
+    let determinant = duv1.x * duv2.y - duv1.y * duv2.x;
+    var tangent = gmake_orthonormals(hit_normal)[0];
+    var has_tangent = false;
+    if abs(determinant) > 1.0e-12 {
+        let candidate = (dp1 * duv2.y - dp2 * duv1.y) / determinant;
+        if dot(candidate, candidate) > 1.0e-20 {
+            tangent = normalize(candidate);
+            has_tangent = true;
+        }
+    }
+    return general_closure(
+        material,
+        principled,
+        1.0,
+        hit_normal,
+        face_normal,
+        -direction,
+        tangent,
+        has_tangent,
+        hit.front_face == 0u,
+        specular_transport,
+        wavelength_um,
+        diffuse_ancestor,
+    );
+}
+
 fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3f {
     let root = uniforms.light_tree_root;
     if root == NO_TREE_ROOT || uniforms.light_count == 0u {
@@ -6871,6 +6924,62 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
                         ) < alpha;
                     }
                     if lamp_surface {
+                        // A terminated path still adds the emission of an
+                        // emissive surface it meets, weighted like the surface
+                        // path below but with no BSDF sample or light sample.
+                        if material_is_general(material) {
+                            let principled = material_principled(material, material_uv, hit_uv_derivatives);
+                            if !wavelength_ready
+                                && principled.transmission_weight > CLOSURE_WEIGHT_CUTOFF
+                                && !principled.thin_wall
+                                && principled.dispersion_scale > 0.0
+                                && principled.dispersion_abbe > 0.0
+                            {
+                                let sampled_wavelength = gsample_wavelength(wavelength_rand);
+                                path_wavelength = sampled_wavelength.wavelength;
+                                path_wavelength_weight = gdispersion_weight(
+                                    sampled_wavelength.wavelength,
+                                    sampled_wavelength.probability,
+                                );
+                                wavelength_ready = true;
+                            }
+                            let closure = surface_general_closure(
+                                material,
+                                principled,
+                                triangle,
+                                hit,
+                                hit_normal,
+                                face_normal,
+                                direction,
+                                uniforms.specular_transport != 0u,
+                                path_wavelength,
+                                diffuse_depth > 0u,
+                            );
+                            var dispersion_multiplier = vec3f(1.0);
+                            if closure.has_dispersion && !spectral {
+                                spectral = true;
+                                if !wavelength_ready {
+                                    let sampled_wavelength = gsample_wavelength(wavelength_rand);
+                                    path_wavelength = sampled_wavelength.wavelength;
+                                    path_wavelength_weight = gdispersion_weight(
+                                        sampled_wavelength.wavelength,
+                                        sampled_wavelength.probability,
+                                    );
+                                    wavelength_ready = true;
+                                }
+                                dispersion_multiplier = path_wavelength_weight;
+                            }
+                            let emitted = clamp_contribution(
+                                throughput * dispersion_multiplier * closure.emission,
+                            );
+                            if any(emitted > vec3f(0.0)) {
+                                if uniforms.batched != 0u {
+                                    batch_sums[batch_slot] = batch_sums[batch_slot] + vec4f(emitted, 0.0);
+                                } else {
+                                    total_sum = total_sum + emitted;
+                                }
+                            }
+                        }
                         ended = true;
                         break;
                     }
@@ -6923,20 +7032,6 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
 
                 let view = -direction;
                 if material_is_general(material) {
-                    let dp1 = triangle.p1.xyz - triangle.p0.xyz;
-                    let dp2 = triangle.p2.xyz - triangle.p0.xyz;
-                    let duv1 = triangle.uv1.zw - triangle.uv0.zw;
-                    let duv2 = triangle.uv2.zw - triangle.uv0.zw;
-                    let determinant = duv1.x * duv2.y - duv1.y * duv2.x;
-                    var tangent = gmake_orthonormals(hit_normal)[0];
-                    var has_tangent = false;
-                    if abs(determinant) > 1.0e-12 {
-                        let candidate = (dp1 * duv2.y - dp2 * duv1.y) / determinant;
-                        if dot(candidate, candidate) > 1.0e-20 {
-                            tangent = normalize(candidate);
-                            has_tangent = true;
-                        }
-                    }
                     let principled = material_principled(material, material_uv, hit_uv_derivatives);
                     if !wavelength_ready
                         && principled.transmission_weight > CLOSURE_WEIGHT_CUTOFF
@@ -6952,16 +7047,14 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
                         );
                         wavelength_ready = true;
                     }
-                    let closure = general_closure(
+                    let closure = surface_general_closure(
                         material,
                         principled,
-                        1.0,
+                        triangle,
+                        hit,
                         hit_normal,
                         face_normal,
-                        view,
-                        tangent,
-                        has_tangent,
-                        hit.front_face == 0u,
+                        direction,
                         uniforms.specular_transport != 0u,
                         path_wavelength,
                         diffuse_depth > 0u,
