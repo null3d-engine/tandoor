@@ -104,7 +104,6 @@ fn compile(
 }
 
 const TEXTURE_STUBS: &[(&str, &str)] = &[
-    ("sample_bilinear", "return vec4f(1.0);"),
     ("sample_layer_level", "return vec4f(1.0);"),
     ("sample_nearest_layer", "return vec4f(1.0);"),
     ("sample_trilinear_levels", "return vec4f(1.0);"),
@@ -114,9 +113,6 @@ const TEXTURE_STUBS: &[(&str, &str)] = &[
     ("sample_base_encoded_filtered", "return vec4f(1.0);"),
     ("sample_base_filtered", "return vec4f(1.0);"),
     ("sample_metallic_filtered", "return vec4f(1.0);"),
-    ("sample_base_encoded", "return vec4f(1.0);"),
-    ("sample_base", "return vec4f(1.0);"),
-    ("sample_metallic", "return vec4f(1.0);"),
     ("bucket_dimensions", "return vec2<u32>(1u);"),
     ("load_bucket_texel", "return vec4f(1.0);"),
     (
