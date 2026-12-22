@@ -586,156 +586,24 @@ fn select_shader_features(source: &str, features: ShaderFeatures) -> String {
     output
 }
 
-/// Temporary CI probe: replace the general closure body with hand-built forms.
+/// Temporary CI probe: the specialized demo shader source.
 #[doc(hidden)]
 pub fn debug_feature_shader_sources(software: bool) -> Vec<(String, String)> {
-    fn replace_function(source: &str, name: &str, body: &str) -> String {
-        let needle = format!("fn {name}(");
-        let start = source.find(&needle).expect("the function exists");
-        let bytes = source.as_bytes();
-        let mut i = start + needle.len();
-        let mut parens = 1usize;
-        while parens > 0 {
-            match bytes[i] {
-                b'(' => parens += 1,
-                b')' => parens -= 1,
-                _ => {}
-            }
-            i += 1;
-        }
-        while bytes[i] != b'{' {
-            i += 1;
-        }
-        let open = i;
-        let mut depth = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            match bytes[i] {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let mut out = String::with_capacity(source.len());
-                        out.push_str(&source[..=open]);
-                        out.push(' ');
-                        out.push_str(body);
-                        out.push(' ');
-                        out.push_str(&source[i..]);
-                        return out;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        panic!("unterminated function {name}");
-    }
-    fn function_body(source: &str, name: &str) -> String {
-        let needle = format!("fn {name}(");
-        let start = source.find(&needle).expect("the function exists");
-        let bytes = source.as_bytes();
-        let mut i = start + needle.len();
-        let mut parens = 1usize;
-        while parens > 0 {
-            match bytes[i] {
-                b'(' => parens += 1,
-                b')' => parens -= 1,
-                _ => {}
-            }
-            i += 1;
-        }
-        while bytes[i] != b'{' {
-            i += 1;
-        }
-        let open = i;
-        let mut depth = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            match bytes[i] {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return source[open + 1..i].trim().to_owned();
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        panic!("unterminated function {name}");
-    }
     let raw = shader_variant_source(software);
-    let base = select_shader_features(
-        &raw,
-        ShaderFeatures {
-            general: true,
-            ..ShaderFeatures::default()
-        },
-    );
-    let body = function_body(&base, "general_closure");
-    let metal_start = body.find("// Metallic component.").expect("metal marker");
-    let dielectric_start = body
-        .find("// Dielectric specular component.")
-        .expect("dielectric marker");
-    let subsurface_start = body
-        .find("// Subsurface component.")
-        .expect("subsurface marker");
-    let diffuse_start = body.find("// Diffuse component.").expect("diffuse marker");
-    let init = &body[..metal_start];
-    let metal = &body[metal_start..dielectric_start];
-    let dielectric = &body[dielectric_start..subsurface_start];
-    let diffuse_setup = &body[subsurface_start..diffuse_start];
-    let diffuse = &body[diffuse_start..];
-    let mut variants = vec![
-        ("I_full", body.clone()),
-        ("J_init_only", format!("{init}\n return c;")),
-        ("K_metal_only", format!("{init}\n {metal}\n return c;")),
-        (
-            "L_dielectric_only",
-            format!("{init}\n {dielectric}\n return c;"),
-        ),
-        (
-            "M_diffuse_only",
-            format!("{init}\n var metal_estimate = vec3f(0.0);\n {diffuse_setup}\n {diffuse}"),
-        ),
-        (
-            "N_no_metal",
-            format!(
-                "{init}\n var metal_estimate = vec3f(0.0);\n {dielectric}\n {diffuse_setup}\n {diffuse}"
-            ),
-        ),
-        (
-            "O_no_dielectric",
-            format!("{init}\n {metal}\n {diffuse_setup}\n {diffuse}"),
-        ),
-        (
-            "P_no_diffuse",
-            format!(
-                "{init}\n {metal}\n {dielectric}\n {diffuse_setup}\n let diffuse_weight = base_color * ((1.0 - subsurface_weight) * weight); c.diffuse_albedo = diffuse_weight; c.diffuse_sample_weight = average3(diffuse_weight); c.stack_weight = weight; c.specular_energy = vec3f(c.dielectric_layer_albedo) + c.metal_weight * metal_estimate; c.total_sample_weight = 0.0; return c;"
-            ),
-        ),
-    ];
-    variants
-        .drain(..)
-        .map(|(label, body)| {
-            (
-                label.to_owned(),
-                replace_function(&base, "general_closure", &body),
-            )
-        })
-        .collect()
+    let features = ShaderFeatures {
+        general: true,
+        coat: true,
+        transmission: true,
+        textures: true,
+        filter_modes: 0b0001,
+        ..ShaderFeatures::default()
+    };
+    vec![(
+        "demo_level0".to_owned(),
+        select_shader_features(&raw, features),
+    )]
 }
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuTriangle {

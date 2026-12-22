@@ -15,5 +15,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 exr.workspace = true
-naga = { version = "=30.0.2", features = ["wgsl-in"] }
+naga = { version = "=30.0.2", features = ["wgsl-in", "msl-out"] }
 wgpu.workspace = true
+pollster.workspace = true

@@ -1482,6 +1482,7 @@ dependencies = [
  "anyhow",
  "exr",
  "naga",
+ "pollster",
  "serde_json",
  "tandoor-core",
  "tandoor-gpu",
