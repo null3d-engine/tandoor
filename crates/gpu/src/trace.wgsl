@@ -697,10 +697,12 @@ fn path_rng_4d(index: u32, dimension: u32) -> vec4f {
     );
 }
 
+// #if SUBSURFACE
 /// The dimension offset Cycles uses for a subsurface random walk.
 fn subsurface_walk_offset(offset: u32) -> u32 {
     return hash_hp_seeded_uint(offset, 0xdeadbeefu) & ~3u;
 }
+// #endif
 
 
 /// The spot cone's attenuation, as Cycles computes it. A zero width is a hard
@@ -2746,6 +2748,7 @@ fn zero_derivatives() -> UvDerivatives {
     return UvDerivatives(vec2f(0.0), vec2f(0.0));
 }
 
+// #if MIP_FILTERING
 /// Apply a texture transform's linear part to UV derivatives.
 fn transform_derivatives(transform: vec4f, scale: vec4f, derivatives: UvDerivatives) -> UvDerivatives {
     let cosine = transform.z;
@@ -2765,6 +2768,7 @@ fn transform_derivatives(transform: vec4f, scale: vec4f, derivatives: UvDerivati
         ),
     );
 }
+// #endif
 
 /// The last mip level index of an image.
 fn image_max_level(width: u32, height: u32) -> u32 {
@@ -2788,6 +2792,7 @@ fn isotropic_flevel(du: vec2f, dv: vec2f, width: f32, height: f32, mip_bias: f32
     return 0.5 * log2(max_sq) + mip_bias;
 }
 
+// #if FILTER_ANISOTROPIC
 /// The Cycles tiled-image mip level, with the hard sixteen-to-one clamp.
 fn cycles_anisotropic_flevel(
     du: vec2f,
@@ -2807,6 +2812,7 @@ fn cycles_anisotropic_flevel(
     }
     return 0.5 * log2(clamped) + mip_bias;
 }
+// #endif
 
 /// One bilinear sample of one mip level of an image inside a bucket layer.
 fn sample_layer_level(
@@ -2853,6 +2859,7 @@ fn sample_layer_level(
     return mix(low, high, fraction_y);
 }
 
+// #if FILTER_NEAREST
 /// One point sample of the stored level-zero image inside a bucket layer.
 fn sample_nearest_layer(
     role: u32,
@@ -2875,6 +2882,7 @@ fn sample_nearest_layer(
     let iy = wrap_tap(floor(y), height, (packed_wrap >> 8u) & 0xFFu);
     return load_bucket_texel(role, bucket, origin + vec2<i32>(ix, iy), layer, 0);
 }
+// #endif
 
 /// Sample a mip chain trilinearly at one continuous level.
 fn sample_trilinear_levels(
@@ -2911,6 +2919,7 @@ fn sample_trilinear_levels(
     return mix(low_sample, high_sample, weight);
 }
 
+// #if FILTER_TRILINEAR
 /// Sample one image with trilinear mip filtering.
 fn sample_trilinear_layer(
     role: u32,
@@ -2944,7 +2953,9 @@ fn sample_trilinear_layer(
         max_level,
     );
 }
+// #endif
 
+// #if FILTER_ANISOTROPIC
 /// Sample one image with anisotropic filtering along the major UV axis.
 fn sample_anisotropic_layer(
     role: u32,
@@ -3006,6 +3017,7 @@ fn sample_anisotropic_layer(
     }
     return total / f32(taps);
 }
+// #endif
 
 /// Sample one bucket array with a slot's resolved filter_mode mode.
 fn sample_filtered_layer(
@@ -3083,6 +3095,7 @@ struct GSheenLtc {
     bitangent: vec3f,
     valid: bool,
 };
+// #if SHEEN
 fn sheen_eval_local_g(a: f32, b: f32, local: vec3f) -> f32 {
     let proj = a * local.x + b * local.z;
     let len_sq = proj * proj + (a * local.y) * (a * local.y) + local.z * local.z;
@@ -3092,6 +3105,8 @@ fn sheen_eval_local_g(a: f32, b: f32, local: vec3f) -> f32 {
     let ratio = a / len_sq;
     return (1.0 / PI) * max(local.z, 0.0) * ratio * ratio;
 }
+// #endif
+// #if SHEEN
 fn gsheen_setup(normal: vec3f, view: vec3f, roughness: f32) -> GSheenLtc {
     let rough = clamp(roughness, 1.0e-3, 1.0);
     var basis = gmake_orthonormals(normal);
@@ -3108,6 +3123,7 @@ fn gsheen_setup(normal: vec3f, view: vec3f, roughness: f32) -> GSheenLtc {
     let valid = abs(table.x) >= 1.0e-5 && table.z >= 1.0e-5;
     return GSheenLtc(table.x, table.y, table.z, normal, basis[0], basis[1], valid);
 }
+// #endif
 struct GOrenParam { roughness: f32, a: f32, b: f32, multiscatter: vec3f }
 fn oren_g_g(cos_theta: f32) -> f32 {
     if cos_theta < 1.0e-6 {
@@ -3451,11 +3467,13 @@ fn micro_estimate_coat(bsdf: GMicroBsdf, wi: vec3f) -> vec3f {
     return vec3f(f.x);
 }
 
+// #if GENERAL_METAL
 fn micro_estimate_metal(bsdf: GMicroBsdf, wi: vec3f) -> vec3f {
     let cos_ni = dot(bsdf.normal, wi);
     let s = ggx_metal_interpolation(micro_roughness_index(bsdf), cos_ni);
     return bsdf.f0 + (vec3f(1.0) - bsdf.f0) * s;
 }
+// #endif
 
 fn micro_estimate_film(
     bsdf: GMicroBsdf,
@@ -4039,6 +4057,7 @@ fn ggx_glass_energy(roughness: f32, view_cosine: f32, ior: f32) -> vec2f {
     return vec2f(e, e_avg);
 }
 
+// #if SHEEN
 fn sheen_ltc(view_cosine: f32, roughness: f32) -> vec3f {
     let cos_ni = clamp(view_cosine, 0.0, 1.0);
     let rough = clamp(roughness, 0.0, 1.0);
@@ -4048,7 +4067,9 @@ fn sheen_ltc(view_cosine: f32, roughness: f32) -> vec3f {
     let albedo = closure_lookup_2d(cos_ni, rough, TABLE_SHEEN_LTC_OFFSET + 2u * plane, SHEEN_RES, SHEEN_RES);
     return vec3f(a, b, albedo);
 }
+// #endif
 
+// #if THIN_FILM
 fn thin_film_sensitivity(channel: i32, opd: f32) -> vec2f {
     let x = 2.0 * PI * opd / 60000.0;
     let c = u32(channel);
@@ -4056,8 +4077,10 @@ fn thin_film_sensitivity(channel: i32, opd: f32) -> vec2f {
     let im = closure_lookup_1d(x, TABLE_THIN_FILM_CMF_OFFSET + (c + 3u) * THIN_FILM_TABLE_SIZE, THIN_FILM_TABLE_SIZE);
     return vec2f(re, im);
 }
+// #endif
 
 struct GWavelengthSample { wavelength: f32, probability: f32 }
+// #if DISPERSION
 fn gsample_wavelength(rand: f32) -> GWavelengthSample {
     let a = 21.71348444564851;
     let x0 = 0.5554867905834258;
@@ -4069,6 +4092,8 @@ fn gsample_wavelength(rand: f32) -> GWavelengthSample {
     let wavelength = -log(1.0 / r - 1.0) / a + x0;
     return GWavelengthSample(clamp(wavelength, 0.38, 0.78), probability);
 }
+// #endif
+// #if DISPERSION
 fn gwavelength_to_rgb_d65(wavelength: f32) -> vec3f {
     let raw = (wavelength - 0.38) / 0.005;
     let index = floor(raw);
@@ -4098,10 +4123,14 @@ fn gwavelength_to_rgb_d65(wavelength: f32) -> vec3f {
         dot(vec3f(0.0556301, -0.2039770, 1.0569715), xyz),
     );
 }
+// #endif
+// #if DISPERSION
 fn gdispersion_weight(wavelength: f32, probability: f32) -> vec3f {
     let rgb = gwavelength_to_rgb_d65(wavelength);
     return rgb * select(0.0, 1.0 / probability, probability > 0.0);
 }
+// #endif
+// #if DISPERSION
 fn gglass_ior_at_wavelength(ior: f32, inv_abbe: f32, wavelength: f32, backfacing: bool) -> f32 {
     let effective = select(ior, 1.0 / ior, backfacing);
     if inv_abbe == 0.0 {
@@ -4117,6 +4146,7 @@ fn gglass_ior_at_wavelength(ior: f32, inv_abbe: f32, wavelength: f32, backfacing
     let value = a + b / (wavelength * wavelength);
     return select(value, 1.0 / value, backfacing);
 }
+// #endif
 fn gsaturate(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
 fn gsafe_sqrt(x: f32) -> f32 { return sqrt(max(x, 0.0)); }
 fn gsafe_normalize(v: vec3f) -> vec3f {
@@ -4188,7 +4218,9 @@ fn gpow_color(base: vec3f, exponent: f32) -> vec3f {
 }
 
 struct GThinFilm { thickness: f32, ior: f32 }
+// #if THIN_FILM
 fn gthin_film_valid(film: GThinFilm) -> bool { return film.thickness > THINFILM_THICKNESS_CUTOFF; }
+// #endif
 struct GFresnelCoeff { reflectance: vec3f, transmittance: vec3f }
 fn gfresnel_coeff(reflectance: vec3f, transmittance: vec3f) -> GFresnelCoeff {
     return GFresnelCoeff(reflectance, transmittance);
@@ -4242,6 +4274,7 @@ fn gconductor_fresnel_f82(cosine: f32, f0: vec3f, b: vec3f) -> vec3f {
     let base = clamp(f0, vec3f(0.0), vec3f(1.0));
     return clamp(base + (vec3f(1.0) - base) * s5 - b * cosi * s5 * s, vec3f(0.0), vec3f(1.0));
 }
+// #if GENERAL_METAL
 fn gfresnel_f82tint_b(f0: vec3f, tint: vec3f) -> vec3f {
     let f = 6.0 / 7.0;
     let f5 = f * f * f * f * f;
@@ -4251,14 +4284,20 @@ fn gfresnel_f82tint_b(f0: vec3f, tint: vec3f) -> vec3f {
     let result = schlick * factor * (vec3f(1.0) - clamp(tint, vec3f(0.0), vec3f(1.0)));
     return select(vec3f(0.0), result, any(tint != vec3f(1.0)));
 }
+// #endif
+// #if GENERAL_METAL
 fn gfresnel_f82_fss(f0: vec3f, b: vec3f) -> vec3f {
     let base = clamp(f0, vec3f(0.0), vec3f(1.0));
     return base + (vec3f(1.0) - base) * (1.0 / 21.0) - b * (1.0 / 126.0);
 }
+// #endif
 
+// #if THIN_FILM
 fn gcmul(a: vec2f, b: vec2f) -> vec2f {
     return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
+// #endif
+// #if THIN_FILM
 fn gairy_summation(channel: i32, r12: f32, r23: f32, opd: f32, phasor: vec2f) -> f32 {
     let t121 = 1.0 - r12;
     let r123 = r12 * r23;
@@ -4275,7 +4314,9 @@ fn gairy_summation(channel: i32, r12: f32, r23: f32, opd: f32, phasor: vec2f) ->
     }
     return result;
 }
+// #endif
 struct GDielectricChannel { value: f32, has_cos_t: bool, cos_t: f32 }
+// #if THIN_FILM
 fn gthin_film_dielectric_channel(
     channel: i32, ambient_ior: f32, film: GThinFilm, substrate_n: f32, cos_i: f32
 ) -> GDielectricChannel {
@@ -4295,19 +4336,25 @@ fn gthin_film_dielectric_channel(
     let r_p = gairy_summation(channel, top.r_p, bottom.r_p, opd, phasor_p);
     return GDielectricChannel(gsaturate(0.5 * (r_s + r_p)), true, bottom.cos_t);
 }
+// #endif
+// #if THIN_FILM
 fn gfresnel_f82_b_scalar(f0: f32, f82: f32) -> f32 {
     let f = 6.0 / 7.0;
     let f5 = f * f * f * f * f;
     let schlick = f0 + (1.0 - f0) * f5;
     return (7.0 / (f5 * f)) * (schlick - f82);
 }
+// #endif
+// #if THIN_FILM
 fn gfresnel_f82_scalar(cosi: f32, f0: f32, b: f32) -> f32 {
     let s = gsaturate(1.0 - cosi);
     let s5 = s * s * s * s * s;
     let schlick = f0 + (1.0 - f0) * s5;
     return clamp(schlick - b * cosi * s5 * s, 0.0, 1.0);
 }
+// #endif
 struct GConductorPolarized { r_s: f32, r_p: f32, phasor_s: vec2f, phasor_p: vec2f }
+// #if THIN_FILM
 fn gfresnel_conductor_polarized(cosi: f32, ambient_ior: f32, eta2: f32, k2: f32, f82: f32) -> GConductorPolarized {
     let eta1 = ambient_ior;
     let eta1_sq = eta1 * eta1;
@@ -4346,6 +4393,8 @@ fn gfresnel_conductor_polarized(cosi: f32, ambient_ior: f32, eta2: f32, k2: f32,
     let phasor_p = select(vec2f(1.0, 0.0), vec2f(re_p / mag_p, im_p / mag_p), mag_p != 0.0);
     return GConductorPolarized(r_s, r_p, phasor_s, phasor_p);
 }
+// #endif
+// #if THIN_FILM
 fn gthin_film_conductor_channel(
     channel: i32, ambient_ior: f32, film: GThinFilm, substrate_n: f32, substrate_k: f32, f82: f32, cos_i: f32
 ) -> f32 {
@@ -4362,7 +4411,9 @@ fn gthin_film_conductor_channel(
     let r_p = gairy_summation(channel, top.r_p, bottom.r_p, opd, phasor_p);
     return gsaturate(0.5 * (r_s + r_p));
 }
+// #endif
 struct GConductorNk { n: vec3f, k: vec3f, g: vec3f }
+// #if THIN_FILM
 fn gconductor_nk_from_f0_f82(f0: vec3f, b: vec3f) -> GConductorNk {
     var n_out = vec3f(0.0);
     var k_out = vec3f(0.0);
@@ -4386,6 +4437,7 @@ fn gconductor_nk_from_f0_f82(f0: vec3f, b: vec3f) -> GConductorNk {
     }
     return GConductorNk(n_out, k_out, g_out);
 }
+// #endif
 struct GFresnelRgb { value: vec3f, has_cos_t: bool, cos_t: f32 }
 fn ggeneralized_schlick_rgb(cosine: f32, ior: f32, f0: vec3f, f90: vec3f, film: GThinFilm) -> GFresnelRgb {
     // #if THIN_FILM
@@ -4418,14 +4470,19 @@ fn ggeneralized_schlick_rgb(cosine: f32, ior: f32, f0: vec3f, f90: vec3f, film: 
     let s = select(0.0, gsaturate((f.x - f0_real) / denominator), denominator != 0.0);
     return GFresnelRgb(f0 + (f90 - f0) * s, f.y > 0.5, f.z);
 }
+// #if COAT_TINT
 fn gslab_color_at_angle(color: vec3f, cos_theta_i: f32, ior: f32) -> vec3f {
     let denominator = ior * ior - (1.0 - cos_theta_i * cos_theta_i);
     let optical_depth = select(0.0, ior / sqrt(denominator), denominator > 0.0);
     return gpow_color(color, optical_depth);
 }
+// #endif
+// #if THIN_WALL
 fn gthin_glass_transmission_alpha(alpha: f32, eta: f32) -> f32 {
     return gsaturate(alpha * 3.4 * (eta - 1.0) * (eta - 0.5) * (eta - 0.5) / (eta * eta * eta));
 }
+// #endif
+// #if THIN_WALL
 fn gthin_glass_fresnel(ior: f32, specular_tint: vec3f, trans_tint: vec3f, film: GThinFilm, cos_i: f32) -> GFresnelCoeff {
     let f0 = specular_tint * f0_from_ior(ior);
     let front_f = ggeneralized_schlick_rgb(cos_i, ior, f0, vec3f(1.0), film);
@@ -4455,6 +4512,7 @@ fn gthin_glass_fresnel(ior: f32, specular_tint: vec3f, trans_tint: vec3f, film: 
     let reflectance = front.reflectance + transmittance * back.reflectance * color;
     return GFresnelCoeff(reflectance, transmittance);
 }
+// #endif
 
 fn f0_from_ior(ior: f32) -> f32 {
     let ratio = (ior - 1.0) / (ior + 1.0);
@@ -4630,6 +4688,7 @@ fn empty_closure() -> GeneralClosure {
 fn gclamp_color(value: vec3f, upper: vec3f) -> vec3f {
     return clamp(value, vec3f(0.0), max(upper, vec3f(0.0)));
 }
+// #if ANISOTROPY
 fn grotate_around_axis(p: vec3f, axis: vec3f, angle: f32) -> vec3f {
     let c = cos(angle);
     let s = sin(angle);
@@ -4646,6 +4705,7 @@ fn grotate_around_axis(p: vec3f, axis: vec3f, angle: f32) -> vec3f {
             + (c + om * axis.z * axis.z) * p.z,
     );
 }
+// #endif
 fn gvalid_reflection_normal(geometric: vec3f, view: vec3f, n: vec3f) -> vec3f {
     let diff = geometric - n;
     if dot(diff, diff) < 1.0e-12 {
@@ -4661,10 +4721,13 @@ struct GSubsurfaceSetup {
     normal: vec3f,
     radius: vec3f,
 };
+// #if SUBSURFACE
 fn gdipole_rd(alpha_prime: f32, fourthird_a: f32) -> f32 {
     let s = sqrt(3.0 * (1.0 - alpha_prime));
     return 0.5 * alpha_prime * (1.0 + exp(-fourthird_a * s)) * exp(-s);
 }
+// #endif
+// #if SUBSURFACE
 fn gdipole_alpha_prime(rd: f32, fourthird_a: f32) -> f32 {
     if rd < 1.0e-4 {
         return 0.0;
@@ -4685,6 +4748,8 @@ fn gdipole_alpha_prime(rd: f32, fourthird_a: f32) -> f32 {
     }
     return xmid;
 }
+// #endif
+// #if SUBSURFACE
 fn gsubsurface_setup(
     method: u32, closure_weight: vec3f, radius_in: vec3f, scale: f32,
     clamped_base: vec3f, normal: vec3f, roughness: f32, ior_in: f32,
@@ -4730,6 +4795,7 @@ fn gsubsurface_setup(
     }
     return GSubsurfaceSetup(weight, diffuse_weight, channels, sample_weight, normal, radius);
 }
+// #endif
 
 fn general_closure(
     material: Material, sample: PrincipledSample, alpha: f32,
@@ -5447,6 +5513,7 @@ struct PrimaryDifferentials {
     d_p_compact: f32,
 }
 
+// #if MIP_FILTERING
 /// Map the primary light-map texel footprint to material UV derivatives.
 ///
 /// One page texel step in light-map UV space maps through the triangle's
@@ -5489,12 +5556,14 @@ fn primary_differentials(texel: Texel, triangle: Triangle) -> PrimaryDifferentia
         0.5 * (length(world_x) + length(world_y)),
     );
 }
+// #endif
 
 struct DifferentialBasis {
     first: vec3f,
     second: vec3f,
 }
 
+// #if MIP_FILTERING
 /// Cycles' `make_orthonormals`: two unit vectors tangent to a normal.
 fn differential_orthonormals(normal: vec3f) -> DifferentialBasis {
     var first = vec3f(1.0, 0.0, 0.0);
@@ -5515,12 +5584,14 @@ fn differential_orthonormals(normal: vec3f) -> DifferentialBasis {
     }
     return DifferentialBasis(first, cross(normal, first));
 }
+// #endif
 
 struct TriangleTangents {
     d_p_du: vec3f,
     d_p_dv: vec3f,
 }
 
+// #if MIP_FILTERING
 /// A triangle's world-space derivatives with respect to its material UVs.
 fn triangle_dpdu_dpdv(triangle: Triangle) -> TriangleTangents {
     let edge1 = triangle.p1.xyz - triangle.p0.xyz;
@@ -5537,7 +5608,9 @@ fn triangle_dpdu_dpdv(triangle: Triangle) -> TriangleTangents {
         (edge2 * tangent1.x - edge1 * tangent2.x) * inverse,
     );
 }
+// #endif
 
+// #if MIP_FILTERING
 /// Solve UV derivatives from two world-space surface derivatives.
 ///
 /// Mirrors Cycles `differential_dudv`, including its axis projection.
@@ -5578,7 +5651,9 @@ fn differential_dudv(
     let dv_dy = (d_p_dy.y * d_p_du.x - d_p_dy.x * d_p_du.y) * inverse;
     return UvDerivatives(vec2f(du_dx, du_dy), vec2f(dv_dx, dv_dy));
 }
+// #endif
 
+// #if MIP_FILTERING
 /// Transfer a compact hit footprint to material UV derivatives.
 fn hit_derivatives(triangle: Triangle, normal: vec3f, d_p: f32) -> UvDerivatives {
     let tangents = triangle_dpdu_dpdv(triangle);
@@ -5591,7 +5666,9 @@ fn hit_derivatives(triangle: Triangle, normal: vec3f, d_p: f32) -> UvDerivatives
         normal,
     );
 }
+// #endif
 
+// #if MIP_FILTERING
 /// Widen a direction differential after a rough bounce.
 fn widen_dd(prev_d_d: f32, average_roughness_squared: f32) -> f32 {
     if average_roughness_squared > 0.0 {
@@ -5599,7 +5676,9 @@ fn widen_dd(prev_d_d: f32, average_roughness_squared: f32) -> f32 {
     }
     return prev_d_d;
 }
+// #endif
 
+// #if MIP_FILTERING
 /// The sample-weighted roughness squared used to widen ray differentials.
 fn closure_average_roughness_squared(closure: PrincipledClosure) -> f32 {
     // Match the core layer cutoffs: a closure below the weight cutoff has no
@@ -5625,7 +5704,9 @@ fn closure_average_roughness_squared(closure: PrincipledClosure) -> f32 {
     let specular_roughness_squared = alpha * alpha;
     return (diffuse_weight + specular_weight * specular_roughness_squared) / total;
 }
+// #endif
 
+// #if MIP_FILTERING
 /// The sample-weighted roughness squared of a general closure stack used to
 /// widen ray differentials, matching Cycles' `bsdf_get_specular_roughness_squared`.
 fn general_closure_average_roughness_squared(closure: GeneralClosure) -> f32 {
@@ -5648,6 +5729,7 @@ fn general_closure_average_roughness_squared(closure: GeneralClosure) -> f32 {
     }
     return weighted / total;
 }
+// #endif
 
 /// Whether light from behind the surface can reach a general closure.
 fn general_closure_has_transmission(
@@ -6266,6 +6348,7 @@ fn ensure_valid_specular_reflection(ng: vec3f, i: vec3f, n: vec3f) -> vec3f {
 /// have no forward sample and always carry weight one. Every accepted path
 /// advances through the full-footprint sequence, so the estimate covers the
 /// whole texel square.
+// #if SUBSURFACE
 // ---- Cycles closed subsurface transport ----
 
 struct LocalHit {
@@ -6957,6 +7040,7 @@ fn gsubsurface_disk(
     }
     return ginvalid_exit(throughput_in);
 }
+// #endif
 
 /// The direct-light evaluation of the general closure stack (without the
 /// selection inverse and path throughput).
@@ -8264,6 +8348,7 @@ fn shade(index: u32) {
     // #endif
 }
 
+// #if BATCHED
 /// Write one batched texel's radiance from its accumulated paths.
 ///
 /// Each batch calls this for every texel after adding its own paths, so the
@@ -8283,6 +8368,7 @@ fn finalize_texel(index: u32) {
     let head = batch_head[index];
     out[texel.page] = vec4f((head.xyz + total) * head.w, 1.0);
 }
+// #endif
 
 /// A vector at unit length, or the fallback below the reference's floor.
 fn unit_or(value: vec3f, fallback: vec3f) -> vec3f {

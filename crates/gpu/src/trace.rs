@@ -20,8 +20,6 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
-use std::borrow::Cow;
-use std::collections::BTreeMap;
 use tandoor_core::RowRange;
 use tandoor_core::bake::{BakeDescription, LightMode, PageLights};
 use tandoor_core::bvh::{Bvh, LEAF_FLAG};
@@ -34,14 +32,13 @@ use tandoor_core::texture::{MaterialTextureRef, TextureFilter, TextureImage, Wra
 use wgpu::util::DeviceExt;
 
 use wgpu::{
-    Backend, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
+    BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
     BindingResource, BindingType, Buffer, BufferBindingType, BufferDescriptor, BufferUsages,
     CommandEncoderDescriptor, ComputePassDescriptor, ComputePipelineDescriptor, Device,
-    ErrorFilter, Extent3d, Features, Origin3d, PassthroughShaderEntryPoint,
-    PipelineLayoutDescriptor, PollType, Queue, SamplerBindingType, SamplerDescriptor,
-    ShaderModuleDescriptor, ShaderModuleDescriptorPassthrough, ShaderSource, ShaderStages,
-    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
-    TextureDimension, TextureSampleType, TextureUsages, TextureView, TextureViewDimension,
+    ErrorFilter, Extent3d, Origin3d, PipelineLayoutDescriptor, PollType, Queue, SamplerBindingType,
+    SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureSampleType,
+    TextureUsages, TextureView, TextureViewDimension,
 };
 
 use crate::scene::{NO_SHADOW_MASK, SHADOW_MASK, UploadedScene, canonical_vertices};
@@ -401,255 +398,6 @@ pub fn shader_source(software: bool) -> String {
     select_shader_features(&shader_variant_source(software), ShaderFeatures::all())
 }
 
-/// Temporary probe helper: structurally varied general closures.
-#[doc(hidden)]
-pub fn debug_closure_probe_sources() -> Vec<(String, String)> {
-    fn replace_function(source: &str, name: &str, body: &str) -> String {
-        let needle = format!("fn {name}(");
-        let start = source.find(&needle).expect("the function exists");
-        let bytes = source.as_bytes();
-        let mut i = start + needle.len();
-        let mut parens = 1usize;
-        while parens > 0 {
-            match bytes[i] {
-                b'(' => parens += 1,
-                b')' => parens -= 1,
-                _ => {}
-            }
-            i += 1;
-        }
-        while bytes[i] != b'{' {
-            i += 1;
-        }
-        let open = i;
-        let mut depth = 0usize;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let mut out = String::with_capacity(source.len());
-                        out.push_str(&source[..=open]);
-                        out.push(' ');
-                        out.push_str(body);
-                        out.push(' ');
-                        out.push_str(&source[i..]);
-                        return out;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        panic!("unterminated function {name}");
-    }
-    let base = select_shader_features(
-        &shader_variant_source(true),
-        ShaderFeatures {
-            general: true,
-            ..ShaderFeatures::default()
-        },
-    );
-    vec![
-        ("base".to_owned(), base.clone()),
-        (
-            "A_dynamic_lobe_base".to_owned(),
-            replace_function(
-                &base,
-                "general_closure",
-                "var c = empty_closure(); let lobe = lobe_base(0u, vec3f(1.0), 1.0, normal_in); c.layers[c.layer_count] = lobe; c.layer_count = c.layer_count + 1u; return c;",
-            ),
-        ),
-        (
-            "B_static_lobe_base_bsdf".to_owned(),
-            replace_function(
-                &base,
-                "general_closure",
-                "var c = empty_closure(); var lobe = lobe_base(0u, vec3f(1.0), 1.0, normal_in); lobe.bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layers[0] = lobe; c.layer_count = 1u; return c;",
-            ),
-        ),
-        (
-            "C_dynamic_lobe_base_bsdf".to_owned(),
-            replace_function(
-                &base,
-                "general_closure",
-                "var c = empty_closure(); var lobe = lobe_base(0u, vec3f(1.0), 1.0, normal_in); lobe.bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layers[c.layer_count] = lobe; c.layer_count = c.layer_count + 1u; return c;",
-            ),
-        ),
-        (
-            "D_direct_fields_dynamic".to_owned(),
-            replace_function(
-                &base,
-                "general_closure",
-                "var c = empty_closure(); c.layers[c.layer_count].kind = 0u; c.layers[c.layer_count].weight = vec3f(1.0); c.layers[c.layer_count].sample_weight = 1.0; c.layers[c.layer_count].normal = normal_in; c.layer_count = c.layer_count + 1u; return c;",
-            ),
-        ),
-        (
-            "E_inline_struct_dynamic".to_owned(),
-            replace_function(
-                &base,
-                "general_closure",
-                "var c = empty_closure(); var lobe: GeneralLobe; lobe.kind = 0u; lobe.weight = vec3f(1.0); lobe.sample_weight = 1.0; lobe.normal = normal_in; lobe.bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layers[c.layer_count] = lobe; c.layer_count = c.layer_count + 1u; return c;",
-            ),
-        ),
-        (
-            "F_direct_fields_bsdf_dynamic".to_owned(),
-            replace_function(
-                &base,
-                "general_closure",
-                "var c = empty_closure(); c.layers[c.layer_count].kind = 0u; c.layers[c.layer_count].weight = vec3f(1.0); c.layers[c.layer_count].sample_weight = 1.0; c.layers[c.layer_count].normal = normal_in; c.layers[c.layer_count].bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layer_count = c.layer_count + 1u; return c;",
-            ),
-        ),
-        (
-            "G_static_direct_fields_bsdf".to_owned(),
-            replace_function(
-                &base,
-                "general_closure",
-                "var c = empty_closure(); c.layers[0].kind = 0u; c.layers[0].weight = vec3f(1.0); c.layers[0].sample_weight = 1.0; c.layers[0].normal = normal_in; c.layers[0].bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layer_count = 1u; return c;",
-            ),
-        ),
-    ]
-}
-
-/// Temporary probe helper: selected shaders for representative scenes.
-#[doc(hidden)]
-pub fn debug_profile_probe_sources() -> Vec<(String, String)> {
-    let raw = shader_variant_source(true);
-    let demo = ShaderFeatures {
-        general: true,
-        coat: true,
-        transmission: true,
-        textures: true,
-        filter_modes: 1,
-        alpha: true,
-        buckets: 1,
-        light_sphere: true,
-        light_rectangle: true,
-        light_delta: true,
-        finite_lights: true,
-        shadows: true,
-        ..ShaderFeatures::default()
-    };
-    let profiles: [(&str, ShaderFeatures); 12] = [
-        (
-            "general_only",
-            ShaderFeatures {
-                general: true,
-                ..ShaderFeatures::default()
-            },
-        ),
-        (
-            "general_textures",
-            ShaderFeatures {
-                general: true,
-                textures: true,
-                filter_modes: 1,
-                buckets: 1,
-                ..ShaderFeatures::default()
-            },
-        ),
-        (
-            "general_alpha",
-            ShaderFeatures {
-                general: true,
-                textures: true,
-                filter_modes: 1,
-                alpha: true,
-                buckets: 1,
-                ..ShaderFeatures::default()
-            },
-        ),
-        (
-            "general_lights_shadows",
-            ShaderFeatures {
-                general: true,
-                light_sphere: true,
-                light_rectangle: true,
-                light_delta: true,
-                finite_lights: true,
-                shadows: true,
-                ..ShaderFeatures::default()
-            },
-        ),
-        ("demo_full", demo),
-        (
-            "demo_no_textures",
-            ShaderFeatures {
-                textures: false,
-                filter_modes: 0,
-                buckets: 0,
-                ..demo
-            },
-        ),
-        (
-            "demo_no_shadows",
-            ShaderFeatures {
-                shadows: false,
-                ..demo
-            },
-        ),
-        (
-            "demo_no_lights",
-            ShaderFeatures {
-                light_sphere: false,
-                light_rectangle: false,
-                light_delta: false,
-                finite_lights: false,
-                shadows: false,
-                ..demo
-            },
-        ),
-        (
-            "demo_no_coat",
-            ShaderFeatures {
-                coat: false,
-                ..demo
-            },
-        ),
-        (
-            "demo_no_transmission",
-            ShaderFeatures {
-                transmission: false,
-                ..demo
-            },
-        ),
-        (
-            "gsurface_untextured",
-            ShaderFeatures {
-                general: true,
-                sheen: true,
-                anisotropy: true,
-                coat: true,
-                subsurface: true,
-                ..ShaderFeatures::default()
-            },
-        ),
-        (
-            "legacy_textured",
-            ShaderFeatures {
-                textures: true,
-                filter_modes: 1,
-                buckets: 1,
-                alpha: true,
-                light_sphere: true,
-                light_rectangle: true,
-                light_delta: true,
-                finite_lights: true,
-                shadows: true,
-                ..ShaderFeatures::default()
-            },
-        ),
-    ];
-    profiles
-        .into_iter()
-        .map(|(label, features)| {
-            let source = select_shader_features(&raw, features);
-            (format!("{label}_{}", source.len()), source)
-        })
-        .collect()
-}
-
 /// Build one variant with its feature directives still in place.
 fn shader_variant_source(software: bool) -> String {
     let shared = include_str!("trace.wgsl");
@@ -668,7 +416,7 @@ fn shader_variant_source(software: bool) -> String {
 /// A branch whose feature is false is removed before the shader reaches the
 /// device. Unused helpers stay in the source, and the Metal compiler drops
 /// them when it builds the kernel.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default)]
 struct ShaderFeatures {
     general: bool,
     sheen: bool,
@@ -933,183 +681,6 @@ fn select_shader_features(source: &str, features: ShaderFeatures) -> String {
     }
     assert!(stack.is_empty(), "all shader feature directives close");
     output
-}
-
-/// The entry point names of the shader module the pipelines use.
-struct TraceEntryNames {
-    main: String,
-    probe: String,
-    direction: String,
-}
-
-/// Build the MSL resource map matching the trace bind group layout.
-fn trace_entry_resources(software: bool) -> Option<naga::back::msl::EntryPointResources> {
-    let mut buffers = 0_u8;
-    let mut textures = 0_u8;
-    let mut samplers = 0_u8;
-    let mut need_sizes = false;
-    let mut resources = BTreeMap::new();
-    for entry in bind_group_entries(software) {
-        let binding = naga::ResourceBinding {
-            group: 0,
-            binding: entry.binding,
-        };
-        let mut target = naga::back::msl::BindTarget::default();
-        match entry.ty {
-            BindingType::Buffer {
-                ty: BufferBindingType::Storage { read_only },
-                ..
-            } => {
-                target.buffer = Some(buffers);
-                target.mutable = !read_only;
-                buffers += 1;
-                need_sizes = true;
-            }
-            BindingType::Buffer {
-                ty: BufferBindingType::Uniform,
-                ..
-            } => {
-                target.buffer = Some(buffers);
-                buffers += 1;
-            }
-            BindingType::Texture { .. } => {
-                target.texture = Some(textures);
-                textures += 1;
-            }
-            BindingType::Sampler(_) => {
-                target.sampler = Some(naga::back::msl::BindSamplerTarget::Resource(samplers));
-                samplers += 1;
-            }
-            BindingType::AccelerationStructure { .. } => {
-                target.buffer = Some(buffers);
-                buffers += 1;
-            }
-            _ => return None,
-        }
-        resources.insert(binding, target);
-    }
-    let sizes_buffer = if need_sizes { Some(buffers) } else { None };
-    Some(naga::back::msl::EntryPointResources {
-        immediates_buffer: None,
-        sizes_buffer,
-        resources,
-    })
-}
-
-/// Translate the trace shader to MSL for the device's default compile options.
-fn trace_msl(source: &str, software: bool) -> Option<(String, TraceEntryNames)> {
-    let module = naga::front::wgsl::parse_str(source).ok()?;
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .ok()?;
-    let resources = trace_entry_resources(software)?;
-    let mut map = naga::back::msl::EntryPointResourceMap::new();
-    for name in ["main", "probe", "direction_main"] {
-        map.insert(name.to_owned(), resources.clone());
-    }
-    let options = naga::back::msl::Options {
-        lang_version: (4, 0),
-        fake_missing_bindings: false,
-        per_entry_point_map: map,
-        bounds_check_policies: naga::proc::BoundsCheckPolicies {
-            index: naga::proc::BoundsCheckPolicy::Unchecked,
-            buffer: naga::proc::BoundsCheckPolicy::Unchecked,
-            image_load: naga::proc::BoundsCheckPolicy::Unchecked,
-            binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
-        },
-        force_loop_bounding: false,
-        zero_initialize_workgroup_memory: true,
-        emit_int_div_checks: false,
-        ray_query_initialization_tracking: true,
-        ..Default::default()
-    };
-    let pipeline_options = naga::back::msl::PipelineOptions {
-        entry_point: None,
-        ..Default::default()
-    };
-    let (msl, translation) =
-        naga::back::msl::write_string(&module, &info, &options, &pipeline_options).ok()?;
-    let mut names = TraceEntryNames {
-        main: String::new(),
-        probe: String::new(),
-        direction: String::new(),
-    };
-    for (index, entry) in module.entry_points.iter().enumerate() {
-        let translated = translation
-            .entry_point_names
-            .get(index)?
-            .as_ref()
-            .ok()?
-            .clone();
-        match entry.name.as_str() {
-            "main" => names.main = translated,
-            "probe" => names.probe = translated,
-            "direction_main" => names.direction = translated,
-            _ => return None,
-        }
-    }
-    if names.main.is_empty() || names.probe.is_empty() || names.direction.is_empty() {
-        return None;
-    }
-    Some((msl, names))
-}
-
-/// Create the trace shader module, using MSL passthrough on Metal.
-fn trace_shader_module(
-    device: &Device,
-    source: &str,
-    software: bool,
-) -> (wgpu::ShaderModule, TraceEntryNames) {
-    if software
-        && device.adapter_info().backend == Backend::Metal
-        && device.features().contains(Features::PASSTHROUGH_SHADERS)
-        && let Some((msl, names)) = trace_msl(source, software)
-    {
-        let _ = std::fs::write("/tmp/tandoor_actual.metal", &msl);
-        let entry_points = [
-            PassthroughShaderEntryPoint {
-                name: Cow::Borrowed(names.main.as_str()),
-                workgroup_size: (WORKGROUP, 1, 1),
-            },
-            PassthroughShaderEntryPoint {
-                name: Cow::Borrowed(names.probe.as_str()),
-                workgroup_size: (WORKGROUP, 1, 1),
-            },
-            PassthroughShaderEntryPoint {
-                name: Cow::Borrowed(names.direction.as_str()),
-                workgroup_size: (WORKGROUP, 1, 1),
-            },
-        ];
-        let descriptor = ShaderModuleDescriptorPassthrough {
-            label: Some("trace Metal shader"),
-            entry_points: Cow::Borrowed(&entry_points),
-            msl: Some(Cow::Owned(msl)),
-            ..Default::default()
-        };
-        // SAFETY: the MSL comes from the validated shader and its resource map
-        // matches the pipeline layout built from the same bind group entries.
-        let module = unsafe { device.create_shader_module_passthrough(descriptor) };
-        return (module, names);
-    }
-    let module = device.create_shader_module(ShaderModuleDescriptor {
-        label: Some(if software {
-            "trace software"
-        } else {
-            "trace hardware"
-        }),
-        source: ShaderSource::Wgsl(source.into()),
-    });
-    (
-        module,
-        TraceEntryNames {
-            main: "main".to_owned(),
-            probe: "probe".to_owned(),
-            direction: "direction_main".to_owned(),
-        },
-    )
 }
 
 #[repr(C)]
@@ -3053,12 +2624,14 @@ impl GpuTrace {
             shader_features.light_delta |= kind == 0 || kind == 1;
         }
         let source = select_shader_features(&shader_variant_source(software), shader_features);
-        eprintln!(
-            "PROFILE software={software} features={shader_features:?} wgsl_bytes={}",
-            source.len()
-        );
-        let _ = std::fs::write(format!("/tmp/tandoor_selected_{software}.wgsl"), &source);
-        let (shader, entry_names) = trace_shader_module(device, &source, software);
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some(if software {
+                "trace software"
+            } else {
+                "trace hardware"
+            }),
+            source: ShaderSource::Wgsl(source.into()),
+        });
         let entries = bind_group_entries(software);
         let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("trace layout"),
@@ -3069,10 +2642,10 @@ impl GpuTrace {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let main_pipeline = create_pipeline(device, &pipeline_layout, &shader, &entry_names.main);
-        let probe_pipeline = create_pipeline(device, &pipeline_layout, &shader, &entry_names.probe);
+        let main_pipeline = create_pipeline(device, &pipeline_layout, &shader, "main");
+        let probe_pipeline = create_pipeline(device, &pipeline_layout, &shader, "probe");
         let direction_pipeline =
-            create_pipeline(device, &pipeline_layout, &shader, &entry_names.direction);
+            create_pipeline(device, &pipeline_layout, &shader, "direction_main");
 
         Ok(Self {
             bind_group_layout,
@@ -5465,22 +5038,6 @@ mod tests {
         let textured_features = ShaderFeatures::from_materials(std::slice::from_ref(&textured));
         assert!(textured_features.textures && !textured_features.general);
         assert_eq!(textured_features.filter_modes, 1 << 0);
-    }
-
-    #[test]
-    fn the_trace_shader_translates_to_msl() {
-        for software in [false, true] {
-            let source = shader_source(software);
-            let (msl, names) = trace_msl(&source, software).expect("the shader translates to MSL");
-            assert!(
-                msl.contains(&format!("kernel void {}(", names.main)),
-                "the main entry point name is in the MSL"
-            );
-            assert!(msl.contains(&format!("kernel void {}(", names.probe)));
-            assert!(msl.contains(&format!("kernel void {}(", names.direction)));
-            assert!(msl.contains("_mslBufferSizes"));
-            assert!(msl.contains("[[buffer(0)]]"));
-        }
     }
 
     #[test]
