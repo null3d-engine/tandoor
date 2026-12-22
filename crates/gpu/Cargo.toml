@@ -9,9 +9,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
+naga = { version = "=30.0.2", features = ["wgsl-in", "msl-out"] }
 pollster.workspace = true
 tandoor-core.workspace = true
 wgpu.workspace = true
-
-[dev-dependencies]
-naga = { version = "=30.0.2", features = ["wgsl-in"] }

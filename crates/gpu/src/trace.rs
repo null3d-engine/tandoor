@@ -20,6 +20,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use tandoor_core::RowRange;
 use tandoor_core::bake::{BakeDescription, LightMode, PageLights};
 use tandoor_core::bvh::{Bvh, LEAF_FLAG};
@@ -30,14 +32,16 @@ use tandoor_core::raster::Rasterised;
 use tandoor_core::scene::{Material, Scene};
 use tandoor_core::texture::{MaterialTextureRef, TextureFilter, TextureImage, WrapMode};
 use wgpu::util::DeviceExt;
+
 use wgpu::{
-    BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
+    Backend, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
     BindingResource, BindingType, Buffer, BufferBindingType, BufferDescriptor, BufferUsages,
     CommandEncoderDescriptor, ComputePassDescriptor, ComputePipelineDescriptor, Device,
-    ErrorFilter, Extent3d, Origin3d, PipelineLayoutDescriptor, PollType, Queue, SamplerBindingType,
-    SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages, TexelCopyBufferLayout,
-    TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureSampleType,
-    TextureUsages, TextureView, TextureViewDimension,
+    ErrorFilter, Extent3d, Features, Origin3d, PassthroughShaderEntryPoint,
+    PipelineLayoutDescriptor, PollType, Queue, SamplerBindingType, SamplerDescriptor,
+    ShaderModuleDescriptor, ShaderModuleDescriptorPassthrough, ShaderSource, ShaderStages,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
+    TextureDimension, TextureSampleType, TextureUsages, TextureView, TextureViewDimension,
 };
 
 use crate::scene::{NO_SHADOW_MASK, SHADOW_MASK, UploadedScene, canonical_vertices};
@@ -586,22 +590,179 @@ fn select_shader_features(source: &str, features: ShaderFeatures) -> String {
     output
 }
 
-/// Temporary CI probe: the specialized demo shader source.
-#[doc(hidden)]
-pub fn debug_feature_shader_sources(software: bool) -> Vec<(String, String)> {
-    let raw = shader_variant_source(software);
-    let features = ShaderFeatures {
-        general: true,
-        coat: true,
-        transmission: true,
-        textures: true,
-        filter_modes: 0b0001,
-        ..ShaderFeatures::default()
+/// The entry point names of the shader module the pipelines use.
+struct TraceEntryNames {
+    main: String,
+    probe: String,
+    direction: String,
+}
+
+/// Build the MSL resource map matching the trace bind group layout.
+fn trace_entry_resources(software: bool) -> Option<naga::back::msl::EntryPointResources> {
+    let mut buffers = 0_u8;
+    let mut textures = 0_u8;
+    let mut samplers = 0_u8;
+    let mut need_sizes = false;
+    let mut resources = BTreeMap::new();
+    for entry in bind_group_entries(software) {
+        let binding = naga::ResourceBinding {
+            group: 0,
+            binding: entry.binding,
+        };
+        let mut target = naga::back::msl::BindTarget::default();
+        match entry.ty {
+            BindingType::Buffer {
+                ty: BufferBindingType::Storage { read_only },
+                ..
+            } => {
+                target.buffer = Some(buffers);
+                target.mutable = !read_only;
+                buffers += 1;
+                need_sizes = true;
+            }
+            BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                ..
+            } => {
+                target.buffer = Some(buffers);
+                buffers += 1;
+            }
+            BindingType::Texture { .. } => {
+                target.texture = Some(textures);
+                textures += 1;
+            }
+            BindingType::Sampler(_) => {
+                target.sampler = Some(naga::back::msl::BindSamplerTarget::Resource(samplers));
+                samplers += 1;
+            }
+            BindingType::AccelerationStructure { .. } => {
+                target.buffer = Some(buffers);
+                buffers += 1;
+            }
+            _ => return None,
+        }
+        resources.insert(binding, target);
+    }
+    let sizes_buffer = if need_sizes { Some(buffers) } else { None };
+    Some(naga::back::msl::EntryPointResources {
+        immediates_buffer: None,
+        sizes_buffer,
+        resources,
+    })
+}
+
+/// Translate the trace shader to MSL for the device's default compile options.
+fn trace_msl(source: &str, software: bool) -> Option<(String, TraceEntryNames)> {
+    let module = naga::front::wgsl::parse_str(source).ok()?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .ok()?;
+    let resources = trace_entry_resources(software)?;
+    let mut map = naga::back::msl::EntryPointResourceMap::new();
+    for name in ["main", "probe", "direction_main"] {
+        map.insert(name.to_owned(), resources.clone());
+    }
+    let options = naga::back::msl::Options {
+        lang_version: (4, 0),
+        fake_missing_bindings: false,
+        per_entry_point_map: map,
+        bounds_check_policies: naga::proc::BoundsCheckPolicies {
+            index: naga::proc::BoundsCheckPolicy::Restrict,
+            buffer: naga::proc::BoundsCheckPolicy::Restrict,
+            image_load: naga::proc::BoundsCheckPolicy::Restrict,
+            binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
+        },
+        force_loop_bounding: true,
+        zero_initialize_workgroup_memory: true,
+        emit_int_div_checks: true,
+        ray_query_initialization_tracking: true,
+        ..Default::default()
     };
-    vec![(
-        "demo_level0".to_owned(),
-        select_shader_features(&raw, features),
-    )]
+    let pipeline_options = naga::back::msl::PipelineOptions {
+        entry_point: None,
+        ..Default::default()
+    };
+    let (msl, translation) =
+        naga::back::msl::write_string(&module, &info, &options, &pipeline_options).ok()?;
+    let mut names = TraceEntryNames {
+        main: String::new(),
+        probe: String::new(),
+        direction: String::new(),
+    };
+    for (index, entry) in module.entry_points.iter().enumerate() {
+        let translated = translation
+            .entry_point_names
+            .get(index)?
+            .as_ref()
+            .ok()?
+            .clone();
+        match entry.name.as_str() {
+            "main" => names.main = translated,
+            "probe" => names.probe = translated,
+            "direction_main" => names.direction = translated,
+            _ => return None,
+        }
+    }
+    if names.main.is_empty() || names.probe.is_empty() || names.direction.is_empty() {
+        return None;
+    }
+    Some((msl, names))
+}
+
+/// Create the trace shader module, using MSL passthrough on Metal.
+fn trace_shader_module(
+    device: &Device,
+    source: &str,
+    software: bool,
+) -> (wgpu::ShaderModule, TraceEntryNames) {
+    if device.adapter_info().backend == Backend::Metal
+        && device.features().contains(Features::PASSTHROUGH_SHADERS)
+        && let Some((msl, names)) = trace_msl(source, software)
+    {
+        let entry_points = [
+            PassthroughShaderEntryPoint {
+                name: Cow::Borrowed(names.main.as_str()),
+                workgroup_size: (WORKGROUP, 1, 1),
+            },
+            PassthroughShaderEntryPoint {
+                name: Cow::Borrowed(names.probe.as_str()),
+                workgroup_size: (WORKGROUP, 1, 1),
+            },
+            PassthroughShaderEntryPoint {
+                name: Cow::Borrowed(names.direction.as_str()),
+                workgroup_size: (WORKGROUP, 1, 1),
+            },
+        ];
+        let descriptor = ShaderModuleDescriptorPassthrough {
+            label: Some("trace Metal shader"),
+            entry_points: Cow::Borrowed(&entry_points),
+            msl: Some(Cow::Owned(msl)),
+            ..Default::default()
+        };
+        // SAFETY: the MSL comes from the validated shader and its resource map
+        // matches the pipeline layout built from the same bind group entries.
+        let module = unsafe { device.create_shader_module_passthrough(descriptor) };
+        return (module, names);
+    }
+    let module = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some(if software {
+            "trace software"
+        } else {
+            "trace hardware"
+        }),
+        source: ShaderSource::Wgsl(source.into()),
+    });
+    (
+        module,
+        TraceEntryNames {
+            main: "main".to_owned(),
+            probe: "probe".to_owned(),
+            direction: "direction_main".to_owned(),
+        },
+    )
 }
 
 #[repr(C)]
@@ -2520,17 +2681,9 @@ impl GpuTrace {
             empty_storage(device, "debug counter placeholder")
         };
 
-        let features = ShaderFeatures::from_materials(&materials);
-        let shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some(if software {
-                "trace software"
-            } else {
-                "trace hardware"
-            }),
-            source: ShaderSource::Wgsl(
-                select_shader_features(&shader_variant_source(software), features).into(),
-            ),
-        });
+        let shader_features = ShaderFeatures::from_materials(&materials);
+        let source = select_shader_features(&shader_variant_source(software), shader_features);
+        let (shader, entry_names) = trace_shader_module(device, &source, software);
         let entries = bind_group_entries(software);
         let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("trace layout"),
@@ -2541,10 +2694,10 @@ impl GpuTrace {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let main_pipeline = create_pipeline(device, &pipeline_layout, &shader, "main");
-        let probe_pipeline = create_pipeline(device, &pipeline_layout, &shader, "probe");
+        let main_pipeline = create_pipeline(device, &pipeline_layout, &shader, &entry_names.main);
+        let probe_pipeline = create_pipeline(device, &pipeline_layout, &shader, &entry_names.probe);
         let direction_pipeline =
-            create_pipeline(device, &pipeline_layout, &shader, "direction_main");
+            create_pipeline(device, &pipeline_layout, &shader, &entry_names.direction);
 
         Ok(Self {
             bind_group_layout,
@@ -4937,6 +5090,22 @@ mod tests {
         let textured_features = ShaderFeatures::from_materials(std::slice::from_ref(&textured));
         assert!(textured_features.textures && !textured_features.general);
         assert_eq!(textured_features.filter_modes, 1 << 0);
+    }
+
+    #[test]
+    fn the_trace_shader_translates_to_msl() {
+        for software in [false, true] {
+            let source = shader_source(software);
+            let (msl, names) = trace_msl(&source, software).expect("the shader translates to MSL");
+            assert!(
+                msl.contains(&format!("kernel void {}(", names.main)),
+                "the main entry point name is in the MSL"
+            );
+            assert!(msl.contains(&format!("kernel void {}(", names.probe)));
+            assert!(msl.contains(&format!("kernel void {}(", names.direction)));
+            assert!(msl.contains("_mslBufferSizes"));
+            assert!(msl.contains("[[buffer(0)]]"));
+        }
     }
 
     #[test]

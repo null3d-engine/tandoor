@@ -48,11 +48,14 @@ pub fn open_device(require_ray_query: bool) -> Result<(Adapter, Device, Queue)> 
     }))
     .context("no GPU adapter")?;
 
+    let supported = adapter.features();
     let mut features = Features::empty();
     if require_ray_query {
         features |= Features::EXPERIMENTAL_RAY_QUERY;
     }
-    let supported = adapter.features();
+    if supported.contains(Features::PASSTHROUGH_SHADERS) {
+        features |= Features::PASSTHROUGH_SHADERS;
+    }
     if !supported.contains(features) {
         let missing = features & !supported;
         anyhow::bail!(
