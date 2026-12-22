@@ -1224,50 +1224,45 @@ fn light_tree_node_importance(
     let theta_e = node.bcone_axis.w;
     let energy = node.bbox_min.w;
     let axis = node.bcone_axis.xyz;
-    if node.link.x == 2u {
-        return light_tree_importance(
-            normal,
-            has_transmission,
-            -axis,
-            cos(theta_o + theta_e),
-            axis,
-            theta_o,
-            theta_e,
-            1.0,
-            1.0,
-            energy,
+    var point_to_centroid = -axis;
+    var cos_theta_u = cos(theta_o + theta_e);
+    var max_distance = 1.0;
+    var min_distance = 1.0;
+    if node.link.x != 2u {
+        let bbox_min = node.bbox_min.xyz;
+        let bbox_max = node.bbox_max.xyz;
+        let centroid = 0.5 * (bbox_min + bbox_max);
+        let extent = bbox_max - centroid;
+        let visible = has_transmission
+            || (dot(normal, centroid - point) + dot(abs(normal), abs(extent)) > 0.0);
+        if !visible {
+            return vec2f(0.0);
+        }
+        let offset = centroid - point;
+        let unit = unit_len(offset);
+        let distance_sq = dot(offset, offset);
+        let radius = bbox_max - centroid;
+        let radius_sq = dot(radius, radius);
+        point_to_centroid = unit.direction;
+        cos_theta_u = select(
+            sqrt(max(0.0, 1.0 - radius_sq / max(distance_sq, 1e-30))),
+            -1.0,
+            distance_sq <= radius_sq,
         );
+        let distance = max(unit.distance, 0.5 * length(centroid - bbox_max));
+        max_distance = distance;
+        min_distance = distance;
     }
-    let bbox_min = node.bbox_min.xyz;
-    let bbox_max = node.bbox_max.xyz;
-    let centroid = 0.5 * (bbox_min + bbox_max);
-    let extent = bbox_max - centroid;
-    let visible = has_transmission
-        || (dot(normal, centroid - point) + dot(abs(normal), abs(extent)) > 0.0);
-    if !visible {
-        return vec2f(0.0);
-    }
-    let offset = centroid - point;
-    let unit = unit_len(offset);
-    let distance_sq = dot(offset, offset);
-    let radius = bbox_max - centroid;
-    let radius_sq = dot(radius, radius);
-    let cos_theta_u = select(
-        sqrt(max(0.0, 1.0 - radius_sq / max(distance_sq, 1e-30))),
-        -1.0,
-        distance_sq <= radius_sq,
-    );
-    let distance = max(unit.distance, 0.5 * length(centroid - bbox_max));
     return light_tree_importance(
         normal,
         has_transmission,
-        unit.direction,
+        point_to_centroid,
         cos_theta_u,
         axis,
         theta_o,
         theta_e,
-        distance,
-        distance,
+        max_distance,
+        min_distance,
         energy,
     );
 }
@@ -1284,135 +1279,106 @@ fn light_tree_emitter_importance(
     let theta_o = emitter.cone_energy.y;
     let theta_e = emitter.cone_energy.z;
     let energy = emitter.cone_energy.x;
+    var point_to_centroid = vec3f(0.0);
+    var cos_theta_u = 0.0;
+    var axis_for_importance = vec3f(0.0);
+    var theta_o_use = theta_o;
+    var max_distance = 1.0;
+    var min_distance = 1.0;
+    var importance_energy = energy;
     if kind == 2u {
         let toward_light = safe_normalize_or(light.direction.xyz, vec3f(0.0, 0.0, 1.0));
-        return light_tree_importance(
-            normal,
-            has_transmission,
-            toward_light,
-            cos(theta_o + theta_e),
-            -toward_light,
-            theta_o,
-            theta_e,
-            1.0,
-            1.0,
-            energy,
+        point_to_centroid = toward_light;
+        cos_theta_u = cos(theta_o + theta_e);
+        axis_for_importance = -toward_light;
+    } else {
+        let centroid = light.position.xyz;
+        let radius = max(light.position.w, 0.0);
+        let axis = select(
+            safe_normalize_or(light.direction.xyz, vec3f(0.0, -1.0, 0.0)),
+            safe_normalize_or(point - centroid, vec3f(0.0, 0.0, 1.0)),
+            kind == 0u,
         );
-    }
-    let centroid = light.position.xyz;
-    let radius = max(light.position.w, 0.0);
-    let axis = select(
-        safe_normalize_or(light.direction.xyz, vec3f(0.0, -1.0, 0.0)),
-        safe_normalize_or(point - centroid, vec3f(0.0, 0.0, 1.0)),
-        kind == 0u,
-    );
-    let unit = unit_len(centroid - point);
-    let point_to_centroid = unit.direction;
-    let min_distance = unit.distance;
-    let is_sphere = radius > 0.0 && (kind == 0u || kind == 1u);
-    var max_distance = min_distance;
-    var min_param_distance = min_distance;
-    var cos_theta_u = 0.0;
-    if kind == 0u {
-        if is_sphere {
-            if min_distance > radius {
-                cos_theta_u = cos_from_sin(radius / min_distance);
-                max_distance = min_distance / max(cos_theta_u, 1e-30);
+        let unit = unit_len(centroid - point);
+        point_to_centroid = unit.direction;
+        let min_dist = unit.distance;
+        let is_sphere = radius > 0.0 && (kind == 0u || kind == 1u);
+        var max_dist = min_dist;
+        var min_param_distance = min_dist;
+        var cos_u = 0.0;
+        axis_for_importance = axis;
+        if kind == 0u || kind == 1u {
+            if is_sphere {
+                if min_dist > radius {
+                    cos_u = cos_from_sin(radius / min_dist);
+                    max_dist = min_dist / max(cos_u, 1e-30);
+                } else {
+                    cos_u = -1.0;
+                    max_dist = radius / 1.4142135623730951;
+                    min_param_distance = max_dist;
+                }
             } else {
-                cos_theta_u = -1.0;
-                max_distance = radius / 1.4142135623730951;
-                min_param_distance = max_distance;
+                let hypotenuse = sqrt(radius * radius + min_dist * min_dist);
+                cos_u = select(1.0, min_dist / hypotenuse, hypotenuse > 0.0);
+                max_dist = hypotenuse;
+            }
+            cos_theta_u = cos_u;
+            max_distance = max_dist;
+            min_distance = min_param_distance;
+            if kind == 1u {
+                let cos_axis_point = dot(axis, -point_to_centroid);
+                let cos_min_outgoing_angle = cos(max(
+                    0.0,
+                    acos(clamp(cos_axis_point, -1.0, 1.0))
+                        - acos(clamp(cos_u, -1.0, 1.0)),
+                ));
+                importance_energy = energy
+                    * spot_attenuation(
+                        cos_min_outgoing_angle,
+                        cos(theta_e),
+                        light.params.z,
+                    );
+            } else {
+                theta_o_use = 0.0;
             }
         } else {
-            let hypotenuse = sqrt(radius * radius + min_distance * min_distance);
-            cos_theta_u = select(1.0, min_distance / hypotenuse, hypotenuse > 0.0);
-            max_distance = hypotenuse;
-        }
-        return light_tree_importance(
-            normal,
-            has_transmission,
-            point_to_centroid,
-            cos_theta_u,
-            axis,
-            0.0,
-            theta_e,
-            max_distance,
-            min_param_distance,
-            energy,
-        );
-    }
-    if kind == 1u {
-        if is_sphere {
-            if min_distance > radius {
-                cos_theta_u = cos_from_sin(radius / min_distance);
-                max_distance = min_distance / max(cos_theta_u, 1e-30);
-            } else {
-                cos_theta_u = -1.0;
-                max_distance = radius / 1.4142135623730951;
-                min_param_distance = max_distance;
+            // Area light.
+            let basis = area_basis(light.direction.xyz);
+            let extent_u = basis.tangent * light.params2.z;
+            let extent_v = basis.bitangent * light.params2.w;
+            var bound_cos = 3.402823466e+38;
+            for (var corner = 0u; corner < 4u; corner = corner + 1u) {
+                let su = select(-0.5, 0.5, (corner & 1u) != 0u);
+                let sv = select(-0.5, 0.5, (corner & 2u) != 0u);
+                let corner_point = centroid + extent_u * su + extent_v * sv;
+                let corner_unit = unit_len(corner_point - point);
+                bound_cos = min(bound_cos, dot(point_to_centroid, corner_unit.direction));
+                max_dist = max(max_dist, corner_unit.distance);
             }
-        } else {
-            let hypotenuse = sqrt(radius * radius + min_distance * min_distance);
-            cos_theta_u = select(1.0, min_distance / hypotenuse, hypotenuse > 0.0);
-            max_distance = hypotenuse;
+            let front_facing = dot(axis, point_to_centroid) < 0.0;
+            let above_surface = dot(normal, centroid - point)
+                + abs(dot(normal, extent_u))
+                + abs(dot(normal, extent_v))
+                > 0.0;
+            if !(front_facing && above_surface) {
+                return vec2f(0.0);
+            }
+            cos_theta_u = bound_cos;
+            max_distance = max_dist;
+            min_distance = min_param_distance;
         }
-        let cos_axis_point = dot(axis, -point_to_centroid);
-        let cos_min_outgoing_angle = cos(max(
-            0.0,
-            acos(clamp(cos_axis_point, -1.0, 1.0))
-                - acos(clamp(cos_theta_u, -1.0, 1.0)),
-        ));
-        let spot_energy = energy
-            * spot_attenuation(
-                cos_min_outgoing_angle,
-                cos(theta_e),
-                light.params.z,
-            );
-        return light_tree_importance(
-            normal,
-            has_transmission,
-            point_to_centroid,
-            cos_theta_u,
-            axis,
-            theta_o,
-            theta_e,
-            max_distance,
-            min_param_distance,
-            spot_energy,
-        );
-    }
-    // Area light.
-    let basis = area_basis(light.direction.xyz);
-    let extent_u = basis.tangent * light.params2.z;
-    let extent_v = basis.bitangent * light.params2.w;
-    var bound_cos = 3.402823466e+38;
-    for (var corner = 0u; corner < 4u; corner = corner + 1u) {
-        let su = select(-0.5, 0.5, (corner & 1u) != 0u);
-        let sv = select(-0.5, 0.5, (corner & 2u) != 0u);
-        let corner_point = centroid + extent_u * su + extent_v * sv;
-        let corner_unit = unit_len(corner_point - point);
-        bound_cos = min(bound_cos, dot(point_to_centroid, corner_unit.direction));
-        max_distance = max(max_distance, corner_unit.distance);
-    }
-    let front_facing = dot(axis, point_to_centroid) < 0.0;
-    let above_surface = dot(normal, centroid - point)
-        + abs(dot(normal, extent_u))
-        + abs(dot(normal, extent_v))
-        > 0.0;
-    if !(front_facing && above_surface) {
-        return vec2f(0.0);
     }
     return light_tree_importance(
         normal,
         has_transmission,
         point_to_centroid,
-        bound_cos,
-        axis,
-        theta_o,
+        cos_theta_u,
+        axis_for_importance,
+        theta_o_use,
         theta_e,
         max_distance,
-        min_param_distance,
-        energy,
+        min_distance,
+        importance_energy,
     );
 }
 
@@ -1423,18 +1389,16 @@ fn light_tree_child_importance(
     has_transmission: bool,
 ) -> vec2f {
     let node = light_tree_nodes[node_index];
-    if node.link.x == 0u {
-        return light_tree_node_importance(node, point, normal, has_transmission);
+    if node.link.x != 0u {
+        let count = node.link.z;
+        if count == 1u {
+            return light_tree_emitter_importance(node.link.y, point, normal, has_transmission);
+        }
+        if count == 0u {
+            return vec2f(0.0);
+        }
     }
-    let first = node.link.y;
-    let count = node.link.z;
-    if count == 1u {
-        return light_tree_emitter_importance(first, point, normal, has_transmission);
-    }
-    if count != 0u {
-        return light_tree_node_importance(node, point, normal, has_transmission);
-    }
-    return vec2f(0.0);
+    return light_tree_node_importance(node, point, normal, has_transmission);
 }
 
 fn light_tree_left_probability(
@@ -5072,13 +5036,12 @@ fn lobe_eval(lobe: GeneralLobe, wi: vec3f, wo: vec3f) -> GLayerEval {
         let value = sheen_eval_local_g(lobe.transform_a, lobe.transform_b, local);
         return GLayerEval(lobe.weight * value, value);
     }
-    if lobe.kind == 3u {
-        let result = micro_eval(lobe.bsdf, wi, wo);
-        return GLayerEval(lobe.weight * result.eval, result.pdf);
-    }
-    if lobe.kind == 4u {
-        let reflected = greflect(wi, lobe.bsdf.normal);
-        let result = micro_eval(lobe.bsdf, reflected, wo);
+    if lobe.kind == 3u || lobe.kind == 4u {
+        var incoming = wi;
+        if lobe.kind == 4u {
+            incoming = greflect(wi, lobe.bsdf.normal);
+        }
+        let result = micro_eval(lobe.bsdf, incoming, wo);
         return GLayerEval(lobe.weight * result.eval, result.pdf);
     }
     if lobe.kind == 5u {
@@ -5130,19 +5093,28 @@ fn lobe_sample(lobe: GeneralLobe, wi: vec3f, ng: vec3f, rand: vec3f) -> GLayerSa
         let value = sheen_eval_local_g(lobe.transform_a, lobe.transform_b, local);
         return GLayerSample(wo, lobe.weight * value, value, 1.0, false, false, true);
     }
-    if lobe.kind == 3u {
-        let sample = micro_sample(lobe.bsdf, ng, wi, rand);
-        if !sample.valid { return GLayerSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false); }
-        return GLayerSample(sample.wo, lobe.weight * sample.eval, sample.pdf, sample.eta, sample.transmitted, sample.singular, true);
-    }
-    if lobe.kind == 4u {
-        if galpha_almost_specular(lobe.bsdf.alpha_x, lobe.bsdf.alpha_y) {
+    if lobe.kind == 3u || lobe.kind == 4u {
+        let transmitted = lobe.kind == 4u;
+        if transmitted && galpha_almost_specular(lobe.bsdf.alpha_x, lobe.bsdf.alpha_y) {
             return GLayerSample(-wi, lobe.weight * 1.0e6, 1.0e6, 1.0, true, true, true);
         }
-        let reflected = greflect(wi, lobe.bsdf.normal);
-        let sample = micro_sample(lobe.bsdf, -ng, reflected, rand);
+        var incoming = wi;
+        var geometric = ng;
+        if transmitted {
+            incoming = greflect(wi, lobe.bsdf.normal);
+            geometric = -ng;
+        }
+        let sample = micro_sample(lobe.bsdf, geometric, incoming, rand);
         if !sample.valid { return GLayerSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false); }
-        return GLayerSample(sample.wo, lobe.weight * sample.eval, sample.pdf, sample.eta, true, sample.singular, true);
+        return GLayerSample(
+            sample.wo,
+            lobe.weight * sample.eval,
+            sample.pdf,
+            select(sample.eta, 1.0, transmitted),
+            transmitted || sample.transmitted,
+            sample.singular,
+            true,
+        );
     }
     if lobe.kind == 5u {
         let wo = gsample_cos_hemisphere(-lobe.normal, rand2);
