@@ -652,8 +652,8 @@ fn path_rng_nd(
     var output = vec4f(0.0);
     for (var step = 0u; step < count; step = step + 1u) {
         var scramble = select(seed ^ seed1, seed ^ seed0, step == 0u);
-        scramble = select(seed ^ seed2, scramble, step == 2u);
-        scramble = select(seed ^ seed3, scramble, step == 3u);
+        scramble = select(scramble, seed ^ seed2, step == 2u);
+        scramble = select(scramble, seed ^ seed3, step == 3u);
         output[step] = sobol_burley(shuffled, step, scramble);
     }
     return output;
@@ -5556,33 +5556,6 @@ fn general_closure_has_transmission(
     return false;
 }
 
-/// The directional density of a general closure's layered BSDF mixture.
-///
-/// The transparent delta branch contributes no finite density, so it is omitted.
-/// Layers whose evaluation reports no density, including closed subsurface
-/// transport, add zero.
-fn general_closure_direction_pdf(
-    closure: GeneralClosure,
-    view: vec3f,
-    direction: vec3f,
-) -> f32 {
-    let total = closure.total_sample_weight;
-    if total <= 0.0 {
-        return 0.0;
-    }
-    var pdf = 0.0;
-    for (var i = 0u; i < closure.layer_count; i = i + 1u) {
-        let lobe = closure.layers[i];
-        if lobe.sample_weight <= 0.0 {
-            continue;
-        }
-        pdf = pdf
-            + (lobe.sample_weight / total)
-            * lobe_eval(lobe, view, direction).pdf;
-    }
-    return pdf;
-}
-
 /// The directional densities of a general closure: the chosen layer alone
 /// and the whole mixture, in one pass over the layers.
 fn general_closure_direction_pdf_pair(
@@ -6892,17 +6865,28 @@ fn gsubsurface_disk(
 
 /// The direct-light evaluation of the general closure stack (without the
 /// selection inverse and path throughput).
-fn general_nee(
+struct GeneralNee {
+    sum: vec3f,
+    pdf: f32,
+}
+
+fn general_nee_and_pdf(
     closure: GeneralClosure,
     point: vec3f,
     view: vec3f,
     light_index: u32,
     sample: EmitterSample,
-) -> vec3f {
+) -> GeneralNee {
     let to_light = sample.direction;
+    let total = closure.total_sample_weight;
     var sum = vec3f(0.0);
+    var pdf = 0.0;
     for (var i = 0u; i < closure.layer_count; i = i + 1u) {
         let lobe = closure.layers[i];
+        let evaluated = lobe_eval(lobe, view, to_light);
+        if total > 0.0 && lobe.sample_weight > 0.0 {
+            pdf = pdf + (lobe.sample_weight / total) * evaluated.pdf;
+        }
         var n = lobe.normal;
         if lobe.kind == 5u {
             n = -lobe.normal;
@@ -6921,7 +6905,6 @@ fn general_nee(
         if cos_no <= 0.0 {
             continue;
         }
-        let evaluated = lobe_eval(lobe, view, to_light);
         if all(evaluated.eval == vec3f(0.0)) {
             continue;
         }
@@ -6931,7 +6914,7 @@ fn general_nee(
         }
         sum = sum + PI * evaluated.eval * (contribution / max(cos_no, 1.0e-6));
     }
-    return sum;
+    return GeneralNee(sum, pdf);
 }
 
 /// The general closure of a surface hit, with its tangent frame taken from
@@ -7331,9 +7314,14 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
                             has_transmission,
                         );
                         if emitter.valid != 0u {
-                            light_value = path_throughput
-                                * (general_nee(closure, hit_point, view, index, emitter)
-                                    / selection.pdf);
+                            let nee = general_nee_and_pdf(
+                                closure,
+                                hit_point,
+                                view,
+                                index,
+                                emitter,
+                            );
+                            light_value = path_throughput * (nee.sum / selection.pdf);
                             if u32(lights[index].params3.z) != 0u {
                                 let nee_pdf = selection.pdf
                                     * emitter_pdf_solid(
@@ -7343,12 +7331,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
                                         emitter.position,
                                         has_transmission,
                                     );
-                                let bsdf_pdf = general_closure_direction_pdf(
-                                    closure,
-                                    view,
-                                    emitter.direction,
-                                );
-                                light_value = light_value * power_heuristic(nee_pdf, bsdf_pdf);
+                                light_value = light_value * power_heuristic(nee_pdf, nee.pdf);
                             }
                             if lights[index].params2.x > 0.5 && any(light_value > vec3f(0.0)) {
                                 light_value = light_value * shadow_transmission(
