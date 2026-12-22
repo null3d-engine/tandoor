@@ -175,100 +175,6 @@ const CLOSURE_STUBS: &[(&str, &str)] = &[
     ("general_closure_has_transmission", "return false;"),
 ];
 
-const CLOSURE_ENTRY_STUBS: &[(&str, &str)] = &[
-    ("general_closure", "return empty_closure();"),
-    ("surface_general_closure", "return empty_closure();"),
-    ("general_closure_direction_pdf", "return 0.0;"),
-    ("general_nee", "return vec3f(0.0);"),
-    ("general_closure_average_roughness_squared", "return 0.0;"),
-    ("general_closure_has_transmission", "return false;"),
-];
-
-const LOBE_STUBS: &[(&str, &str)] = &[
-    ("lobe_eval", "return GLayerEval(vec3f(0.0), 0.0);"),
-    (
-        "lobe_sample",
-        "return GLayerSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false);",
-    ),
-];
-
-const MICRO_STUBS: &[(&str, &str)] = &[
-    (
-        "micro_fresnel",
-        "return GMicroFresnel(GFresnelCoeff(vec3f(0.0), vec3f(0.0)), false, 0.0);",
-    ),
-    ("micro_eval", "return GMicroEval(vec3f(0.0), 0.0);"),
-    (
-        "micro_sample",
-        "return GMicroSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false);",
-    ),
-    ("micro_estimate_albedo", "return vec3f(0.0);"),
-    (
-        "micro_preserve_terms",
-        "return GPreserve(1.0, vec3f(0.0), 1.0);",
-    ),
-    ("micro_roughness_index", "return 0.0;"),
-    ("ggx_glass_energy", "return vec2f(0.0);"),
-    (
-        "gthin_glass_fresnel",
-        "return GFresnelCoeff(vec3f(0.0), vec3f(0.0));",
-    ),
-];
-
-const FRESNEL_STUBS: &[(&str, &str)] = &[
-    ("closure_lookup_1d", "return 0.0;"),
-    ("closure_lookup_2d", "return 0.0;"),
-    ("closure_lookup_3d", "return 0.0;"),
-    ("gairy_summation", "return 0.0;"),
-    (
-        "gthin_film_dielectric_channel",
-        "return GDielectricChannel(0.0, false, 0.0);",
-    ),
-    ("gthin_film_conductor_channel", "return 0.0;"),
-    (
-        "gconductor_nk_from_f0_f82",
-        "return GConductorNk(vec3f(0.0), vec3f(0.0), vec3f(0.0));",
-    ),
-    (
-        "gfresnel_dielectric_polarized",
-        "return GPolarized(0.0, 0.0, false, 1.0, 1.0, 1.0, false);",
-    ),
-    (
-        "gfresnel_conductor_polarized",
-        "return GConductorPolarized(0.0, 0.0, vec2f(0.0), vec2f(0.0));",
-    ),
-    (
-        "ggeneralized_schlick_rgb",
-        "return GFresnelRgb(vec3f(0.0), false, 0.0);",
-    ),
-];
-
-const LIGHT_TREE_STUBS: &[(&str, &str)] = &[
-    ("light_tree_sample", "return invalid_tree_selection();"),
-    ("light_tree_pdf", "return 0.0;"),
-    ("light_tree_left_probability", "return 0.0;"),
-    (
-        "light_tree_cluster_select_emitter",
-        "return EmitterSelection(0, 0.0);",
-    ),
-    ("light_tree_importance", "return vec2f(0.0);"),
-    ("light_tree_node_importance", "return vec2f(0.0);"),
-    ("light_tree_emitter_importance", "return vec2f(0.0);"),
-];
-
-const SHADOW_STUBS: &[(&str, &str)] = &[
-    ("shadow_transmission", "return 1.0;"),
-    ("march_transmission", "return 1.0;"),
-];
-
-const MATERIAL_STUBS: &[(&str, &str)] = &[
-    (
-        "material_surface",
-        "return MaterialSample(vec3f(0.0), 0.0, 0.0);",
-    ),
-    ("material_alpha", "return 1.0;"),
-];
-
 #[test]
 fn shader_variants_compile_on_this_device() {
     if std::env::var_os("TANDOOR_GPU_REQUIRED").is_none() {
@@ -287,49 +193,52 @@ fn shader_variants_compile_on_this_device() {
     let no_texture = apply(&full, TEXTURE_STUBS);
     let no_closure = apply(&full, CLOSURE_STUBS);
     let base = apply(&full, TEXTURE_STUBS);
+    let no_estimate = apply(&full, &[("micro_estimate_albedo", "return vec3f(0.0);")]);
+    let no_preserve = apply(
+        &full,
+        &[(
+            "micro_preserve_terms",
+            "return GPreserve(1.0, vec3f(1.0), 1.0);",
+        )],
+    );
+    let no_estimate_preserve = apply(
+        &full,
+        &[
+            ("micro_estimate_albedo", "return vec3f(0.0);"),
+            (
+                "micro_preserve_terms",
+                "return GPreserve(1.0, vec3f(1.0), 1.0);",
+            ),
+        ],
+    );
+    let no_glass_fresnel = apply(
+        &full,
+        &[(
+            "gthin_glass_fresnel",
+            "return GFresnelCoeff(vec3f(0.0), vec3f(1.0));",
+        )],
+    );
+    let no_micro_fresnel = apply(
+        &full,
+        &[(
+            "micro_fresnel",
+            "return GMicroFresnel(GFresnelCoeff(vec3f(0.0), vec3f(0.0)), false, 0.0);",
+        )],
+    );
     let variants = [
         ("full", full),
         ("no_texture", no_texture),
         ("no_closure", no_closure),
         ("minimal", minimal),
-        ("nt_closure_entries", apply(&base, CLOSURE_ENTRY_STUBS)),
-        ("nt_micro", apply(&base, MICRO_STUBS)),
-        ("nt_fresnel", apply(&base, FRESNEL_STUBS)),
-        (
-            "nt_lobe",
-            apply(&apply(&base, CLOSURE_ENTRY_STUBS), LOBE_STUBS),
-        ),
-        ("nt_light_tree", apply(&base, LIGHT_TREE_STUBS)),
-        (
-            "nt_direct",
-            apply(&base, &[("direct_lighting", "return vec3f(0.0);")]),
-        ),
-        ("nt_shadow", apply(&base, SHADOW_STUBS)),
-        ("nt_material", apply(&base, MATERIAL_STUBS)),
         (
             "nt_general_closure",
             apply(&base, &[("general_closure", "return empty_closure();")]),
         ),
-        (
-            "nt_micro_fresnel",
-            apply(
-                &base,
-                &[(
-                    "micro_fresnel",
-                    "return GMicroFresnel(GFresnelCoeff(vec3f(0.0), vec3f(0.0)), false, 0.0);",
-                )],
-            ),
-        ),
-        (
-            "nt_light_tree_sel",
-            apply(
-                &base,
-                &[
-                    ("light_tree_sample", "return invalid_tree_selection();"),
-                    ("light_tree_pdf", "return 0.0;"),
-                ],
-            ),
-        ),
+        ("f_no_estimate", no_estimate),
+        ("f_no_preserve", no_preserve),
+        ("f_no_estimate_preserve", no_estimate_preserve),
+        ("f_no_glass_fresnel", no_glass_fresnel),
+        ("f_no_micro_fresnel", no_micro_fresnel),
     ];
     let mut lines = vec![format!(
         "probe adapter: {} vendor {:x} device {:x} backend {:?} type {:?} driver {} {} binding_arrays={} max_array_layers={}",
