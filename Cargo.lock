@@ -1486,6 +1486,7 @@ dependencies = [
  "tandoor-core",
  "tandoor-gpu",
  "thiserror",
+ "wgpu",
 ]
 
 [[package]]

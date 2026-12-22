@@ -16,3 +16,4 @@ thiserror.workspace = true
 [dev-dependencies]
 exr.workspace = true
 naga = { version = "=30.0.2", features = ["wgsl-in"] }
+wgpu.workspace = true

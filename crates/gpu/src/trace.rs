@@ -586,6 +586,68 @@ fn select_shader_features(source: &str, features: ShaderFeatures) -> String {
     output
 }
 
+/// Temporary CI probe: specialized shaders for representative feature sets.
+#[doc(hidden)]
+pub fn debug_feature_shader_sources(software: bool) -> Vec<(String, String)> {
+    let raw = shader_variant_source(software);
+    fn profile(
+        general: bool,
+        coat: bool,
+        transmission: bool,
+        textures: bool,
+        filters: u32,
+    ) -> ShaderFeatures {
+        ShaderFeatures {
+            general,
+            coat,
+            transmission,
+            textures,
+            filter_modes: filters,
+            ..ShaderFeatures::default()
+        }
+    }
+    let profiles = [
+        ("legacy_untextured", ShaderFeatures::default()),
+        ("legacy_level0", profile(false, false, false, true, 0b0001)),
+        ("demo_level0", profile(true, true, true, true, 0b0001)),
+        ("demo_untextured", profile(true, true, true, false, 0)),
+        (
+            "general_only_untextured",
+            profile(true, false, false, false, 0),
+        ),
+        ("coat_only_untextured", profile(true, true, false, false, 0)),
+        (
+            "transmission_only_untextured",
+            profile(true, false, true, false, 0),
+        ),
+        (
+            "gsurface_untextured",
+            ShaderFeatures {
+                general: true,
+                sheen: true,
+                anisotropy: true,
+                coat: true,
+                subsurface: true,
+                ..ShaderFeatures::default()
+            },
+        ),
+        (
+            "tfilm_untextured",
+            ShaderFeatures {
+                general: true,
+                transmission: true,
+                dispersion: true,
+                thin_film: true,
+                ..ShaderFeatures::default()
+            },
+        ),
+    ];
+    profiles
+        .into_iter()
+        .map(|(label, features)| (label.to_owned(), select_shader_features(&raw, features)))
+        .collect()
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuTriangle {
