@@ -67,5 +67,5 @@ fn specialized_shader_profiles_compile_on_this_device() {
         }
     }
     let report = lines.join("\n");
-    eprintln!("{report}");
+    panic!("{report}");
 }
