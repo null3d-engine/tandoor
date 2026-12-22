@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use naga::back::msl::{
     BindSamplerTarget, BindTarget, EntryPointResourceMap, EntryPointResources, Options,
-    PipelineOptions, Writer,
+    PipelineOptions,
 };
 use wgpu::ComputePipelineDescriptor;
 
@@ -83,13 +83,7 @@ fn msl_for(source: &str) -> (String, String) {
             _ => {}
         }
     }
-    let sizes_buffer = if need_sizes {
-        let slot = buffers;
-        buffers += 1;
-        Some(slot)
-    } else {
-        None
-    };
+    let sizes_buffer = if need_sizes { Some(buffers) } else { None };
     let map = EntryPointResourceMap::from([(
         "main".to_owned(),
         EntryPointResources {
@@ -126,7 +120,7 @@ fn msl_for(source: &str) -> (String, String) {
     (msl, name)
 }
 
-fn mark_noinline(msl: &str, min_bytes: usize) -> String {
+fn mark_noinline(msl: &str, min_bytes: usize, prefix: &str) -> String {
     // Split into function blocks by lines and prefix every non-kernel function.
     let mut out = String::with_capacity(msl.len() + msl.len() / 8);
     let lines: Vec<&str> = msl.split_inclusive('\n').collect();
@@ -161,7 +155,7 @@ fn mark_noinline(msl: &str, min_bytes: usize) -> String {
             }
             let block: String = lines[i..=j.min(lines.len() - 1)].concat();
             if block.len() >= min_bytes {
-                out.push_str("__attribute__((noinline))\n");
+                out.push_str(prefix);
             }
         }
         out.push_str(line);
@@ -214,14 +208,26 @@ fn specialized_shader_profiles_compile_on_this_device() {
     let trivial = "#include <metal_stdlib>\nusing namespace metal;\nkernel void tiny(uint id [[thread_position_in_grid]]) { }\n".to_owned();
     cases.push(("trivial".to_owned(), trivial, Some("tiny".to_owned())));
     cases.push(("plain".to_owned(), msl.clone(), Some(entry.clone())));
+    for (label, prefix) in [
+        ("noinline_gnu", "__attribute__((noinline))\n"),
+        ("noinline_clang", "[[clang::noinline]]\n"),
+        ("optnone_gnu", "__attribute__((optnone))\n"),
+        ("optnone_clang", "[[clang::optnone]]\n"),
+    ] {
+        cases.push((
+            label.to_owned(),
+            mark_noinline(&msl, 0, prefix),
+            Some(entry.clone()),
+        ));
+    }
     cases.push((
-        "noinline_all".to_owned(),
-        mark_noinline(&msl, 0),
+        "noinline_clang_big".to_owned(),
+        mark_noinline(&msl, 2000, "[[clang::noinline]]\n"),
         Some(entry.clone()),
     ));
     cases.push((
-        "noinline_big".to_owned(),
-        mark_noinline(&msl, 2000),
+        "optimize_off".to_owned(),
+        format!("#pragma clang optimize off\n{msl}"),
         Some(entry.clone()),
     ));
     for (label, text, ep) in cases {
