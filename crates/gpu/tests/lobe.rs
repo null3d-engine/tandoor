@@ -52,7 +52,7 @@ fn probe_lobe() {
     // base colour and metalness zero.
     material.alpha = vec4f(0.0, 0.0, 0.0, 1.5);
     material.buckets = vec4u(0u, 0u, bitcast<u32>(1.0), 0u);
-    let surface = MaterialSample(vec3f(0.0), 0.0, roughness, 1.0);
+    let surface = MaterialSample(vec3f(0.0), 0.0, roughness);
     let closure = principled_closure(material, surface, dot(normal, view), true);
     let exact = specular_lobe(closure, normal, direction, view, half);
     // One representable step above the sampled half's cosine: the lobe that a

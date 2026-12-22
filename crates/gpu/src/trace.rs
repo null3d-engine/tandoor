@@ -30,7 +30,6 @@ use tandoor_core::raster::Rasterised;
 use tandoor_core::scene::{Material, Scene};
 use tandoor_core::texture::{MaterialTextureRef, TextureFilter, TextureImage, WrapMode};
 use wgpu::util::DeviceExt;
-
 use wgpu::{
     BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
     BindingResource, BindingType, Buffer, BufferBindingType, BufferDescriptor, BufferUsages,
@@ -395,11 +394,6 @@ fn trace_path_ray(
 /// The offline variant test calls this, so the composition rule it validates is
 /// the one a device compiles.
 pub fn shader_source(software: bool) -> String {
-    select_shader_features(&shader_variant_source(software), ShaderFeatures::all())
-}
-
-/// Build one variant with its feature directives still in place.
-fn shader_variant_source(software: bool) -> String {
     let shared = include_str!("trace.wgsl");
     let (head, tail) = shared
         .split_once(VARIANT_MARKER)
@@ -409,278 +403,6 @@ fn shader_variant_source(software: bool) -> String {
     } else {
         format!("enable wgpu_ray_query;\n{head}{HARDWARE_BODY}{tail}")
     }
-}
-
-/// The shader branches a scene's materials can reach.
-///
-/// A branch whose feature is false is removed before the shader reaches the
-/// device. Unused helpers stay in the source, and the Metal compiler drops
-/// them when it builds the kernel.
-#[derive(Clone, Copy, Default)]
-struct ShaderFeatures {
-    general: bool,
-    sheen: bool,
-    anisotropy: bool,
-    coat: bool,
-    transmission: bool,
-    dispersion: bool,
-    subsurface: bool,
-    subsurface_disk: bool,
-    thin_film: bool,
-    textures: bool,
-    filter_modes: u32,
-    mip_filtering: bool,
-    debug: bool,
-    general_metal: bool,
-    diffuse_roughness: bool,
-    thin_wall: bool,
-    extra_slots: bool,
-    alpha: bool,
-    buckets: u8,
-    single_light: bool,
-    light_sphere: bool,
-    light_rectangle: bool,
-    light_delta: bool,
-    finite_lights: bool,
-    shadows: bool,
-    subsurface_scalar: bool,
-    subsurface_skin: bool,
-    batched: bool,
-    coat_tint: bool,
-    general_alpha: bool,
-}
-
-impl ShaderFeatures {
-    fn all() -> Self {
-        Self {
-            general: true,
-            sheen: true,
-            anisotropy: true,
-            coat: true,
-            transmission: true,
-            dispersion: true,
-            subsurface: true,
-            subsurface_disk: true,
-            thin_film: true,
-            textures: true,
-            filter_modes: 0xF,
-            mip_filtering: true,
-            debug: true,
-            general_metal: true,
-            diffuse_roughness: true,
-            thin_wall: true,
-            extra_slots: true,
-            alpha: true,
-            buckets: 0xFF,
-            single_light: true,
-            light_sphere: true,
-            light_rectangle: true,
-            light_delta: true,
-            finite_lights: true,
-            shadows: true,
-            subsurface_scalar: true,
-            subsurface_skin: true,
-            batched: true,
-            coat_tint: true,
-            general_alpha: true,
-        }
-    }
-
-    fn from_materials(materials: &[GpuMaterial]) -> Self {
-        const CLOSURE_WEIGHT_CUTOFF: f32 = 1.0e-5;
-        const THINFILM_THICKNESS_CUTOFF: f32 = 0.1;
-        let mut features = Self::default();
-        let mut transmission = false;
-        let mut dispersion = false;
-        for material in materials {
-            let slot_texture = [
-                material.emissive_meta,
-                material.specular_meta,
-                material.specular_color_meta,
-                material.transmission_meta,
-                material.coat_weight_meta,
-                material.coat_roughness_meta,
-                material.sheen_color_meta,
-                material.sheen_roughness_meta,
-            ]
-            .iter()
-            .any(|meta| meta[0] != NO_TEXTURE);
-            let specular_tint = material.spec[0..3] != [1.0; 3];
-            let general = specular_tint
-                || material.spec[3] >= CLOSURE_WEIGHT_CUTOFF
-                || material.general[0] != 0.0
-                || material.general[2] >= CLOSURE_WEIGHT_CUTOFF
-                || material.dispersion[2] >= CLOSURE_WEIGHT_CUTOFF
-                || material.subsurface_params[2] >= CLOSURE_WEIGHT_CUTOFF
-                || material.sheen[0] >= CLOSURE_WEIGHT_CUTOFF
-                || material.sheen2[1] > THINFILM_THICKNESS_CUTOFF
-                || material.params[1..4] != [0.0; 3]
-                || material.normal[3] > 0.5
-                || material.coat_normal[3] > 0.5
-                || slot_texture;
-            features.general |= general;
-            features.sheen |= material.sheen[0] >= CLOSURE_WEIGHT_CUTOFF
-                || material.sheen_color_meta[0] != NO_TEXTURE
-                || material.sheen_roughness_meta[0] != NO_TEXTURE;
-            features.anisotropy |= material.general[0] != 0.0;
-            features.coat |= material.subsurface_params[2] >= CLOSURE_WEIGHT_CUTOFF
-                || material.coat_weight_meta[0] != NO_TEXTURE
-                || material.coat_roughness_meta[0] != NO_TEXTURE;
-            transmission |= material.general[2] >= CLOSURE_WEIGHT_CUTOFF
-                || material.general[3] > 0.5
-                || material.transmission_meta[0] != NO_TEXTURE;
-            dispersion |= material.dispersion[0] > 0.0;
-            features.subsurface |= material.dispersion[2] >= CLOSURE_WEIGHT_CUTOFF;
-            features.subsurface_disk |= material.dispersion[2] >= CLOSURE_WEIGHT_CUTOFF
-                && material.subsurface_params[1] == 1.0;
-            features.subsurface_scalar |= material.dispersion[2] >= CLOSURE_WEIGHT_CUTOFF
-                && (material.subsurface_params[1] != 0.0 || material.subsurface[3] < 0.0);
-            features.subsurface_skin |= material.dispersion[2] >= CLOSURE_WEIGHT_CUTOFF
-                && material.subsurface_params[1] == 3.0;
-            features.coat_tint |= general && material.coat[1..4] != [1.0; 3];
-            features.general_alpha |= general && material.alpha[0] != 0.0;
-            features.thin_film |= material.sheen2[1] > THINFILM_THICKNESS_CUTOFF;
-            features.general_metal |= general && material.base[3] > CLOSURE_WEIGHT_CUTOFF;
-            features.diffuse_roughness |= material.spec[3] >= CLOSURE_WEIGHT_CUTOFF;
-            features.thin_wall |= material.general[3] > 0.5;
-            features.extra_slots |= slot_texture;
-            features.alpha |= material.alpha[0] != 0.0;
-            if material.texture[0] != NO_TEXTURE {
-                features.buckets |= 1 << material.buckets[0];
-            }
-            if material.texture[1] != NO_TEXTURE {
-                features.buckets |= 1 << material.buckets[1];
-            }
-            for meta in [
-                material.emissive_meta,
-                material.specular_meta,
-                material.specular_color_meta,
-                material.transmission_meta,
-                material.coat_weight_meta,
-                material.coat_roughness_meta,
-                material.sheen_color_meta,
-                material.sheen_roughness_meta,
-            ] {
-                if meta[0] != NO_TEXTURE {
-                    features.buckets |= 1 << meta[1];
-                }
-            }
-            features.textures |= material.texture[0] != NO_TEXTURE
-                || material.texture[1] != NO_TEXTURE
-                || slot_texture;
-            if material.texture[0] != NO_TEXTURE {
-                features.filter_modes |= 1 << material.filter_mode[0];
-            }
-            if material.texture[1] != NO_TEXTURE {
-                features.filter_modes |= 1 << material.filter_mode[1];
-            }
-            for meta in [
-                material.emissive_meta,
-                material.specular_meta,
-                material.specular_color_meta,
-                material.transmission_meta,
-                material.coat_weight_meta,
-                material.coat_roughness_meta,
-                material.sheen_color_meta,
-                material.sheen_roughness_meta,
-            ] {
-                if meta[0] != NO_TEXTURE {
-                    features.filter_modes |= 1 << meta[3];
-                }
-            }
-        }
-        features.transmission = transmission;
-        features.dispersion = transmission && dispersion;
-        features.mip_filtering = features.filter_modes & 0b0110 != 0;
-        features
-    }
-
-    fn enabled(&self, name: &str) -> bool {
-        match name {
-            "GENERAL" => self.general,
-            "SHEEN" => self.sheen,
-            "ANISOTROPY" => self.anisotropy,
-            "COAT" => self.coat,
-            "TRANSMISSION" => self.transmission,
-            "DISPERSION" => self.dispersion,
-            "SUBSURFACE" => self.subsurface,
-            "SUBSURFACE_DISK" => self.subsurface_disk,
-            "THIN_FILM" => self.thin_film,
-            "TEXTURES" => self.textures,
-            "FILTER_LEVEL0" => self.filter_modes & 1 != 0,
-            "FILTER_TRILINEAR" => self.filter_modes & 2 != 0,
-            "FILTER_ANISOTROPIC" => self.filter_modes & 4 != 0,
-            "FILTER_NEAREST" => self.filter_modes & 8 != 0,
-            "MIP_FILTERING" => self.mip_filtering,
-            "DEBUG" => self.debug,
-            "GENERAL_METAL" => self.general_metal,
-            "DIFFUSE_ROUGHNESS" => self.diffuse_roughness,
-            "THIN_WALL" => self.thin_wall,
-            "EXTRA_SLOTS" => self.extra_slots,
-            "ALPHA" => self.alpha,
-            "BUCKET_0" => self.buckets & 1 != 0,
-            "BUCKET_1" => self.buckets & 2 != 0,
-            "BUCKET_2" => self.buckets & 4 != 0,
-            "BUCKET_3" => self.buckets & 8 != 0,
-            "BUCKET_4" => self.buckets & 16 != 0,
-            "BUCKET_5" => self.buckets & 32 != 0,
-            "BUCKET_6" => self.buckets & 64 != 0,
-            "BUCKET_7" => self.buckets & 128 != 0,
-            "SINGLE_LIGHT" => self.single_light,
-            "LIGHT_SPHERE" => self.light_sphere,
-            "LIGHT_RECTANGLE" => self.light_rectangle,
-            "LIGHT_DELTA" => self.light_delta,
-            "FINITE_LIGHTS" => self.finite_lights,
-            "SHADOWS" => self.shadows,
-            "SUBSURFACE_SCALAR" => self.subsurface_scalar,
-            "SUBSURFACE_SKIN" => self.subsurface_skin,
-            "BATCHED" => self.batched,
-            "COAT_TINT" => self.coat_tint,
-            "GENERAL_ALPHA" => self.general_alpha,
-            _ => panic!("unknown shader feature {name}"),
-        }
-    }
-}
-
-/// Apply the shader's feature directives to one source string.
-///
-/// A directive line is `// #if NAME`, `// #if !NAME`, `// #else` or
-/// `// #endif`. Directives nest, and their lines are removed from the result.
-fn select_shader_features(source: &str, features: ShaderFeatures) -> String {
-    let mut output = String::with_capacity(source.len());
-    let mut stack: Vec<(bool, bool)> = Vec::new();
-    for line in source.split_inclusive('\n') {
-        let directive = line.trim_start();
-        if let Some(condition) = directive.strip_prefix("// #if ") {
-            let (name, negate) = match condition.trim().strip_prefix('!') {
-                Some(name) => (name.trim(), true),
-                None => (condition.trim(), false),
-            };
-            let enabled = features.enabled(name) != negate;
-            let parent = stack.last().is_none_or(|&(active, _)| active);
-            stack.push((parent && enabled, parent && enabled));
-            continue;
-        }
-        if directive.starts_with("// #else") {
-            let depth = stack.len();
-            let parent = stack
-                .get(depth.wrapping_sub(2))
-                .is_none_or(|&(active, _)| active);
-            let entry = stack.last_mut().expect("a feature #else has an #if");
-            entry.0 = parent && !entry.1;
-            entry.1 = entry.1 || entry.0;
-            continue;
-        }
-        if directive.starts_with("// #endif") {
-            stack.pop().expect("a feature #endif has an #if");
-            continue;
-        }
-        if stack.iter().all(|&(active, _)| active) {
-            output.push_str(line);
-        }
-    }
-    assert!(stack.is_empty(), "all shader feature directives close");
-    output
 }
 
 #[repr(C)]
@@ -701,8 +423,6 @@ struct GpuTriangle {
 
 /// No texture layer is bound to a material slot.
 const NO_TEXTURE: u32 = u32::MAX;
-/// The number of material texture slots the shader's slot loop samples.
-const TEXTURE_SLOT_COUNT: u32 = 10;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -884,8 +604,6 @@ struct Uniforms {
     texture_mip_filtering: u32,
     /// One when any scene material has a nonzero emissive colour and strength.
     has_emissive: u32,
-    /// The number of per-material texture slots the material loop samples.
-    texture_slot_count: u32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -1326,7 +1044,7 @@ fn trace_page_batched(
         anyhow::bail!("the direction request selects no lights");
     }
 
-    let trace = GpuTrace::new_with_debug(device, queue, inputs, software, batched, debug)?;
+    let trace = GpuTrace::new_with_debug(device, queue, inputs, software, debug)?;
     // The loop runs the total depth; each lobe stops at its own limit. Zero
     // diffuse bounces keeps the direct-only fast path that the fixture
     // comparison uses.
@@ -1576,7 +1294,6 @@ fn trace_page_batched(
                     finite_light_count: trace.finite_light_count,
                     texture_mip_filtering: u32::from(trace.texture_mip_filtering),
                     has_emissive: u32::from(trace.has_emissive),
-                    texture_slot_count: TEXTURE_SLOT_COUNT,
                 };
 
                 gpu_scope(device, "a trace dispatch", || {
@@ -2009,7 +1726,6 @@ fn trace_direction(
                 finite_light_count: 0,
                 texture_mip_filtering: 0,
                 has_emissive: 0,
-                texture_slot_count: TEXTURE_SLOT_COUNT,
             };
             expected += (chunk_end - chunk_start) as u64;
 
@@ -2229,7 +1945,6 @@ pub fn probe_ray_hits(
 
     let uniform = Uniforms {
         cull_mask,
-        texture_slot_count: TEXTURE_SLOT_COUNT,
         ..Uniforms::zeroed()
     };
     gpu_scope(device, "the probe dispatch", || {
@@ -2354,7 +2069,7 @@ impl GpuTrace {
         inputs: &TraceInputs<'_>,
         software: bool,
     ) -> Result<Self> {
-        Self::new_with_debug(device, queue, inputs, software, false, None)
+        Self::new_with_debug(device, queue, inputs, software, None)
     }
 
     fn new_with_debug(
@@ -2362,11 +2077,10 @@ impl GpuTrace {
         queue: &Queue,
         inputs: &TraceInputs<'_>,
         software: bool,
-        batched: bool,
         debug: Option<&DebugInputs<'_>>,
     ) -> Result<Self> {
         gpu_scope(device, "the trace setup", || {
-            Self::new_inner(device, queue, inputs, software, batched, debug)
+            Self::new_inner(device, queue, inputs, software, debug)
         })
     }
 
@@ -2375,7 +2089,6 @@ impl GpuTrace {
         queue: &Queue,
         inputs: &TraceInputs<'_>,
         software: bool,
-        batched: bool,
         debug: Option<&DebugInputs<'_>>,
     ) -> Result<Self> {
         if !software && inputs.uploaded.is_none() {
@@ -2601,36 +2314,13 @@ impl GpuTrace {
             empty_storage(device, "debug counter placeholder")
         };
 
-        let mut shader_features = ShaderFeatures::from_materials(&materials);
-        shader_features.debug = debug_enabled;
-        shader_features.batched = batched;
-        shader_features.finite_lights = tables.records.iter().any(|light| {
-            light.params[3] > 0.0
-                && (light.params3[2] == 1.0 || light.params3[2] == 2.0)
-                && (light.color[0] != 0.0 || light.color[1] != 0.0 || light.color[2] != 0.0)
-        });
-        shader_features.shadows = tables.records.iter().any(|light| light.params2[0] > 0.5);
-        shader_features.single_light = tables.direct_count <= 1
-            && tables
-                .emitters
-                .len()
-                .saturating_sub(tables.direct_count as usize)
-                <= 1;
-        for light in &tables.records {
-            let kind = light.params[0] as u32;
-            let extent = light.params3[2] as u32;
-            shader_features.light_sphere |= (kind == 0 || kind == 1) && extent == 1;
-            shader_features.light_rectangle |= kind == 3 && extent == 2;
-            shader_features.light_delta |= kind == 0 || kind == 1;
-        }
-        let source = select_shader_features(&shader_variant_source(software), shader_features);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some(if software {
                 "trace software"
             } else {
                 "trace hardware"
             }),
-            source: ShaderSource::Wgsl(source.into()),
+            source: ShaderSource::Wgsl(shader_source(software).into()),
         });
         let entries = bind_group_entries(software);
         let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -4994,111 +4684,20 @@ mod tests {
         }
     }
 
+    /// The shader's fixed layer array holds every layer the CPU closure can
+    /// build, including the fullest optional stack.
     #[test]
-    fn a_scene_selects_the_features_its_materials_use() {
-        let mut material = GpuMaterial::zeroed();
-        material.spec = [1.0, 1.0, 1.0, 0.0];
-        material.texture = [NO_TEXTURE, NO_TEXTURE, 0, 0];
-        for meta in [
-            &mut material.emissive_meta,
-            &mut material.specular_meta,
-            &mut material.specular_color_meta,
-            &mut material.transmission_meta,
-            &mut material.coat_weight_meta,
-            &mut material.coat_roughness_meta,
-            &mut material.sheen_color_meta,
-            &mut material.sheen_roughness_meta,
-        ] {
-            meta[0] = NO_TEXTURE;
-        }
-        let none = ShaderFeatures::from_materials(std::slice::from_ref(&material));
-        assert!(!none.general && !none.textures);
-
-        let mut coat = material;
-        coat.subsurface_params[2] = 0.5;
-        let coat_features = ShaderFeatures::from_materials(std::slice::from_ref(&coat));
-        assert!(coat_features.general && coat_features.coat);
-        assert!(!coat_features.transmission);
-
-        let mut glass = material;
-        glass.general[2] = 1.0;
-        glass.dispersion[0] = 0.5;
-        let glass_features = ShaderFeatures::from_materials(std::slice::from_ref(&glass));
-        assert!(glass_features.general && glass_features.transmission);
-        assert!(glass_features.dispersion);
-
-        let mut skin = material;
-        skin.dispersion[2] = 0.5;
-        skin.subsurface_params[1] = 1.0;
-        let skin_features = ShaderFeatures::from_materials(std::slice::from_ref(&skin));
-        assert!(skin_features.subsurface && skin_features.subsurface_disk);
-
-        let mut textured = material;
-        textured.texture[0] = 0;
-        let textured_features = ShaderFeatures::from_materials(std::slice::from_ref(&textured));
-        assert!(textured_features.textures && !textured_features.general);
-        assert_eq!(textured_features.filter_modes, 1 << 0);
-    }
-
-    #[test]
-    fn every_feature_selection_validates() {
-        let profiles = [
-            ShaderFeatures::default(),
-            ShaderFeatures {
-                general: true,
-                coat: true,
-                transmission: true,
-                textures: true,
-                filter_modes: 0b0010,
-                ..ShaderFeatures::default()
-            },
-            ShaderFeatures {
-                general: true,
-                sheen: true,
-                anisotropy: true,
-                coat: true,
-                subsurface: true,
-                ..ShaderFeatures::default()
-            },
-            ShaderFeatures {
-                general: true,
-                transmission: true,
-                dispersion: true,
-                thin_film: true,
-                textures: true,
-                filter_modes: 0b1111,
-                ..ShaderFeatures::default()
-            },
-            ShaderFeatures {
-                general: true,
-                subsurface: true,
-                subsurface_disk: true,
-                ..ShaderFeatures::default()
-            },
-            ShaderFeatures::all(),
-        ];
+    fn the_general_closure_layer_capacity_matches_its_maximum_stack() {
+        let max = tandoor_core::closure::GENERAL_CLOSURE_MAX_LAYERS;
+        assert_eq!(max, 9);
+        let expected = format!("layers: array<GeneralLobe, {max}>,");
         for software in [false, true] {
-            let source = shader_variant_source(software);
-            for features in profiles {
-                let selected = select_shader_features(&source, features);
-                assert!(!selected.contains("// #if"), "every directive is removed");
-                let module = naga::front::wgsl::parse_str(&selected).unwrap_or_else(|error| {
-                    panic!(
-                        "a {} shader feature selection does not parse: {error}",
-                        if software { "software" } else { "hardware" }
-                    )
-                });
-                let mut validator = naga::valid::Validator::new(
-                    naga::valid::ValidationFlags::all(),
-                    naga::valid::Capabilities::all(),
-                );
-                validator.validate(&module).unwrap_or_else(|error| {
-                    panic!(
-                        "a {} shader feature selection does not validate: {error:?}",
-                        if software { "software" } else { "hardware" }
-                    )
-                });
-            }
+            let source = shader_source(software);
+            assert!(
+                source.contains(&expected),
+                "the {} shader layer array matches the CPU maximum {max}",
+                if software { "software" } else { "hardware" }
+            );
         }
     }
 
