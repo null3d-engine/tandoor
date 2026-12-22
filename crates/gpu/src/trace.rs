@@ -604,6 +604,8 @@ struct Uniforms {
     texture_mip_filtering: u32,
     /// One when any scene material has a nonzero emissive colour and strength.
     has_emissive: u32,
+    /// The number of per-material texture slots the material loop samples.
+    texture_slot_count: u32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -1294,6 +1296,7 @@ fn trace_page_batched(
                     finite_light_count: trace.finite_light_count,
                     texture_mip_filtering: u32::from(trace.texture_mip_filtering),
                     has_emissive: u32::from(trace.has_emissive),
+                    texture_slot_count: 8,
                 };
 
                 gpu_scope(device, "a trace dispatch", || {
@@ -1726,6 +1729,7 @@ fn trace_direction(
                 finite_light_count: 0,
                 texture_mip_filtering: 0,
                 has_emissive: 0,
+                texture_slot_count: 8,
             };
             expected += (chunk_end - chunk_start) as u64;
 

@@ -188,6 +188,8 @@ struct Uniforms {
     texture_mip_filtering: u32,
     // One when any scene material has a nonzero emissive colour and strength.
     has_emissive: u32,
+    // The number of per-material texture slots the material loop samples.
+    texture_slot_count: u32,
 };
 
 /// The per-texel sample-batch accumulators, one set for each of four kinds.
@@ -2700,98 +2702,12 @@ fn load_bucket_quad(
     return TexelQuad(vec4f(1.0), vec4f(1.0), vec4f(1.0), vec4f(1.0));
 }
 
-/// One bilinear sample of an image inside a bucket layer at level zero.
-///
-/// The wrap acts on each tap, as a sampler's filter_mode footprint does, so a tap
-/// that crosses the repeat or mirror seam reads the texel on the other side.
-fn sample_bilinear(
-    role: u32,
-    bucket: u32,
-    dimensions: vec2<u32>,
-    uv: vec2f,
-    packed_wrap: u32,
-    rect: vec4f,
-    layer: i32,
-) -> vec4f {
-    let width = max(i32(round(rect.z * f32(dimensions.x))), 1);
-    let height = max(i32(round(rect.w * f32(dimensions.y))), 1);
-    let origin = vec2<i32>(
-        i32(round(rect.x * f32(dimensions.x))),
-        i32(round(rect.y * f32(dimensions.y))),
-    );
-    let x = uv.x * f32(width) - 0.5;
-    let y = uv.y * f32(height) - 0.5;
-    let base_x = floor(x);
-    let base_y = floor(y);
-    let fraction_x = x - base_x;
-    let fraction_y = y - base_y;
-    let x0 = wrap_tap(base_x, width, packed_wrap & 0xFFu);
-    let x1 = wrap_tap(base_x + 1.0, width, packed_wrap & 0xFFu);
-    let y0 = wrap_tap(base_y, height, (packed_wrap >> 8u) & 0xFFu);
-    let y1 = wrap_tap(base_y + 1.0, height, (packed_wrap >> 8u) & 0xFFu);
-    let quad = load_bucket_quad(
-        role,
-        bucket,
-        origin + vec2<i32>(x0, y0),
-        origin + vec2<i32>(x1, y0),
-        origin + vec2<i32>(x0, y1),
-        origin + vec2<i32>(x1, y1),
-        layer,
-        0,
-    );
-    let low = mix(quad.low_a, quad.low_b, fraction_x);
-    let high = mix(quad.high_a, quad.high_b, fraction_x);
-    return mix(low, high, fraction_y);
-}
-
 /// The sRGB transfer function, encoded value to linear light.
 fn srgb_to_linear(value: f32) -> f32 {
     if value <= 0.04045 {
         return value / 12.92;
     }
     return pow((value + 0.055) / 1.055, 2.4);
-}
-
-/// Sample the base colour array of one side bucket in its stored sRGB encoding.
-///
-/// The four taps blend in the stored encoding; the caller decodes the blended
-/// colour once.
-fn sample_base_encoded(
-    bucket: u32,
-    uv: vec2f,
-    packed_wrap: u32,
-    rect: vec4f,
-    layer: i32,
-) -> vec4f {
-    if bucket > 7u {
-        return vec4f(1.0);
-    }
-    let dimensions = bucket_dimensions(0u, bucket);
-    return sample_bilinear(0u, bucket, dimensions, uv, packed_wrap, rect, layer);
-}
-
-/// Sample the base colour array of one side bucket in linear light.
-///
-/// The four taps blend in their stored sRGB encoding and the blended colour
-/// decodes once, matching Cycles. Alpha is coverage, not colour, so it stays
-/// linear.
-fn sample_base(bucket: u32, uv: vec2f, packed_wrap: u32, rect: vec4f, layer: i32) -> vec4f {
-    let sample = sample_base_encoded(bucket, uv, packed_wrap, rect, layer);
-    return vec4f(
-        srgb_to_linear(sample.r),
-        srgb_to_linear(sample.g),
-        srgb_to_linear(sample.b),
-        sample.a,
-    );
-}
-
-/// Sample the metallic-roughness array of one side bucket.
-fn sample_metallic(bucket: u32, uv: vec2f, packed_wrap: u32, rect: vec4f, layer: i32) -> vec4f {
-    if bucket > 7u {
-        return vec4f(1.0);
-    }
-    let dimensions = bucket_dimensions(1u, bucket);
-    return sample_bilinear(1u, bucket, dimensions, uv, packed_wrap, rect, layer);
 }
 
 /// The UV derivatives carried by a surface, in the same form as the core
@@ -2882,6 +2798,10 @@ fn sample_layer_level(
 ) -> vec4f {
     let base_width = max(i32(round(rect.z * f32(dimensions.x))), 1);
     let base_height = max(i32(round(rect.w * f32(dimensions.y))), 1);
+    let origin = vec2<i32>(
+        i32(round(rect.x * f32(dimensions.x))),
+        i32(round(rect.y * f32(dimensions.y))),
+    );
     let scale = 1u << level;
     let width = max(1u, (u32(base_width) + scale - 1u) >> level);
     let height = max(1u, (u32(base_height) + scale - 1u) >> level);
@@ -2898,10 +2818,10 @@ fn sample_layer_level(
     let quad = load_bucket_quad(
         role,
         bucket,
-        vec2<i32>(x0, y0),
-        vec2<i32>(x1, y0),
-        vec2<i32>(x0, y1),
-        vec2<i32>(x1, y1),
+        origin + vec2<i32>(x0, y0),
+        origin + vec2<i32>(x1, y0),
+        origin + vec2<i32>(x0, y1),
+        origin + vec2<i32>(x1, y1),
         layer,
         i32(level),
     );
@@ -2948,12 +2868,23 @@ fn sample_trilinear_levels(
     let level = clamp(flevel, 0.0, f32(max_level));
     let low = min(u32(floor(level)), max_level);
     let high = min(low + 1u, max_level);
-    let low_sample = sample_layer_level(role, bucket, dimensions, uv, packed_wrap, rect, layer, low);
     let weight = level - f32(low);
-    if high == low || weight <= 0.0 {
+    let second = high != low && weight > 0.0;
+    let iterations = select(1u, 2u, second);
+    var low_sample = vec4f(0.0);
+    var high_sample = vec4f(0.0);
+    for (var step = 0u; step < iterations; step = step + 1u) {
+        let current = select(high, low, step == 0u);
+        let sample = sample_layer_level(role, bucket, dimensions, uv, packed_wrap, rect, layer, current);
+        if step == 0u {
+            low_sample = sample;
+        } else {
+            high_sample = sample;
+        }
+    }
+    if !second {
         return low_sample;
     }
-    let high_sample = sample_layer_level(role, bucket, dimensions, uv, packed_wrap, rect, layer, high);
     return mix(low_sample, high_sample, weight);
 }
 
@@ -3066,7 +2997,7 @@ fn sample_filtered_layer(
 ) -> vec4f {
     let dimensions = bucket_dimensions(role, bucket);
     if filter_mode == FILTER_LEVEL0 {
-        return sample_bilinear(role, bucket, dimensions, uv, packed_wrap, rect, layer);
+        return sample_layer_level(role, bucket, dimensions, uv, packed_wrap, rect, layer, 0u);
     }
     if filter_mode == FILTER_NEAREST {
         return sample_nearest_layer(role, bucket, dimensions, uv, packed_wrap, rect, layer);
@@ -3103,9 +3034,6 @@ fn sample_base_filtered(
     filter_mode: u32,
     derivatives: UvDerivatives,
 ) -> vec4f {
-    if filter_mode == FILTER_LEVEL0 {
-        return sample_base(bucket, uv, packed_wrap, rect, layer);
-    }
     let sample = sample_base_encoded_filtered(bucket, uv, packed_wrap, rect, layer, filter_mode, derivatives);
     return vec4f(
         srgb_to_linear(sample.r),
@@ -3125,9 +3053,6 @@ fn sample_metallic_filtered(
     filter_mode: u32,
     derivatives: UvDerivatives,
 ) -> vec4f {
-    if filter_mode == FILTER_LEVEL0 {
-        return sample_metallic(bucket, uv, packed_wrap, rect, layer);
-    }
     if bucket > 7u {
         return vec4f(1.0);
     }
@@ -3618,75 +3543,6 @@ struct PrincipledSample {
     normal_valid: bool,
     coat_normal_valid: bool,
 };
-fn slot_coordinate(uv: vec2f, slot_meta: vec4u, transform: vec4f, scale: vec4f) -> vec2f {
-    return texture_uv(uv, transform, scale);
-}
-fn slot_base(
-    slot_meta: vec4u,
-    transform: vec4f,
-    scale: vec4f,
-    uv: vec2f,
-    derivatives: UvDerivatives,
-) -> vec4f {
-    if slot_meta.x == NO_TEXTURE {
-        return vec4f(1.0);
-    }
-    let rect = vec4f(0.0, 0.0, scale.z, scale.w);
-    let moved_derivatives = transform_derivatives(transform, scale, derivatives);
-    return sample_base_filtered(
-        slot_meta.y,
-        slot_coordinate(uv, slot_meta, transform, scale),
-        slot_meta.z,
-        rect,
-        i32(slot_meta.x),
-        slot_meta.w,
-        moved_derivatives,
-    );
-}
-fn slot_base_encoded(
-    slot_meta: vec4u,
-    transform: vec4f,
-    scale: vec4f,
-    uv: vec2f,
-    derivatives: UvDerivatives,
-) -> vec4f {
-    if slot_meta.x == NO_TEXTURE {
-        return vec4f(1.0);
-    }
-    let rect = vec4f(0.0, 0.0, scale.z, scale.w);
-    let moved_derivatives = transform_derivatives(transform, scale, derivatives);
-    return sample_base_encoded_filtered(
-        slot_meta.y,
-        slot_coordinate(uv, slot_meta, transform, scale),
-        slot_meta.z,
-        rect,
-        i32(slot_meta.x),
-        slot_meta.w,
-        moved_derivatives,
-    );
-}
-fn slot_linear(
-    slot_meta: vec4u,
-    transform: vec4f,
-    scale: vec4f,
-    uv: vec2f,
-    derivatives: UvDerivatives,
-) -> vec4f {
-    if slot_meta.x == NO_TEXTURE {
-        return vec4f(1.0);
-    }
-    let rect = vec4f(0.0, 0.0, scale.z, scale.w);
-    let moved_derivatives = transform_derivatives(transform, scale, derivatives);
-    return sample_metallic_filtered(
-        slot_meta.y,
-        slot_coordinate(uv, slot_meta, transform, scale),
-        slot_meta.z,
-        rect,
-        i32(slot_meta.x),
-        slot_meta.w,
-        moved_derivatives,
-    );
-}
 fn material_principled(material: Material, uv: vec2f, derivatives: UvDerivatives) -> PrincipledSample {
     var base = material.base.rgb;
     var metallic = material.base.a;
@@ -3728,37 +3584,99 @@ fn material_principled(material: Material, uv: vec2f, derivatives: UvDerivatives
         metallic = metallic * sample.b;
         roughness = roughness * sample.g;
     }
+    let metas = array<vec4u, 8>(
+        material.specular_meta,
+        material.specular_color_meta,
+        material.emissive_meta,
+        material.transmission_meta,
+        material.coat_weight_meta,
+        material.coat_roughness_meta,
+        material.sheen_roughness_meta,
+        material.sheen_color_meta,
+    );
+    let xforms = array<vec4f, 8>(
+        material.specular_xform,
+        material.specular_color_xform,
+        material.emissive_xform,
+        material.transmission_xform,
+        material.coat_weight_xform,
+        material.coat_roughness_xform,
+        material.sheen_roughness_xform,
+        material.sheen_color_xform,
+    );
+    let scales = array<vec4f, 8>(
+        material.specular_scale,
+        material.specular_color_scale,
+        material.emissive_scale,
+        material.transmission_scale,
+        material.coat_weight_scale,
+        material.coat_roughness_scale,
+        material.sheen_roughness_scale,
+        material.sheen_color_scale,
+    );
+    let roles = array<u32, 8>(1u, 0u, 0u, 1u, 1u, 1u, 1u, 0u);
+    var slots: array<vec4f, 8>;
+    let slot_count = uniforms.texture_slot_count;
+    for (var slot = 0u; slot < slot_count; slot = slot + 1u) {
+        let slot_meta = metas[slot];
+        if slot_meta.x != NO_TEXTURE {
+            let rect = vec4f(0.0, 0.0, scales[slot].z, scales[slot].w);
+            let moved_derivatives = transform_derivatives(xforms[slot], scales[slot], derivatives);
+            let coordinate = texture_uv(uv, xforms[slot], scales[slot]);
+            if roles[slot] == 0u {
+                slots[slot] = sample_base_filtered(
+                    slot_meta.y,
+                    coordinate,
+                    slot_meta.z,
+                    rect,
+                    i32(slot_meta.x),
+                    slot_meta.w,
+                    moved_derivatives,
+                );
+            } else {
+                slots[slot] = sample_metallic_filtered(
+                    slot_meta.y,
+                    coordinate,
+                    slot_meta.z,
+                    rect,
+                    i32(slot_meta.x),
+                    slot_meta.w,
+                    moved_derivatives,
+                );
+            }
+        }
+    }
     var specular_factor = bitcast<f32>(material.buckets.z);
     if material.specular_meta.x != NO_TEXTURE {
-        specular_factor = specular_factor * slot_linear(material.specular_meta, material.specular_xform, material.specular_scale, uv, derivatives).a;
+        specular_factor = specular_factor * slots[0].a;
     }
     var specular_tint = material.spec.rgb;
     if material.specular_color_meta.x != NO_TEXTURE {
-        specular_tint = specular_tint * slot_base(material.specular_color_meta, material.specular_color_xform, material.specular_color_scale, uv, derivatives).rgb;
+        specular_tint = specular_tint * slots[1].rgb;
     }
     var emission_color = material.params.yzw;
     if material.emissive_meta.x != NO_TEXTURE {
-        emission_color = emission_color * slot_base(material.emissive_meta, material.emissive_xform, material.emissive_scale, uv, derivatives).rgb;
+        emission_color = emission_color * slots[2].rgb;
     }
     var transmission_weight = material.general.z;
     if material.transmission_meta.x != NO_TEXTURE {
-        transmission_weight = transmission_weight * slot_linear(material.transmission_meta, material.transmission_xform, material.transmission_scale, uv, derivatives).r;
+        transmission_weight = transmission_weight * slots[3].r;
     }
     var coat_weight = material.subsurface_params.z;
     if material.coat_weight_meta.x != NO_TEXTURE {
-        coat_weight = coat_weight * slot_linear(material.coat_weight_meta, material.coat_weight_xform, material.coat_weight_scale, uv, derivatives).r;
+        coat_weight = coat_weight * slots[4].r;
     }
     var coat_roughness = material.subsurface_params.w;
     if material.coat_roughness_meta.x != NO_TEXTURE {
-        coat_roughness = coat_roughness * slot_linear(material.coat_roughness_meta, material.coat_roughness_xform, material.coat_roughness_scale, uv, derivatives).g;
+        coat_roughness = coat_roughness * slots[5].g;
     }
     var sheen_roughness = material.sheen.y;
     if material.sheen_roughness_meta.x != NO_TEXTURE {
-        sheen_roughness = sheen_roughness * slot_linear(material.sheen_roughness_meta, material.sheen_roughness_xform, material.sheen_roughness_scale, uv, derivatives).a;
+        sheen_roughness = sheen_roughness * slots[6].a;
     }
     var sheen_tint = vec3f(material.sheen.z, material.sheen.w, material.sheen2.x);
     if material.sheen_color_meta.x != NO_TEXTURE {
-        sheen_tint = sheen_tint * slot_base(material.sheen_color_meta, material.sheen_color_xform, material.sheen_color_scale, uv, derivatives).rgb;
+        sheen_tint = sheen_tint * slots[7].rgb;
     }
     return PrincipledSample(
         base,
@@ -7122,62 +7040,71 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
                 // applied, so the mean is alpha times the surface contribution
                 // plus (1 - alpha) times the pass-through contribution.
                 let alpha = material_alpha(material, material_uv, hit_uv_derivatives);
-                if lamp_only {
-                    var lamp_surface = alpha >= 1.0;
-                    if alpha > 0.0 && alpha < 1.0 {
-                        lamp_surface = path_rng_1d(
-                            rng.index,
-                            rng.offset + PRNG_SURFACE_ALPHA,
-                        ) < alpha;
+                // The branch is the estimator: an opaque surface always takes
+                // the surface branch, a clear one always passes, and a partial
+                // one is chosen with its own probability. No inverse weight is
+                // applied, so the mean is alpha times the surface contribution
+                // plus (1 - alpha) times the pass-through contribution.
+                var surface = alpha >= 1.0;
+                if alpha > 0.0 && alpha < 1.0 {
+                    surface = path_rng_1d(
+                        rng.index,
+                        rng.offset + PRNG_SURFACE_ALPHA,
+                    ) < alpha;
+                }
+                var principled: PrincipledSample;
+                var closure: GeneralClosure;
+                var closure_dispersion = vec3f(1.0);
+                if surface && material_is_general(material) {
+                    principled = material_principled(material, material_uv, hit_uv_derivatives);
+                    if !wavelength_ready
+                        && principled.transmission_weight > CLOSURE_WEIGHT_CUTOFF
+                        && !principled.thin_wall
+                        && principled.dispersion_scale > 0.0
+                        && principled.dispersion_abbe > 0.0
+                    {
+                        let sampled_wavelength = gsample_wavelength(wavelength_rand);
+                        path_wavelength = sampled_wavelength.wavelength;
+                        path_wavelength_weight = gdispersion_weight(
+                            sampled_wavelength.wavelength,
+                            sampled_wavelength.probability,
+                        );
+                        wavelength_ready = true;
                     }
-                    if lamp_surface {
+                    closure = surface_general_closure(
+                        material,
+                        principled,
+                        triangle,
+                        hit,
+                        hit_normal,
+                        face_normal,
+                        direction,
+                        uniforms.specular_transport != 0u,
+                        path_wavelength,
+                        diffuse_depth > 0u,
+                    );
+                    if closure.has_dispersion && !spectral {
+                        spectral = true;
+                        if !wavelength_ready {
+                            let sampled_wavelength = gsample_wavelength(wavelength_rand);
+                            path_wavelength = sampled_wavelength.wavelength;
+                            path_wavelength_weight = gdispersion_weight(
+                                sampled_wavelength.wavelength,
+                                sampled_wavelength.probability,
+                            );
+                            wavelength_ready = true;
+                        }
+                        closure_dispersion = path_wavelength_weight;
+                    }
+                }
+                if lamp_only {
+                    if surface {
                         // A terminated path still adds the emission of an
                         // emissive surface it meets, weighted like the surface
                         // path below but with no BSDF sample or light sample.
                         if material_is_general(material) {
-                            let principled = material_principled(material, material_uv, hit_uv_derivatives);
-                            if !wavelength_ready
-                                && principled.transmission_weight > CLOSURE_WEIGHT_CUTOFF
-                                && !principled.thin_wall
-                                && principled.dispersion_scale > 0.0
-                                && principled.dispersion_abbe > 0.0
-                            {
-                                let sampled_wavelength = gsample_wavelength(wavelength_rand);
-                                path_wavelength = sampled_wavelength.wavelength;
-                                path_wavelength_weight = gdispersion_weight(
-                                    sampled_wavelength.wavelength,
-                                    sampled_wavelength.probability,
-                                );
-                                wavelength_ready = true;
-                            }
-                            let closure = surface_general_closure(
-                                material,
-                                principled,
-                                triangle,
-                                hit,
-                                hit_normal,
-                                face_normal,
-                                direction,
-                                uniforms.specular_transport != 0u,
-                                path_wavelength,
-                                diffuse_depth > 0u,
-                            );
-                            var dispersion_multiplier = vec3f(1.0);
-                            if closure.has_dispersion && !spectral {
-                                spectral = true;
-                                if !wavelength_ready {
-                                    let sampled_wavelength = gsample_wavelength(wavelength_rand);
-                                    path_wavelength = sampled_wavelength.wavelength;
-                                    path_wavelength_weight = gdispersion_weight(
-                                        sampled_wavelength.wavelength,
-                                        sampled_wavelength.probability,
-                                    );
-                                    wavelength_ready = true;
-                                }
-                                dispersion_multiplier = path_wavelength_weight;
-                            }
                             let emitted = clamp_contribution(
-                                throughput * dispersion_multiplier * closure.emission,
+                                throughput * closure_dispersion * closure.emission,
                             );
                             if any(emitted > vec3f(0.0)) {
                                 if uniforms.batched != 0u {
@@ -7211,13 +7138,6 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
                 if alpha > 0.0 {
                     count_footprint(triangle, hit.bary);
                 }
-                var surface = alpha >= 1.0;
-                if alpha > 0.0 && alpha < 1.0 {
-                    surface = path_rng_1d(
-                        rng.index,
-                        rng.offset + PRNG_SURFACE_ALPHA,
-                    ) < alpha;
-                }
                 if !surface {
                     // The cap bounds pass-through crossings, not surfaces: this
                     // hit's surface branch was available above, and only a pass
@@ -7239,33 +7159,6 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
 
                 let view = -direction;
                 if material_is_general(material) {
-                    let principled = material_principled(material, material_uv, hit_uv_derivatives);
-                    if !wavelength_ready
-                        && principled.transmission_weight > CLOSURE_WEIGHT_CUTOFF
-                        && !principled.thin_wall
-                        && principled.dispersion_scale > 0.0
-                        && principled.dispersion_abbe > 0.0
-                    {
-                        let sampled_wavelength = gsample_wavelength(wavelength_rand);
-                        path_wavelength = sampled_wavelength.wavelength;
-                        path_wavelength_weight = gdispersion_weight(
-                            sampled_wavelength.wavelength,
-                            sampled_wavelength.probability,
-                        );
-                        wavelength_ready = true;
-                    }
-                    let closure = surface_general_closure(
-                        material,
-                        principled,
-                        triangle,
-                        hit,
-                        hit_normal,
-                        face_normal,
-                        direction,
-                        uniforms.specular_transport != 0u,
-                        path_wavelength,
-                        diffuse_depth > 0u,
-                    );
                     if uniforms.texture_mip_filtering != 0u {
                         ray_dP = transferred_dP;
                         ray_dD = widen_dd(ray_dD, general_closure_average_roughness_squared(closure));
@@ -7279,21 +7172,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
                         principled.transmission_weight,
                     );
                     mis_has_transmission = has_transmission;
-                    var dispersion_multiplier = vec3f(1.0);
-                    if closure.has_dispersion && !spectral {
-                        spectral = true;
-                        if !wavelength_ready {
-                            let sampled_wavelength = gsample_wavelength(wavelength_rand);
-                            path_wavelength = sampled_wavelength.wavelength;
-                            path_wavelength_weight = gdispersion_weight(
-                                sampled_wavelength.wavelength,
-                                sampled_wavelength.probability,
-                            );
-                            wavelength_ready = true;
-                        }
-                        dispersion_multiplier = path_wavelength_weight;
-                    }
-                    let path_throughput = throughput * dispersion_multiplier;
+                    let path_throughput = throughput * closure_dispersion;
                     let emitted = path_throughput * closure.emission;
                     let light_rand = path_rng_3d(rng.index, rng.offset + PRNG_LIGHT);
                     let u_emitter_x = light_rand.x;
