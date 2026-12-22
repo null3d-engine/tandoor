@@ -46,11 +46,6 @@ use crate::closure_tables::{
 /// The smallest closure weight that allocates a microfacet lobe.
 pub const CLOSURE_WEIGHT_CUTOFF: f32 = 1e-5;
 
-/// The maximum number of layers a general closure can hold: sheen, coat,
-/// metal, up to two transmission lobes, dielectric, up to two subsurface
-/// lobes and diffuse.
-pub const GENERAL_CLOSURE_MAX_LAYERS: usize = 9;
-
 /// The thin-film thickness below which the film is treated as absent.
 pub const THINFILM_THICKNESS_CUTOFF: f32 = 0.1;
 

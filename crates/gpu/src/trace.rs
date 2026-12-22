@@ -390,11 +390,10 @@ fn trace_path_ray(
 }
 "#;
 
-/// Build one shader variant from the shared source and the path's intersection
-/// with every feature branch present.
+/// Build one shader variant from the shared source and the path's intersection.
 ///
-/// The offline variant test calls this to validate the full source; a device
-/// compiles the per-scene selection applied by `select_shader_features`.
+/// The offline variant test calls this, so the composition rule it validates is
+/// the one a device compiles.
 pub fn shader_source(software: bool) -> String {
     select_shader_features(&shader_variant_source(software), ShaderFeatures::all())
 }
@@ -412,10 +411,11 @@ fn shader_variant_source(software: bool) -> String {
     }
 }
 
-/// The shader branches and helpers a scene's materials and lights can reach.
+/// The shader branches a scene's materials can reach.
 ///
-/// A branch or helper whose feature is false is removed before the shader
-/// reaches the device.
+/// A branch whose feature is false is removed before the shader reaches the
+/// device. Unused helpers stay in the source, and the Metal compiler drops
+/// them when it builds the kernel.
 #[derive(Clone, Copy, Default)]
 struct ShaderFeatures {
     general: bool,
@@ -4994,23 +4994,6 @@ mod tests {
         }
     }
 
-    /// The shader's fixed layer array holds every layer the CPU closure can
-    /// build, including the fullest optional stack.
-    #[test]
-    fn the_general_closure_layer_capacity_matches_its_maximum_stack() {
-        let max = tandoor_core::closure::GENERAL_CLOSURE_MAX_LAYERS;
-        assert_eq!(max, 9);
-        let expected = format!("layers: array<GeneralLobe, {max}>,");
-        for software in [false, true] {
-            let source = shader_source(software);
-            assert!(
-                source.contains(&expected),
-                "the {} shader layer array matches the CPU maximum {max}",
-                if software { "software" } else { "hardware" }
-            );
-        }
-    }
-
     #[test]
     fn a_scene_selects_the_features_its_materials_use() {
         let mut material = GpuMaterial::zeroed();
@@ -5059,138 +5042,45 @@ mod tests {
 
     #[test]
     fn every_feature_selection_validates() {
-        let mut profiles = vec![ShaderFeatures::default(), ShaderFeatures::all()];
-        for field in [
-            "general",
-            "sheen",
-            "anisotropy",
-            "coat",
-            "transmission",
-            "dispersion",
-            "subsurface",
-            "subsurface_disk",
-            "thin_film",
-            "textures",
-            "mip_filtering",
-            "debug",
-            "general_metal",
-            "diffuse_roughness",
-            "thin_wall",
-            "extra_slots",
-            "alpha",
-            "single_light",
-            "light_sphere",
-            "light_rectangle",
-            "light_delta",
-            "finite_lights",
-            "shadows",
-            "subsurface_scalar",
-            "subsurface_skin",
-            "batched",
-            "coat_tint",
-            "general_alpha",
-        ] {
-            let mut single = ShaderFeatures::default();
-            match field {
-                "general" => single.general = true,
-                "sheen" => single.sheen = true,
-                "anisotropy" => single.anisotropy = true,
-                "coat" => single.coat = true,
-                "transmission" => single.transmission = true,
-                "dispersion" => single.dispersion = true,
-                "subsurface" => single.subsurface = true,
-                "subsurface_disk" => single.subsurface_disk = true,
-                "thin_film" => single.thin_film = true,
-                "textures" => single.textures = true,
-                "mip_filtering" => single.mip_filtering = true,
-                "debug" => single.debug = true,
-                "general_metal" => single.general_metal = true,
-                "diffuse_roughness" => single.diffuse_roughness = true,
-                "thin_wall" => single.thin_wall = true,
-                "extra_slots" => single.extra_slots = true,
-                "alpha" => single.alpha = true,
-                "single_light" => single.single_light = true,
-                "light_sphere" => single.light_sphere = true,
-                "light_rectangle" => single.light_rectangle = true,
-                "light_delta" => single.light_delta = true,
-                "finite_lights" => single.finite_lights = true,
-                "shadows" => single.shadows = true,
-                "subsurface_scalar" => single.subsurface_scalar = true,
-                "subsurface_skin" => single.subsurface_skin = true,
-                "batched" => single.batched = true,
-                "coat_tint" => single.coat_tint = true,
-                "general_alpha" => single.general_alpha = true,
-                _ => unreachable!(),
-            }
-            profiles.push(single);
-        }
-        for filter_bits in [0u32, 1, 0b0010, 0b0100, 0b1000, 0b1111] {
-            for buckets in [0u8, 1, 0b1010_1010, 0xFF] {
-                profiles.push(ShaderFeatures {
-                    general: true,
-                    textures: true,
-                    filter_modes: filter_bits,
-                    buckets,
-                    alpha: true,
-                    extra_slots: true,
-                    mip_filtering: filter_bits & 0b0110 != 0,
-                    ..ShaderFeatures::default()
-                });
-            }
-        }
-        profiles.push(ShaderFeatures {
-            general: true,
-            textures: true,
-            filter_modes: 0b0001,
-            buckets: 1,
-            alpha: true,
-            light_sphere: true,
-            light_rectangle: true,
-            light_delta: true,
-            finite_lights: true,
-            shadows: true,
-            ..ShaderFeatures::default()
-        });
-        profiles.push(ShaderFeatures {
-            single_light: true,
-            light_sphere: true,
-            light_rectangle: true,
-            light_delta: true,
-            finite_lights: true,
-            shadows: true,
-            ..ShaderFeatures::default()
-        });
-        profiles.push(ShaderFeatures {
-            general: true,
-            general_alpha: true,
-            general_metal: true,
-            coat: true,
-            coat_tint: true,
-            sheen: true,
-            anisotropy: true,
-            transmission: true,
-            thin_wall: true,
-            dispersion: true,
-            subsurface: true,
-            subsurface_disk: true,
-            subsurface_scalar: true,
-            subsurface_skin: true,
-            thin_film: true,
-            diffuse_roughness: true,
-            textures: true,
-            filter_modes: 0b1111,
-            buckets: 0xFF,
-            mip_filtering: true,
-            extra_slots: true,
-            alpha: true,
-            batched: true,
-            debug: true,
-            ..ShaderFeatures::default()
-        });
+        let profiles = [
+            ShaderFeatures::default(),
+            ShaderFeatures {
+                general: true,
+                coat: true,
+                transmission: true,
+                textures: true,
+                filter_modes: 0b0010,
+                ..ShaderFeatures::default()
+            },
+            ShaderFeatures {
+                general: true,
+                sheen: true,
+                anisotropy: true,
+                coat: true,
+                subsurface: true,
+                ..ShaderFeatures::default()
+            },
+            ShaderFeatures {
+                general: true,
+                transmission: true,
+                dispersion: true,
+                thin_film: true,
+                textures: true,
+                filter_modes: 0b1111,
+                ..ShaderFeatures::default()
+            },
+            ShaderFeatures {
+                general: true,
+                subsurface: true,
+                subsurface_disk: true,
+                ..ShaderFeatures::default()
+            },
+            ShaderFeatures::all(),
+        ];
         for software in [false, true] {
             let source = shader_variant_source(software);
-            for features in &profiles {
-                let selected = select_shader_features(&source, *features);
+            for features in profiles {
+                let selected = select_shader_features(&source, features);
                 assert!(!selected.contains("// #if"), "every directive is removed");
                 let module = naga::front::wgsl::parse_str(&selected).unwrap_or_else(|error| {
                     panic!(

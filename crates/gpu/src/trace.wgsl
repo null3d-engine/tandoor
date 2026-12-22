@@ -190,6 +190,7 @@ struct Uniforms {
     has_emissive: u32,
     // The number of per-material texture slots the material loop samples.
     texture_slot_count: u32,
+    // The number of path dimensions the Sobol sampler may read.
 };
 
 /// The per-texel sample-batch accumulators, one set for each of four kinds.
