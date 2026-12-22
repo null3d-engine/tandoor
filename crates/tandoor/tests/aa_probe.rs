@@ -47,19 +47,7 @@ fn specialized_shader_profiles_compile_on_this_device() {
     }));
     let mut lines = vec![format!("probe adapter: {}", adapter.get_info().name)];
     for (label, source) in tandoor_gpu::debug_feature_shader_sources(true) {
-        let category = match label.as_str() {
-            "legacy_untextured" => "legacy_untextured",
-            "legacy_level0" => "legacy_level0",
-            "demo_level0" => "demo_level0",
-            "demo_untextured" => "demo_untextured",
-            "general_only_untextured" => "general_only_untextured",
-            "coat_only_untextured" => "coat_only_untextured",
-            "transmission_only_untextured" => "transmission_only_untextured",
-            "gsurface_untextured" => "gsurface_untextured",
-            "tfilm_untextured" => "tfilm_untextured",
-            _ => "other",
-        };
-        match compile(&device, &errors, category, &source) {
+        match compile(&device, &errors, &label, &source) {
             (Ok(()), seconds) => lines.push(format!("{label}: compiled in {seconds:.3}s")),
             (Err(error), seconds) => {
                 lines.push(format!("{label}: FAILED in {seconds:.3}s: {error}"))

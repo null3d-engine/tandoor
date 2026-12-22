@@ -586,68 +586,104 @@ fn select_shader_features(source: &str, features: ShaderFeatures) -> String {
     output
 }
 
-/// Temporary CI probe: specialized shaders for representative feature sets.
+/// Temporary CI probe: replace the general closure body with hand-built forms.
 #[doc(hidden)]
 pub fn debug_feature_shader_sources(software: bool) -> Vec<(String, String)> {
-    let raw = shader_variant_source(software);
-    fn profile(
-        general: bool,
-        coat: bool,
-        transmission: bool,
-        textures: bool,
-        filters: u32,
-    ) -> ShaderFeatures {
-        ShaderFeatures {
-            general,
-            coat,
-            transmission,
-            textures,
-            filter_modes: filters,
-            ..ShaderFeatures::default()
+    fn replace_function(source: &str, name: &str, body: &str) -> String {
+        let needle = format!("fn {name}(");
+        let start = source.find(&needle).expect("the function exists");
+        let bytes = source.as_bytes();
+        let mut i = start + needle.len();
+        let mut parens = 1usize;
+        while parens > 0 {
+            match bytes[i] {
+                b'(' => parens += 1,
+                b')' => parens -= 1,
+                _ => {}
+            }
+            i += 1;
         }
+        while bytes[i] != b'{' {
+            i += 1;
+        }
+        let open = i;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let mut out = String::with_capacity(source.len());
+                        out.push_str(&source[..=open]);
+                        out.push(' ');
+                        out.push_str(body);
+                        out.push(' ');
+                        out.push_str(&source[i..]);
+                        return out;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        panic!("unterminated function {name}");
     }
-    let profiles = [
-        ("legacy_untextured", ShaderFeatures::default()),
-        ("legacy_level0", profile(false, false, false, true, 0b0001)),
-        ("demo_level0", profile(true, true, true, true, 0b0001)),
-        ("demo_untextured", profile(true, true, true, false, 0)),
+    let raw = shader_variant_source(software);
+    let base = select_shader_features(
+        &raw,
+        ShaderFeatures {
+            general: true,
+            ..ShaderFeatures::default()
+        },
+    );
+    let bodies: [(&str, &str); 8] = [
+        ("A_empty_return", "return empty_closure();"),
         (
-            "general_only_untextured",
-            profile(true, false, false, false, 0),
-        ),
-        ("coat_only_untextured", profile(true, true, false, false, 0)),
-        (
-            "transmission_only_untextured",
-            profile(true, false, true, false, 0),
-        ),
-        (
-            "gsurface_untextured",
-            ShaderFeatures {
-                general: true,
-                sheen: true,
-                anisotropy: true,
-                coat: true,
-                subsurface: true,
-                ..ShaderFeatures::default()
-            },
+            "B_empty_fields",
+            "var c = empty_closure(); c.alpha = alpha; c.roughness = gsaturate(sample.roughness); return c;",
         ),
         (
-            "tfilm_untextured",
-            ShaderFeatures {
-                general: true,
-                transmission: true,
-                dispersion: true,
-                thin_film: true,
-                ..ShaderFeatures::default()
-            },
+            "C_static_layer",
+            "var c = empty_closure(); var lobe: GeneralLobe; lobe.kind = 0u; lobe.weight = vec3f(1.0); lobe.sample_weight = 1.0; lobe.normal = normal_in; c.layers[0] = lobe; c.layer_count = 1u; return c;",
+        ),
+        (
+            "D_dynamic_layer",
+            "var c = empty_closure(); var lobe: GeneralLobe; lobe.kind = 0u; lobe.weight = vec3f(1.0); lobe.sample_weight = 1.0; lobe.normal = normal_in; c.layers[c.layer_count] = lobe; c.layer_count = c.layer_count + 1u; return c;",
+        ),
+        (
+            "E_lobe_base_static",
+            "var c = empty_closure(); let lobe = lobe_base(0u, vec3f(1.0), 1.0, normal_in); c.layers[0] = lobe; c.layer_count = 1u; return c;",
+        ),
+        (
+            "F_helpers_only",
+            "var c = empty_closure(); let roughness = gsaturate(sample.roughness); let view = gsafe_normalize_fallback(view_in, vec3f(0.0, 0.0, 1.0)); let energy = ggx_energy_terms(roughness, clamp(dot(normal_in, view), 0.0, 1.0)); let specular = dielectric_specular_params(max(material.alpha.w, 1.0e-5), sample.specular_factor); let b = gfresnel_f82tint_b(vec3f(0.5), vec3f(1.0)); let bsdf = micro_make(normal_in, vec3f(0.0), false, roughness * roughness, roughness * roughness, 1.5, false, 2u); let estimate = micro_estimate_film(bsdf, view, true, false); let preserve = micro_preserve_dielectric(bsdf, 1.0, vec3f(1.0)); c.eta = specular.x; c.f0 = specular.y; c.roughness = roughness; c.metal_f82_b = b + estimate; c.diffuse_albedo = vec3f(energy.x) * preserve.darkening + vec3f(preserve.average); return c;",
+        ),
+        (
+            "G_loop_sum",
+            "var c = empty_closure(); var total = 0.0; for (var i = 0u; i < c.layer_count; i = i + 1u) { total = total + c.layers[i].sample_weight; } c.total_sample_weight = total; return c;",
+        ),
+        (
+            "H_no_layers",
+            "var c = empty_closure(); let normal = gsafe_normalize_fallback(normal_in, vec3f(0.0, 0.0, 1.0)); let view = gsafe_normalize_fallback(view_in, vec3f(0.0, 0.0, 1.0)); let roughness = gsaturate(sample.roughness); let base_color = max(sample.base, vec3f(0.0)); let diffuse_weight = base_color * alpha; c.diffuse_albedo = diffuse_weight; c.diffuse_sample_weight = average3(diffuse_weight); c.roughness = roughness; c.alpha = alpha; return c;",
         ),
     ];
-    profiles
+    bodies
         .into_iter()
-        .map(|(label, features)| (label.to_owned(), select_shader_features(&raw, features)))
+        .map(|(label, body)| {
+            (
+                label.to_owned(),
+                replace_function(&base, "general_closure", body),
+            )
+        })
         .collect()
 }
-
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuTriangle {
