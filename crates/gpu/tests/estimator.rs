@@ -144,6 +144,91 @@ fn tilted_ceiling_scene(geometric_up: bool, smooth_normal: [f32; 3]) -> Scene {
     }
 }
 
+/// A floor under a tilted-normal ceiling panel with a lit plate above it.
+///
+/// The ceiling's smooth normal leans 30 degrees from its downward geometric
+/// face, so cosine sampling around the smooth normal can send a bounce
+/// direction above the geometric face. The upper plate and its small lamp make
+/// such a direction visible; a direction on the geometric side cannot reach
+/// them.
+fn tilted_panel_scene(ceiling_material: usize) -> Scene {
+    let mut floor = fixture_floor();
+    floor.material = 0;
+    let ceiling = Mesh {
+        name: "ceiling".to_owned(),
+        positions: vec![
+            [-1.0, 2.0, 1.0],
+            [1.0, 2.0, 1.0],
+            [-1.0, 2.0, -1.0],
+            [1.0, 2.0, -1.0],
+        ],
+        normals: vec![[0.5, -0.866_025_4, 0.0]; 4],
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices: vec![0, 2, 3, 0, 3, 1],
+        material: ceiling_material,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    let plate = Mesh {
+        name: "plate".to_owned(),
+        positions: vec![
+            [-1.0, 2.5, 1.0],
+            [1.0, 2.5, 1.0],
+            [-1.0, 2.5, -1.0],
+            [1.0, 2.5, -1.0],
+        ],
+        normals: vec![[0.0, -1.0, 0.0]; 4],
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices: vec![0, 2, 3, 0, 3, 1],
+        material: 2,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    Scene {
+        meshes: vec![floor, ceiling, plate],
+        materials: vec![white_material(); 3],
+        images: Vec::new(),
+        triangle_count: 6,
+    }
+}
+
+/// A floor target whose smooth normal leans 30 degrees from its upward
+/// geometric face, over a lit blocker below that face.
+fn tilted_floor_scene() -> Scene {
+    let mut floor = fixture_floor();
+    floor.normals = vec![[0.5, 0.866_025_4, 0.0]; 4];
+    let under = Mesh {
+        name: "under".to_owned(),
+        positions: vec![
+            [-2.0, -0.5, 2.0],
+            [2.0, -0.5, 2.0],
+            [-2.0, -0.5, -2.0],
+            [2.0, -0.5, -2.0],
+        ],
+        normals: vec![[0.0, 1.0, 0.0]; 4],
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices: vec![0, 1, 3, 0, 3, 2],
+        material: 0,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    Scene {
+        meshes: vec![floor, under],
+        materials: vec![white_material()],
+        images: Vec::new(),
+        triangle_count: 4,
+    }
+}
+
 fn floor_scene() -> Scene {
     Scene {
         meshes: vec![fixture_floor()],
@@ -3725,6 +3810,135 @@ fn a_legacy_glossy_limit_keeps_the_forward_hit() {
         "the glossy fixture must carry light: {right:?}"
     );
     assert_page_agrees(left, right, "legacy glossy limit");
+}
+
+#[test]
+fn a_general_bounce_rejects_directions_below_the_geometric_face() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the general geometric bounce run: no GPU adapter");
+        return;
+    };
+    // The ceiling's smooth normal leans over its downward geometric face. The
+    // upper plate is lit only for a bounce direction that crosses above that
+    // face, so the general closure must reject such directions as the legacy
+    // closure does. The ceiling's tilt is 30 degrees and the upper plate sits
+    // close, so allowing those directions adds light visibly.
+    let mut scene = tilted_panel_scene(1);
+    let legacy_ceiling = white_material();
+    let mut general_ceiling = legacy_ceiling.clone();
+    general_ceiling.name = "general".to_owned();
+    general_ceiling.specular_factor = 0.0;
+    general_ceiling.specular_tint = [0.9, 1.0, 1.0];
+    scene.materials[1] = general_ceiling;
+    let mut bake = fixture_bake(0.0, 4096, 2, false);
+    bake.groups = vec![LightGroup {
+        name: "bake".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    bake.settings.specular_transport = false;
+    bake.settings.glossy_bounces = 0;
+    bake.pages[0].width = 8;
+    bake.pages[0].height = 8;
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["ceiling".to_owned(), "plate".to_owned()];
+    let mut lower = fixture_point_light("lower", "bake", [0.0, 0.8, 0.0], [1.0; 3]);
+    lower.watts = 100.0;
+    let mut upper = fixture_point_light("upper", "bake", [0.0, 2.25, 0.0], [1.0; 3]);
+    upper.watts = 5.0;
+    bake.lights = vec![lower, upper];
+    let raster = raster(&bake, &scene);
+    let general = trace(&device, &queue, &bake, &scene, &raster, 1024, true, None);
+    scene.materials[1] = legacy_ceiling;
+    let legacy = trace(&device, &queue, &bake, &scene, &raster, 1024, true, None);
+    assert!(
+        legacy.radiance.iter().all(|pixel| pixel[0] > 1e-4),
+        "the lower lamp must light the floor through the ceiling: {:?}",
+        legacy
+            .radiance
+            .iter()
+            .map(|pixel| pixel[0])
+            .collect::<Vec<_>>()
+    );
+    for (index, (left, right)) in general
+        .radiance
+        .iter()
+        .zip(legacy.radiance.iter())
+        .enumerate()
+    {
+        for channel in 0..3 {
+            let tolerance = 1e-4_f32.max(right[channel].abs() * 1e-3);
+            assert!(
+                (left[channel] - right[channel]).abs() <= tolerance,
+                "general bounce floor texel {index} channel {channel}: {} against legacy {}",
+                left[channel],
+                right[channel]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_primary_bounce_rejects_directions_below_the_geometric_face() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the primary geometric bounce run: no GPU adapter");
+        return;
+    };
+    // The floor target's smooth normal leans over its upward geometric face,
+    // and the only surface within reach is a lit blocker below that face. A
+    // direction on the geometric side of the face reaches nothing; a direction
+    // below it reaches the blocker. The stored value must therefore be zero.
+    let scene = tilted_floor_scene();
+    let mut bake = fixture_bake(0.0, 1024, 1, false);
+    bake.groups = vec![LightGroup {
+        name: "bake".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    bake.settings.specular_transport = false;
+    bake.settings.glossy_bounces = 0;
+    bake.pages[0].width = 8;
+    bake.pages[0].height = 8;
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["under".to_owned()];
+    let mut under = fixture_point_light("under", "bake", [0.0, -0.25, 0.0], [1.0; 3]);
+    under.watts = 100.0;
+    bake.lights = vec![under];
+    let scene_raster = raster(&bake, &scene);
+    let report = trace(
+        &device,
+        &queue,
+        &bake,
+        &scene,
+        &scene_raster,
+        1024,
+        true,
+        None,
+    );
+    for (index, pixel) in report.radiance.iter().enumerate() {
+        assert!(
+            pixel[..3].iter().all(|value| *value == 0.0),
+            "floor texel {index} must not take a below-face direction: {pixel:?}"
+        );
+    }
+    // The same scene with the floor's geometric face turned toward the blocker
+    // does carry light, so the zero above is the geometric-face rule.
+    let mut facing = scene.clone();
+    facing.meshes[0].indices = vec![0, 3, 1, 0, 2, 3];
+    facing.meshes[0].normals = vec![[0.5, -0.866_025_4, 0.0]; 4];
+    let facing_raster = raster(&bake, &facing);
+    let control = trace(
+        &device,
+        &queue,
+        &bake,
+        &facing,
+        &facing_raster,
+        1024,
+        true,
+        None,
+    );
+    assert!(
+        control.radiance.iter().any(|pixel| pixel[0] > 1e-3),
+        "the control floor facing the blocker must carry light"
+    );
 }
 
 #[test]
