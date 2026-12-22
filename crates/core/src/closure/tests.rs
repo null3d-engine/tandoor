@@ -2382,7 +2382,7 @@ fn legacy_principled_reflectance_matches_the_cycles_oracle() {
                         let pdf_cosine = direction_cosine / PI;
                         let pdf = LEGACY_MULTIPLE_SAMPLE_MIX * pdf_cosine
                             + (1.0 - LEGACY_MULTIPLE_SAMPLE_MIX) * pdf_ggx;
-                        if !(pdf > 0.0) {
+                        if pdf.is_nan() || pdf <= 0.0 {
                             continue;
                         }
                         let lobe = legacy_specular_lobe(&closure, normal, direction, view, half);

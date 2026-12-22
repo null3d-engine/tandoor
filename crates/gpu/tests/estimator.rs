@@ -3705,7 +3705,7 @@ fn a_legacy_glossy_limit_keeps_the_forward_hit() {
     let left = report.radiance[page as usize];
     // The debug records hold each path's NEE value; the page above that NEE
     // average is the forward-hit contribution the emitter-only leg adds.
-    let stride = DEBUG_STRIDE as usize;
+    let stride = DEBUG_STRIDE;
     let mut nee = 0.0_f64;
     for record in dump.records.chunks_exact(stride) {
         if record[0] == page as f32 && record[2] == 0.0 {
@@ -4445,7 +4445,7 @@ fn shadow_offset_probe() -> ShadowOffsetProbe {
             ) {
                 continue;
             }
-            if !(ray.direction[1] < -1e-3) {
+            if ray.direction[1].is_nan() || ray.direction[1] >= -1e-3 {
                 continue;
             }
             chosen = Some((point, normal, weights, lifted, ray));
