@@ -54,56 +54,95 @@ fn stub_fn(source: &str, name: &str, body: &str) -> String {
     panic!("unterminated function {name}");
 }
 
-fn truncate_fn(source: &str, name: &str, marker: &str) -> String {
-    let needle = format!("fn {name}(");
-    let start = source
-        .find(&needle)
-        .unwrap_or_else(|| panic!("missing function {name}"));
-    let bytes = source.as_bytes();
-    let mut i = start + needle.len();
-    let mut parens = 1usize;
-    while parens > 0 {
-        match bytes[i] {
-            b'(' => parens += 1,
-            b')' => parens -= 1,
-            _ => {}
-        }
-        i += 1;
+fn apply(source: &str, stubs: &[(&str, &str)]) -> String {
+    let mut out = source.to_owned();
+    for (name, body) in stubs {
+        out = stub_fn(&out, name, body);
     }
-    while bytes[i] != b'{' {
-        i += 1;
-    }
-    let mut depth = 0usize;
-    let end = loop {
-        match bytes[i] {
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    break i;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    };
-    let region = &source[start..=end];
-    let offset = region
-        .find(marker)
-        .unwrap_or_else(|| panic!("missing marker {marker} in {name}"));
-    let cut = start + offset;
-    let mut out = String::with_capacity(source.len());
-    out.push_str(&source[..cut]);
-    out.push_str("    return empty_closure();\n}\n");
-    out.push_str(&source[end + 1..]);
     out
 }
+
+fn padded(source: &str, repeats: usize) -> String {
+    let mut out = source.to_owned();
+    out.push_str("\nfn pad_unused(a: f32) -> f32 {\n    var x = a;\n");
+    for index in 0..repeats {
+        out.push_str(&format!("    x = x * 1.0001 + {}.0001;\n", index % 97));
+    }
+    out.push_str("    return x;\n}\n");
+    out
+}
+
+const TEXTURE_STUBS: &[(&str, &str)] = &[
+    ("sample_layer_level", "return vec4f(1.0);"),
+    ("sample_nearest_layer", "return vec4f(1.0);"),
+    ("sample_trilinear_levels", "return vec4f(1.0);"),
+    ("sample_trilinear_layer", "return vec4f(1.0);"),
+    ("sample_anisotropic_layer", "return vec4f(1.0);"),
+    ("sample_filtered_layer", "return vec4f(1.0);"),
+    ("sample_base_encoded_filtered", "return vec4f(1.0);"),
+    ("sample_base_filtered", "return vec4f(1.0);"),
+    ("sample_metallic_filtered", "return vec4f(1.0);"),
+    ("bucket_dimensions", "return vec2<u32>(1u);"),
+    ("load_bucket_texel", "return vec4f(1.0);"),
+    (
+        "load_bucket_quad",
+        "return TexelQuad(vec4f(1.0), vec4f(1.0), vec4f(1.0), vec4f(1.0));",
+    ),
+    ("image_max_level", "return 0u;"),
+    ("isotropic_flevel", "return 0.0;"),
+    ("cycles_anisotropic_flevel", "return 0.0;"),
+    ("wrap_tap", "return 0;"),
+    ("wrap_coordinate", "return 0.0;"),
+];
+
+const CLOSURE_STUBS: &[(&str, &str)] = &[
+    (
+        "micro_fresnel",
+        "return GMicroFresnel(GFresnelCoeff(vec3f(0.0), vec3f(0.0)), false, 0.0);",
+    ),
+    ("micro_eval", "return GMicroEval(vec3f(0.0), 0.0);"),
+    (
+        "micro_sample",
+        "return GMicroSample(vec3f(0.0), vec3f(0.0), 0.0, 1.0, false, false, false);",
+    ),
+    ("micro_estimate_albedo", "return vec3f(0.0);"),
+    (
+        "micro_preserve_terms",
+        "return GPreserve(1.0, vec3f(0.0), 1.0);",
+    ),
+    ("micro_roughness_index", "return 0.0;"),
+    ("closure_lookup_1d", "return 0.0;"),
+    ("closure_lookup_2d", "return 0.0;"),
+    ("closure_lookup_3d", "return 0.0;"),
+    ("gairy_summation", "return 0.0;"),
+    (
+        "gthin_film_dielectric_channel",
+        "return GDielectricChannel(0.0, false, 0.0);",
+    ),
+    ("gthin_film_conductor_channel", "return 0.0;"),
+    (
+        "gconductor_nk_from_f0_f82",
+        "return GConductorNk(vec3f(0.0), vec3f(0.0), vec3f(0.0));",
+    ),
+    (
+        "gfresnel_dielectric_polarized",
+        "return GPolarized(0.0, 0.0, false, 1.0, 1.0, 1.0, false);",
+    ),
+    (
+        "gfresnel_conductor_polarized",
+        "return GConductorPolarized(0.0, 0.0, vec2f(0.0), vec2f(0.0));",
+    ),
+    (
+        "ggeneralized_schlick_rgb",
+        "return GFresnelRgb(vec3f(0.0), false, 0.0);",
+    ),
+    ("general_closure", "return empty_closure();"),
+    ("surface_general_closure", "return empty_closure();"),
+    ("general_closure_direction_pdf", "return 0.0;"),
+    ("general_nee", "return vec3f(0.0);"),
+    ("general_closure_average_roughness_squared", "return 0.0;"),
+    ("general_closure_has_transmission", "return false;"),
+];
 
 fn validate(source: &str) -> Result<(), String> {
     let module = naga::front::wgsl::parse_str(source).map_err(|e| format!("parse: {e}"))?;
@@ -160,32 +199,15 @@ fn shader_variants_compile_on_this_device() {
         sink.lock().expect("errors").push(error.to_string());
     }));
     let full = tandoor_gpu::shader_source(true);
-    let markers = [
-        ("p1_setup", "    // First layer: sheen."),
-        ("p2_sheen", "    // Second layer: coat."),
-        (
-            "p3_coat",
-            "    // Emission is attenuated by alpha, sheen and coat.",
-        ),
-        ("p4_aniso", "    // Metallic component."),
-        ("p5_metal", "    // Transmission component."),
-        ("p6_trans", "    // Dielectric specular component."),
-        ("p7_diel", "    // Subsurface component."),
-        ("p8_sss", "    // Diffuse component."),
+    let minimal = apply(&apply(&full, TEXTURE_STUBS), CLOSURE_STUBS);
+    let no_closure = apply(&full, CLOSURE_STUBS);
+    let minimal_pad = padded(&minimal, 4000);
+    let variants: Vec<(String, String)> = vec![
+        ("full".to_owned(), full),
+        ("no_closure".to_owned(), no_closure),
+        ("minimal".to_owned(), minimal),
+        ("minimal_pad".to_owned(), minimal_pad),
     ];
-    let mut variants: Vec<(String, String)> = vec![
-        ("full".to_owned(), full.clone()),
-        (
-            "nt_general_closure".to_owned(),
-            stub_fn(&full, "general_closure", "return empty_closure();"),
-        ),
-    ];
-    for (label, marker) in markers {
-        variants.push((
-            label.to_owned(),
-            truncate_fn(&full, "general_closure", marker),
-        ));
-    }
     let mut lines = vec![format!(
         "probe adapter: {} vendor {:x} device {:x} backend {:?} type {:?} driver {} {} binding_arrays={} max_array_layers={}",
         info.name,
