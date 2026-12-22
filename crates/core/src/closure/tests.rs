@@ -1,5 +1,10 @@
 use super::*;
 
+/// The maximum number of layers a general closure can hold: sheen, coat,
+/// metal, up to two transmission lobes, dielectric, up to two subsurface
+/// lobes and diffuse.
+const GENERAL_CLOSURE_MAX_LAYERS: usize = 9;
+
 fn assert_close(actual: f32, expected: f32, tolerance: f32, label: &str) {
     assert!(
         (actual - expected).abs() <= tolerance,
@@ -3617,7 +3622,13 @@ fn principled_closure_methods_cover_mixtures_dispersion_and_empty_stacks() {
     let no_transport = PrincipledClosure::evaluate(&material, &geometry, false);
     assert!(no_transport.metal_sample_weight >= 0.0);
     assert!(no_transport.diffuse_albedo.iter().all(|v| v.is_finite()));
-    let _ = no_transport.evaluate_layers(view, wo, normal);
+    let no_transport_layers = no_transport.evaluate_layers(view, wo, normal);
+    assert!(
+        no_transport_layers
+            .iter()
+            .all(|value| value.is_finite() && *value >= 0.0),
+        "the closed-stack evaluation stays finite and non-negative: {no_transport_layers:?}"
+    );
 }
 
 #[test]
@@ -3627,8 +3638,17 @@ fn closure_edge_branches_cover_remaining_tables_and_paths() {
     assert_eq!(tables.len(), CLOSURE_TABLE_FLOATS);
     assert!(tables.iter().all(|value| value.is_finite()));
     assert_eq!(super::lookup_table_read(&[2.0, 3.0], 0.0, 0, 2), 2.0);
-    let _ = ggx_glass_energy(0.5, 0.5, 0.0);
-    let _ = ggx_glass_energy(0.5, 0.5, 0.8);
+    for (ior, label) in [(0.0, "zero IOR"), (0.8, "inverted IOR")] {
+        let (energy, average_energy) = ggx_glass_energy(0.5, 0.5, ior);
+        assert!(
+            energy.is_finite() && energy >= 0.0,
+            "glass directional energy for {label}: {energy}"
+        );
+        assert!(
+            average_energy.is_finite() && average_energy >= 0.0,
+            "glass average energy for {label}: {average_energy}"
+        );
+    }
 
     // Reflection-normal adjustment that keeps the original or falls back.
     let geometric = [0.0_f32, 0.0, 1.0];
@@ -3821,7 +3841,11 @@ fn closure_edge_branches_cover_remaining_tables_and_paths() {
         FresnelModel::None,
     );
     assert!(aniso_no_tangent.eval(wi, [0.3, 0.1, 0.948_683]).0[0] > 0.0);
-    let _ = aniso_no_tangent.sample(normal, wi, [0.3, 0.6, 0.1]);
+    let aniso_sample = aniso_no_tangent
+        .sample(normal, wi, [0.3, 0.6, 0.1])
+        .expect("a finite anisotropic reflector samples");
+    assert!(aniso_sample.eval.iter().all(|v| v.is_finite() && *v >= 0.0));
+    assert!(aniso_sample.pdf.is_finite() && aniso_sample.pdf > 0.0);
     let aniso_glass = MicrofacetBsdf::new(
         normal,
         None,
@@ -3833,8 +3857,19 @@ fn closure_edge_branches_cover_remaining_tables_and_paths() {
             thin_film: FresnelThinFilm::default(),
         },
     );
-    let _ = aniso_glass.eval(wi, [0.4, 0.0, -0.916_515]);
-    let _ = aniso_glass.sample(normal, wi, [0.3, 0.6, 0.95]);
+    let (aniso_glass_eval, aniso_glass_pdf) = aniso_glass.eval(wi, [0.4, 0.0, -0.916_515]);
+    assert!(aniso_glass_eval.iter().all(|v| v.is_finite() && *v >= 0.0));
+    assert!(aniso_glass_pdf.is_finite() && aniso_glass_pdf >= 0.0);
+    let aniso_glass_sample = aniso_glass
+        .sample(normal, wi, [0.3, 0.6, 0.95])
+        .expect("a finite anisotropic glass samples");
+    assert!(
+        aniso_glass_sample
+            .eval
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0)
+    );
+    assert!(aniso_glass_sample.pdf.is_finite() && aniso_glass_sample.pdf >= 0.0);
     let f82 = MicrofacetBsdf::new(
         normal,
         None,
@@ -3907,7 +3942,11 @@ fn closure_edge_branches_cover_remaining_tables_and_paths() {
     let thin_closure = PrincipledClosure::evaluate(&thin_glass, &geometry, true);
     assert!(matches!(
         thin_closure.transmission,
-        Some(TransmissionInfo::ThinWall(_))
+        Some(TransmissionInfo::ThinWall(ref info))
+            if info.reflection_sample_weight.is_finite()
+                && info.reflection_sample_weight >= 0.0
+                && info.transmission_sample_weight.is_finite()
+                && info.transmission_sample_weight >= 0.0
     ));
     let rough_thin_glass = PrincipledMaterial {
         roughness: 0.6,
@@ -3925,7 +3964,17 @@ fn closure_edge_branches_cover_remaining_tables_and_paths() {
         roughness: 0.2,
         ..PrincipledMaterial::default()
     };
-    let _ = PrincipledClosure::evaluate(&dark_thin_glass, &geometry, true);
+    let dark_thin_closure = PrincipledClosure::evaluate(&dark_thin_glass, &geometry, true);
+    assert!(matches!(
+        dark_thin_closure.transmission,
+        Some(TransmissionInfo::ThinWall(_))
+    ));
+    assert!(
+        dark_thin_closure
+            .layers
+            .iter()
+            .all(|layer| layer.sample_weight.is_finite() && layer.sample_weight >= 0.0)
+    );
     let clear_closed = PrincipledMaterial {
         base_color: [0.8; 3],
         alpha: 0.0,
@@ -3947,23 +3996,41 @@ fn closure_edge_branches_cover_remaining_tables_and_paths() {
         ..PrincipledMaterial::default()
     };
     let smooth_subsurface = PrincipledClosure::evaluate(&thin_subsurface, &geometry, true);
-    assert!(
-        smooth_subsurface
-            .layers
-            .iter()
-            .any(|layer| matches!(layer.kind, LayerKind::Translucent { .. }))
+    assert_eq!(
+        smooth_subsurface.layers.len(),
+        2,
+        "thin-wall subsurface adds a reflection and a transmission lobe"
     );
+    assert!(smooth_subsurface.layers.iter().any(|layer| {
+        matches!(layer.kind, LayerKind::Diffuse { .. })
+            && layer.sample_weight > 0.0
+            && layer.weight.iter().all(|v| v.is_finite() && *v >= 0.0)
+    }));
+    assert!(smooth_subsurface.layers.iter().any(|layer| {
+        matches!(layer.kind, LayerKind::Translucent { .. })
+            && layer.sample_weight > 0.0
+            && layer.weight.iter().all(|v| v.is_finite() && *v >= 0.0)
+    }));
     let rough_subsurface_material = PrincipledMaterial {
         diffuse_roughness: 0.5,
         ..thin_subsurface
     };
     let rough_subsurface = PrincipledClosure::evaluate(&rough_subsurface_material, &geometry, true);
-    assert!(
-        rough_subsurface
-            .layers
-            .iter()
-            .any(|layer| matches!(layer.kind, LayerKind::RoughTranslucent { .. }))
+    assert_eq!(
+        rough_subsurface.layers.len(),
+        2,
+        "rough thin-wall subsurface adds both Oren-Nayar lobes"
     );
+    assert!(rough_subsurface.layers.iter().any(|layer| {
+        matches!(layer.kind, LayerKind::OrenNayar { .. })
+            && layer.sample_weight > 0.0
+            && layer.weight.iter().all(|v| v.is_finite() && *v >= 0.0)
+    }));
+    assert!(rough_subsurface.layers.iter().any(|layer| {
+        matches!(layer.kind, LayerKind::RoughTranslucent { .. })
+            && layer.sample_weight > 0.0
+            && layer.weight.iter().all(|v| v.is_finite() && *v >= 0.0)
+    }));
     let skin_subsurface = PrincipledMaterial {
         base_color: [0.6; 3],
         specular_factor: 0.0,
@@ -3973,7 +4040,12 @@ fn closure_edge_branches_cover_remaining_tables_and_paths() {
         ..PrincipledMaterial::default()
     };
     let skin_closure = PrincipledClosure::evaluate(&skin_subsurface, &geometry, true);
-    assert!(skin_closure.subsurface.is_some());
+    let skin_setup = skin_closure
+        .subsurface
+        .expect("skin subsurface returns its setup");
+    assert!(skin_setup.channels > 0);
+    assert!(skin_setup.sample_weight > 0.0);
+    assert!(skin_setup.radius.iter().all(|v| v.is_finite() && *v > 0.0));
 
     let low_ior = PrincipledMaterial {
         base_color: [0.5; 3],
@@ -3989,9 +4061,17 @@ fn closure_edge_branches_cover_remaining_tables_and_paths() {
     assert!(dielectric.eta > 0.0 && dielectric.f0.is_finite());
     let mut geometric_geometry = geometry;
     geometric_geometry.geometric_normal = Some(normal);
-    let _ = PrincipledClosure::evaluate(&low_ior, &geometric_geometry, true);
+    let geometric_low_ior = PrincipledClosure::evaluate(&low_ior, &geometric_geometry, true);
+    assert!(geometric_low_ior.eta.is_finite() && geometric_low_ior.eta > 0.0);
+    assert!(geometric_low_ior.layers.iter().all(|layer| {
+        layer.sample_weight.is_finite()
+            && layer.sample_weight >= 0.0
+            && layer.weight.iter().all(|v| v.is_finite() && *v >= 0.0)
+    }));
     geometric_geometry.geometric_normal = Some([0.8, 0.0, 0.6]);
-    let _ = PrincipledClosure::evaluate(&low_ior, &geometric_geometry, true);
+    let tilted_geometric_low_ior = PrincipledClosure::evaluate(&low_ior, &geometric_geometry, true);
+    assert!(tilted_geometric_low_ior.total_sample_weight.is_finite());
+    assert!(tilted_geometric_low_ior.total_sample_weight >= 0.0);
     let tilted_view_geometry = PrincipledGeometry::with_normal(normal, [0.95, 0.0, 0.31]);
     let tilted = PrincipledMaterial {
         base_color: [0.5; 3],
@@ -4000,7 +4080,14 @@ fn closure_edge_branches_cover_remaining_tables_and_paths() {
         anisotropic: 0.5,
         ..PrincipledMaterial::default()
     };
-    let _ = PrincipledClosure::evaluate(&tilted, &tilted_view_geometry, true);
+    let tilted_closure = PrincipledClosure::evaluate(&tilted, &tilted_view_geometry, true);
+    assert!(tilted_closure.total_sample_weight.is_finite());
+    assert!(tilted_closure.total_sample_weight >= 0.0);
+    assert!(tilted_closure.layers.iter().all(|layer| {
+        layer.sample_weight.is_finite()
+            && layer.sample_weight >= 0.0
+            && layer.weight.iter().all(|v| v.is_finite() && *v >= 0.0)
+    }));
 
     // Empty and rejected stack samples.
     let diffuse_only_material = PrincipledMaterial {
@@ -4035,4 +4122,51 @@ fn closure_edge_branches_cover_remaining_tables_and_paths() {
     let empty = PrincipledClosure::evaluate(&empty_material, &geometry, true);
     let (_, zero_pdf) = empty.evaluate_layers_pdf(view, [0.3, 0.1, 0.948_683], normal);
     assert_eq!(zero_pdf, 0.0);
+}
+
+/// The shader's fixed layer array fits the fullest possible closure stack,
+/// where every optional layer allocates at once.
+#[test]
+fn the_full_general_closure_fits_the_shader_layer_capacity() {
+    let material = PrincipledMaterial {
+        base_color: [0.8; 3],
+        alpha: 1.0,
+        metallic: 0.2,
+        roughness: 0.4,
+        ior: 1.5,
+        specular_factor: 1.0,
+        specular_tint: [1.0; 3],
+        diffuse_roughness: 0.0,
+        transmission_weight: 0.5,
+        thin_wall: true,
+        subsurface_weight: 0.5,
+        subsurface_anisotropy: 0.0,
+        coat_weight: 0.5,
+        coat_roughness: 0.03,
+        coat_ior: 1.5,
+        coat_tint: [1.0; 3],
+        sheen_weight: 0.5,
+        sheen_roughness: 0.5,
+        sheen_tint: [1.0; 3],
+        ..PrincipledMaterial::default()
+    };
+    let geometry = PrincipledGeometry::from_view_cosine(0.8);
+    let closure = PrincipledClosure::evaluate(&material, &geometry, true);
+    assert_eq!(closure.layers.len(), GENERAL_CLOSURE_MAX_LAYERS);
+    assert_eq!(GENERAL_CLOSURE_MAX_LAYERS, 9);
+    assert!(matches!(closure.layers[0].kind, LayerKind::Sheen { .. }));
+    assert!(matches!(closure.layers[1].kind, LayerKind::Microfacet(_)));
+    assert!(matches!(closure.layers[2].kind, LayerKind::Microfacet(_)));
+    assert!(matches!(closure.layers[3].kind, LayerKind::Microfacet(_)));
+    assert!(matches!(
+        closure.layers[4].kind,
+        LayerKind::ThinTransmission { .. }
+    ));
+    assert!(matches!(closure.layers[5].kind, LayerKind::Microfacet(_)));
+    assert!(matches!(closure.layers[6].kind, LayerKind::Diffuse { .. }));
+    assert!(matches!(
+        closure.layers[7].kind,
+        LayerKind::Translucent { .. }
+    ));
+    assert!(matches!(closure.layers[8].kind, LayerKind::Diffuse { .. }));
 }
