@@ -709,7 +709,26 @@ fn trace_msl(source: &str, software: bool) -> Option<(String, TraceEntryNames)> 
     if names.main.is_empty() || names.probe.is_empty() || names.direction.is_empty() {
         return None;
     }
-    Some((msl, names))
+    Some((mark_noinline(&msl), names))
+}
+
+/// Keep the translated helper functions out of the kernel body.
+fn mark_noinline(msl: &str) -> String {
+    let mut out = String::with_capacity(msl.len() + msl.len() / 16);
+    for line in msl.split_inclusive('\n') {
+        let is_function = !line.starts_with([' ', '\t', '#', '/', '}', '{', '['])
+            && !line.starts_with("using ")
+            && !line.starts_with("struct ")
+            && !line.starts_with("constant ")
+            && line.contains('(')
+            && (line.trim_end().ends_with('(') || line.trim_end().ends_with('{'))
+            && !line.contains("kernel void");
+        if is_function {
+            out.push_str("__attribute__((noinline))\n");
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// Create the trace shader module, using MSL passthrough on Metal.
@@ -718,7 +737,8 @@ fn trace_shader_module(
     source: &str,
     software: bool,
 ) -> (wgpu::ShaderModule, TraceEntryNames) {
-    if device.adapter_info().backend == Backend::Metal
+    if software
+        && device.adapter_info().backend == Backend::Metal
         && device.features().contains(Features::PASSTHROUGH_SHADERS)
         && let Some((msl, names)) = trace_msl(source, software)
     {
