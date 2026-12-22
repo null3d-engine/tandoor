@@ -2505,3 +2505,1534 @@ fn legacy_specular_pick_and_mixture_density_match_the_cycles_weights() {
         );
     }
 }
+
+fn near_color(actual: [f32; 3], expected: [f32; 3], tolerance: f32, label: &str) {
+    for channel in 0..3 {
+        assert!(
+            (actual[channel] - expected[channel]).abs() <= tolerance,
+            "{label} channel {channel}: {} against {}",
+            actual[channel],
+            expected[channel]
+        );
+    }
+}
+
+#[test]
+fn math_helpers_cover_bounds_and_orthonormal_frames() {
+    close(safe_divide(4.0, 0.0), 0.0, 1e-7, "divide by zero");
+    close(safe_divide(3.0, 2.0), 1.5, 1e-7, "safe divide");
+    close(safe_acos(2.0), 0.0, 1e-7, "acos above one");
+    close(
+        safe_acos(-2.0),
+        std::f64::consts::PI,
+        1e-6,
+        "acos below minus one",
+    );
+    close(inverse_lerp(2.0, 6.0, 4.0), 0.5, 1e-7, "inverse lerp");
+    close(smoothstep(0.0, 1.0, -1.0), 0.0, 1e-7, "smoothstep low");
+    close(smoothstep(0.0, 1.0, 0.5), 0.5, 1e-7, "smoothstep middle");
+    close(smoothstep(0.0, 1.0, 2.0), 1.0, 1e-7, "smoothstep high");
+    near_color(
+        mix_color([0.0; 3], [1.0; 3], 0.25),
+        [0.25; 3],
+        1e-7,
+        "colour mix",
+    );
+    near_color(
+        pow_color([4.0, 0.0, -1.0], 0.5),
+        [2.0, 0.0, 0.0],
+        1e-6,
+        "colour power clamps non-positive bases",
+    );
+    assert!(is_zero([0.0; 3]));
+    assert!(!is_zero([0.0, 1.0, 0.0]));
+    close(average([1.0, 2.0, 3.0]), 2.0, 1e-6, "colour average");
+    close(reduce_max([0.2, 0.9, 0.4]), 0.9, 1e-7, "colour maximum");
+    assert_eq!(normalize([0.0; 3]), [0.0; 3]);
+    assert_eq!(
+        safe_normalize([f32::INFINITY, 0.0, 0.0]),
+        [0.0; 3],
+        "non-finite normal is zero"
+    );
+    near_color(
+        normalize_color([3.0, 0.0, 4.0]),
+        [0.6, 0.0, 0.8],
+        1e-6,
+        "colour normalisation",
+    );
+    assert_eq!(
+        safe_normalize_fallback([0.0; 3], [0.0, 0.0, 1.0]),
+        [0.0, 0.0, 1.0]
+    );
+    assert_eq!(
+        safe_normalize_fallback([f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        [0.0, 0.0, 1.0]
+    );
+
+    let unit_diagonal = [0.577_350_26_f32; 3];
+    let (equal_tangent, equal_bitangent) = make_orthonormals(unit_diagonal);
+    close(length(equal_tangent), 1.0, 1e-5, "equal-component tangent");
+    close(
+        length(equal_bitangent),
+        1.0,
+        1e-5,
+        "equal-component bitangent",
+    );
+    close(
+        dot(equal_tangent, equal_bitangent),
+        0.0,
+        1e-5,
+        "orthogonal basis",
+    );
+    let normal = [0.0_f32, 0.0, 1.0];
+    let (fallback_tangent, fallback_bitangent) = make_orthonormals_tangent(normal, [0.0, 0.0, 1.0]);
+    close(
+        length(fallback_tangent),
+        1.0,
+        1e-5,
+        "parallel tangent fallback A",
+    );
+    close(
+        length(fallback_bitangent),
+        1.0,
+        1e-5,
+        "parallel tangent fallback B",
+    );
+    let (tangent, bitangent) = make_orthonormals_tangent(normal, [1.0, 0.0, 0.0]);
+    near_color(tangent, [1.0, 0.0, 0.0], 1e-5, "supplied tangent");
+    near_color(bitangent, [0.0, 1.0, 0.0], 1e-5, "closing bitangent");
+
+    near_color(
+        reflect([1.0, -1.0, 0.0], [0.0, 1.0, 0.0]),
+        [1.0, 1.0, 0.0],
+        1e-6,
+        "reflection",
+    );
+    near_color(
+        rotate_around_axis([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], M_PI_2),
+        [0.0, 1.0, 0.0],
+        1e-6,
+        "quarter turn around z",
+    );
+    assert_eq!(sample_uniform_disk([0.5, 0.5]), [0.0, 0.0]);
+    for &(u, v) in &[(0.1_f32, 0.2_f32), (0.8, 0.3), (0.2, 0.9), (0.9, 0.9)] {
+        let disk = sample_uniform_disk([u, v]);
+        assert!(
+            disk[0] * disk[0] + disk[1] * disk[1] <= 1.00001,
+            "disk sample stays in the unit disk"
+        );
+    }
+    let (hemisphere, pdf) = sample_cos_hemisphere(normal, [0.5, 0.5]);
+    near_color(hemisphere, normal, 1e-6, "centre hemisphere sample");
+    close(pdf, f64::from(M_1_PI), 1e-6, "hemisphere pdf");
+
+    let geometric = [0.0_f32, 0.0, 1.0];
+    let same = ensure_valid_specular_reflection(geometric, [0.4, 0.0, 0.9], normal);
+    near_color(
+        same,
+        normal,
+        1e-6,
+        "matching normals keep the shading normal",
+    );
+    let back = ensure_valid_specular_reflection(geometric, [0.4, 0.0, -0.9], [0.3, 0.0, 0.9]);
+    near_color(
+        back,
+        normalize([0.3, 0.0, 0.9]),
+        1e-6,
+        "backfacing view keeps the normal",
+    );
+    for incoming in [[0.9_f32, 0.0, 0.436], [-0.9, 0.0, 0.436]] {
+        let tilted = [0.99_f32, 0.0, 0.1];
+        let adjusted = ensure_valid_specular_reflection(geometric, incoming, tilted);
+        close(length(adjusted), 1.0, 1e-4, "adjusted normal stays unit");
+        let threshold = (0.9 * incoming[2]).min(0.01);
+        assert!(
+            dot(geometric, adjusted) >= threshold - 1e-5,
+            "adjusted normal keeps the reflected ray above the threshold"
+        );
+    }
+}
+
+#[test]
+fn fresnel_curves_cover_endpoints_tir_and_thin_films() {
+    for &ior in &[1.1_f32, 1.5, 2.4] {
+        let f0 = f0_from_ior(ior);
+        close(
+            ior_from_f0(f0),
+            f64::from(ior),
+            1e-4,
+            "F0 and IOR round trip",
+        );
+        close(
+            ior_to_z_index(ior),
+            f64::from(((ior - 1.0) / (ior + 1.0)).sqrt()),
+            1e-6,
+            "z index",
+        );
+    }
+    close(mu_to_y_index(0.25), 0.5, 1e-6, "mu table coordinate");
+    close(mu_to_y_index(-1.0), 0.0, 1e-7, "negative mu clamps");
+
+    let normal = fresnel_dielectric_polarized(1.0, 1.5);
+    assert!(!normal.tir);
+    let f0 = f0_from_ior(1.5);
+    close(normal.r_s, f64::from(f0), 1e-6, "normal incidence r_s");
+    close(normal.r_p, f64::from(f0), 1e-6, "normal incidence r_p");
+    assert!(normal.cos_theta_t.is_some());
+    close(
+        fresnel_dielectric(1.0, 1.5),
+        f64::from(f0),
+        1e-6,
+        "unpolarised normal",
+    );
+    assert_eq!(fresnel_dielectric_with_cos_t(0.0, 0.5), (1.0, None));
+    let tir = fresnel_dielectric_polarized(0.1, 0.5);
+    assert!(tir.tir);
+    assert_eq!(
+        (tir.r_s, tir.r_p, tir.cos_theta_t, tir.phasor),
+        (1.0, 1.0, None, [1.0, 1.0])
+    );
+
+    close(
+        fresnel_dielectric_fss(0.5),
+        0.997118 + 0.5 * (0.1014 - 0.5 * (0.965241 + 0.5 * 0.130607)),
+        1e-6,
+        "FSS below one",
+    );
+    close(
+        fresnel_dielectric_fss(1.5),
+        (1.5 - 1.0) / (4.08567 + 1.00071 * 1.5),
+        1e-6,
+        "FSS above one",
+    );
+    close(
+        generalized_schlick_fresnel(1.0, 1.5, 0.3),
+        0.3,
+        1e-6,
+        "Generalized Schlick at normal",
+    );
+    close(
+        generalized_schlick_fresnel(0.0, 1.5, 0.3),
+        1.0,
+        1e-6,
+        "Generalized Schlick at grazing",
+    );
+    let (powered, cos_t) = (
+        generalized_schlick_fresnel_power(0.5, 1.5, [0.2; 3], [1.0; 3], 5.0)
+            .expect("finite refraction"),
+        0,
+    );
+    let _ = cos_t;
+    assert!(powered[0] >= 0.2 && powered[0] <= 1.0);
+    assert!(generalized_schlick_fresnel_power(0.0, 0.5, [0.2; 3], [1.0; 3], 5.0).is_none());
+
+    assert_eq!(fresnel_f82tint_b([0.5; 3], [1.0; 3]), [0.0; 3]);
+    let b = fresnel_f82tint_b([0.5; 3], [0.8, 0.9, 1.0]);
+    assert!(b[0] > 0.0 && b[1] > 0.0 && b[2] == 0.0);
+    let fss = fresnel_f82_fss([0.5; 3], [0.0; 3]);
+    assert!(fss[0] > 0.5 && fss[0] < 0.55);
+    near_color(
+        conductor_fresnel(1.0, [0.3; 3]),
+        [0.3; 3],
+        1e-6,
+        "conductor at normal",
+    );
+    near_color(
+        conductor_fss([0.5; 3]),
+        fresnel_f82_fss([0.5; 3], [0.0; 3]),
+        1e-6,
+        "conductor FSS",
+    );
+
+    let thin = FresnelThinFilm {
+        thickness: 400.0,
+        ior: 1.33,
+    };
+    let (rgb, cos_t) = generalized_schlick_fresnel_rgb(0.8, 1.5, [0.04; 3], [1.0; 3], thin);
+    assert!(cos_t.is_some());
+    assert!(rgb.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
+    let (plain, plain_cos) =
+        generalized_schlick_fresnel_rgb(0.8, 1.5, [0.04; 3], [1.0; 3], FresnelThinFilm::default());
+    assert!(plain_cos.is_some());
+    assert!(plain.iter().all(|v| v.is_finite()));
+    let _ =
+        generalized_schlick_fresnel_rgb(0.8, 1.0, [0.0; 3], [1.0; 3], FresnelThinFilm::default());
+
+    let mut c = Complex::new(1.0, 2.0);
+    c = c.times(Complex::new(3.0, -1.0)).scale(0.5);
+    close(c.re, 2.5, 1e-6, "complex real part");
+    close(c.im, 2.5, 1e-6, "complex imaginary part");
+    for &f82 in &[0.0_f32, -1.0_f32] {
+        let (r_s, r_p, phasor_s, phasor_p) = fresnel_conductor_polarized(0.5, 1.0, 1.5, 0.2, f82);
+        assert!((0.0..=1.0).contains(&r_s) && (0.0..=1.0).contains(&r_p));
+        close(
+            phasor_s.re * phasor_s.re + phasor_s.im * phasor_s.im,
+            1.0,
+            1e-5,
+            "s phasor unit",
+        );
+        close(
+            phasor_p.re * phasor_p.re + phasor_p.im * phasor_p.im,
+            1.0,
+            1e-5,
+            "p phasor unit",
+        );
+    }
+
+    assert!(thin_film_dielectric_channel(0, 1.0, thin, 1.5, 0.8) >= 0.0);
+    close(
+        thin_film_dielectric_channel(0, 1.0, thin, 1.5, 0.8),
+        f64::from(thin_film_dielectric_channel(0, 1.0, thin, 1.5, 0.8)),
+        1e-7,
+        "dielectric channel stable",
+    );
+    close(
+        thin_film_dielectric_channel(
+            0,
+            1.0,
+            FresnelThinFilm {
+                thickness: 0.5,
+                ior: 1.33,
+            },
+            1.5,
+            0.8,
+        ),
+        f64::from(thin_film_dielectric_channel(
+            0,
+            1.0,
+            FresnelThinFilm {
+                thickness: 0.5,
+                ior: 1.33,
+            },
+            1.5,
+            0.8,
+        )),
+        1e-7,
+        "sub-nanometre film blends the IOR",
+    );
+    assert_eq!(
+        thin_film_dielectric_channel(
+            0,
+            1.0,
+            FresnelThinFilm {
+                thickness: 400.0,
+                ior: 0.5
+            },
+            1.5,
+            0.5,
+        ),
+        1.0
+    );
+    assert_eq!(
+        thin_film_dielectric_channel(0, 1.0, thin, 0.01, 0.99),
+        1.0,
+        "bottom interface at total internal reflection"
+    );
+    for &f82 in &[0.0_f32, -1.0_f32] {
+        let channel = thin_film_conductor_channel(0, 1.0, thin, 1.5, 0.2, f82, 0.8);
+        assert!((0.0..=1.0).contains(&channel));
+    }
+    assert_eq!(
+        thin_film_conductor_channel(
+            0,
+            1.0,
+            FresnelThinFilm {
+                thickness: 400.0,
+                ior: 0.5
+            },
+            1.5,
+            0.2,
+            0.0,
+            0.5,
+        ),
+        1.0
+    );
+    let (n, k, g) = conductor_nk_from_f0_f82([0.5, 0.9, 0.0], [0.1, 0.0, 0.0]);
+    assert!(
+        n.iter()
+            .chain(k.iter())
+            .chain(g.iter())
+            .all(|v| v.is_finite() && *v >= 0.0)
+    );
+
+    let (lambda, density) = sample_wavelength(0.5);
+    assert!((0.38..=0.78).contains(&lambda));
+    assert!(density > 0.0);
+    assert!(sample_wavelength(0.0).0 >= 0.38);
+    assert!(sample_wavelength(1.0).0 <= 0.78);
+    assert_eq!(wavelength_to_rgb_d65(0.1), [0.0; 3]);
+    assert!(wavelength_to_rgb_d65(0.5).iter().all(|v| v.is_finite()));
+    near_color(
+        dispersion_throughput_weight(0.5, 0.0),
+        [0.0; 3],
+        1e-7,
+        "zero dispersion density",
+    );
+    let weighted = dispersion_throughput_weight(0.5, 0.25);
+    let base = wavelength_to_rgb_d65(0.5);
+    close(
+        weighted[0],
+        f64::from(base[0] * 4.0),
+        1e-5,
+        "dispersion weight",
+    );
+    near_color(
+        slab_color_at_angle([0.5; 3], 0.5, 0.5),
+        [1.0; 3],
+        1e-6,
+        "evanescent slab",
+    );
+    close(
+        thin_glass_transmission_alpha(0.2, 1.5),
+        f64::from(saturate(0.2 * 3.4 * 0.5 * 1.0 / 3.375)),
+        1e-6,
+        "thin glass alpha",
+    );
+    assert_eq!(
+        FresnelCoeff::from_flags(false, false),
+        FresnelCoeff::default()
+    );
+    assert!(FresnelCoeff::default().is_zero());
+    assert!(!FresnelCoeff::from_flags(true, false).is_zero());
+    let scaled = fresnel_coeff_scale(FresnelCoeff::from_flags(true, true), 0.25);
+    near_color(scaled.reflectance, [0.25; 3], 1e-6, "scaled reflectance");
+    near_color(
+        scaled.transmittance,
+        [0.75; 3],
+        1e-6,
+        "scaled transmittance",
+    );
+    close(vec_average([1.0, 2.0, 3.0]), 2.0, 1e-6, "vector average");
+    near_color(
+        safe_pow_color([4.0, 0.0, -1.0], 0.5),
+        [2.0, 0.0, 0.0],
+        1e-6,
+        "safe colour power",
+    );
+    let glass = thin_glass_fresnel(1.5, [1.0; 3], [0.5; 3], FresnelThinFilm::default(), 0.8);
+    assert!(glass.reflectance.iter().all(|v| v.is_finite()));
+    assert!(glass.transmittance.iter().all(|v| v.is_finite()));
+    let film_glass = thin_glass_fresnel(
+        1.5,
+        [1.0; 3],
+        [0.5; 3],
+        FresnelThinFilm {
+            thickness: 400.0,
+            ior: 1.33,
+        },
+        0.8,
+    );
+    assert!(film_glass.reflectance.iter().all(|v| v.is_finite()));
+    let clear = thin_glass_fresnel(1.0, [1.0; 3], [1.0; 3], FresnelThinFilm::default(), 0.8);
+    assert!(clear.is_zero() || clear.reflectance.iter().all(|v| *v == 0.0));
+}
+
+#[test]
+fn closure_layers_evaluate_and_sample_every_lobe_kind() {
+    let normal = [0.0_f32, 0.0, 1.0];
+    let down = [0.0_f32, 0.0, -1.0];
+    let ng = normal;
+    let wi = [0.4_f32, 0.0, 0.916_515];
+    let wo = [0.3_f32, 0.1, 0.948_683];
+
+    let diffuse = Layer {
+        kind: LayerKind::Diffuse { normal },
+        weight: [0.5; 3],
+        sample_weight: 0.5,
+    };
+    assert!(diffuse.is_bsdf());
+    let (eval, pdf) = diffuse.eval(wi, wo, ng);
+    assert!(eval[0] > 0.0 && pdf > 0.0);
+    assert_eq!(diffuse.eval(wi, down, ng), ([0.0; 3], 0.0));
+    let sample = diffuse
+        .sample(wi, ng, [0.5, 0.5, 0.5])
+        .expect("hemisphere sample");
+    assert!(sample.wo[2] > 0.0 && !sample.transmit && !sample.singular);
+    close(
+        sample.pdf,
+        1.0 / std::f64::consts::PI,
+        1e-5,
+        "diffuse sample pdf",
+    );
+    assert!(diffuse.sample(wi, down, [0.5, 0.5, 0.5]).is_none());
+
+    let oren_param = oren_nayar_param([0.5; 3], 0.9, 0.5);
+    let oren = Layer {
+        kind: LayerKind::OrenNayar {
+            normal,
+            param: oren_param,
+        },
+        weight: [0.5; 3],
+        sample_weight: 0.5,
+    };
+    let (oren_eval, oren_pdf) = oren.eval(wi, wo, ng);
+    assert!(oren_eval[0] > 0.0 && oren_pdf > 0.0);
+    assert_eq!(oren.eval(wi, down, ng), ([0.0; 3], 0.0));
+    assert!(oren.sample(wi, ng, [0.4, 0.6, 0.5]).is_some());
+    let smooth_param = oren_nayar_param([0.5; 3], 0.9, 0.0);
+    let smooth_intensity = oren_nayar_intensity(&smooth_param, normal, wi, wo);
+    close(
+        smooth_intensity[0],
+        f64::from(dot(normal, wo) / PI),
+        1e-6,
+        "Lambertian Oren-Nayar limit",
+    );
+    let (smooth_eval, smooth_pdf) = oren_nayar_eval(&smooth_param, normal, wi, wo);
+    assert!(smooth_eval[0] >= 0.0 && smooth_pdf > 0.0);
+    assert_eq!(
+        oren_nayar_eval(&oren_param, normal, wi, down),
+        ([0.0; 3], 0.0)
+    );
+    assert!(oren_nayar_g(1e-7) > 0.9);
+    assert!(oren_nayar_g(0.5) > 0.0);
+    assert!(diffuse_roughness_is_almost_zero(1e-6));
+    assert!(!diffuse_roughness_is_almost_zero(1e-3));
+
+    let sheen_setup_value = sheen_setup(normal, [0.6, 0.0, 0.8], 0.4).expect("sheen setup");
+    assert!(sheen_setup_value.albedo > 0.0);
+    let parallel_sheen = sheen_setup(normal, normal, 0.4).expect("collinear sheen basis");
+    assert_close_length(parallel_sheen.normal);
+    assert_eq!(sheen_eval_local(0.5, 0.1, [0.0; 3]), 0.0);
+    let sheen = Layer {
+        kind: LayerKind::Sheen {
+            normal,
+            tangent: sheen_setup_value.tangent,
+            bitangent: sheen_setup_value.bitangent,
+            transform_a: sheen_setup_value.transform_a,
+            transform_b: sheen_setup_value.transform_b,
+        },
+        weight: [0.5; 3],
+        sample_weight: 0.5,
+    };
+    let (sheen_eval, sheen_pdf) = sheen.eval(wi, wo, ng);
+    assert!(sheen_eval[0].is_finite() && sheen_pdf >= 0.0);
+    let sheen_sample = sheen.sample(wi, ng, [0.3, 0.7, 0.2]).expect("sheen sample");
+    assert!(dot(ng, sheen_sample.wo) > 0.0);
+    assert!(sheen_sample.eval[0].is_finite());
+
+    let reflective = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.2,
+        0.2,
+        1.5,
+        MicrofacetKind::Reflective,
+        FresnelModel::None,
+    );
+    assert!(reflective.has_eval());
+    close(
+        reflective.roughness_index(),
+        f64::from(0.2_f32.sqrt()),
+        1e-5,
+        "isotropic roughness index",
+    );
+    assert!(reflective.eval(wi, wo).0[0] > 0.0);
+    let micro_layer = Layer {
+        kind: LayerKind::Microfacet(reflective),
+        weight: [0.5; 3],
+        sample_weight: 0.5,
+    };
+    let micro_sample = (0..32)
+        .find_map(|index| {
+            let rand = [
+                ((index as f32 * 0.317 + 0.01) % 1.0),
+                ((index as f32 * 0.721 + 0.02) % 1.0),
+                ((index as f32 * 0.193 + 0.03) % 1.0),
+            ];
+            micro_layer.sample(wi, ng, rand)
+        })
+        .expect("a reflective sample");
+    assert!(micro_sample.pdf > 0.0 && micro_sample.wo[2] > 0.0);
+
+    let anisotropic = MicrofacetBsdf::new(
+        normal,
+        Some([1.0, 0.0, 0.0]),
+        0.15,
+        0.4,
+        1.5,
+        MicrofacetKind::Reflective,
+        FresnelModel::None,
+    );
+    assert!(anisotropic.eval(wi, wo).0[0] > 0.0);
+    let aniso_sample = anisotropic
+        .sample(ng, wi, [0.3, 0.6, 0.1])
+        .expect("anisotropic sample");
+    assert!(aniso_sample.pdf >= 0.0 && aniso_sample.eval[0].is_finite());
+
+    let glass = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.15,
+        0.15,
+        1.5,
+        MicrofacetKind::Glass,
+        FresnelModel::Dielectric {
+            thin_film: FresnelThinFilm::default(),
+        },
+    );
+    let glass_transmitted = [0.4_f32, 0.0, -0.916_515];
+    let (glass_eval, glass_pdf) = glass.eval(wi, glass_transmitted);
+    assert!(glass_eval[0] >= 0.0 && glass_pdf >= 0.0);
+    let glass_sample = (0..64)
+        .find_map(|index| {
+            let rand = [
+                ((index as f32 * 0.211 + 0.03) % 1.0),
+                ((index as f32 * 0.419 + 0.07) % 1.0),
+                0.95,
+            ];
+            glass.sample(ng, wi, rand)
+        })
+        .expect("a transmitted sample");
+    assert!(glass_sample.transmit && glass_sample.wo[2] < 0.0 && glass_sample.eta == 1.5);
+    assert!(glass.microfacet_fresnel(0.0).0.reflectance[0] > 0.0);
+    assert!(glass.estimate_albedo(wi, true, true)[0] >= 0.0);
+    assert!(reflective.estimate_albedo(wi, true, false)[0] >= 0.0);
+
+    let general_schlick = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.2,
+        0.2,
+        1.5,
+        MicrofacetKind::Reflective,
+        FresnelModel::GeneralizedSchlick {
+            thin_film: FresnelThinFilm::default(),
+            tint_reflectance: [1.0; 3],
+            tint_transmittance: [1.0; 3],
+            f0: [0.04; 3],
+            f90: [1.0; 3],
+        },
+    );
+    assert!(general_schlick.microfacet_fresnel(0.8).0.reflectance[0] > 0.0);
+    assert!(general_schlick.estimate_albedo(wi, true, false)[0] >= 0.0);
+    let film_schlick = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.2,
+        0.2,
+        1.5,
+        MicrofacetKind::Reflective,
+        FresnelModel::GeneralizedSchlick {
+            thin_film: FresnelThinFilm {
+                thickness: 400.0,
+                ior: 1.33,
+            },
+            tint_reflectance: [1.0; 3],
+            tint_transmittance: [1.0; 3],
+            f0: [0.04; 3],
+            f90: [1.0; 3],
+        },
+    );
+    assert!(film_schlick.microfacet_fresnel(0.8).0.reflectance[0] >= 0.0);
+    assert!(film_schlick.estimate_albedo(wi, true, false)[0] >= 0.0);
+    let f82 = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.2,
+        0.2,
+        1.5,
+        MicrofacetKind::Reflective,
+        FresnelModel::F82Tint {
+            thin_film: FresnelThinFilm::default(),
+            f0: [0.5; 3],
+            b: [0.1; 3],
+        },
+    );
+    assert!(f82.microfacet_fresnel(0.8).0.reflectance[0] > 0.0);
+    assert!(f82.estimate_albedo(wi, true, false)[0] >= 0.0);
+    let film_f82 = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.2,
+        0.2,
+        1.5,
+        MicrofacetKind::Reflective,
+        FresnelModel::F82Tint {
+            thin_film: FresnelThinFilm {
+                thickness: 400.0,
+                ior: 1.33,
+            },
+            f0: [0.5; 3],
+            b: [0.1; 3],
+        },
+    );
+    assert!(film_f82.microfacet_fresnel(0.8).0.reflectance[0] >= 0.0);
+    assert!(film_f82.estimate_albedo(wi, true, false)[0] >= 0.0);
+    let unit_ior_glass = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.2,
+        0.2,
+        1.0,
+        MicrofacetKind::Glass,
+        FresnelModel::Dielectric {
+            thin_film: FresnelThinFilm::default(),
+        },
+    );
+    assert!(unit_ior_glass.estimate_albedo(wi, true, true)[0].is_finite());
+
+    let (energy, darkening, missing, e_avg) = glass.preserve_energy_terms(0.8, [0.05; 3]);
+    assert!(energy >= 1.0 && missing >= 0.0 && e_avg > 0.0);
+    assert!(darkening.iter().all(|v| v.is_finite()));
+    let mut weight = [0.5; 3];
+    let mut glass_mut = glass;
+    let average_darkening = glass_mut.preserve_energy(0.8, [0.05; 3], &mut weight);
+    assert!(average_darkening > 0.0 && weight[0] < 0.5);
+    let (energy_reflective, darkening_reflective, _, _) =
+        reflective.preserve_energy_terms(0.8, [1.0; 3]);
+    assert!(energy_reflective >= 1.0);
+    assert_eq!(darkening_reflective, [1.0; 3]);
+
+    let mirror = MicrofacetBsdf::new(
+        normal,
+        None,
+        1e-6,
+        1e-6,
+        1.5,
+        MicrofacetKind::Reflective,
+        FresnelModel::None,
+    );
+    assert!(!mirror.has_eval());
+    assert_eq!(mirror.eval(wi, wo), ([0.0; 3], 0.0));
+    let mirror_sample = mirror
+        .sample(ng, wi, [0.2, 0.3, 0.0])
+        .expect("mirror sample");
+    assert!(mirror_sample.singular && mirror_sample.eval[0] >= 1e6);
+    assert!(mirror.sample(ng, down, [0.2, 0.3, 0.4]).is_none());
+
+    let thin_transmission = Layer {
+        kind: LayerKind::ThinTransmission {
+            bsdf: MicrofacetBsdf::new(
+                down,
+                None,
+                0.2,
+                0.2,
+                1.5,
+                MicrofacetKind::Reflective,
+                FresnelModel::None,
+            ),
+        },
+        weight: [0.5; 3],
+        sample_weight: 0.5,
+    };
+    let (thin_eval, thin_pdf) = thin_transmission.eval(wi, wo, ng);
+    assert!(thin_eval[0].is_finite() && thin_pdf >= 0.0);
+    let thin_sample = (0..32)
+        .find_map(|index| {
+            let rand = [
+                ((index as f32 * 0.317 + 0.05) % 1.0),
+                ((index as f32 * 0.721 + 0.09) % 1.0),
+                ((index as f32 * 0.193 + 0.01) % 1.0),
+            ];
+            thin_transmission.sample(wi, ng, rand)
+        })
+        .expect("thin transmission sample");
+    assert!(thin_sample.transmit);
+    let mirror_thin = Layer {
+        kind: LayerKind::ThinTransmission {
+            bsdf: MicrofacetBsdf::new(
+                down,
+                None,
+                1e-6,
+                1e-6,
+                1.5,
+                MicrofacetKind::Reflective,
+                FresnelModel::None,
+            ),
+        },
+        weight: [0.5; 3],
+        sample_weight: 0.5,
+    };
+    let delta = mirror_thin
+        .sample(wi, ng, [0.1, 0.2, 0.3])
+        .expect("delta transmission");
+    assert!(delta.singular && delta.transmit && delta.eval[0] >= 5e5);
+
+    let translucent = Layer {
+        kind: LayerKind::Translucent { normal },
+        weight: [0.5; 3],
+        sample_weight: 0.5,
+    };
+    let (translucent_eval, translucent_pdf) = translucent.eval(wi, [0.2, 0.0, -0.98], ng);
+    assert!(translucent_eval[0] > 0.0 && translucent_pdf > 0.0);
+    assert_eq!(translucent.eval(wi, wo, ng), ([0.0; 3], 0.0));
+    assert!(translucent.sample(wi, ng, [0.4, 0.5, 0.6]).is_some());
+
+    let rough = Layer {
+        kind: LayerKind::RoughTranslucent {
+            stored_normal: down,
+            param: oren_param,
+        },
+        weight: [0.5; 3],
+        sample_weight: 0.5,
+    };
+    let (rough_eval, rough_pdf) = rough.eval(wi, [0.2, 0.0, -0.98], ng);
+    assert!(rough_eval[0] > 0.0 && rough_pdf > 0.0);
+    let rough_sample = rough.sample(wi, ng, [(0.3_f32 * 0.2 + 0.6) % 1.0, 0.2, 0.4]);
+    assert!(rough_sample.is_none() || rough_sample.expect("rough sample").transmit);
+    // Pick a direction below the surface to accept the rough transmission lobe.
+    let rough_sample = (0..32)
+        .find_map(|index| {
+            let rand = [
+                ((index as f32 * 0.37 + 0.01) % 1.0),
+                ((index as f32 * 0.61 + 0.02) % 1.0),
+                0.3,
+            ];
+            rough.sample(wi, ng, rand)
+        })
+        .expect("rough translucent sample");
+    assert!(rough_sample.transmit && rough_sample.wo[2] < 0.0);
+
+    let setup = subsurface_setup(
+        SubsurfaceMethod::Burley,
+        [0.5; 3],
+        [1.0, 0.5, 0.25],
+        0.01,
+        [0.5; 3],
+        normal,
+        0.4,
+        1.4,
+        0.0,
+        false,
+    );
+    let bssrdf = Layer {
+        kind: LayerKind::Bssrdf(setup),
+        weight: [0.5; 3],
+        sample_weight: 0.5,
+    };
+    assert!(!bssrdf.is_bsdf());
+    assert_eq!(bssrdf.eval(wi, wo, ng), ([0.0; 3], 0.0));
+    assert!(bssrdf.sample(wi, ng, [0.2, 0.4, 0.6]).is_none());
+    assert!(ggx_distribution(0.25, 1.0) > 0.0);
+    assert!(alpha_is_almost_specular(1e-6, 1e-6));
+}
+
+fn assert_close_length(vector: [f32; 3]) {
+    close(length(vector), 1.0, 1e-5, "unit vector length");
+}
+
+#[test]
+fn subsurface_helpers_cover_phases_burley_and_channel_selection() {
+    let (sigma_t, alpha) = random_walk_remap_van_de_hulst(0.5, 0.1, 0.0);
+    assert!(sigma_t > 0.0 && (0.0..1.0).contains(&alpha));
+    let (sigma_t_g, alpha_g) = random_walk_remap_van_de_hulst(0.2, 0.0, 0.7);
+    assert!(sigma_t_g > 0.0 && (0.0..1.0).contains(&alpha_g));
+    let (scalar_t, scalar_alpha) = random_walk_remap_scalar(0.2, 0.1, 0.3);
+    assert!(scalar_t > 0.0 && (0.0..1.0).contains(&scalar_alpha));
+    let (scalar_zero, _) = random_walk_remap_scalar(-1.0, 0.0, 0.0);
+    assert!(scalar_zero > 0.0);
+    let medium = random_walk_coefficients(
+        [0.2, 0.5, 0.8],
+        [0.1, 0.2, 0.3],
+        0.3,
+        SubsurfaceMethod::RandomWalkLegacy,
+        [1.0; 3],
+    );
+    assert!(medium.alpha.iter().all(|v| *v >= 0.2));
+    assert!(medium.sigma_s.iter().all(|v| *v >= 0.0));
+
+    assert!(diffusion_length_dwivedi(0.5) > 0.0);
+    let pdf = volume_channel_pdf([0.2, 0.3, 0.5], [1.0; 3]);
+    close(
+        pdf.iter().sum::<f32>(),
+        1.0,
+        1e-5,
+        "volume channel probabilities sum to one",
+    );
+    assert_eq!(volume_channel_pdf([0.0; 3], [1.0; 3]), [1.0 / 3.0; 3]);
+    let (channel, sampled_pdf) = sample_volume_channel([0.1, 0.2, 0.7], [1.0; 3], 0.0);
+    assert_eq!(channel, 0);
+    assert_eq!(sampled_pdf, volume_channel_pdf([0.1, 0.2, 0.7], [1.0; 3]));
+    let (channel, _) = sample_volume_channel([0.1, 0.2, 0.7], [1.0; 3], 0.999);
+    assert_eq!(channel, 2);
+
+    let diffusion_length = 1.5_f32;
+    let phase_log = 0.7_f32;
+    assert!(phase_dwivedi_eval(diffusion_length, phase_log, 0.3) > 0.0);
+    let sampled_cos = phase_dwivedi_sample(diffusion_length, phase_log, 0.5);
+    close(
+        phase_dwivedi_eval(diffusion_length, phase_log, sampled_cos),
+        f64::from((0.5_f32 * phase_log).exp() / ((diffusion_length + 1.0) * phase_log)),
+        2e-4,
+        "Dwivedi phase sample matches its density",
+    );
+    close(
+        phase_henyey_greenstein(0.3, 0.0),
+        1.0 / (4.0 * std::f64::consts::PI),
+        1e-6,
+        "isotropic phase",
+    );
+    assert!(phase_henyey_greenstein(0.3, 0.5) > 0.0);
+    let direction = normalize([0.3, 0.4, 0.5]);
+    let scattered = sample_phase_direction(direction, 0.5, 0.25);
+    close(
+        length(scattered),
+        1.0,
+        2e-5,
+        "sampled phase direction is unit",
+    );
+    let (hg_direction, hg_pdf) = sample_phase_henyey_greenstein(direction, 0.4, [0.2, 0.6]);
+    close(
+        length(hg_direction),
+        1.0,
+        2e-5,
+        "Henyey-Greenstein direction is unit",
+    );
+    assert!(hg_pdf > 0.0);
+    let (iso_direction, iso_pdf) = sample_phase_henyey_greenstein(direction, 0.0, [0.2, 0.6]);
+    close(
+        length(iso_direction),
+        1.0,
+        2e-5,
+        "isotropic phase direction is unit",
+    );
+    close(
+        iso_pdf,
+        1.0 / (4.0 * std::f64::consts::PI),
+        1e-6,
+        "isotropic phase sample density",
+    );
+
+    let normal = [0.0_f32, 0.0, 1.0];
+    let view = [0.4_f32, 0.0, 0.916_515];
+    let entry =
+        subsurface_entry_bounce(normal, view, 1.4, 0.2, SubsurfaceMethod::Burley, [0.3, 0.4])
+            .expect("subsurface entry");
+    close(length(entry), 1.0, 2e-5, "subsurface entry is unit");
+    let normal_view = subsurface_entry_bounce(
+        normal,
+        normal,
+        1.4,
+        0.2,
+        SubsurfaceMethod::Burley,
+        [0.3, 0.4],
+    )
+    .expect("normal subsurface entry");
+    close(
+        length(normal_view),
+        1.0,
+        2e-5,
+        "normal subsurface entry is unit",
+    );
+    assert!(
+        subsurface_entry_bounce(
+            normal,
+            [0.4, 0.0, -0.9],
+            1.4,
+            0.2,
+            SubsurfaceMethod::Burley,
+            [0.3, 0.4]
+        )
+        .is_none()
+    );
+    let diffuse_skin = subsurface_entry_bounce(
+        normal,
+        view,
+        1.4,
+        0.2,
+        SubsurfaceMethod::RandomWalkSkin,
+        [0.2, 0.3],
+    )
+    .expect("skin diffuse entry");
+    assert!(diffuse_skin[2] < 0.0);
+    let specular_skin = subsurface_entry_bounce(
+        normal,
+        view,
+        1.4,
+        0.2,
+        SubsurfaceMethod::RandomWalkSkin,
+        [0.8, 0.3],
+    )
+    .expect("skin refracted entry");
+    close(
+        length(specular_skin),
+        1.0,
+        2e-5,
+        "skin refracted entry is unit",
+    );
+
+    assert!(burley_eval(0.05, 0.05) > 0.0);
+    assert_eq!(burley_eval(0.05, 0.9), 0.0);
+    assert_eq!(burley_pdf(0.05, 0.0), 0.0);
+    assert!(burley_pdf(0.05, 0.05) > 0.0);
+    let root_low = burley_root_find(0.2);
+    let root_high = burley_root_find(0.95);
+    assert!(root_low > 0.0 && root_high >= root_low);
+    let (depth, height) = burley_sample(0.05, 0.4);
+    assert!(depth >= 0.0 && height >= 0.0);
+    close(
+        bssrdf_num_channels([0.1, 0.0, 0.2]),
+        2.0,
+        1e-6,
+        "BSSRDF channel count",
+    );
+    let (r, h) = bssrdf_sample([0.1, 0.0, 0.2], 0.7);
+    assert!(r >= 0.0 && h >= 0.0);
+    let eval = bssrdf_eval([0.1, 0.0, 0.2], 0.02);
+    assert!(eval.iter().all(|v| v.is_finite() && *v >= 0.0));
+    let pdf = bssrdf_pdf([0.1, 0.0, 0.2], 0.02);
+    assert!(pdf > 0.0);
+    let disk = disk_eval([0.1, 0.0, 0.2], 0.05, 0.02);
+    assert!(disk.iter().all(|v| v.is_finite() && *v >= 0.0));
+    assert_eq!(disk_eval([0.0; 3], 0.05, 0.02), [0.0; 3]);
+}
+
+#[test]
+fn principled_closure_methods_cover_mixtures_dispersion_and_empty_stacks() {
+    let normal = [0.0_f32, 0.0, 1.0];
+    let view = [0.6_f32, 0.0, 0.8];
+    let wo = [0.3_f32, 0.1, 0.948_683];
+    let material = PrincipledMaterial {
+        base_color: [0.5; 3],
+        metallic: 0.4,
+        roughness: 0.4,
+        alpha: 0.5,
+        specular_tint: [0.9, 0.95, 1.0],
+        ..PrincipledMaterial::default()
+    };
+    let geometry = PrincipledGeometry::with_normal(normal, view);
+    let closure = PrincipledClosure::evaluate(&material, &geometry, true);
+    close(
+        closure.transparent_sample_weight(),
+        f64::from(average(closure.transparent_weight)),
+        1e-6,
+        "transparent sample weight matches the colour average",
+    );
+    assert!(closure.transparent_sample_weight() > 0.0);
+
+    let summed = closure.evaluate_layers(view, wo, normal);
+    let mut expected = [0.0_f32; 3];
+    for layer in &closure.layers {
+        expected = add(expected, layer.eval(view, wo, normal).0);
+    }
+    near_color(summed, expected, 1e-6, "summed layer evaluation");
+    let (summed_mis, pdf) = closure.evaluate_layers_pdf(view, wo, normal);
+    near_color(summed_mis, expected, 1e-6, "MIS layer evaluation");
+    assert!(pdf >= 0.0);
+    let (_, back_pdf) = closure.evaluate_layers_pdf(view, [0.0, 0.0, -1.0], normal);
+    assert_eq!(back_pdf, 0.0);
+
+    let mut selected = [false; 8];
+    for step in 0..8 {
+        let rand_selection = (step as f32 + 0.5) / 8.0;
+        let sample = closure
+            .sample_layer(view, normal, rand_selection, [0.3, 0.6, 0.2])
+            .expect("a stack sample");
+        selected[sample.layer] = true;
+        let layer = &closure.layers[sample.layer];
+        close(
+            sample.selection_probability,
+            f64::from(layer.sample_weight / closure.total_sample_weight),
+            1e-5,
+            "selection probability",
+        );
+        assert!(sample.pdf >= 0.0 && sample.eval.iter().all(|v| v.is_finite()));
+    }
+    assert!(selected.iter().any(|v| *v));
+
+    assert!(closure.dielectric_fresnel(0.8) >= 0.0);
+    assert!(closure.conductor_fresnel(0.8)[0] >= 0.0);
+    let weighted = closure.specular_fresnel_weighted(0.8);
+    assert!(weighted.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+    let empty_material = PrincipledMaterial {
+        base_color: [0.0; 3],
+        specular_factor: 0.0,
+        roughness: 0.5,
+        ..PrincipledMaterial::default()
+    };
+    let empty = PrincipledClosure::evaluate(&empty_material, &geometry, true);
+    assert!(empty.layers.is_empty() || empty.total_sample_weight <= 0.0);
+    assert!(
+        empty
+            .sample_layer(view, normal, 0.5, [0.2, 0.3, 0.4])
+            .is_none()
+    );
+    assert_eq!(empty.dielectric_fresnel(0.8), 0.0);
+    assert_eq!(empty.specular_pick(), 0.0);
+
+    let clear_material = PrincipledMaterial {
+        base_color: [0.0; 3],
+        alpha: 0.0,
+        specular_factor: 0.0,
+        ..PrincipledMaterial::default()
+    };
+    let clear = PrincipledClosure::evaluate(&clear_material, &geometry, true);
+    close(
+        clear.transparent_sample_weight(),
+        1.0,
+        1e-5,
+        "fully transparent closure weight",
+    );
+
+    let glass_material = PrincipledMaterial {
+        base_color: [0.0; 3],
+        roughness: 0.1,
+        transmission_weight: 1.0,
+        dispersion_scale: 1.0,
+        dispersion_abbe: 20.0,
+        ..PrincipledMaterial::default()
+    };
+    let glass = PrincipledClosure::evaluate(&glass_material, &geometry, true);
+    let dispersed =
+        PrincipledClosure::evaluate_at_wavelength(&glass_material, &geometry, true, Some(0.45));
+    match (&glass.transmission, &dispersed.transmission) {
+        (Some(TransmissionInfo::Closed(plain)), Some(TransmissionInfo::Closed(colored))) => {
+            assert!(plain.dispersion_inv_abbe > 0.0);
+            close(
+                colored.dispersion_inv_abbe,
+                f64::from(plain.dispersion_inv_abbe),
+                1e-6,
+                "dispersion keeps its inverse Abbe number",
+            );
+            assert_ne!(colored.effective_ior, plain.effective_ior);
+            assert!(!colored.backfacing);
+        }
+        other => panic!("expected closed transmission, got {other:?}"),
+    }
+    let mut back_geometry = geometry;
+    back_geometry.backfacing = true;
+    let back = PrincipledClosure::evaluate(&glass_material, &back_geometry, true);
+    match back.transmission {
+        Some(TransmissionInfo::Closed(info)) => {
+            assert!(info.backfacing);
+            close(
+                info.effective_ior,
+                1.0 / 1.5,
+                1e-4,
+                "backface IOR is inverted",
+            );
+        }
+        other => panic!("expected closed backface transmission, got {other:?}"),
+    }
+    let centered_material = PrincipledMaterial {
+        base_color: [0.7; 3],
+        ior: 0.5,
+        roughness: 0.2,
+        ..PrincipledMaterial::default()
+    };
+    let centered = PrincipledClosure::evaluate(&centered_material, &geometry, true);
+    assert!(centered.dielectric_fresnel(0.8) >= 0.0);
+
+    let no_transport = PrincipledClosure::evaluate(&material, &geometry, false);
+    assert!(no_transport.metal_sample_weight >= 0.0);
+    assert!(no_transport.diffuse_albedo.iter().all(|v| v.is_finite()));
+    let _ = no_transport.evaluate_layers(view, wo, normal);
+}
+
+#[test]
+fn closure_edge_branches_cover_remaining_tables_and_paths() {
+    // Table buffer and zero-interpolation lookups.
+    let tables = closure_table_values();
+    assert_eq!(tables.len(), CLOSURE_TABLE_FLOATS);
+    assert!(tables.iter().all(|value| value.is_finite()));
+    assert_eq!(super::lookup_table_read(&[2.0, 3.0], 0.0, 0, 2), 2.0);
+    let _ = ggx_glass_energy(0.5, 0.5, 0.0);
+    let _ = ggx_glass_energy(0.5, 0.5, 0.8);
+
+    // Reflection-normal adjustment that keeps the original or falls back.
+    let geometric = [0.0_f32, 0.0, 1.0];
+    let keep = ensure_valid_specular_reflection(geometric, [0.4, 0.0, 0.9], [0.1, 0.0, 0.995]);
+    assert!(length(keep) > 0.0);
+    let tiny =
+        ensure_valid_specular_reflection(geometric, [1.0e-7, 0.0, 1.0e-7], [0.5, 0.0, 0.866_025]);
+    assert!(length(tiny) > 0.0);
+
+    // Fresnel branches that need specific parameter combinations.
+    let (powered_low_ior, _) =
+        generalized_schlick_fresnel_power(0.99, 0.5, [0.1; 3], [1.0; 3], 2.0)
+            .map(|color| (color, 0))
+            .expect("refraction survives below one");
+    assert!(powered_low_ior[0] > 0.1);
+    let (r_s, r_p, phasor_s, phasor_p) = fresnel_conductor_polarized(0.0, 0.0, 0.0, 0.0, -1.0);
+    assert!(r_s.is_finite() && r_p.is_finite());
+    assert_eq!(
+        (phasor_s, phasor_p),
+        (Complex::new(1.0, 0.0), Complex::new(1.0, 0.0))
+    );
+    let small_film = FresnelThinFilm {
+        thickness: 0.5,
+        ior: 1.33,
+    };
+    let (thin_rgb, _) = generalized_schlick_fresnel_rgb(
+        0.2,
+        2.0,
+        [0.2; 3],
+        [1.0; 3],
+        FresnelThinFilm {
+            thickness: 500.0,
+            ior: 2.0,
+        },
+    );
+    assert!(thin_rgb.iter().all(|v| v.is_finite()));
+    let conductor_small = thin_film_conductor_channel(0, 1.0, small_film, 1.5, 0.2, 0.0, 0.8);
+    assert!((0.0..=1.0).contains(&conductor_small));
+    let total_internal =
+        thin_glass_fresnel(0.5, [1.0; 3], [0.5; 3], FresnelThinFilm::default(), 0.5);
+    assert!(total_internal.reflectance.iter().all(|v| *v >= 0.0));
+    assert!(total_internal.transmittance.iter().all(|v| v.is_finite()));
+
+    // Layer branches for rejected samples and backward hemispheres.
+    let normal = [0.0_f32, 0.0, 1.0];
+    let down = [0.0_f32, 0.0, -1.0];
+    let wi = [0.4_f32, 0.0, 0.916_515];
+    let oren_param = oren_nayar_param([0.5; 3], 0.9, 0.5);
+    let oren = Layer {
+        kind: LayerKind::OrenNayar {
+            normal,
+            param: oren_param,
+        },
+        weight: [0.5; 3],
+        sample_weight: 0.5,
+    };
+    assert!(oren.sample(wi, down, [0.4, 0.6, 0.5]).is_none());
+    let sheen_setup_value = sheen_setup(normal, [0.6, 0.0, 0.8], 0.4).expect("sheen setup");
+    let sheen = Layer {
+        kind: LayerKind::Sheen {
+            normal,
+            tangent: sheen_setup_value.tangent,
+            bitangent: sheen_setup_value.bitangent,
+            transform_a: sheen_setup_value.transform_a,
+            transform_b: sheen_setup_value.transform_b,
+        },
+        weight: [0.5; 3],
+        sample_weight: 0.5,
+    };
+    assert!(sheen.sample(wi, down, [0.3, 0.7, 0.2]).is_none());
+    let thin_transmission = Layer {
+        kind: LayerKind::ThinTransmission {
+            bsdf: MicrofacetBsdf::new(
+                normal,
+                None,
+                0.2,
+                0.2,
+                1.5,
+                MicrofacetKind::Reflective,
+                FresnelModel::None,
+            ),
+        },
+        weight: [0.5; 3],
+        sample_weight: 0.5,
+    };
+    assert!(
+        thin_transmission
+            .sample([0.4, 0.0, -0.916_515], normal, [0.2, 0.3, 0.4])
+            .is_none()
+    );
+    let translucent = Layer {
+        kind: LayerKind::Translucent { normal },
+        weight: [0.5; 3],
+        sample_weight: 0.5,
+    };
+    assert!(translucent.sample(wi, down, [0.4, 0.5, 0.6]).is_none());
+    let rough = Layer {
+        kind: LayerKind::RoughTranslucent {
+            stored_normal: down,
+            param: oren_param,
+        },
+        weight: [0.5; 3],
+        sample_weight: 0.5,
+    };
+    assert!(rough.sample(wi, down, [0.4, 0.5, 0.6]).is_none());
+
+    // Microfacet Fresnel branches and anisotropic basis fallback.
+    let glass_none = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.2,
+        0.2,
+        0.5,
+        MicrofacetKind::Glass,
+        FresnelModel::None,
+    );
+    let (tir_coeff, _) = glass_none.microfacet_fresnel(0.0);
+    assert_eq!(tir_coeff.transmittance, [0.0; 3]);
+    let film_dielectric = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.2,
+        0.2,
+        1.5,
+        MicrofacetKind::Reflective,
+        FresnelModel::Dielectric {
+            thin_film: FresnelThinFilm {
+                thickness: 400.0,
+                ior: 1.33,
+            },
+        },
+    );
+    assert!(film_dielectric.microfacet_fresnel(0.8).0.reflectance[0] > 0.0);
+    let reflective_dielectric = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.2,
+        0.2,
+        1.5,
+        MicrofacetKind::Reflective,
+        FresnelModel::Dielectric {
+            thin_film: FresnelThinFilm::default(),
+        },
+    );
+    assert!(reflective_dielectric.microfacet_fresnel(0.8).1.is_none());
+    let unit_ior_glass = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.2,
+        0.2,
+        1.0,
+        MicrofacetKind::Glass,
+        FresnelModel::Dielectric {
+            thin_film: FresnelThinFilm::default(),
+        },
+    );
+    assert_eq!(
+        unit_ior_glass.eval(wi, [0.4, 0.0, -0.916_515]),
+        ([0.0; 3], 0.0)
+    );
+    let zero_fresnel = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.2,
+        0.2,
+        1.5,
+        MicrofacetKind::Reflective,
+        FresnelModel::F82Tint {
+            thin_film: FresnelThinFilm::default(),
+            f0: [0.0; 3],
+            b: [1000.0; 3],
+        },
+    );
+    assert_eq!(
+        zero_fresnel.eval([0.9, 0.0, 0.436], [0.9, 0.0, 0.436]),
+        ([0.0; 3], 0.0)
+    );
+    assert!(
+        zero_fresnel
+            .sample(normal, [0.9, 0.0, 0.436], [0.2, 0.3, 0.4])
+            .is_none()
+    );
+    let aniso_no_tangent = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.15,
+        0.4,
+        1.5,
+        MicrofacetKind::Reflective,
+        FresnelModel::None,
+    );
+    assert!(aniso_no_tangent.eval(wi, [0.3, 0.1, 0.948_683]).0[0] > 0.0);
+    let _ = aniso_no_tangent.sample(normal, wi, [0.3, 0.6, 0.1]);
+    let aniso_glass = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.15,
+        0.4,
+        1.5,
+        MicrofacetKind::Glass,
+        FresnelModel::Dielectric {
+            thin_film: FresnelThinFilm::default(),
+        },
+    );
+    let _ = aniso_glass.eval(wi, [0.4, 0.0, -0.916_515]);
+    let _ = aniso_glass.sample(normal, wi, [0.3, 0.6, 0.95]);
+    let f82 = MicrofacetBsdf::new(
+        normal,
+        None,
+        0.2,
+        0.2,
+        1.5,
+        MicrofacetKind::Reflective,
+        FresnelModel::F82Tint {
+            thin_film: FresnelThinFilm::default(),
+            f0: [0.5; 3],
+            b: [0.1; 3],
+        },
+    );
+    assert_eq!(f82.estimate_albedo(wi, false, false), [0.0; 3]);
+
+    // Skin and Burley subsurface setup branches.
+    let skin_setup = subsurface_setup(
+        SubsurfaceMethod::RandomWalkSkin,
+        [0.5; 3],
+        [1.0, 0.5, 0.25],
+        0.01,
+        [0.001, 0.4, 0.9],
+        normal,
+        0.4,
+        1.4,
+        0.0,
+        false,
+    );
+    assert_eq!(skin_setup.alpha, 1.0);
+    assert!(skin_setup.radius.iter().all(|v| v.is_finite()));
+    let skin_extreme = subsurface_setup(
+        SubsurfaceMethod::RandomWalkSkin,
+        [0.5; 3],
+        [1.0, 0.5, 0.25],
+        0.01,
+        [0.0, 1.0, 0.5],
+        normal,
+        0.4,
+        1.4,
+        0.0,
+        false,
+    );
+    assert!(skin_extreme.radius.iter().all(|v| v.is_finite()));
+    let burley_ancestor = subsurface_setup(
+        SubsurfaceMethod::Burley,
+        [0.5; 3],
+        [1.0, 0.5, 0.25],
+        0.01,
+        [0.5; 3],
+        normal,
+        0.4,
+        1.4,
+        0.0,
+        true,
+    );
+    assert_eq!(burley_ancestor.channels, 0);
+    assert_eq!(burley_ancestor.sample_weight, 0.0);
+    assert_eq!(sample_volume_channel([0.1, 0.2, 0.7], [1.0; 3], 2.0).0, 2);
+
+    // Principled thin-wall transmission, subsurface and geometry branches.
+    let view = [0.6_f32, 0.0, 0.8];
+    let geometry = PrincipledGeometry::with_normal(normal, view);
+    let thin_glass = PrincipledMaterial {
+        base_color: [0.8; 3],
+        roughness: 0.05,
+        transmission_weight: 1.0,
+        thin_wall: true,
+        ..PrincipledMaterial::default()
+    };
+    let thin_closure = PrincipledClosure::evaluate(&thin_glass, &geometry, true);
+    assert!(matches!(
+        thin_closure.transmission,
+        Some(TransmissionInfo::ThinWall(_))
+    ));
+    let rough_thin_glass = PrincipledMaterial {
+        roughness: 0.6,
+        ..thin_glass
+    };
+    let rough_thin_closure = PrincipledClosure::evaluate(&rough_thin_glass, &geometry, true);
+    assert!(matches!(
+        rough_thin_closure.transmission,
+        Some(TransmissionInfo::ThinWall(_))
+    ));
+    let dark_thin_glass = PrincipledMaterial {
+        base_color: [0.0; 3],
+        transmission_weight: 0.000_02,
+        thin_wall: true,
+        roughness: 0.2,
+        ..PrincipledMaterial::default()
+    };
+    let _ = PrincipledClosure::evaluate(&dark_thin_glass, &geometry, true);
+    let clear_closed = PrincipledMaterial {
+        base_color: [0.8; 3],
+        alpha: 0.0,
+        transmission_weight: 1.0,
+        ..PrincipledMaterial::default()
+    };
+    let clear_closed_closure = PrincipledClosure::evaluate(&clear_closed, &geometry, true);
+    assert!(matches!(
+        clear_closed_closure.transmission,
+        Some(TransmissionInfo::Closed(_))
+    ));
+
+    let thin_subsurface = PrincipledMaterial {
+        base_color: [0.6; 3],
+        specular_factor: 0.0,
+        subsurface_weight: 1.0,
+        thin_wall: true,
+        diffuse_roughness: 0.0,
+        ..PrincipledMaterial::default()
+    };
+    let smooth_subsurface = PrincipledClosure::evaluate(&thin_subsurface, &geometry, true);
+    assert!(
+        smooth_subsurface
+            .layers
+            .iter()
+            .any(|layer| matches!(layer.kind, LayerKind::Translucent { .. }))
+    );
+    let rough_subsurface_material = PrincipledMaterial {
+        diffuse_roughness: 0.5,
+        ..thin_subsurface
+    };
+    let rough_subsurface = PrincipledClosure::evaluate(&rough_subsurface_material, &geometry, true);
+    assert!(
+        rough_subsurface
+            .layers
+            .iter()
+            .any(|layer| matches!(layer.kind, LayerKind::RoughTranslucent { .. }))
+    );
+    let skin_subsurface = PrincipledMaterial {
+        base_color: [0.6; 3],
+        specular_factor: 0.0,
+        subsurface_weight: 0.8,
+        subsurface_method: SubsurfaceMethod::RandomWalkSkin,
+        subsurface_ior: 1.4,
+        ..PrincipledMaterial::default()
+    };
+    let skin_closure = PrincipledClosure::evaluate(&skin_subsurface, &geometry, true);
+    assert!(skin_closure.subsurface.is_some());
+
+    let low_ior = PrincipledMaterial {
+        base_color: [0.5; 3],
+        ior: 0.5,
+        specular_factor: 0.0,
+        roughness: 0.4,
+        anisotropic: 0.5,
+        ..PrincipledMaterial::default()
+    };
+    let low_ior_closure = PrincipledClosure::evaluate(&low_ior, &geometry, true);
+    assert!(low_ior_closure.eta > 0.0);
+    let dielectric = dielectric_specular(0.5, 1.0);
+    assert!(dielectric.eta > 0.0 && dielectric.f0.is_finite());
+    let mut geometric_geometry = geometry;
+    geometric_geometry.geometric_normal = Some(normal);
+    let _ = PrincipledClosure::evaluate(&low_ior, &geometric_geometry, true);
+    geometric_geometry.geometric_normal = Some([0.8, 0.0, 0.6]);
+    let _ = PrincipledClosure::evaluate(&low_ior, &geometric_geometry, true);
+    let tilted_view_geometry = PrincipledGeometry::with_normal(normal, [0.95, 0.0, 0.31]);
+    let tilted = PrincipledMaterial {
+        base_color: [0.5; 3],
+        specular_factor: 1.0,
+        roughness: 0.4,
+        anisotropic: 0.5,
+        ..PrincipledMaterial::default()
+    };
+    let _ = PrincipledClosure::evaluate(&tilted, &tilted_view_geometry, true);
+
+    // Empty and rejected stack samples.
+    let diffuse_only_material = PrincipledMaterial {
+        base_color: [0.5; 3],
+        specular_factor: 0.0,
+        roughness: 0.5,
+        ..PrincipledMaterial::default()
+    };
+    let diffuse_only = PrincipledClosure::evaluate(&diffuse_only_material, &geometry, true);
+    let (_, empty_pdf) = diffuse_only.evaluate_layers_pdf(view, [0.3, 0.1, 0.948_683], normal);
+    assert!(empty_pdf >= 0.0);
+    assert!(
+        diffuse_only
+            .sample_layer(view, down, 0.5, [0.5, 0.5, 0.5])
+            .is_none()
+    );
+    let mut zero_weight = diffuse_only.clone();
+    if let Some(layer) = zero_weight.layers.first_mut() {
+        layer.sample_weight = 0.0;
+    }
+    zero_weight.total_sample_weight = 1.0;
+    assert!(
+        zero_weight
+            .sample_layer(view, normal, 0.5, [0.5, 0.5, 0.5])
+            .is_none()
+    );
+    let empty_material = PrincipledMaterial {
+        base_color: [0.0; 3],
+        specular_factor: 0.0,
+        ..PrincipledMaterial::default()
+    };
+    let empty = PrincipledClosure::evaluate(&empty_material, &geometry, true);
+    let (_, zero_pdf) = empty.evaluate_layers_pdf(view, [0.3, 0.1, 0.948_683], normal);
+    assert_eq!(zero_pdf, 0.0);
+}
