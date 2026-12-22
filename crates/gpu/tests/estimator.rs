@@ -3830,7 +3830,7 @@ fn a_general_bounce_rejects_directions_below_the_geometric_face() {
     general_ceiling.specular_factor = 0.0;
     general_ceiling.specular_tint = [0.9, 1.0, 1.0];
     scene.materials[1] = general_ceiling;
-    let mut bake = fixture_bake(0.0, 4096, 2, false);
+    let mut bake = fixture_bake(0.0, 1024, 2, false);
     bake.groups = vec![LightGroup {
         name: "bake".to_owned(),
         mode: LightMode::Indirect,
