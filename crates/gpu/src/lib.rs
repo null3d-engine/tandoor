@@ -13,8 +13,8 @@ pub use trace::{
     BandTiming, Cancelled, DirectionInputs, DirectionTrace, FootprintCounts, FootprintDistance,
     ProbeHit, ProbeRay, SAMPLE_BATCH, TargetFootprint, TargetFootprintDistance,
     TextureBucketMemory, TextureMemory, TextureRoleMemory, TraceInputs, TraceReport,
-    probe_ray_hits, shader_source, texture_memory, trace_page, trace_page_with_batch,
-    trace_page_with_batch_unfinalized,
+    debug_bisect_probe_sources, probe_ray_hits, shader_source, texture_memory, trace_page,
+    trace_page_with_batch, trace_page_with_batch_unfinalized,
 };
 pub use wgpu::Features;
 
