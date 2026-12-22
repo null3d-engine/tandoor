@@ -33,7 +33,7 @@ fn specialized_shader_profiles_compile_on_this_device() {
         sink.lock().expect("errors").push(error.to_string());
     }));
     let mut lines = vec![format!("probe adapter: {}", adapter.get_info().name)];
-    for (label, source) in tandoor_gpu::debug_closure_probe_sources() {
+    for (label, source) in tandoor_gpu::debug_profile_probe_sources() {
         errors.lock().expect("errors").clear();
         let started = Instant::now();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

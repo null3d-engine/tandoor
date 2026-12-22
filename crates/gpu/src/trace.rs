@@ -512,6 +512,144 @@ pub fn debug_closure_probe_sources() -> Vec<(String, String)> {
     ]
 }
 
+/// Temporary probe helper: selected shaders for representative scenes.
+#[doc(hidden)]
+pub fn debug_profile_probe_sources() -> Vec<(String, String)> {
+    let raw = shader_variant_source(true);
+    let demo = ShaderFeatures {
+        general: true,
+        coat: true,
+        transmission: true,
+        textures: true,
+        filter_modes: 1,
+        alpha: true,
+        buckets: 1,
+        light_sphere: true,
+        light_rectangle: true,
+        light_delta: true,
+        finite_lights: true,
+        shadows: true,
+        ..ShaderFeatures::default()
+    };
+    let profiles: [(&str, ShaderFeatures); 12] = [
+        (
+            "general_only",
+            ShaderFeatures {
+                general: true,
+                ..ShaderFeatures::default()
+            },
+        ),
+        (
+            "general_textures",
+            ShaderFeatures {
+                general: true,
+                textures: true,
+                filter_modes: 1,
+                buckets: 1,
+                ..ShaderFeatures::default()
+            },
+        ),
+        (
+            "general_alpha",
+            ShaderFeatures {
+                general: true,
+                textures: true,
+                filter_modes: 1,
+                alpha: true,
+                buckets: 1,
+                ..ShaderFeatures::default()
+            },
+        ),
+        (
+            "general_lights_shadows",
+            ShaderFeatures {
+                general: true,
+                light_sphere: true,
+                light_rectangle: true,
+                light_delta: true,
+                finite_lights: true,
+                shadows: true,
+                ..ShaderFeatures::default()
+            },
+        ),
+        ("demo_full", demo),
+        (
+            "demo_no_textures",
+            ShaderFeatures {
+                textures: false,
+                filter_modes: 0,
+                buckets: 0,
+                ..demo
+            },
+        ),
+        (
+            "demo_no_shadows",
+            ShaderFeatures {
+                shadows: false,
+                ..demo
+            },
+        ),
+        (
+            "demo_no_lights",
+            ShaderFeatures {
+                light_sphere: false,
+                light_rectangle: false,
+                light_delta: false,
+                finite_lights: false,
+                shadows: false,
+                ..demo
+            },
+        ),
+        (
+            "demo_no_coat",
+            ShaderFeatures {
+                coat: false,
+                ..demo
+            },
+        ),
+        (
+            "demo_no_transmission",
+            ShaderFeatures {
+                transmission: false,
+                ..demo
+            },
+        ),
+        (
+            "gsurface_untextured",
+            ShaderFeatures {
+                general: true,
+                sheen: true,
+                anisotropy: true,
+                coat: true,
+                subsurface: true,
+                ..ShaderFeatures::default()
+            },
+        ),
+        (
+            "legacy_textured",
+            ShaderFeatures {
+                textures: true,
+                filter_modes: 1,
+                buckets: 1,
+                alpha: true,
+                light_sphere: true,
+                light_rectangle: true,
+                light_delta: true,
+                finite_lights: true,
+                shadows: true,
+                ..ShaderFeatures::default()
+            },
+        ),
+    ];
+    profiles
+        .into_iter()
+        .map(|(label, features)| {
+            let source = select_shader_features(&raw, features);
+            (format!("{label}_{}", source.len()), source)
+        })
+        .collect()
+}
+
 /// Build one variant with its feature directives still in place.
 fn shader_variant_source(software: bool) -> String {
     let shared = include_str!("trace.wgsl");
@@ -530,7 +668,7 @@ fn shader_variant_source(software: bool) -> String {
 /// A branch whose feature is false is removed before the shader reaches the
 /// device. Unused helpers stay in the source, and the Metal compiler drops
 /// them when it builds the kernel.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 struct ShaderFeatures {
     general: bool,
     sheen: bool,
@@ -930,6 +1068,7 @@ fn trace_shader_module(
         && device.features().contains(Features::PASSTHROUGH_SHADERS)
         && let Some((msl, names)) = trace_msl(source, software)
     {
+        let _ = std::fs::write("/tmp/tandoor_actual.metal", &msl);
         let entry_points = [
             PassthroughShaderEntryPoint {
                 name: Cow::Borrowed(names.main.as_str()),
@@ -2914,6 +3053,11 @@ impl GpuTrace {
             shader_features.light_delta |= kind == 0 || kind == 1;
         }
         let source = select_shader_features(&shader_variant_source(software), shader_features);
+        eprintln!(
+            "PROFILE software={software} features={shader_features:?} wgsl_bytes={}",
+            source.len()
+        );
+        let _ = std::fs::write(format!("/tmp/tandoor_selected_{software}.wgsl"), &source);
         let (shader, entry_names) = trace_shader_module(device, &source, software);
         let entries = bind_group_entries(software);
         let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
