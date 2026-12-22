@@ -635,6 +635,46 @@ pub fn debug_feature_shader_sources(software: bool) -> Vec<(String, String)> {
         }
         panic!("unterminated function {name}");
     }
+    fn function_body(source: &str, name: &str) -> String {
+        let needle = format!("fn {name}(");
+        let start = source.find(&needle).expect("the function exists");
+        let bytes = source.as_bytes();
+        let mut i = start + needle.len();
+        let mut parens = 1usize;
+        while parens > 0 {
+            match bytes[i] {
+                b'(' => parens += 1,
+                b')' => parens -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        while bytes[i] != b'{' {
+            i += 1;
+        }
+        let open = i;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return source[open + 1..i].trim().to_owned();
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        panic!("unterminated function {name}");
+    }
     let raw = shader_variant_source(software);
     let base = select_shader_features(
         &raw,
@@ -643,43 +683,55 @@ pub fn debug_feature_shader_sources(software: bool) -> Vec<(String, String)> {
             ..ShaderFeatures::default()
         },
     );
-    let bodies: [(&str, &str); 8] = [
-        ("A_empty_return", "return empty_closure();"),
+    let body = function_body(&base, "general_closure");
+    let metal_start = body.find("// Metallic component.").expect("metal marker");
+    let dielectric_start = body
+        .find("// Dielectric specular component.")
+        .expect("dielectric marker");
+    let subsurface_start = body
+        .find("// Subsurface component.")
+        .expect("subsurface marker");
+    let diffuse_start = body.find("// Diffuse component.").expect("diffuse marker");
+    let init = &body[..metal_start];
+    let metal = &body[metal_start..dielectric_start];
+    let dielectric = &body[dielectric_start..subsurface_start];
+    let diffuse_setup = &body[subsurface_start..diffuse_start];
+    let diffuse = &body[diffuse_start..];
+    let mut variants = vec![
+        ("I_full", body.clone()),
+        ("J_init_only", format!("{init}\n return c;")),
+        ("K_metal_only", format!("{init}\n {metal}\n return c;")),
         (
-            "B_empty_fields",
-            "var c = empty_closure(); c.alpha = alpha; c.roughness = gsaturate(sample.roughness); return c;",
+            "L_dielectric_only",
+            format!("{init}\n {dielectric}\n return c;"),
         ),
         (
-            "C_static_layer",
-            "var c = empty_closure(); var lobe: GeneralLobe; lobe.kind = 0u; lobe.weight = vec3f(1.0); lobe.sample_weight = 1.0; lobe.normal = normal_in; c.layers[0] = lobe; c.layer_count = 1u; return c;",
+            "M_diffuse_only",
+            format!("{init}\n var metal_estimate = vec3f(0.0);\n {diffuse_setup}\n {diffuse}"),
         ),
         (
-            "D_dynamic_layer",
-            "var c = empty_closure(); var lobe: GeneralLobe; lobe.kind = 0u; lobe.weight = vec3f(1.0); lobe.sample_weight = 1.0; lobe.normal = normal_in; c.layers[c.layer_count] = lobe; c.layer_count = c.layer_count + 1u; return c;",
+            "N_no_metal",
+            format!(
+                "{init}\n var metal_estimate = vec3f(0.0);\n {dielectric}\n {diffuse_setup}\n {diffuse}"
+            ),
         ),
         (
-            "E_lobe_base_static",
-            "var c = empty_closure(); let lobe = lobe_base(0u, vec3f(1.0), 1.0, normal_in); c.layers[0] = lobe; c.layer_count = 1u; return c;",
+            "O_no_dielectric",
+            format!("{init}\n {metal}\n {diffuse_setup}\n {diffuse}"),
         ),
         (
-            "F_helpers_only",
-            "var c = empty_closure(); let roughness = gsaturate(sample.roughness); let view = gsafe_normalize_fallback(view_in, vec3f(0.0, 0.0, 1.0)); let energy = ggx_energy_terms(roughness, clamp(dot(normal_in, view), 0.0, 1.0)); let specular = dielectric_specular_params(max(material.alpha.w, 1.0e-5), sample.specular_factor); let b = gfresnel_f82tint_b(vec3f(0.5), vec3f(1.0)); let bsdf = micro_make(normal_in, vec3f(0.0), false, roughness * roughness, roughness * roughness, 1.5, false, 2u); let estimate = micro_estimate_film(bsdf, view, true, false); let preserve = micro_preserve_dielectric(bsdf, 1.0, vec3f(1.0)); c.eta = specular.x; c.f0 = specular.y; c.roughness = roughness; c.metal_f82_b = b + estimate; c.diffuse_albedo = vec3f(energy.x) * preserve.darkening + vec3f(preserve.average); return c;",
-        ),
-        (
-            "G_loop_sum",
-            "var c = empty_closure(); var total = 0.0; for (var i = 0u; i < c.layer_count; i = i + 1u) { total = total + c.layers[i].sample_weight; } c.total_sample_weight = total; return c;",
-        ),
-        (
-            "H_no_layers",
-            "var c = empty_closure(); let normal = gsafe_normalize_fallback(normal_in, vec3f(0.0, 0.0, 1.0)); let view = gsafe_normalize_fallback(view_in, vec3f(0.0, 0.0, 1.0)); let roughness = gsaturate(sample.roughness); let base_color = max(sample.base, vec3f(0.0)); let diffuse_weight = base_color * alpha; c.diffuse_albedo = diffuse_weight; c.diffuse_sample_weight = average3(diffuse_weight); c.roughness = roughness; c.alpha = alpha; return c;",
+            "P_no_diffuse",
+            format!(
+                "{init}\n {metal}\n {dielectric}\n {diffuse_setup}\n let diffuse_weight = base_color * ((1.0 - subsurface_weight) * weight); c.diffuse_albedo = diffuse_weight; c.diffuse_sample_weight = average3(diffuse_weight); c.stack_weight = weight; c.specular_energy = vec3f(c.dielectric_layer_albedo) + c.metal_weight * metal_estimate; c.total_sample_weight = 0.0; return c;"
+            ),
         ),
     ];
-    bodies
-        .into_iter()
+    variants
+        .drain(..)
         .map(|(label, body)| {
             (
                 label.to_owned(),
-                replace_function(&base, "general_closure", body),
+                replace_function(&base, "general_closure", &body),
             )
         })
         .collect()
