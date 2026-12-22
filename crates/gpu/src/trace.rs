@@ -432,6 +432,25 @@ struct ShaderFeatures {
     thin_film: bool,
     textures: bool,
     filter_modes: u32,
+    mip_filtering: bool,
+    debug: bool,
+    general_metal: bool,
+    diffuse_roughness: bool,
+    thin_wall: bool,
+    extra_slots: bool,
+    alpha: bool,
+    buckets: u8,
+    single_light: bool,
+    light_sphere: bool,
+    light_rectangle: bool,
+    light_delta: bool,
+    finite_lights: bool,
+    shadows: bool,
+    subsurface_scalar: bool,
+    subsurface_skin: bool,
+    batched: bool,
+    coat_tint: bool,
+    general_alpha: bool,
 }
 
 impl ShaderFeatures {
@@ -448,6 +467,25 @@ impl ShaderFeatures {
             thin_film: true,
             textures: true,
             filter_modes: 0xF,
+            mip_filtering: true,
+            debug: true,
+            general_metal: true,
+            diffuse_roughness: true,
+            thin_wall: true,
+            extra_slots: true,
+            alpha: true,
+            buckets: 0xFF,
+            single_light: true,
+            light_sphere: true,
+            light_rectangle: true,
+            light_delta: true,
+            finite_lights: true,
+            shadows: true,
+            subsurface_scalar: true,
+            subsurface_skin: true,
+            batched: true,
+            coat_tint: true,
+            general_alpha: true,
         }
     }
 
@@ -498,7 +536,38 @@ impl ShaderFeatures {
             features.subsurface |= material.dispersion[2] >= CLOSURE_WEIGHT_CUTOFF;
             features.subsurface_disk |= material.dispersion[2] >= CLOSURE_WEIGHT_CUTOFF
                 && material.subsurface_params[1] == 1.0;
+            features.subsurface_scalar |= material.dispersion[2] >= CLOSURE_WEIGHT_CUTOFF
+                && (material.subsurface_params[1] != 0.0 || material.subsurface[3] < 0.0);
+            features.subsurface_skin |= material.dispersion[2] >= CLOSURE_WEIGHT_CUTOFF
+                && material.subsurface_params[1] == 3.0;
+            features.coat_tint |= general && material.coat[1..4] != [1.0; 3];
+            features.general_alpha |= general && material.alpha[0] != 0.0;
             features.thin_film |= material.sheen2[1] > THINFILM_THICKNESS_CUTOFF;
+            features.general_metal |= general && material.base[3] > CLOSURE_WEIGHT_CUTOFF;
+            features.diffuse_roughness |= material.spec[3] >= CLOSURE_WEIGHT_CUTOFF;
+            features.thin_wall |= material.general[3] > 0.5;
+            features.extra_slots |= slot_texture;
+            features.alpha |= material.alpha[0] != 0.0;
+            if material.texture[0] != NO_TEXTURE {
+                features.buckets |= 1 << material.buckets[0];
+            }
+            if material.texture[1] != NO_TEXTURE {
+                features.buckets |= 1 << material.buckets[1];
+            }
+            for meta in [
+                material.emissive_meta,
+                material.specular_meta,
+                material.specular_color_meta,
+                material.transmission_meta,
+                material.coat_weight_meta,
+                material.coat_roughness_meta,
+                material.sheen_color_meta,
+                material.sheen_roughness_meta,
+            ] {
+                if meta[0] != NO_TEXTURE {
+                    features.buckets |= 1 << meta[1];
+                }
+            }
             features.textures |= material.texture[0] != NO_TEXTURE
                 || material.texture[1] != NO_TEXTURE
                 || slot_texture;
@@ -525,6 +594,7 @@ impl ShaderFeatures {
         }
         features.transmission = transmission;
         features.dispersion = transmission && dispersion;
+        features.mip_filtering = features.filter_modes & 0b0110 != 0;
         features
     }
 
@@ -544,6 +614,32 @@ impl ShaderFeatures {
             "FILTER_TRILINEAR" => self.filter_modes & 2 != 0,
             "FILTER_ANISOTROPIC" => self.filter_modes & 4 != 0,
             "FILTER_NEAREST" => self.filter_modes & 8 != 0,
+            "MIP_FILTERING" => self.mip_filtering,
+            "DEBUG" => self.debug,
+            "GENERAL_METAL" => self.general_metal,
+            "DIFFUSE_ROUGHNESS" => self.diffuse_roughness,
+            "THIN_WALL" => self.thin_wall,
+            "EXTRA_SLOTS" => self.extra_slots,
+            "ALPHA" => self.alpha,
+            "BUCKET_0" => self.buckets & 1 != 0,
+            "BUCKET_1" => self.buckets & 2 != 0,
+            "BUCKET_2" => self.buckets & 4 != 0,
+            "BUCKET_3" => self.buckets & 8 != 0,
+            "BUCKET_4" => self.buckets & 16 != 0,
+            "BUCKET_5" => self.buckets & 32 != 0,
+            "BUCKET_6" => self.buckets & 64 != 0,
+            "BUCKET_7" => self.buckets & 128 != 0,
+            "SINGLE_LIGHT" => self.single_light,
+            "LIGHT_SPHERE" => self.light_sphere,
+            "LIGHT_RECTANGLE" => self.light_rectangle,
+            "LIGHT_DELTA" => self.light_delta,
+            "FINITE_LIGHTS" => self.finite_lights,
+            "SHADOWS" => self.shadows,
+            "SUBSURFACE_SCALAR" => self.subsurface_scalar,
+            "SUBSURFACE_SKIN" => self.subsurface_skin,
+            "BATCHED" => self.batched,
+            "COAT_TINT" => self.coat_tint,
+            "GENERAL_ALPHA" => self.general_alpha,
             _ => panic!("unknown shader feature {name}"),
         }
     }
@@ -670,14 +766,14 @@ fn trace_msl(source: &str, software: bool) -> Option<(String, TraceEntryNames)> 
         fake_missing_bindings: false,
         per_entry_point_map: map,
         bounds_check_policies: naga::proc::BoundsCheckPolicies {
-            index: naga::proc::BoundsCheckPolicy::Restrict,
-            buffer: naga::proc::BoundsCheckPolicy::Restrict,
-            image_load: naga::proc::BoundsCheckPolicy::Restrict,
+            index: naga::proc::BoundsCheckPolicy::Unchecked,
+            buffer: naga::proc::BoundsCheckPolicy::Unchecked,
+            image_load: naga::proc::BoundsCheckPolicy::Unchecked,
             binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
         },
-        force_loop_bounding: true,
+        force_loop_bounding: false,
         zero_initialize_workgroup_memory: true,
-        emit_int_div_checks: true,
+        emit_int_div_checks: false,
         ray_query_initialization_tracking: true,
         ..Default::default()
     };
@@ -709,26 +805,7 @@ fn trace_msl(source: &str, software: bool) -> Option<(String, TraceEntryNames)> 
     if names.main.is_empty() || names.probe.is_empty() || names.direction.is_empty() {
         return None;
     }
-    Some((mark_noinline(&msl), names))
-}
-
-/// Keep the translated helper functions out of the kernel body.
-fn mark_noinline(msl: &str) -> String {
-    let mut out = String::with_capacity(msl.len() + msl.len() / 16);
-    for line in msl.split_inclusive('\n') {
-        let is_function = !line.starts_with([' ', '\t', '#', '/', '}', '{', '['])
-            && !line.starts_with("using ")
-            && !line.starts_with("struct ")
-            && !line.starts_with("constant ")
-            && line.contains('(')
-            && (line.trim_end().ends_with('(') || line.trim_end().ends_with('{'))
-            && !line.contains("kernel void");
-        if is_function {
-            out.push_str("__attribute__((noinline))\n");
-        }
-        out.push_str(line);
-    }
-    out
+    Some((msl, names))
 }
 
 /// Create the trace shader module, using MSL passthrough on Metal.
@@ -1428,7 +1505,7 @@ fn trace_page_batched(
         anyhow::bail!("the direction request selects no lights");
     }
 
-    let trace = GpuTrace::new_with_debug(device, queue, inputs, software, debug)?;
+    let trace = GpuTrace::new_with_debug(device, queue, inputs, software, batched, debug)?;
     // The loop runs the total depth; each lobe stops at its own limit. Zero
     // diffuse bounces keeps the direct-only fast path that the fixture
     // comparison uses.
@@ -2456,7 +2533,7 @@ impl GpuTrace {
         inputs: &TraceInputs<'_>,
         software: bool,
     ) -> Result<Self> {
-        Self::new_with_debug(device, queue, inputs, software, None)
+        Self::new_with_debug(device, queue, inputs, software, false, None)
     }
 
     fn new_with_debug(
@@ -2464,10 +2541,11 @@ impl GpuTrace {
         queue: &Queue,
         inputs: &TraceInputs<'_>,
         software: bool,
+        batched: bool,
         debug: Option<&DebugInputs<'_>>,
     ) -> Result<Self> {
         gpu_scope(device, "the trace setup", || {
-            Self::new_inner(device, queue, inputs, software, debug)
+            Self::new_inner(device, queue, inputs, software, batched, debug)
         })
     }
 
@@ -2476,6 +2554,7 @@ impl GpuTrace {
         queue: &Queue,
         inputs: &TraceInputs<'_>,
         software: bool,
+        batched: bool,
         debug: Option<&DebugInputs<'_>>,
     ) -> Result<Self> {
         if !software && inputs.uploaded.is_none() {
@@ -2701,7 +2780,28 @@ impl GpuTrace {
             empty_storage(device, "debug counter placeholder")
         };
 
-        let shader_features = ShaderFeatures::from_materials(&materials);
+        let mut shader_features = ShaderFeatures::from_materials(&materials);
+        shader_features.debug = debug_enabled;
+        shader_features.batched = batched;
+        shader_features.finite_lights = tables.records.iter().any(|light| {
+            light.params[3] > 0.0
+                && (light.params3[2] == 1.0 || light.params3[2] == 2.0)
+                && (light.color[0] != 0.0 || light.color[1] != 0.0 || light.color[2] != 0.0)
+        });
+        shader_features.shadows = tables.records.iter().any(|light| light.params2[0] > 0.5);
+        shader_features.single_light = tables.direct_count <= 1
+            && tables
+                .emitters
+                .len()
+                .saturating_sub(tables.direct_count as usize)
+                <= 1;
+        for light in &tables.records {
+            let kind = light.params[0] as u32;
+            let extent = light.params3[2] as u32;
+            shader_features.light_sphere |= (kind == 0 || kind == 1) && extent == 1;
+            shader_features.light_rectangle |= kind == 3 && extent == 2;
+            shader_features.light_delta |= kind == 0 || kind == 1;
+        }
         let source = select_shader_features(&shader_variant_source(software), shader_features);
         let (shader, entry_names) = trace_shader_module(device, &source, software);
         let entries = bind_group_entries(software);
