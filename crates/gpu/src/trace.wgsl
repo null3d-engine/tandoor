@@ -7198,8 +7198,10 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
         );
         // The primary surface's continuation starts the first secondary bounce
         // block, as Cycles' path_state_next does after the primary BSDF draw.
+        // A direction below the geometric face fails Cycles' diffuse sample
+        // check and contributes nothing, so such a path ends here.
         rng.offset = rng.offset + PRNG_BOUNCE_NUM;
-        var ended = false;
+        var ended = dot(ray_geometric, direction) <= 0.0;
         var specular_depth = 0u;
         // The primary receiver's cosine continuation counts as the first
         // diffuse bounce, matching Cycles' path state at the first secondary
@@ -7229,6 +7231,9 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
         // depth limit starts the same pass, because its NEE was weighted
         // against the continuation it sampled.
         for (var bounce = 0u; bounce <= uniforms.bounces; bounce = bounce + 1u) {
+            if ended {
+                break;
+            }
             let lamp_only = bounce == uniforms.bounces || terminate_after;
             if !lamp_only
                 && (diffuse_depth > uniforms.diffuse_bounces
@@ -7893,7 +7898,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3
                                             bsdf_rand.y,
                                             z_lobe,
                                         );
-                                        let sample = lobe_sample(lobe, view, hit_normal, selection_rand);
+                                        let sample = lobe_sample(lobe, view, face_normal, selection_rand);
                                         if !sample.valid || pick_probability <= 0.0 || sample.pdf <= 0.0 {
                                             ended = true;
                                         } else {
