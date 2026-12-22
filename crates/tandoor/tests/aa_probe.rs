@@ -120,48 +120,47 @@ fn msl_for(source: &str) -> (String, String) {
     (msl, name)
 }
 
-fn mark_noinline(msl: &str, min_bytes: usize, prefix: &str) -> String {
-    // Split into function blocks by lines and prefix every non-kernel function.
-    let mut out = String::with_capacity(msl.len() + msl.len() / 8);
-    let lines: Vec<&str> = msl.split_inclusive('\n').collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        let is_head = !line.starts_with([' ', '\t', '#', '/', '}', '{', '['])
-            && !line.starts_with("using ")
-            && !line.starts_with("struct ")
-            && !line.starts_with("constant ")
-            && line.contains('(')
-            && !line.contains("kernel void");
-        if is_head {
-            // find end of this function by brace depth from first '{'
-            let mut depth = 0i32;
-            let mut seen = false;
-            let mut j = i;
-            while j < lines.len() {
-                let code = lines[j].split("//").next().unwrap_or("");
-                for ch in code.chars() {
-                    if ch == '{' {
-                        depth += 1;
-                        seen = true;
-                    } else if ch == '}' {
-                        depth -= 1;
-                    }
-                }
-                if seen && depth <= 0 {
-                    break;
-                }
-                j += 1;
+fn stub_msl_function(msl: &str, name: &str) -> String {
+    let needle = format!("{name}(");
+    // Find the function signature start: line containing needle where previous line or same starts with type.
+    let sig_start = msl
+        .match_indices(&needle)
+        .find_map(|(idx, _)| {
+            let line_start = msl[..idx].rfind('\n').map(|n| n + 1).unwrap_or(0);
+            let line_end = msl[idx..].find('\n').map(|n| idx + n).unwrap_or(msl.len());
+            let full_line = &msl[line_start..line_end];
+            if full_line.trim_end().ends_with('(') && !full_line.starts_with(' ') {
+                Some(line_start)
+            } else {
+                None
             }
-            let block: String = lines[i..=j.min(lines.len() - 1)].concat();
-            if block.len() >= min_bytes {
-                out.push_str(prefix);
+        })
+        .expect("signature");
+    let open = msl[sig_start..].find('{').expect("open") + sig_start;
+    let bytes = msl.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let sig = &msl[sig_start..open];
+                    let void = sig.trim_start().starts_with("void ");
+                    let body = if void { " }" } else { " return {}; }" };
+                    let mut out = String::with_capacity(msl.len());
+                    out.push_str(&msl[..open + 1]);
+                    out.push_str(body);
+                    out.push_str(&msl[i + 1..]);
+                    return out;
+                }
             }
+            _ => {}
         }
-        out.push_str(line);
         i += 1;
     }
-    out
+    panic!("unterminated {name}");
 }
 
 #[test]
@@ -208,28 +207,36 @@ fn specialized_shader_profiles_compile_on_this_device() {
     let trivial = "#include <metal_stdlib>\nusing namespace metal;\nkernel void tiny(uint id [[thread_position_in_grid]]) { }\n".to_owned();
     cases.push(("trivial".to_owned(), trivial, Some("tiny".to_owned())));
     cases.push(("plain".to_owned(), msl.clone(), Some(entry.clone())));
-    for (label, prefix) in [
-        ("noinline_gnu", "__attribute__((noinline))\n"),
-        ("noinline_clang", "[[clang::noinline]]\n"),
-        ("optnone_gnu", "__attribute__((optnone))\n"),
-        ("optnone_clang", "[[clang::optnone]]\n"),
+    for name in [
+        "general_closure",
+        "general_nee_and_pdf",
+        "lobe_eval",
+        "lobe_sample",
+        "micro_eval",
+        "micro_sample",
+        "material_principled",
+        "principled_closure",
+        "material_surface",
+        "software_trace",
+        "shadow_transmission",
+        "light_tree_emitter_importance",
+        "light_tree_pdf",
+        "light_tree_sample",
+        "count_footprint",
     ] {
         cases.push((
-            label.to_owned(),
-            mark_noinline(&msl, 0, prefix),
+            format!("stub_{name}"),
+            stub_msl_function(&msl, name),
             Some(entry.clone()),
         ));
     }
-    cases.push((
-        "noinline_clang_big".to_owned(),
-        mark_noinline(&msl, 2000, "[[clang::noinline]]\n"),
-        Some(entry.clone()),
-    ));
-    cases.push((
-        "optimize_off".to_owned(),
-        format!("#pragma clang optimize off\n{msl}"),
-        Some(entry.clone()),
-    ));
+    for layers in [11usize, 10, 9] {
+        let text = msl.replace(
+            "GeneralLobe inner[12];",
+            &format!("GeneralLobe inner[{layers}];"),
+        );
+        cases.push((format!("layers_{layers}"), text, Some(entry.clone())));
+    }
     for (label, text, ep) in cases {
         errors.lock().expect("errors").clear();
         let started = Instant::now();
