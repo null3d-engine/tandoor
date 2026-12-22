@@ -2494,18 +2494,225 @@ fn wrap_tap(index: f32, side: i32, mode: u32) -> i32 {
     return clamp(i32(floor(wrapped * f32(side))), 0, side - 1);
 }
 
-/// One bilinear sample of an image inside a bucket layer.
+/// The dimensions of one texture bucket for the base or metallic role.
+fn bucket_dimensions(role: u32, bucket: u32) -> vec2<u32> {
+    if bucket == 0u { return select(textureDimensions(metallic_bucket_0), textureDimensions(base_bucket_0), role == 0u); }
+    if bucket == 1u { return select(textureDimensions(metallic_bucket_1), textureDimensions(base_bucket_1), role == 0u); }
+    if bucket == 2u { return select(textureDimensions(metallic_bucket_2), textureDimensions(base_bucket_2), role == 0u); }
+    if bucket == 3u { return select(textureDimensions(metallic_bucket_3), textureDimensions(base_bucket_3), role == 0u); }
+    if bucket == 4u { return select(textureDimensions(metallic_bucket_4), textureDimensions(base_bucket_4), role == 0u); }
+    if bucket == 5u { return select(textureDimensions(metallic_bucket_5), textureDimensions(base_bucket_5), role == 0u); }
+    if bucket == 6u { return select(textureDimensions(metallic_bucket_6), textureDimensions(base_bucket_6), role == 0u); }
+    if bucket == 7u { return select(textureDimensions(metallic_bucket_7), textureDimensions(base_bucket_7), role == 0u); }
+    return vec2<u32>(1u);
+}
+
+/// One texel load from the base or metallic bucket texture.
+fn load_bucket_texel(
+    role: u32,
+    bucket: u32,
+    coordinate: vec2<i32>,
+    layer: i32,
+    level: i32,
+) -> vec4f {
+    if bucket == 0u {
+        if role == 0u { return textureLoad(base_bucket_0, coordinate, layer, level); }
+        return textureLoad(metallic_bucket_0, coordinate, layer, level);
+    }
+    if bucket == 1u {
+        if role == 0u { return textureLoad(base_bucket_1, coordinate, layer, level); }
+        return textureLoad(metallic_bucket_1, coordinate, layer, level);
+    }
+    if bucket == 2u {
+        if role == 0u { return textureLoad(base_bucket_2, coordinate, layer, level); }
+        return textureLoad(metallic_bucket_2, coordinate, layer, level);
+    }
+    if bucket == 3u {
+        if role == 0u { return textureLoad(base_bucket_3, coordinate, layer, level); }
+        return textureLoad(metallic_bucket_3, coordinate, layer, level);
+    }
+    if bucket == 4u {
+        if role == 0u { return textureLoad(base_bucket_4, coordinate, layer, level); }
+        return textureLoad(metallic_bucket_4, coordinate, layer, level);
+    }
+    if bucket == 5u {
+        if role == 0u { return textureLoad(base_bucket_5, coordinate, layer, level); }
+        return textureLoad(metallic_bucket_5, coordinate, layer, level);
+    }
+    if bucket == 6u {
+        if role == 0u { return textureLoad(base_bucket_6, coordinate, layer, level); }
+        return textureLoad(metallic_bucket_6, coordinate, layer, level);
+    }
+    if bucket == 7u {
+        if role == 0u { return textureLoad(base_bucket_7, coordinate, layer, level); }
+        return textureLoad(metallic_bucket_7, coordinate, layer, level);
+    }
+    return vec4f(1.0);
+}
+
+/// The four bilinear corner texels of one rectangle inside a bucket texture.
+struct TexelQuad {
+    low_a: vec4f,
+    low_b: vec4f,
+    high_a: vec4f,
+    high_b: vec4f,
+}
+
+/// Load the four bilinear corner texels from the base or metallic bucket texture.
+fn load_bucket_quad(
+    role: u32,
+    bucket: u32,
+    low_a: vec2<i32>,
+    low_b: vec2<i32>,
+    high_a: vec2<i32>,
+    high_b: vec2<i32>,
+    layer: i32,
+    level: i32,
+) -> TexelQuad {
+    if bucket == 0u {
+        if role == 0u {
+            return TexelQuad(
+                textureLoad(base_bucket_0, low_a, layer, level),
+                textureLoad(base_bucket_0, low_b, layer, level),
+                textureLoad(base_bucket_0, high_a, layer, level),
+                textureLoad(base_bucket_0, high_b, layer, level),
+            );
+        }
+        return TexelQuad(
+            textureLoad(metallic_bucket_0, low_a, layer, level),
+            textureLoad(metallic_bucket_0, low_b, layer, level),
+            textureLoad(metallic_bucket_0, high_a, layer, level),
+            textureLoad(metallic_bucket_0, high_b, layer, level),
+        );
+    }
+    if bucket == 1u {
+        if role == 0u {
+            return TexelQuad(
+                textureLoad(base_bucket_1, low_a, layer, level),
+                textureLoad(base_bucket_1, low_b, layer, level),
+                textureLoad(base_bucket_1, high_a, layer, level),
+                textureLoad(base_bucket_1, high_b, layer, level),
+            );
+        }
+        return TexelQuad(
+            textureLoad(metallic_bucket_1, low_a, layer, level),
+            textureLoad(metallic_bucket_1, low_b, layer, level),
+            textureLoad(metallic_bucket_1, high_a, layer, level),
+            textureLoad(metallic_bucket_1, high_b, layer, level),
+        );
+    }
+    if bucket == 2u {
+        if role == 0u {
+            return TexelQuad(
+                textureLoad(base_bucket_2, low_a, layer, level),
+                textureLoad(base_bucket_2, low_b, layer, level),
+                textureLoad(base_bucket_2, high_a, layer, level),
+                textureLoad(base_bucket_2, high_b, layer, level),
+            );
+        }
+        return TexelQuad(
+            textureLoad(metallic_bucket_2, low_a, layer, level),
+            textureLoad(metallic_bucket_2, low_b, layer, level),
+            textureLoad(metallic_bucket_2, high_a, layer, level),
+            textureLoad(metallic_bucket_2, high_b, layer, level),
+        );
+    }
+    if bucket == 3u {
+        if role == 0u {
+            return TexelQuad(
+                textureLoad(base_bucket_3, low_a, layer, level),
+                textureLoad(base_bucket_3, low_b, layer, level),
+                textureLoad(base_bucket_3, high_a, layer, level),
+                textureLoad(base_bucket_3, high_b, layer, level),
+            );
+        }
+        return TexelQuad(
+            textureLoad(metallic_bucket_3, low_a, layer, level),
+            textureLoad(metallic_bucket_3, low_b, layer, level),
+            textureLoad(metallic_bucket_3, high_a, layer, level),
+            textureLoad(metallic_bucket_3, high_b, layer, level),
+        );
+    }
+    if bucket == 4u {
+        if role == 0u {
+            return TexelQuad(
+                textureLoad(base_bucket_4, low_a, layer, level),
+                textureLoad(base_bucket_4, low_b, layer, level),
+                textureLoad(base_bucket_4, high_a, layer, level),
+                textureLoad(base_bucket_4, high_b, layer, level),
+            );
+        }
+        return TexelQuad(
+            textureLoad(metallic_bucket_4, low_a, layer, level),
+            textureLoad(metallic_bucket_4, low_b, layer, level),
+            textureLoad(metallic_bucket_4, high_a, layer, level),
+            textureLoad(metallic_bucket_4, high_b, layer, level),
+        );
+    }
+    if bucket == 5u {
+        if role == 0u {
+            return TexelQuad(
+                textureLoad(base_bucket_5, low_a, layer, level),
+                textureLoad(base_bucket_5, low_b, layer, level),
+                textureLoad(base_bucket_5, high_a, layer, level),
+                textureLoad(base_bucket_5, high_b, layer, level),
+            );
+        }
+        return TexelQuad(
+            textureLoad(metallic_bucket_5, low_a, layer, level),
+            textureLoad(metallic_bucket_5, low_b, layer, level),
+            textureLoad(metallic_bucket_5, high_a, layer, level),
+            textureLoad(metallic_bucket_5, high_b, layer, level),
+        );
+    }
+    if bucket == 6u {
+        if role == 0u {
+            return TexelQuad(
+                textureLoad(base_bucket_6, low_a, layer, level),
+                textureLoad(base_bucket_6, low_b, layer, level),
+                textureLoad(base_bucket_6, high_a, layer, level),
+                textureLoad(base_bucket_6, high_b, layer, level),
+            );
+        }
+        return TexelQuad(
+            textureLoad(metallic_bucket_6, low_a, layer, level),
+            textureLoad(metallic_bucket_6, low_b, layer, level),
+            textureLoad(metallic_bucket_6, high_a, layer, level),
+            textureLoad(metallic_bucket_6, high_b, layer, level),
+        );
+    }
+    if bucket == 7u {
+        if role == 0u {
+            return TexelQuad(
+                textureLoad(base_bucket_7, low_a, layer, level),
+                textureLoad(base_bucket_7, low_b, layer, level),
+                textureLoad(base_bucket_7, high_a, layer, level),
+                textureLoad(base_bucket_7, high_b, layer, level),
+            );
+        }
+        return TexelQuad(
+            textureLoad(metallic_bucket_7, low_a, layer, level),
+            textureLoad(metallic_bucket_7, low_b, layer, level),
+            textureLoad(metallic_bucket_7, high_a, layer, level),
+            textureLoad(metallic_bucket_7, high_b, layer, level),
+        );
+    }
+    return TexelQuad(vec4f(1.0), vec4f(1.0), vec4f(1.0), vec4f(1.0));
+}
+
+/// One bilinear sample of an image inside a bucket layer at level zero.
 ///
 /// The wrap acts on each tap, as a sampler's filter_mode footprint does, so a tap
 /// that crosses the repeat or mirror seam reads the texel on the other side.
-fn sample_layer(
-    layer_texture: texture_2d_array<f32>,
+fn sample_bilinear(
+    role: u32,
+    bucket: u32,
+    dimensions: vec2<u32>,
     uv: vec2f,
     packed_wrap: u32,
     rect: vec4f,
     layer: i32,
 ) -> vec4f {
-    let dimensions = textureDimensions(layer_texture);
     let width = max(i32(round(rect.z * f32(dimensions.x))), 1);
     let height = max(i32(round(rect.w * f32(dimensions.y))), 1);
     let origin = vec2<i32>(
@@ -2522,16 +2729,18 @@ fn sample_layer(
     let x1 = wrap_tap(base_x + 1.0, width, packed_wrap & 0xFFu);
     let y0 = wrap_tap(base_y, height, (packed_wrap >> 8u) & 0xFFu);
     let y1 = wrap_tap(base_y + 1.0, height, (packed_wrap >> 8u) & 0xFFu);
-    let low = mix(
-        textureLoad(layer_texture, origin + vec2<i32>(x0, y0), layer, 0),
-        textureLoad(layer_texture, origin + vec2<i32>(x1, y0), layer, 0),
-        fraction_x,
+    let quad = load_bucket_quad(
+        role,
+        bucket,
+        origin + vec2<i32>(x0, y0),
+        origin + vec2<i32>(x1, y0),
+        origin + vec2<i32>(x0, y1),
+        origin + vec2<i32>(x1, y1),
+        layer,
+        0,
     );
-    let high = mix(
-        textureLoad(layer_texture, origin + vec2<i32>(x0, y1), layer, 0),
-        textureLoad(layer_texture, origin + vec2<i32>(x1, y1), layer, 0),
-        fraction_x,
-    );
+    let low = mix(quad.low_a, quad.low_b, fraction_x);
+    let high = mix(quad.high_a, quad.high_b, fraction_x);
     return mix(low, high, fraction_y);
 }
 
@@ -2554,15 +2763,11 @@ fn sample_base_encoded(
     rect: vec4f,
     layer: i32,
 ) -> vec4f {
-    if bucket == 0u { return sample_layer(base_bucket_0, uv, packed_wrap, rect, layer); }
-    if bucket == 1u { return sample_layer(base_bucket_1, uv, packed_wrap, rect, layer); }
-    if bucket == 2u { return sample_layer(base_bucket_2, uv, packed_wrap, rect, layer); }
-    if bucket == 3u { return sample_layer(base_bucket_3, uv, packed_wrap, rect, layer); }
-    if bucket == 4u { return sample_layer(base_bucket_4, uv, packed_wrap, rect, layer); }
-    if bucket == 5u { return sample_layer(base_bucket_5, uv, packed_wrap, rect, layer); }
-    if bucket == 6u { return sample_layer(base_bucket_6, uv, packed_wrap, rect, layer); }
-    if bucket == 7u { return sample_layer(base_bucket_7, uv, packed_wrap, rect, layer); }
-    return vec4f(1.0);
+    if bucket > 7u {
+        return vec4f(1.0);
+    }
+    let dimensions = bucket_dimensions(0u, bucket);
+    return sample_bilinear(0u, bucket, dimensions, uv, packed_wrap, rect, layer);
 }
 
 /// Sample the base colour array of one side bucket in linear light.
@@ -2582,15 +2787,11 @@ fn sample_base(bucket: u32, uv: vec2f, packed_wrap: u32, rect: vec4f, layer: i32
 
 /// Sample the metallic-roughness array of one side bucket.
 fn sample_metallic(bucket: u32, uv: vec2f, packed_wrap: u32, rect: vec4f, layer: i32) -> vec4f {
-    if bucket == 0u { return sample_layer(metallic_bucket_0, uv, packed_wrap, rect, layer); }
-    if bucket == 1u { return sample_layer(metallic_bucket_1, uv, packed_wrap, rect, layer); }
-    if bucket == 2u { return sample_layer(metallic_bucket_2, uv, packed_wrap, rect, layer); }
-    if bucket == 3u { return sample_layer(metallic_bucket_3, uv, packed_wrap, rect, layer); }
-    if bucket == 4u { return sample_layer(metallic_bucket_4, uv, packed_wrap, rect, layer); }
-    if bucket == 5u { return sample_layer(metallic_bucket_5, uv, packed_wrap, rect, layer); }
-    if bucket == 6u { return sample_layer(metallic_bucket_6, uv, packed_wrap, rect, layer); }
-    if bucket == 7u { return sample_layer(metallic_bucket_7, uv, packed_wrap, rect, layer); }
-    return vec4f(1.0);
+    if bucket > 7u {
+        return vec4f(1.0);
+    }
+    let dimensions = bucket_dimensions(1u, bucket);
+    return sample_bilinear(1u, bucket, dimensions, uv, packed_wrap, rect, layer);
 }
 
 /// The UV derivatives carried by a surface, in the same form as the core
@@ -2670,14 +2871,15 @@ fn cycles_anisotropic_flevel(
 
 /// One bilinear sample of one mip level of an image inside a bucket layer.
 fn sample_layer_level(
-    layer_texture: texture_2d_array<f32>,
+    role: u32,
+    bucket: u32,
+    dimensions: vec2<u32>,
     uv: vec2f,
     packed_wrap: u32,
     rect: vec4f,
     layer: i32,
     level: u32,
 ) -> vec4f {
-    let dimensions = textureDimensions(layer_texture);
     let base_width = max(i32(round(rect.z * f32(dimensions.x))), 1);
     let base_height = max(i32(round(rect.w * f32(dimensions.y))), 1);
     let scale = 1u << level;
@@ -2693,28 +2895,31 @@ fn sample_layer_level(
     let x1 = wrap_tap(base_x + 1.0, i32(width), packed_wrap & 0xFFu);
     let y0 = wrap_tap(base_y, i32(height), (packed_wrap >> 8u) & 0xFFu);
     let y1 = wrap_tap(base_y + 1.0, i32(height), (packed_wrap >> 8u) & 0xFFu);
-    let low = mix(
-        textureLoad(layer_texture, vec2<i32>(x0, y0), layer, i32(level)),
-        textureLoad(layer_texture, vec2<i32>(x1, y0), layer, i32(level)),
-        fraction_x,
+    let quad = load_bucket_quad(
+        role,
+        bucket,
+        vec2<i32>(x0, y0),
+        vec2<i32>(x1, y0),
+        vec2<i32>(x0, y1),
+        vec2<i32>(x1, y1),
+        layer,
+        i32(level),
     );
-    let high = mix(
-        textureLoad(layer_texture, vec2<i32>(x0, y1), layer, i32(level)),
-        textureLoad(layer_texture, vec2<i32>(x1, y1), layer, i32(level)),
-        fraction_x,
-    );
+    let low = mix(quad.low_a, quad.low_b, fraction_x);
+    let high = mix(quad.high_a, quad.high_b, fraction_x);
     return mix(low, high, fraction_y);
 }
 
 /// One point sample of the stored level-zero image inside a bucket layer.
 fn sample_nearest_layer(
-    layer_texture: texture_2d_array<f32>,
+    role: u32,
+    bucket: u32,
+    dimensions: vec2<u32>,
     uv: vec2f,
     packed_wrap: u32,
     rect: vec4f,
     layer: i32,
 ) -> vec4f {
-    let dimensions = textureDimensions(layer_texture);
     let width = max(i32(round(rect.z * f32(dimensions.x))), 1);
     let height = max(i32(round(rect.w * f32(dimensions.y))), 1);
     let origin = vec2<i32>(
@@ -2725,12 +2930,14 @@ fn sample_nearest_layer(
     let y = uv.y * f32(height);
     let ix = wrap_tap(floor(x), width, packed_wrap & 0xFFu);
     let iy = wrap_tap(floor(y), height, (packed_wrap >> 8u) & 0xFFu);
-    return textureLoad(layer_texture, origin + vec2<i32>(ix, iy), layer, 0);
+    return load_bucket_texel(role, bucket, origin + vec2<i32>(ix, iy), layer, 0);
 }
 
 /// Sample a mip chain trilinearly at one continuous level.
 fn sample_trilinear_levels(
-    layer_texture: texture_2d_array<f32>,
+    role: u32,
+    bucket: u32,
+    dimensions: vec2<u32>,
     uv: vec2f,
     packed_wrap: u32,
     rect: vec4f,
@@ -2741,25 +2948,26 @@ fn sample_trilinear_levels(
     let level = clamp(flevel, 0.0, f32(max_level));
     let low = min(u32(floor(level)), max_level);
     let high = min(low + 1u, max_level);
-    let low_sample = sample_layer_level(layer_texture, uv, packed_wrap, rect, layer, low);
+    let low_sample = sample_layer_level(role, bucket, dimensions, uv, packed_wrap, rect, layer, low);
     let weight = level - f32(low);
     if high == low || weight <= 0.0 {
         return low_sample;
     }
-    let high_sample = sample_layer_level(layer_texture, uv, packed_wrap, rect, layer, high);
+    let high_sample = sample_layer_level(role, bucket, dimensions, uv, packed_wrap, rect, layer, high);
     return mix(low_sample, high_sample, weight);
 }
 
 /// Sample one image with trilinear mip filtering.
 fn sample_trilinear_layer(
-    layer_texture: texture_2d_array<f32>,
+    role: u32,
+    bucket: u32,
+    dimensions: vec2<u32>,
     uv: vec2f,
     packed_wrap: u32,
     rect: vec4f,
     layer: i32,
     derivatives: UvDerivatives,
 ) -> vec4f {
-    let dimensions = textureDimensions(layer_texture);
     let width = max(i32(round(rect.z * f32(dimensions.x))), 1);
     let height = max(i32(round(rect.w * f32(dimensions.y))), 1);
     let max_level = image_max_level(u32(width), u32(height));
@@ -2771,7 +2979,9 @@ fn sample_trilinear_layer(
         0.0,
     );
     return sample_trilinear_levels(
-        layer_texture,
+        role,
+        bucket,
+        dimensions,
         uv,
         packed_wrap,
         rect,
@@ -2783,14 +2993,15 @@ fn sample_trilinear_layer(
 
 /// Sample one image with anisotropic filtering along the major UV axis.
 fn sample_anisotropic_layer(
-    layer_texture: texture_2d_array<f32>,
+    role: u32,
+    bucket: u32,
+    dimensions: vec2<u32>,
     uv: vec2f,
     packed_wrap: u32,
     rect: vec4f,
     layer: i32,
     derivatives: UvDerivatives,
 ) -> vec4f {
-    let dimensions = textureDimensions(layer_texture);
     let base_width = max(i32(round(rect.z * f32(dimensions.x))), 1);
     let base_height = max(i32(round(rect.w * f32(dimensions.y))), 1);
     let width = f32(base_width);
@@ -2828,7 +3039,9 @@ fn sample_anisotropic_layer(
             shifted.y = shifted.y + offset * extent;
         }
         total = total + sample_trilinear_levels(
-            layer_texture,
+            role,
+            bucket,
+            dimensions,
             shifted,
             packed_wrap,
             rect,
@@ -2842,7 +3055,8 @@ fn sample_anisotropic_layer(
 
 /// Sample one bucket array with a slot's resolved filter_mode mode.
 fn sample_filtered_layer(
-    layer_texture: texture_2d_array<f32>,
+    role: u32,
+    bucket: u32,
     uv: vec2f,
     packed_wrap: u32,
     rect: vec4f,
@@ -2850,16 +3064,17 @@ fn sample_filtered_layer(
     filter_mode: u32,
     derivatives: UvDerivatives,
 ) -> vec4f {
+    let dimensions = bucket_dimensions(role, bucket);
     if filter_mode == FILTER_LEVEL0 {
-        return sample_layer(layer_texture, uv, packed_wrap, rect, layer);
+        return sample_bilinear(role, bucket, dimensions, uv, packed_wrap, rect, layer);
     }
     if filter_mode == FILTER_NEAREST {
-        return sample_nearest_layer(layer_texture, uv, packed_wrap, rect, layer);
+        return sample_nearest_layer(role, bucket, dimensions, uv, packed_wrap, rect, layer);
     }
     if filter_mode == FILTER_TRILINEAR {
-        return sample_trilinear_layer(layer_texture, uv, packed_wrap, rect, layer, derivatives);
+        return sample_trilinear_layer(role, bucket, dimensions, uv, packed_wrap, rect, layer, derivatives);
     }
-    return sample_anisotropic_layer(layer_texture, uv, packed_wrap, rect, layer, derivatives);
+    return sample_anisotropic_layer(role, bucket, dimensions, uv, packed_wrap, rect, layer, derivatives);
 }
 
 /// Sample the base colour bucket with an explicit filter_mode, before decoding.
@@ -2872,15 +3087,10 @@ fn sample_base_encoded_filtered(
     filter_mode: u32,
     derivatives: UvDerivatives,
 ) -> vec4f {
-    if bucket == 0u { return sample_filtered_layer(base_bucket_0, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    if bucket == 1u { return sample_filtered_layer(base_bucket_1, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    if bucket == 2u { return sample_filtered_layer(base_bucket_2, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    if bucket == 3u { return sample_filtered_layer(base_bucket_3, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    if bucket == 4u { return sample_filtered_layer(base_bucket_4, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    if bucket == 5u { return sample_filtered_layer(base_bucket_5, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    if bucket == 6u { return sample_filtered_layer(base_bucket_6, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    if bucket == 7u { return sample_filtered_layer(base_bucket_7, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    return vec4f(1.0);
+    if bucket > 7u {
+        return vec4f(1.0);
+    }
+    return sample_filtered_layer(0u, bucket, uv, packed_wrap, rect, layer, filter_mode, derivatives);
 }
 
 /// Sample the base colour bucket and decode the blended colour once.
@@ -2918,15 +3128,10 @@ fn sample_metallic_filtered(
     if filter_mode == FILTER_LEVEL0 {
         return sample_metallic(bucket, uv, packed_wrap, rect, layer);
     }
-    if bucket == 0u { return sample_filtered_layer(metallic_bucket_0, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    if bucket == 1u { return sample_filtered_layer(metallic_bucket_1, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    if bucket == 2u { return sample_filtered_layer(metallic_bucket_2, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    if bucket == 3u { return sample_filtered_layer(metallic_bucket_3, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    if bucket == 4u { return sample_filtered_layer(metallic_bucket_4, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    if bucket == 5u { return sample_filtered_layer(metallic_bucket_5, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    if bucket == 6u { return sample_filtered_layer(metallic_bucket_6, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    if bucket == 7u { return sample_filtered_layer(metallic_bucket_7, uv, packed_wrap, rect, layer, filter_mode, derivatives); }
-    return vec4f(1.0);
+    if bucket > 7u {
+        return vec4f(1.0);
+    }
+    return sample_filtered_layer(1u, bucket, uv, packed_wrap, rect, layer, filter_mode, derivatives);
 }
 // ---- General Principled lobe functions ----
 struct GSheenLtc {
