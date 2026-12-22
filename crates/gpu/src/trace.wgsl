@@ -4651,7 +4651,9 @@ fn lobe_base(kind: u32, weight: vec3f, sample_weight: f32, normal: vec3f) -> Gen
     return lobe;
 }
 struct GeneralClosure {
-    layers: array<GeneralLobe, 12>,
+    // Every optional lobe at once: sheen, coat, metal, up to two
+    // transmission lobes, dielectric, up to two subsurface and diffuse.
+    layers: array<GeneralLobe, 9>,
     layer_count: u32,
     alpha: f32,
     transparent: vec3f,
