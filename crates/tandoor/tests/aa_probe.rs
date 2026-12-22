@@ -1,5 +1,6 @@
 //! Temporary CI probe: reports which shader variants compile on the runner.
 
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use wgpu::ComputePipelineDescriptor;
@@ -73,9 +74,14 @@ fn validate(source: &str) -> Result<(), String> {
         .map_err(|e| format!("validate: {e:?}"))
 }
 
-fn compile(device: &wgpu::Device, label: &str, source: &str) -> (Result<(), String>, f64) {
+fn compile(
+    device: &wgpu::Device,
+    errors: &Arc<Mutex<Vec<String>>>,
+    label: &str,
+    source: &str,
+) -> (Result<(), String>, f64) {
+    errors.lock().expect("errors").clear();
     let started = Instant::now();
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -88,9 +94,13 @@ fn compile(device: &wgpu::Device, label: &str, source: &str) -> (Result<(), Stri
         compilation_options: Default::default(),
         cache: None,
     });
-    let error = pollster::block_on(scope.pop());
     let seconds = started.elapsed().as_secs_f64();
-    (error.map_or(Ok(()), |e| Err(e.to_string())), seconds)
+    let captured = errors.lock().expect("errors").clone();
+    if captured.is_empty() {
+        (Ok(()), seconds)
+    } else {
+        (Err(captured.join("; ")), seconds)
+    }
 }
 
 const TEXTURE_STUBS: &[(&str, &str)] = &[
@@ -176,6 +186,12 @@ fn shader_variants_compile_on_this_device() {
     }
     let (adapter, device, _queue) = tandoor_gpu::open_device(false).expect("a GPU device");
     let info = adapter.get_info();
+    let features = adapter.features();
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&errors);
+    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        sink.lock().expect("errors").push(error.to_string());
+    }));
     let full = tandoor_gpu::shader_source(true);
     let minimal = apply(&apply(&full, TEXTURE_STUBS), CLOSURE_STUBS);
     let no_texture = apply(&full, TEXTURE_STUBS);
@@ -187,21 +203,23 @@ fn shader_variants_compile_on_this_device() {
         ("minimal", minimal),
     ];
     let mut lines = vec![format!(
-        "probe adapter: {} vendor {:x} device {:x} backend {:?} type {:?} driver {} {}",
+        "probe adapter: {} vendor {:x} device {:x} backend {:?} type {:?} driver {} {} binding_arrays={} max_array_layers={}",
         info.name,
         info.vendor,
         info.device,
         info.backend,
         info.device_type,
         info.driver,
-        info.driver_info
+        info.driver_info,
+        features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY),
+        adapter.limits().max_texture_array_layers
     )];
     let mut full_ok = false;
     for (label, source) in &variants {
         match validate(source) {
             Err(error) => lines.push(format!("{label}: naga rejected: {error}")),
             Ok(()) => {
-                let (result, seconds) = compile(&device, label, source);
+                let (result, seconds) = compile(&device, &errors, label, source);
                 if label == &"full" {
                     full_ok = result.is_ok();
                 }
