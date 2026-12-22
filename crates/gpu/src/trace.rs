@@ -401,6 +401,117 @@ pub fn shader_source(software: bool) -> String {
     select_shader_features(&shader_variant_source(software), ShaderFeatures::all())
 }
 
+/// Temporary probe helper: structurally varied general closures.
+#[doc(hidden)]
+pub fn debug_closure_probe_sources() -> Vec<(String, String)> {
+    fn replace_function(source: &str, name: &str, body: &str) -> String {
+        let needle = format!("fn {name}(");
+        let start = source.find(&needle).expect("the function exists");
+        let bytes = source.as_bytes();
+        let mut i = start + needle.len();
+        let mut parens = 1usize;
+        while parens > 0 {
+            match bytes[i] {
+                b'(' => parens += 1,
+                b')' => parens -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        while bytes[i] != b'{' {
+            i += 1;
+        }
+        let open = i;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let mut out = String::with_capacity(source.len());
+                        out.push_str(&source[..=open]);
+                        out.push(' ');
+                        out.push_str(body);
+                        out.push(' ');
+                        out.push_str(&source[i..]);
+                        return out;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        panic!("unterminated function {name}");
+    }
+    let base = select_shader_features(
+        &shader_variant_source(true),
+        ShaderFeatures {
+            general: true,
+            ..ShaderFeatures::default()
+        },
+    );
+    vec![
+        ("base".to_owned(), base.clone()),
+        (
+            "A_dynamic_lobe_base".to_owned(),
+            replace_function(
+                &base,
+                "general_closure",
+                "var c = empty_closure(); let lobe = lobe_base(0u, vec3f(1.0), 1.0, normal_in); c.layers[c.layer_count] = lobe; c.layer_count = c.layer_count + 1u; return c;",
+            ),
+        ),
+        (
+            "B_static_lobe_base_bsdf".to_owned(),
+            replace_function(
+                &base,
+                "general_closure",
+                "var c = empty_closure(); var lobe = lobe_base(0u, vec3f(1.0), 1.0, normal_in); lobe.bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layers[0] = lobe; c.layer_count = 1u; return c;",
+            ),
+        ),
+        (
+            "C_dynamic_lobe_base_bsdf".to_owned(),
+            replace_function(
+                &base,
+                "general_closure",
+                "var c = empty_closure(); var lobe = lobe_base(0u, vec3f(1.0), 1.0, normal_in); lobe.bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layers[c.layer_count] = lobe; c.layer_count = c.layer_count + 1u; return c;",
+            ),
+        ),
+        (
+            "D_direct_fields_dynamic".to_owned(),
+            replace_function(
+                &base,
+                "general_closure",
+                "var c = empty_closure(); c.layers[c.layer_count].kind = 0u; c.layers[c.layer_count].weight = vec3f(1.0); c.layers[c.layer_count].sample_weight = 1.0; c.layers[c.layer_count].normal = normal_in; c.layer_count = c.layer_count + 1u; return c;",
+            ),
+        ),
+        (
+            "E_inline_struct_dynamic".to_owned(),
+            replace_function(
+                &base,
+                "general_closure",
+                "var c = empty_closure(); var lobe: GeneralLobe; lobe.kind = 0u; lobe.weight = vec3f(1.0); lobe.sample_weight = 1.0; lobe.normal = normal_in; lobe.bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layers[c.layer_count] = lobe; c.layer_count = c.layer_count + 1u; return c;",
+            ),
+        ),
+        (
+            "F_direct_fields_bsdf_dynamic".to_owned(),
+            replace_function(
+                &base,
+                "general_closure",
+                "var c = empty_closure(); c.layers[c.layer_count].kind = 0u; c.layers[c.layer_count].weight = vec3f(1.0); c.layers[c.layer_count].sample_weight = 1.0; c.layers[c.layer_count].normal = normal_in; c.layers[c.layer_count].bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layer_count = c.layer_count + 1u; return c;",
+            ),
+        ),
+        (
+            "G_static_direct_fields_bsdf".to_owned(),
+            replace_function(
+                &base,
+                "general_closure",
+                "var c = empty_closure(); c.layers[0].kind = 0u; c.layers[0].weight = vec3f(1.0); c.layers[0].sample_weight = 1.0; c.layers[0].normal = normal_in; c.layers[0].bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layer_count = 1u; return c;",
+            ),
+        ),
+    ]
+}
+
 /// Build one variant with its feature directives still in place.
 fn shader_variant_source(software: bool) -> String {
     let shared = include_str!("trace.wgsl");
@@ -6840,154 +6951,5 @@ mod tests {
                 "a distant light keeps its direction and length"
             );
         }
-    }
-
-    #[test]
-    fn debug_metal_closure_probe() {
-        if std::env::var_os("TANDOOR_GPU_REQUIRED").is_none() {
-            return;
-        }
-        fn replace_function(source: &str, name: &str, body: &str) -> String {
-            let needle = format!("fn {name}(");
-            let start = source.find(&needle).expect("the function exists");
-            let bytes = source.as_bytes();
-            let mut i = start + needle.len();
-            let mut parens = 1usize;
-            while parens > 0 {
-                match bytes[i] {
-                    b'(' => parens += 1,
-                    b')' => parens -= 1,
-                    _ => {}
-                }
-                i += 1;
-            }
-            while bytes[i] != b'{' {
-                i += 1;
-            }
-            let open = i;
-            let mut depth = 0usize;
-            while i < bytes.len() {
-                match bytes[i] {
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            let mut out = String::with_capacity(source.len());
-                            out.push_str(&source[..=open]);
-                            out.push(' ');
-                            out.push_str(body);
-                            out.push(' ');
-                            out.push_str(&source[i..]);
-                            return out;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-            panic!("unterminated function {name}");
-        }
-        let base = select_shader_features(
-            &shader_variant_source(true),
-            ShaderFeatures {
-                general: true,
-                ..ShaderFeatures::default()
-            },
-        );
-        let variants: Vec<(&str, String)> = vec![
-            ("base", base.clone()),
-            (
-                "A_dynamic_lobe_base",
-                replace_function(
-                    &base,
-                    "general_closure",
-                    "var c = empty_closure(); let lobe = lobe_base(0u, vec3f(1.0), 1.0, normal_in); c.layers[c.layer_count] = lobe; c.layer_count = c.layer_count + 1u; return c;",
-                ),
-            ),
-            (
-                "B_static_lobe_base_bsdf",
-                replace_function(
-                    &base,
-                    "general_closure",
-                    "var c = empty_closure(); var lobe = lobe_base(0u, vec3f(1.0), 1.0, normal_in); lobe.bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layers[0] = lobe; c.layer_count = 1u; return c;",
-                ),
-            ),
-            (
-                "C_dynamic_lobe_base_bsdf",
-                replace_function(
-                    &base,
-                    "general_closure",
-                    "var c = empty_closure(); var lobe = lobe_base(0u, vec3f(1.0), 1.0, normal_in); lobe.bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layers[c.layer_count] = lobe; c.layer_count = c.layer_count + 1u; return c;",
-                ),
-            ),
-            (
-                "D_direct_fields_dynamic",
-                replace_function(
-                    &base,
-                    "general_closure",
-                    "var c = empty_closure(); c.layers[c.layer_count].kind = 0u; c.layers[c.layer_count].weight = vec3f(1.0); c.layers[c.layer_count].sample_weight = 1.0; c.layers[c.layer_count].normal = normal_in; c.layer_count = c.layer_count + 1u; return c;",
-                ),
-            ),
-            (
-                "E_inline_struct_dynamic",
-                replace_function(
-                    &base,
-                    "general_closure",
-                    "var c = empty_closure(); var lobe: GeneralLobe; lobe.kind = 0u; lobe.weight = vec3f(1.0); lobe.sample_weight = 1.0; lobe.normal = normal_in; lobe.bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layers[c.layer_count] = lobe; c.layer_count = c.layer_count + 1u; return c;",
-                ),
-            ),
-            (
-                "F_direct_fields_bsdf_dynamic",
-                replace_function(
-                    &base,
-                    "general_closure",
-                    "var c = empty_closure(); c.layers[c.layer_count].kind = 0u; c.layers[c.layer_count].weight = vec3f(1.0); c.layers[c.layer_count].sample_weight = 1.0; c.layers[c.layer_count].normal = normal_in; c.layers[c.layer_count].bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layer_count = c.layer_count + 1u; return c;",
-                ),
-            ),
-            (
-                "G_static_direct_fields_bsdf",
-                replace_function(
-                    &base,
-                    "general_closure",
-                    "var c = empty_closure(); c.layers[0].kind = 0u; c.layers[0].weight = vec3f(1.0); c.layers[0].sample_weight = 1.0; c.layers[0].normal = normal_in; c.layers[0].bsdf = micro_make(normal_in, vec3f(0.0), false, 0.25, 0.25, 1.5, false, 2u); c.layer_count = 1u; return c;",
-                ),
-            ),
-        ];
-        let (adapter, gpu, _queue) = crate::device::open_device(false).expect("a GPU device");
-        let device = &gpu;
-        let errors: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = std::sync::Arc::clone(&errors);
-        device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
-            sink.lock().expect("errors").push(error.to_string());
-        }));
-        let mut lines = vec![format!("probe adapter: {}", adapter.get_info().name)];
-        for (label, source) in variants {
-            errors.lock().expect("errors").clear();
-            let started = std::time::Instant::now();
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
-            let _pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: None,
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-            let captured = errors.lock().expect("errors").clone();
-            let seconds = started.elapsed().as_secs_f64();
-            if captured.is_empty() {
-                lines.push(format!("{label}: compiled in {seconds:.3}s"));
-            } else {
-                lines.push(format!(
-                    "{label}: FAILED in {seconds:.3}s: {}",
-                    captured.join("; ")
-                ));
-            }
-        }
-        panic!("{}", lines.join("\n"));
     }
 }
