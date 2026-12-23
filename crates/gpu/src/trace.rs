@@ -2,8 +2,8 @@
 //!
 //! The page is traced in bands of rows. Each band writes its valid texels into
 //! the page's full radiance buffer; a band's valid texels are a contiguous
-//! range because the rasteriser sorts them by page index. The band keeps a
-//! dispatch well below the workgroup and watchdog limits.
+//! range because the rasteriser sorts them by page index. The dispatch plan
+//! bounds each dispatch's texels and sample paths so one command stays short.
 //!
 //! One shared shader source serves both intersection paths. The hardware
 //! variant enables ray queries and maps the instance and primitive to the flat
@@ -862,7 +862,7 @@ struct Uniforms {
     total_samples: u32,
     /// One when the page accumulates its sample batches in the batch buffers.
     batched: u32,
-    /// One when a batch writes the page's accumulated radiance.
+    /// One when the batch writes the chunk's accumulated radiance.
     finalize: f32,
     /// One when the per-path contribution diagnostic runs.
     debug_dump: u32,
@@ -1163,9 +1163,76 @@ pub struct TargetFootprintDistance {
 /// transparent-hit limit.
 const FOOTPRINT_HITS_PER_BOUNCE: u64 = 17;
 
-/// The number of compact texels one dispatch may trace so that no counted
-/// counter can pass a 32-bit word.
-fn chunk_texels(samples: u32, bounces: u32) -> Result<usize> {
+/// The most compact texels one software dispatch may trace.
+///
+/// A slow adapter can drop part of a long compute command with no error. The
+/// software hierarchy executes a traversal loop for every ray, so its dispatch
+/// limit is tighter than the hardware path's. It is a geometry proxy, not a
+/// measured execution-time limit: bounces, light count and transparent hits
+/// add work per texel that it does not count.
+const MAX_DISPATCH_TEXELS_SOFTWARE: usize = 2_048;
+
+/// The most compact texels one hardware dispatch may trace.
+///
+/// The hardware path needs enough workgroups per dispatch to hide ray-query
+/// latency; a chunk that is too narrow lowers throughput sharply. The path
+/// budget bounds the work when a page has many samples, so this limit only
+/// bounds low-sample and single-sample bands. It is an uncalibrated proxy and
+/// does not model the cost of a path or the light count.
+const MAX_DISPATCH_TEXELS_HARDWARE: usize = 65_536;
+
+/// The most sample paths one dispatch may trace, counted as texels times the
+/// samples in the dispatch.
+///
+/// A direct dispatch carries all of a page's samples. When keeping that width
+/// would put more paths than this in one dispatch, a page with samples at or
+/// below the sample batch takes the chunk-local batch path so the dispatch
+/// stays wide while its sample batch shrinks. This is an uncalibrated proxy
+/// and does not model the cost of a path or the light count.
+const MAX_DISPATCH_PATHS: u64 = 4_000_000;
+
+/// The dispatch budgets for one intersection path.
+fn dispatch_limits(software: bool) -> (usize, u64) {
+    let texels = if software {
+        MAX_DISPATCH_TEXELS_SOFTWARE
+    } else {
+        MAX_DISPATCH_TEXELS_HARDWARE
+    };
+    (texels, MAX_DISPATCH_PATHS)
+}
+
+/// How one trace divides a band's texels and samples across dispatches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DispatchPlan {
+    chunk_texels: usize,
+    sample_batch: u32,
+    batched: bool,
+}
+
+/// Choose the texel chunk and sample batch for one trace.
+///
+/// The chunk stays inside the 32-bit footprint counter bound for the page's
+/// total samples and the texel and path budgets. When a direct dispatch's
+/// sample count would narrow its chunk below a quarter of the texel budget,
+/// the batch path keeps the chunk wide and divides the samples instead.
+/// The one-texel floor lets a test budget below one texel's estimate still
+/// force a chunk; a direct dispatch with more samples than the path budget
+/// likewise keeps one chunk and reports paths above the budget.
+fn dispatch_plan(
+    samples: u32,
+    bounces: u32,
+    sample_batch: u32,
+    max_band_texels: usize,
+    max_texels: usize,
+    max_paths: u64,
+) -> Result<DispatchPlan> {
+    anyhow::ensure!(samples > 0, "the sample count must be above 0");
+    anyhow::ensure!(sample_batch > 0, "the sample batch must be above 0");
+    anyhow::ensure!(
+        max_texels > 0,
+        "the dispatch texel budget must be above zero"
+    );
+    anyhow::ensure!(max_paths > 0, "the dispatch path budget must be above zero");
     let per_texel = u64::from(samples)
         .saturating_mul(u64::from(bounces) + 1)
         .saturating_mul(FOOTPRINT_HITS_PER_BOUNCE);
@@ -1173,24 +1240,53 @@ fn chunk_texels(samples: u32, bounces: u32) -> Result<usize> {
         per_texel <= u64::from(u32::MAX),
         "the sample and bounce counts need more than one 32-bit counter for a single texel"
     );
-    Ok((u64::from(u32::MAX) / per_texel.max(1)).max(1) as usize)
+    let counter_chunk = u64::from(u32::MAX) / per_texel.max(1);
+    let texel_budget = counter_chunk.min(max_texels as u64).min(max_paths).max(1);
+    let direct_paths = max_paths / u64::from(samples);
+    let width_floor = (texel_budget / 4).max(1);
+    let force_batch = samples > sample_batch;
+    let narrow_direct = direct_paths >= 1 && direct_paths < width_floor;
+    let batched = force_batch || narrow_direct;
+    let chunk_texels = if batched {
+        texel_budget as usize
+    } else {
+        texel_budget.min(direct_paths.max(1)) as usize
+    };
+    let sample_batch = if batched {
+        let width = (chunk_texels.min(max_band_texels.max(1)) as u64).max(1);
+        let allowed = (max_paths / width).max(1);
+        let chosen = u64::from(sample_batch)
+            .min(u64::from(samples))
+            .min(allowed)
+            .max(1);
+        u32::try_from(chosen).unwrap_or(sample_batch)
+    } else {
+        samples
+    };
+    Ok(DispatchPlan {
+        chunk_texels,
+        sample_batch,
+        batched,
+    })
 }
+
+/// The sample count above which a page always takes the batch-accumulator
+/// path.
+///
+/// A page at or below this count uses the direct path when its dispatch stays
+/// wide enough for the path budget, and the batch path otherwise. A batched
+/// page accumulates its sample batches into the chunk estimate; a smaller
+/// batch can be chosen to respect the dispatch path budget. A long-running
+/// command can exceed a slow adapter's execution limit and be dropped with no
+/// error, so the batch stays small enough for a slow adapter to finish each
+/// dispatch.
+pub const SAMPLE_BATCH: u32 = 4_096;
 
 /// Trace every valid texel of the page, band by band.
 ///
 /// `on_band` runs after each band with its timing and the fraction of the page
 /// the band completes. It returns true to continue. False stops the trace
 /// between bands and returns a [`Cancelled`] error.
-/// The most sample paths one dispatch may trace.
-///
-/// A long-running command can exceed a slow adapter's execution limit and be
-/// dropped with no error. Each dispatch traces at most this many samples, so
-/// the command finishes well inside the limit; the batches accumulate the
-/// weighted estimate of one page. The light-tree sampling adds work per path,
-/// so the batch stays small enough for a slow adapter to finish a dispatch
-/// while other tests run on the same device.
-pub const SAMPLE_BATCH: u32 = 4_096;
-
 pub fn trace_page(
     device: &Device,
     queue: &Queue,
@@ -1210,10 +1306,12 @@ pub fn trace_page(
     )
 }
 
-/// Trace a page with a chosen sample batch size.
+/// Trace a page with an upper bound on the samples in one batch.
 ///
-/// [`trace_page`] uses [`SAMPLE_BATCH`]. A smaller batch runs the batching path
-/// on a fast adapter, which the regression tests use.
+/// [`trace_page`] uses [`SAMPLE_BATCH`]. A page with more samples than the
+/// bound runs the batch-accumulator path. A page at or below the bound runs the
+/// direct path when its chunk stays wide enough for the path budget, and the
+/// batch path with a smaller batch otherwise.
 #[doc(hidden)]
 pub fn trace_page_with_batch(
     device: &Device,
@@ -1232,6 +1330,8 @@ pub fn trace_page_with_batch(
         software,
         sample_batch,
         false,
+        None,
+        None,
         None,
         on_band,
     )
@@ -1263,6 +1363,41 @@ pub fn trace_page_with_batch_unfinalized(
         sample_batch,
         skip_finalize,
         None,
+        None,
+        None,
+        on_band,
+    )
+    .map(|(report, _)| report)
+}
+
+/// Trace a page with chosen sample-batch, texel-chunk and path limits.
+///
+/// A test can pass small limits to force several chunks and batches in one
+/// band; normal traces use the standard limits.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn trace_page_with_limits(
+    device: &Device,
+    queue: &Queue,
+    inputs: &TraceInputs<'_>,
+    samples: u32,
+    software: bool,
+    sample_batch: u32,
+    dispatch_texels: usize,
+    dispatch_paths: u64,
+    on_band: impl FnMut(&BandTiming, f32) -> bool,
+) -> Result<TraceReport> {
+    trace_page_batched(
+        device,
+        queue,
+        inputs,
+        samples,
+        software,
+        sample_batch,
+        false,
+        None,
+        Some(dispatch_texels),
+        Some(dispatch_paths),
         on_band,
     )
     .map(|(report, _)| report)
@@ -1290,6 +1425,8 @@ pub fn trace_page_debug(
         SAMPLE_BATCH,
         false,
         Some(debug),
+        None,
+        None,
         on_band,
     )?;
     Ok((report, dump.unwrap_or_default()))
@@ -1305,6 +1442,8 @@ fn trace_page_batched(
     sample_batch: u32,
     skip_finalize: bool,
     debug: Option<&DebugInputs<'_>>,
+    dispatch_texels: Option<usize>,
+    dispatch_paths: Option<u64>,
     mut on_band: impl FnMut(&BandTiming, f32) -> bool,
 ) -> Result<(TraceReport, Option<DebugDump>)> {
     if samples == 0 {
@@ -1313,7 +1452,6 @@ fn trace_page_batched(
     if sample_batch == 0 {
         anyhow::bail!("the sample batch must be above 0");
     }
-    let batched = samples > sample_batch;
     if inputs.bake.lights.is_empty() {
         anyhow::bail!("the bake description has no lights");
     }
@@ -1326,7 +1464,6 @@ fn trace_page_batched(
         anyhow::bail!("the direction request selects no lights");
     }
 
-    let trace = GpuTrace::new_with_debug(device, queue, inputs, software, batched, debug)?;
     // The loop runs the total depth; each lobe stops at its own limit. Zero
     // diffuse bounces keeps the direct-only fast path that the fixture
     // comparison uses.
@@ -1376,7 +1513,37 @@ fn trace_page_batched(
         HARDWARE_BAND_ROWS
     };
     let (first_band_row, last_band_row) = selected_band_rows(inputs.rows, height, band_rows);
+    let mut max_band_texels = 0usize;
+    for row_start in (first_band_row..last_band_row).step_by(band_rows as usize) {
+        let row_end = (row_start + band_rows).min(height);
+        let page_start = row_start as usize * width as usize;
+        let page_end = row_end as usize * width as usize;
+        let start = inputs
+            .raster
+            .texels
+            .partition_point(|texel| (texel.page as usize) < page_start);
+        let end = inputs
+            .raster
+            .texels
+            .partition_point(|texel| (texel.page as usize) < page_end);
+        max_band_texels = max_band_texels.max(end - start);
+    }
+    let (default_texels, default_paths) = dispatch_limits(software);
+    let plan = dispatch_plan(
+        samples,
+        bounces,
+        sample_batch,
+        max_band_texels,
+        dispatch_texels.unwrap_or(default_texels),
+        dispatch_paths.unwrap_or(default_paths),
+    )?;
+    let effective_sample_batch = plan.sample_batch;
+    let chunk = plan.chunk_texels;
+    let batched = plan.batched;
+    let trace = GpuTrace::new_with_debug(device, queue, inputs, software, batched, debug)?;
     let page_bytes = width as u64 * height as u64 * 16;
+    let batch_texels = chunk.min(max_band_texels.max(1)) as u64;
+    let batch_bytes = batched.then(|| batch_buffer_sizes(batch_texels));
     let (
         output,
         readback,
@@ -1431,15 +1598,17 @@ fn trace_page_batched(
             }),
             None => empty_storage(device, "page direction"),
         };
-        // The accumulators are 96 bytes per valid texel and are allocated only
-        // for a page above the sample batch. A 4096-square page above the
-        // batch would need about 1.6 GiB; production samples stay below it.
-        let texels = inputs.raster.texels.len().max(1) as u64;
-        let (batch_sums, batch_counts, batch_head) = if batched {
+        // The accumulators cover one chunk's texels and are reused for each
+        // chunk, so their memory follows the chunk width rather than the
+        // page's valid texel count. The adapter limit check refuses a chunk
+        // whose buffers cannot bind before allocation.
+        let (batch_sums, batch_counts, batch_head) = if let Some(sizes) = batch_bytes {
+            check_batch_limits(batch_texels, &device.limits())?;
+            let [(_, sums_bytes), (_, counts_bytes), (_, head_bytes)] = sizes;
             (
-                create_storage(device, "batch sums", &vec![0_u8; (texels * 64) as usize]),
-                create_storage(device, "batch counts", &vec![0_u8; (texels * 16) as usize]),
-                create_storage(device, "batch head", &vec![0_u8; (texels * 16) as usize]),
+                create_writable_storage(device, "batch sums", &vec![0_u8; sums_bytes as usize]),
+                create_writable_storage(device, "batch counts", &vec![0_u8; counts_bytes as usize]),
+                create_writable_storage(device, "batch head", &vec![0_u8; head_bytes as usize]),
             )
         } else {
             (
@@ -1462,8 +1631,13 @@ fn trace_page_batched(
         ))
     })?;
     let zero_counters = vec![0_u8; trace.counter_bytes as usize];
-    // A dispatch is split so that one target's 32-bit counters cannot wrap.
-    let chunk = chunk_texels(samples, bounces)?;
+    let batch_zeros = batch_bytes.map(|[(_, sums), (_, counts), (_, head)]| {
+        (
+            vec![0_u8; sums as usize],
+            vec![0_u8; counts as usize],
+            vec![0_u8; head as usize],
+        )
+    });
     let mut target_checked = vec![0_u64; trace.target_meshes.len()];
     let mut target_outside = vec![0_u64; trace.target_meshes.len()];
     let bind_group = trace.bind_group(
@@ -1534,14 +1708,21 @@ fn trace_page_batched(
             // Each batch is its own submission, and the host waits for it
             // before the next, so a later batch sees the accumulators written
             // by earlier ones. A single submission with parallel batches would
-            // need an explicit barrier instead.
+            // need an explicit barrier instead. The batch accumulators cover
+            // this chunk's local texels, so they are cleared for each chunk.
             queue.write_buffer(&trace.footprint_counts, 0, &zero_counters);
             queue.write_buffer(&trace.progress, 0, &0_u32.to_le_bytes());
+            if let Some((sums, counts, head)) = &batch_zeros {
+                queue.write_buffer(&batch_sums, 0, sums);
+                queue.write_buffer(&batch_counts, 0, counts);
+                queue.write_buffer(&batch_head, 0, head);
+            }
             let mut batch_start = 0u32;
             let mut batch_index = 0u64;
             let mut first_batch = true;
             while batch_start < samples {
-                let batch_count = sample_batch.min(samples - batch_start);
+                let batch_count = effective_sample_batch.min(samples - batch_start);
+                let last_batch = batch_start + batch_count >= samples;
                 let uniform = Uniforms {
                     width,
                     height,
@@ -1565,7 +1746,11 @@ fn trace_page_batched(
                     sample_start: batch_start,
                     total_samples: samples,
                     batched: u32::from(batched),
-                    finalize: if skip_finalize { 0.0 } else { 1.0 },
+                    finalize: if skip_finalize || !last_batch {
+                        0.0
+                    } else {
+                        1.0
+                    },
                     debug_dump: u32::from(trace.debug_enabled),
                     debug_texel_count: trace.debug_texel_count,
                     debug_path_limit: trace.debug_path_limit,
@@ -2891,6 +3076,23 @@ fn target_order(scene: &Scene) -> (Vec<u32>, Vec<u32>) {
         }
     }
     (per_mesh, meshes)
+}
+
+/// The labels and byte sizes of the per-texel batch accumulators.
+fn batch_buffer_sizes(texels: u64) -> [(&'static str, u64); 3] {
+    [
+        ("the batch sums", texels.saturating_mul(64)),
+        ("the batch counts", texels.saturating_mul(16)),
+        ("the batch head", texels.saturating_mul(16)),
+    ]
+}
+
+/// Refuse a batched trace whose accumulators the adapter cannot bind.
+fn check_batch_limits(texels: u64, limits: &wgpu::Limits) -> Result<()> {
+    for (label, bytes) in batch_buffer_sizes(texels) {
+        check_storage_limit(label, bytes, limits)?;
+    }
+    Ok(())
 }
 
 /// Refuse a storage buffer that the adapter cannot bind, naming the field and
@@ -4947,6 +5149,15 @@ fn create_storage(device: &Device, label: &str, contents: &[u8]) -> Buffer {
     })
 }
 
+/// A storage buffer that the host also clears between chunks.
+fn create_writable_storage(device: &Device, label: &str, contents: &[u8]) -> Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+    })
+}
+
 fn empty_storage(device: &Device, label: &str) -> Buffer {
     create_storage(device, label, &[0_u8; EMPTY_STORAGE_BYTES])
 }
@@ -5704,19 +5915,203 @@ mod tests {
     #[test]
     fn a_footprint_chunk_keeps_one_dispatch_inside_a_word() {
         let per_texel = 64_u64 * (8 + 1) * FOOTPRINT_HITS_PER_BOUNCE;
+        let plan =
+            dispatch_plan(64, 8, 64, 64, usize::MAX, u64::MAX).expect("a production setting");
         assert_eq!(
-            chunk_texels(64, 8).expect("a production setting"),
+            plan.chunk_texels,
             (u64::from(u32::MAX) / per_texel) as usize
         );
+        assert!(plan.chunk_texels as u64 * per_texel <= u64::from(u32::MAX));
+        assert!(!plan.batched);
+        assert_eq!(plan.sample_batch, 64);
         assert!(
-            chunk_texels(64, 8).expect("a production setting") * per_texel as usize
-                <= u32::MAX as usize
+            dispatch_plan(
+                u32::MAX,
+                8,
+                SAMPLE_BATCH,
+                64,
+                MAX_DISPATCH_TEXELS_HARDWARE,
+                MAX_DISPATCH_PATHS
+            )
+            .is_err(),
+            "one texel cannot fit"
+        );
+        // A path budget below one direct dispatch's samples keeps one texel
+        // and reports paths above the budget instead of looping forever.
+        let floor = dispatch_plan(16, 0, 16, 64, 64, 8).expect("a floor chunk");
+        assert_eq!(floor.chunk_texels, 1);
+        assert_eq!(floor.sample_batch, 16);
+        assert!(!floor.batched);
+        assert_eq!(floor.chunk_texels as u64 * 16, 16);
+        assert!(dispatch_plan(16, 0, 16, 64, 0, MAX_DISPATCH_PATHS).is_err());
+        assert!(dispatch_plan(16, 0, 16, 64, 64, 0).is_err());
+    }
+
+    /// The dispatch plan splits the reported large software bands and bounds a
+    /// production-sized high-sample page with wide chunks and a multi-sample
+    /// batch, using chunk-local accumulator memory instead of one sample per
+    /// dispatch.
+    #[test]
+    fn a_dispatch_plan_splits_large_bands_and_bounds_large_pages() {
+        let (software_texels, software_paths) = dispatch_limits(true);
+        let (hardware_texels, hardware_paths) = dispatch_limits(false);
+        assert_eq!(
+            (software_texels, software_paths),
+            (MAX_DISPATCH_TEXELS_SOFTWARE, MAX_DISPATCH_PATHS)
         );
         assert_eq!(
-            chunk_texels(1, 0).expect("direct only"),
-            u32::MAX as usize / FOOTPRINT_HITS_PER_BOUNCE as usize
+            (hardware_texels, hardware_paths),
+            (MAX_DISPATCH_TEXELS_HARDWARE, MAX_DISPATCH_PATHS)
         );
-        assert!(chunk_texels(u32::MAX, 8).is_err(), "one texel cannot fit");
+        for (band_texels, samples, bounces) in [(68_925, 1, 10), (100_336, 1, 10), (3_508, 16, 10)]
+        {
+            let plan = dispatch_plan(
+                samples,
+                bounces,
+                SAMPLE_BATCH,
+                band_texels,
+                software_texels,
+                software_paths,
+            )
+            .expect("a band plan");
+            assert!(!plan.batched, "samples {samples} must stay direct");
+            assert_eq!(plan.sample_batch, samples);
+            assert!(
+                plan.chunk_texels < band_texels,
+                "samples {samples}, bounces {bounces}: chunk {} must split band {band_texels}",
+                plan.chunk_texels
+            );
+            assert!(plan.chunk_texels <= software_texels);
+            assert!(
+                plan.chunk_texels as u64 * u64::from(samples) <= software_paths,
+                "samples {samples}: paths exceed the budget"
+            );
+            assert!(band_texels.div_ceil(plan.chunk_texels) > 1);
+        }
+        let band_texels = 512 * 256;
+        for (samples, bounces) in [(1, 10), (16, 10), (1, 8)] {
+            let plan = dispatch_plan(
+                samples,
+                bounces,
+                SAMPLE_BATCH,
+                band_texels,
+                software_texels,
+                software_paths,
+            )
+            .expect("a band plan");
+            assert!(!plan.batched);
+            assert!(plan.chunk_texels < band_texels);
+            assert!(plan.chunk_texels <= software_texels);
+            assert!(plan.chunk_texels as u64 * u64::from(samples) <= software_paths);
+            assert!(band_texels.div_ceil(plan.chunk_texels) > 1);
+            let hardware = dispatch_plan(
+                samples,
+                bounces,
+                SAMPLE_BATCH,
+                band_texels,
+                hardware_texels,
+                hardware_paths,
+            )
+            .expect("a hardware band plan");
+            assert!(!hardware.batched);
+            assert!(hardware.chunk_texels < band_texels);
+            assert!(hardware.chunk_texels <= hardware_texels);
+            assert!(hardware.chunk_texels as u64 * u64::from(samples) <= hardware_paths);
+            assert!(band_texels.div_ceil(hardware.chunk_texels) > 1);
+        }
+        // A large page at the validation sample and bounce counts uses the
+        // chunk-local batch path: the chunk stays wide, the batch covers many
+        // samples, the memory is bounded by the chunk width and the dispatch
+        // count stays far below one dispatch per sample.
+        let shading_texels = 5_230_535_usize;
+        let band_texels = 1_091_567_usize;
+        let large = dispatch_plan(
+            1024,
+            10,
+            SAMPLE_BATCH,
+            band_texels,
+            hardware_texels,
+            hardware_paths,
+        )
+        .expect("a large-page plan");
+        assert!(
+            large.batched,
+            "the large page must use the chunk-local batch"
+        );
+        assert!(
+            large.sample_batch > 1,
+            "the large page must not fall to a one-sample batch"
+        );
+        assert!(large.sample_batch < 1024);
+        assert!(large.chunk_texels <= hardware_texels);
+        assert!(
+            large.chunk_texels >= 16_384,
+            "the dispatch chunk must stay wide: {}",
+            large.chunk_texels
+        );
+        assert!(
+            large.chunk_texels as u64 * u64::from(large.sample_batch) <= hardware_paths,
+            "the large-page paths exceed the budget"
+        );
+        let chunk_batch_bytes = large.chunk_texels as u64 * 96;
+        assert!(
+            chunk_batch_bytes <= 4 * 1024 * 1024,
+            "chunk-local batch memory is {chunk_batch_bytes} bytes"
+        );
+        let batches = 1024_u32.div_ceil(large.sample_batch);
+        let chunks = shading_texels.div_ceil(large.chunk_texels) + 8;
+        let dispatches = chunks * batches as usize;
+        assert!(
+            dispatches <= 1_500,
+            "the large page would need {dispatches} dispatches"
+        );
+        // A page above the sample batch still covers several samples per
+        // dispatch instead of falling to one sample.
+        let batched = dispatch_plan(
+            8192,
+            10,
+            SAMPLE_BATCH,
+            band_texels,
+            hardware_texels,
+            hardware_paths,
+        )
+        .expect("a batched plan");
+        assert!(batched.batched);
+        assert!(batched.sample_batch > 1);
+        assert!(u64::from(batched.sample_batch) * batched.chunk_texels as u64 <= hardware_paths);
+        // A sample count that still fits a wide direct chunk keeps the direct
+        // path; the path budget then limits the chunk width.
+        let paths = dispatch_plan(
+            244,
+            10,
+            SAMPLE_BATCH,
+            band_texels,
+            hardware_texels,
+            hardware_paths,
+        )
+        .expect("a path-limited plan");
+        assert!(!paths.batched);
+        assert_eq!(paths.chunk_texels, (hardware_paths / 244) as usize);
+        assert!(paths.chunk_texels as u64 * 244 <= hardware_paths);
+    }
+
+    #[test]
+    fn a_batch_accumulator_over_a_limit_names_the_field() {
+        let limits = wgpu::Limits {
+            max_storage_buffer_binding_size: 1024,
+            max_buffer_size: 4096,
+            ..wgpu::Limits::default()
+        };
+        check_batch_limits(8, &limits).expect("small batch accumulators fit");
+        let error = check_batch_limits(32, &limits).expect_err("the sums exceed the limit");
+        assert!(error.to_string().contains("the batch sums"), "{error}");
+        let buffer_limits = wgpu::Limits {
+            max_storage_buffer_binding_size: 1 << 20,
+            max_buffer_size: 1024,
+            ..wgpu::Limits::default()
+        };
+        let error = check_batch_limits(32, &buffer_limits).expect_err("the sums exceed the buffer");
+        assert!(error.to_string().contains("the batch sums"), "{error}");
     }
 
     #[test]
