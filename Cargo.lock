@@ -1521,6 +1521,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "naga",
  "pollster",
  "tandoor-core",
  "wgpu",

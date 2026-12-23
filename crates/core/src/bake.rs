@@ -48,6 +48,9 @@ pub struct BakeDescription {
     /// The lights that build the direction map, when the bake makes one.
     #[serde(default)]
     pub direction: Option<DirectionSpec>,
+    /// Material input overrides keyed by material name.
+    #[serde(default)]
+    pub materials: BTreeMap<String, MaterialOverride>,
     /// The sampling and tracing settings.
     #[serde(default)]
     pub settings: Settings,
@@ -109,6 +112,14 @@ pub struct Page {
     /// selected; the selection records it so the bake can report the loss.
     #[serde(default)]
     pub light_groups: Vec<String>,
+    /// How the page's material textures filter their texels.
+    ///
+    /// The default level-zero encoded bilinear mode matches the Cycles
+    /// reference bake. Trilinear and anisotropic modes opt into encoded-space
+    /// mip chains and UV-differential level selection. A glTF sampler that
+    /// asks for point sampling overrides a slot to nearest.
+    #[serde(default)]
+    pub filter: crate::texture::TextureFilter,
     /// The placement that maps this page's GLB frame to the engine's world, as
     /// one row-major 4x4 matrix with the translation in the last column. It
     /// applies to the direction map only: radiance is UV-based and needs no
@@ -358,6 +369,232 @@ impl DirectionSpec {
     /// The direction side this description asks for at a shipped page side.
     pub fn resolved_size(&self, shipped_size: u32) -> u32 {
         self.size.unwrap_or_else(|| (shipped_size / 2).max(1))
+    }
+}
+
+/// Optional Principled input overrides for a named glTF material.
+///
+/// glTF extensions carry the standard PBR, clearcoat, sheen, transmission,
+/// volume, anisotropy, dispersion and iridescence fields. Blender-only inputs
+/// such as subsurface, crisp thin-film parameters, diffuse roughness, explicit
+/// coating IOR/tint and normal overrides travel in this block. Every member is
+/// optional; omitted members keep the value loaded from the glTF.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MaterialOverride {
+    #[serde(default)]
+    pub base_color: Option<[f32; 3]>,
+    #[serde(default)]
+    pub base_color_alpha: Option<f32>,
+    #[serde(default)]
+    pub metallic: Option<f32>,
+    #[serde(default)]
+    pub roughness: Option<f32>,
+    #[serde(default)]
+    pub ior: Option<f32>,
+    #[serde(default)]
+    pub specular_factor: Option<f32>,
+    #[serde(default)]
+    pub specular_tint: Option<[f32; 3]>,
+    #[serde(default)]
+    pub emissive: Option<[f32; 3]>,
+    #[serde(default)]
+    pub emission_strength: Option<f32>,
+    #[serde(default)]
+    pub diffuse_roughness: Option<f32>,
+    #[serde(default)]
+    pub anisotropic: Option<f32>,
+    #[serde(default)]
+    pub anisotropic_rotation: Option<f32>,
+    #[serde(default)]
+    pub transmission_weight: Option<f32>,
+    #[serde(default)]
+    pub transmission_dispersion_scale: Option<f32>,
+    #[serde(
+        default,
+        rename = "transmissionDispersionAbbeNumber",
+        alias = "transmissionDispersionAbbe"
+    )]
+    pub transmission_dispersion_abbe: Option<f32>,
+    #[serde(default)]
+    pub thin_wall: Option<bool>,
+    #[serde(default)]
+    pub subsurface_weight: Option<f32>,
+    #[serde(default)]
+    pub subsurface_radius: Option<[f32; 3]>,
+    #[serde(default)]
+    pub subsurface_scale: Option<f32>,
+    #[serde(default)]
+    pub subsurface_anisotropy: Option<f32>,
+    #[serde(default)]
+    pub subsurface_ior: Option<f32>,
+    #[serde(default)]
+    pub subsurface_method: Option<crate::closure::SubsurfaceMethod>,
+    #[serde(default)]
+    pub coat_weight: Option<f32>,
+    #[serde(default)]
+    pub coat_roughness: Option<f32>,
+    #[serde(default)]
+    pub coat_ior: Option<f32>,
+    #[serde(default)]
+    pub coat_tint: Option<[f32; 3]>,
+    #[serde(default)]
+    pub coat_normal: Option<[f32; 3]>,
+    #[serde(default)]
+    pub sheen_weight: Option<f32>,
+    #[serde(default)]
+    pub sheen_roughness: Option<f32>,
+    #[serde(default)]
+    pub sheen_tint: Option<[f32; 3]>,
+    #[serde(default)]
+    pub thin_film_thickness: Option<f32>,
+    #[serde(default)]
+    pub thin_film_ior: Option<f32>,
+    #[serde(default)]
+    pub normal: Option<[f32; 3]>,
+}
+
+impl MaterialOverride {
+    /// Check one colour override for finite values.
+    fn colour_problems(
+        name: &str,
+        field: &str,
+        value: Option<[f32; 3]>,
+        problems: &mut Vec<String>,
+    ) {
+        if let Some(value) = value
+            && value
+                .iter()
+                .any(|channel| !channel.is_finite() || *channel < 0.0)
+        {
+            problems.push(format!(
+                "material {name} {field} must be finite and non-negative"
+            ));
+        }
+    }
+
+    fn number_problems(
+        name: &str,
+        field: &str,
+        value: Option<f32>,
+        range: (f32, f32),
+        problems: &mut Vec<String>,
+    ) {
+        if let Some(value) = value
+            && !(value.is_finite() && value >= range.0 && value <= range.1)
+        {
+            problems.push(format!(
+                "material {name} {field} must be finite and from {} to {}",
+                range.0, range.1
+            ));
+        }
+    }
+
+    /// Validate the override's numeric limits.
+    pub fn validate(&self, name: &str, problems: &mut Vec<String>) {
+        Self::colour_problems(name, "baseColor", self.base_color, problems);
+        Self::colour_problems(name, "specularTint", self.specular_tint, problems);
+        Self::colour_problems(name, "emissive", self.emissive, problems);
+        Self::colour_problems(name, "coatTint", self.coat_tint, problems);
+        Self::colour_problems(name, "sheenTint", self.sheen_tint, problems);
+        Self::colour_problems(name, "subsurfaceRadius", self.subsurface_radius, problems);
+        Self::number_problems(
+            name,
+            "baseColorAlpha",
+            self.base_color_alpha,
+            (0.0, 1.0),
+            problems,
+        );
+        Self::number_problems(name, "metallic", self.metallic, (0.0, 1.0), problems);
+        Self::number_problems(name, "roughness", self.roughness, (0.0, 1.0), problems);
+        Self::number_problems(name, "ior", self.ior, (1e-5, f32::MAX), problems);
+        Self::number_problems(
+            name,
+            "specularFactor",
+            self.specular_factor,
+            (0.0, 2.0),
+            problems,
+        );
+        Self::number_problems(
+            name,
+            "emissionStrength",
+            self.emission_strength,
+            (0.0, f32::MAX),
+            problems,
+        );
+        Self::number_problems(
+            name,
+            "diffuseRoughness",
+            self.diffuse_roughness,
+            (0.0, 1.0),
+            problems,
+        );
+        Self::number_problems(name, "anisotropic", self.anisotropic, (0.0, 1.0), problems);
+        if let Some(value) = self.anisotropic_rotation
+            && !value.is_finite()
+        {
+            problems.push(format!(
+                "material {name} anisotropicRotation must be finite"
+            ));
+        }
+        for (field, value) in [
+            ("transmissionWeight", self.transmission_weight),
+            (
+                "transmissionDispersionScale",
+                self.transmission_dispersion_scale,
+            ),
+            ("subsurfaceWeight", self.subsurface_weight),
+            ("subsurfaceAnisotropy", self.subsurface_anisotropy),
+            ("coatWeight", self.coat_weight),
+            ("coatRoughness", self.coat_roughness),
+            ("sheenWeight", self.sheen_weight),
+            ("sheenRoughness", self.sheen_roughness),
+        ] {
+            Self::number_problems(name, field, value, (0.0, 1.0), problems);
+        }
+        Self::number_problems(
+            name,
+            "subsurfaceScale",
+            self.subsurface_scale,
+            (0.0, f32::MAX),
+            problems,
+        );
+        Self::number_problems(
+            name,
+            "subsurfaceIor",
+            self.subsurface_ior,
+            (1.01, 3.8),
+            problems,
+        );
+        Self::number_problems(
+            name,
+            "transmissionDispersionAbbeNumber",
+            self.transmission_dispersion_abbe,
+            (0.0, f32::MAX),
+            problems,
+        );
+        Self::number_problems(name, "coatIor", self.coat_ior, (1.0, f32::MAX), problems);
+        if let Some(value) = self.thin_film_thickness
+            && !(value.is_finite() && value >= 0.0)
+        {
+            problems.push(format!(
+                "material {name} thinFilmThickness must be finite and non-negative"
+            ));
+        }
+        if let Some(value) = self.thin_film_ior
+            && !(value.is_finite() && value > 0.0)
+        {
+            problems.push(format!(
+                "material {name} thinFilmIor must be finite and positive"
+            ));
+        }
+        for (field, value) in [("coatNormal", self.coat_normal), ("normal", self.normal)] {
+            if let Some(value) = value
+                && value.iter().any(|component| !component.is_finite())
+            {
+                problems.push(format!("material {name} {field} must be finite"));
+            }
+        }
     }
 }
 
@@ -870,6 +1107,13 @@ impl BakeDescription {
             }
         }
 
+        for (name, material) in &self.materials {
+            if name.trim().is_empty() {
+                problems.push("a material override has an empty name".to_owned());
+            }
+            material.validate(name, &mut problems);
+        }
+
         if self.settings.samples == 0 {
             problems.push("settings.samples must be above 0".to_owned());
         }
@@ -1029,6 +1273,7 @@ mod tests {
                 no_shadow_cast: Vec::new(),
                 light_groups: Vec::new(),
                 placement: None,
+                filter: crate::texture::TextureFilter::Level0EncodedBilinear,
             }],
             lights: vec![Light {
                 name: "key".to_owned(),
@@ -1059,6 +1304,8 @@ mod tests {
             }),
             settings: Settings::default(),
             sources: BTreeMap::new(),
+
+            materials: BTreeMap::new(),
         }
     }
 
@@ -1535,5 +1782,55 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 4, "the demo has four spot lights");
+    }
+    #[test]
+    fn a_page_filter_round_trips_every_mode_and_defaults_to_level_zero() {
+        use crate::texture::TextureFilter;
+        let omitted: Page = serde_json::from_str(r#"{"name":"room","width":8,"height":8}"#)
+            .expect("a page without a filter");
+        assert_eq!(omitted.filter, TextureFilter::Level0EncodedBilinear);
+        let explicit: Page = serde_json::from_str(
+            r#"{"name":"room","width":8,"height":8,"filter":"level0_encoded_bilinear"}"#,
+        )
+        .expect("an explicit reference filter");
+        assert_eq!(omitted.filter, explicit.filter);
+        assert_eq!(
+            serde_json::to_value(&omitted).expect("page json"),
+            serde_json::to_value(&explicit).expect("page json"),
+            "an omitted filter resolves to the explicit reference description"
+        );
+        for (name, mode) in [
+            (
+                "level0_encoded_bilinear",
+                TextureFilter::Level0EncodedBilinear,
+            ),
+            ("trilinear", TextureFilter::Trilinear),
+            ("anisotropic", TextureFilter::Anisotropic),
+            ("nearest", TextureFilter::Nearest),
+        ] {
+            let json = format!(r#"{{"name":"room","width":8,"height":8,"filter":"{name}"}}"#);
+            let page: Page = serde_json::from_str(&json).expect("a valid filter mode");
+            assert_eq!(page.filter, mode);
+            assert_eq!(page.filter.label(), name);
+            assert_eq!(name.parse::<TextureFilter>().expect("parse"), mode);
+        }
+        let error = serde_json::from_str::<Page>(
+            r#"{"name":"room","width":8,"height":8,"filter":"trilinear_mip"}"#,
+        )
+        .expect_err("unknown filter modes are refused");
+        assert!(error.to_string().contains("unknown variant"), "{error}");
+        assert_eq!(
+            [
+                TextureFilter::Level0EncodedBilinear.code(),
+                TextureFilter::Trilinear.code(),
+                TextureFilter::Anisotropic.code(),
+                TextureFilter::Nearest.code(),
+            ],
+            [0, 1, 2, 3]
+        );
+        assert!(TextureFilter::Trilinear.uses_mips());
+        assert!(TextureFilter::Anisotropic.uses_mips());
+        assert!(!TextureFilter::Level0EncodedBilinear.uses_mips());
+        assert!(!TextureFilter::Nearest.uses_mips());
     }
 }

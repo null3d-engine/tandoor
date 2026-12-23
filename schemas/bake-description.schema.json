@@ -4,7 +4,10 @@
 	"title": "Tandoor bake description",
 	"description": "What glTF cannot carry about a bake: the pages, the targets and blockers, the bake-only lights, the light groups, the direction set and the Cycles-equivalent settings. Schema version 0 is a draft.",
 	"type": "object",
-	"required": ["schemaVersion", "scene"],
+	"required": [
+		"schemaVersion",
+		"scene"
+	],
 	"properties": {
 		"schemaVersion": {
 			"const": 0,
@@ -12,7 +15,9 @@
 		},
 		"scene": {
 			"type": "object",
-			"required": ["file"],
+			"required": [
+				"file"
+			],
 			"properties": {
 				"file": {
 					"type": "string",
@@ -31,74 +36,145 @@
 		"pages": {
 			"type": "array",
 			"minItems": 1,
-			"items": { "$ref": "#/$defs/page" }
+			"items": {
+				"$ref": "#/$defs/page"
+			}
 		},
 		"lights": {
 			"type": "array",
-			"items": { "$ref": "#/$defs/light" }
+			"items": {
+				"$ref": "#/$defs/light"
+			}
 		},
 		"groups": {
 			"type": "array",
-			"items": { "$ref": "#/$defs/group" }
+			"items": {
+				"$ref": "#/$defs/group"
+			}
 		},
-		"direction": { "$ref": "#/$defs/direction" },
-		"settings": { "$ref": "#/$defs/settings" },
+		"direction": {
+			"$ref": "#/$defs/direction"
+		},
+		"settings": {
+			"$ref": "#/$defs/settings"
+		},
+		"materials": {
+			"type": "object",
+			"additionalProperties": {
+				"$ref": "#/$defs/materialOverride"
+			},
+			"description": "Optional Principled input overrides for named glTF materials. glTF extensions carry standard fields; this block carries subsurface, diffuse roughness, explicit coat IOR and tint, thin-film parameters and normal overrides."
+		},
 		"sources": {
 			"type": "object",
-			"additionalProperties": { "type": "string" },
+			"additionalProperties": {
+				"type": "string"
+			},
 			"description": "Source hashes that a pipeline records and checks."
 		}
 	},
 	"$defs": {
 		"page": {
 			"type": "object",
-			"required": ["name", "width", "height", "targets"],
+			"required": [
+				"name",
+				"width",
+				"height",
+				"targets"
+			],
 			"properties": {
-				"name": { "type": "string", "minLength": 1 },
-				"width": { "type": "integer", "minimum": 1, "maximum": 4096 },
-				"height": { "type": "integer", "minimum": 1, "maximum": 4096 },
+				"name": {
+					"type": "string",
+					"minLength": 1
+				},
+				"width": {
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 4096
+				},
+				"height": {
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 4096
+				},
 				"uvSet": {
 					"type": "integer",
-					"enum": [0, 1],
+					"enum": [
+						0,
+						1
+					],
 					"default": 1,
 					"description": "The texture coordinate set that holds the light-map coordinates."
 				},
 				"sampledSizes": {
 					"type": "array",
-					"items": { "type": "integer", "minimum": 1, "maximum": 4096 },
+					"items": {
+						"type": "integer",
+						"minimum": 1,
+						"maximum": 4096
+					},
 					"uniqueItems": true,
 					"description": "Page sides that a consumer also samples, such as a half-size direction level."
 				},
 				"targets": {
 					"type": "array",
 					"minItems": 1,
-					"items": { "type": "string", "minLength": 1 }
+					"items": {
+						"type": "string",
+						"minLength": 1
+					}
 				},
 				"blockers": {
 					"type": "array",
-					"items": { "type": "string", "minLength": 1 }
+					"items": {
+						"type": "string",
+						"minLength": 1
+					}
 				},
 				"noShadowCast": {
 					"type": "array",
-					"items": { "type": "string", "minLength": 1 }
+					"items": {
+						"type": "string",
+						"minLength": 1
+					}
 				},
 				"lightGroups": {
 					"type": "array",
-					"items": { "type": "string", "minLength": 1 },
+					"items": {
+						"type": "string",
+						"minLength": 1
+					},
 					"uniqueItems": true,
 					"description": "The light groups this page bakes. Omit it, or give an empty list, to bake every light, grouped or not. When the page names groups, a light joins it only when it names one of them; every named group must be declared, and ungrouped lights are left out and recorded in the manifest."
 				},
+				"filter": {
+					"enum": [
+						"level0_encoded_bilinear",
+						"trilinear",
+						"anisotropic",
+						"nearest"
+					],
+					"default": "level0_encoded_bilinear",
+					"description": "The page's default texture filtering mode. A glTF sampler that asks for nearest overrides its slot to nearest; a linear sampler keeps the page default."
+				},
 				"chartMarginTexels": {
 					"type": "object",
-					"propertyNames": { "pattern": "^[0-9]+$" },
-					"additionalProperties": { "type": "number", "exclusiveMinimum": 0 },
+					"propertyNames": {
+						"pattern": "^[0-9]+$"
+					},
+					"additionalProperties": {
+						"type": "number",
+						"exclusiveMinimum": 0
+					},
 					"description": "The chart margin at each sampled page size, in that size's texels. A size the map omits uses the default of 8. The reader refuses a key outside 1 to 4096, a non-finite or non-positive value, a repeated size and an unknown page field."
 				},
 				"placement": {
 					"type": "array",
 					"items": {
 						"type": "array",
-						"items": { "type": "number" },
+						"items": {
+							"type": "number"
+						},
 						"minItems": 4,
 						"maxItems": 4
 					},
@@ -111,46 +187,105 @@
 		},
 		"light": {
 			"type": "object",
-			"required": ["name", "kind", "watts"],
+			"required": [
+				"name",
+				"kind",
+				"watts"
+			],
 			"properties": {
-				"name": { "type": "string", "minLength": 1 },
-				"kind": { "enum": ["point", "spot", "sun", "area"] },
-				"group": { "type": "string", "minLength": 1 },
-				"mode": { "enum": ["indirect", "direct-indirect"] },
+				"name": {
+					"type": "string",
+					"minLength": 1
+				},
+				"kind": {
+					"enum": [
+						"point",
+						"spot",
+						"sun",
+						"area"
+					]
+				},
+				"group": {
+					"type": "string",
+					"minLength": 1
+				},
+				"mode": {
+					"enum": [
+						"indirect",
+						"direct-indirect"
+					]
+				},
 				"position": {
 					"type": "array",
-					"items": { "type": "number" },
+					"items": {
+						"type": "number"
+					},
 					"minItems": 3,
 					"maxItems": 3
 				},
 				"target": {
 					"type": "array",
-					"items": { "type": "number" },
+					"items": {
+						"type": "number"
+					},
 					"minItems": 3,
 					"maxItems": 3
 				},
 				"direction": {
 					"type": "array",
-					"items": { "type": "number" },
+					"items": {
+						"type": "number"
+					},
 					"minItems": 3,
 					"maxItems": 3
 				},
 				"color": {
 					"type": "array",
-					"items": { "type": "number", "minimum": 0 },
+					"items": {
+						"type": "number",
+						"minimum": 0
+					},
 					"minItems": 3,
 					"maxItems": 3,
-					"default": [1, 1, 1]
+					"default": [
+						1,
+						1,
+						1
+					]
 				},
-				"watts": { "type": "number", "minimum": 0 },
-				"radius": { "type": "number", "minimum": 0, "default": 0 },
-				"spotSizeDeg": { "type": "number", "exclusiveMinimum": 0, "maximum": 180 },
-				"spotBlend": { "type": "number", "minimum": 0, "maximum": 1 },
-				"range": { "type": "number", "exclusiveMinimum": 0 },
-				"castShadows": { "type": "boolean", "default": true },
+				"watts": {
+					"type": "number",
+					"minimum": 0
+				},
+				"radius": {
+					"type": "number",
+					"minimum": 0,
+					"default": 0
+				},
+				"spotSizeDeg": {
+					"type": "number",
+					"exclusiveMinimum": 0,
+					"maximum": 180
+				},
+				"spotBlend": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1
+				},
+				"range": {
+					"type": "number",
+					"exclusiveMinimum": 0
+				},
+				"castShadows": {
+					"type": "boolean",
+					"default": true
+				},
 				"area": {
 					"type": "array",
-					"items": { "type": "number", "exclusiveMinimum": 0 },
+					"items": {
+						"type": "number",
+						"exclusiveMinimum": 0
+					},
 					"minItems": 2,
 					"maxItems": 2
 				}
@@ -159,40 +294,266 @@
 		},
 		"group": {
 			"type": "object",
-			"required": ["name", "mode"],
+			"required": [
+				"name",
+				"mode"
+			],
 			"properties": {
-				"name": { "type": "string", "minLength": 1 },
-				"mode": { "enum": ["indirect", "direct-indirect"] }
+				"name": {
+					"type": "string",
+					"minLength": 1
+				},
+				"mode": {
+					"enum": [
+						"indirect",
+						"direct-indirect"
+					]
+				}
 			},
 			"additionalProperties": true
 		},
 		"direction": {
 			"type": "object",
-			"required": ["lights"],
 			"properties": {
 				"lights": {
 					"type": "array",
-					"items": { "type": "string", "minLength": 1 }
+					"items": {
+						"type": "string",
+						"minLength": 1
+					},
+					"description": "The lights that build the direction map. Omit it or give an empty list to use the page's selected rig."
 				},
 				"weighting": {
-					"enum": ["luminance"],
+					"enum": [
+						"luminance"
+					],
 					"default": "luminance"
 				},
 				"size": {
 					"type": "integer",
 					"minimum": 1,
 					"maximum": 4096,
-					"default": 1024
+					"description": "The direction map's side in texels. Omitted, it is half the shipped page side, at least 1."
+				},
+				"rangeCut": {
+					"type": "boolean",
+					"default": true,
+					"description": "True when each light's range cuts its effect off in the direction pass. False reads every light as unbounded."
 				}
 			},
 			"additionalProperties": true
 		},
+		"materialOverride": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"baseColor": {
+					"type": "array",
+					"items": {
+						"type": "number"
+					},
+					"minItems": 3,
+					"maxItems": 3,
+					"description": "Base colour factor."
+				},
+				"baseColorAlpha": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1,
+					"description": "Base colour factor alpha."
+				},
+				"metallic": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1
+				},
+				"roughness": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1
+				},
+				"ior": {
+					"type": "number",
+					"exclusiveMinimum": 0
+				},
+				"specularFactor": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 2
+				},
+				"specularTint": {
+					"type": "array",
+					"items": {
+						"type": "number"
+					},
+					"minItems": 3,
+					"maxItems": 3,
+					"description": "Specular tint colour."
+				},
+				"emissive": {
+					"type": "array",
+					"items": {
+						"type": "number"
+					},
+					"minItems": 3,
+					"maxItems": 3
+				},
+				"emissionStrength": {
+					"type": "number",
+					"minimum": 0
+				},
+				"diffuseRoughness": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1
+				},
+				"anisotropic": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1
+				},
+				"anisotropicRotation": {
+					"type": "number",
+					"description": "Anisotropic rotation in turns."
+				},
+				"transmissionWeight": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1
+				},
+				"transmissionDispersionScale": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1
+				},
+				"transmissionDispersionAbbeNumber": {
+					"type": "number",
+					"minimum": 0
+				},
+				"thinWall": {
+					"type": "boolean"
+				},
+				"subsurfaceWeight": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1
+				},
+				"subsurfaceRadius": {
+					"type": "array",
+					"items": {
+						"type": "number"
+					},
+					"minItems": 3,
+					"maxItems": 3
+				},
+				"subsurfaceScale": {
+					"type": "number",
+					"minimum": 0
+				},
+				"subsurfaceAnisotropy": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1
+				},
+				"subsurfaceIor": {
+					"type": "number",
+					"minimum": 1.01,
+					"maximum": 3.8
+				},
+				"subsurfaceMethod": {
+					"type": "string",
+					"enum": [
+						"randomWalk",
+						"burley",
+						"randomWalkLegacy",
+						"randomWalkSkin"
+					]
+				},
+				"coatWeight": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1
+				},
+				"coatRoughness": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1
+				},
+				"coatIor": {
+					"type": "number",
+					"minimum": 1
+				},
+				"coatTint": {
+					"type": "array",
+					"items": {
+						"type": "number"
+					},
+					"minItems": 3,
+					"maxItems": 3
+				},
+				"coatNormal": {
+					"type": "array",
+					"items": {
+						"type": "number"
+					},
+					"minItems": 3,
+					"maxItems": 3
+				},
+				"sheenWeight": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1
+				},
+				"sheenRoughness": {
+					"type": "number",
+					"minimum": 0,
+					"maximum": 1
+				},
+				"sheenTint": {
+					"type": "array",
+					"items": {
+						"type": "number"
+					},
+					"minItems": 3,
+					"maxItems": 3
+				},
+				"thinFilmThickness": {
+					"type": "number",
+					"minimum": 0
+				},
+				"thinFilmIor": {
+					"type": "number",
+					"exclusiveMinimum": 0
+				},
+				"normal": {
+					"type": "array",
+					"items": {
+						"type": "number"
+					},
+					"minItems": 3,
+					"maxItems": 3,
+					"description": "Shading normal override in the scene frame."
+				}
+			}
+		},
 		"settings": {
 			"type": "object",
 			"properties": {
-				"samples": { "type": "integer", "minimum": 1, "default": 1024 },
-				"bounces": { "type": "integer", "minimum": 0, "default": 10 },
-				"diffuseBounces": { "type": "integer", "minimum": 0, "default": 8 },
+				"samples": {
+					"type": "integer",
+					"minimum": 1,
+					"default": 1024
+				},
+				"bounces": {
+					"type": "integer",
+					"minimum": 0,
+					"default": 10
+				},
+				"diffuseBounces": {
+					"type": "integer",
+					"minimum": 0,
+					"default": 8
+				},
 				"glossyBounces": {
 					"type": "integer",
 					"minimum": 0,
@@ -210,9 +571,20 @@
 					"default": 1,
 					"description": "The Blender scene value for the indirect clamp. The effective L1 limit is three times this value; zero disables the clamp."
 				},
-				"seed": { "type": "integer", "minimum": 0, "default": 0 },
-				"gain": { "type": "number", "minimum": 0, "default": 1 },
-				"denoise": { "type": "boolean", "default": false },
+				"seed": {
+					"type": "integer",
+					"minimum": 0,
+					"default": 0
+				},
+				"gain": {
+					"type": "number",
+					"minimum": 0,
+					"default": 1
+				},
+				"denoise": {
+					"type": "boolean",
+					"default": false
+				},
 				"maxOutsideChartShare": {
 					"type": "number",
 					"minimum": 0,
@@ -238,7 +610,7 @@
 					"type": "number",
 					"minimum": 0,
 					"maximum": 1,
-					"default": 0.000002,
+					"default": 2e-06,
 					"description": "The share of the page's checked secondary hits allowed beyond the padding ring. A page above this share fails the bake."
 				},
 				"footprintTargetEpsilon": {

@@ -68,6 +68,7 @@ one toward the normal; see [direction maps](direction-maps.md).
 
 ## Next
 
+- [Light-map baking features](features.md)
 - [Bake description](../reference/bake-description.md)
 - [Manifest](../reference/manifest.md)
 - [Materials and alpha](materials.md)

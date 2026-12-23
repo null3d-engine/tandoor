@@ -28,8 +28,9 @@ use tandoor_core::light::{Extent, LightSet, kind_index};
 use tandoor_core::light_tree::{LightTree, TreeNodeKind};
 use tandoor_core::raster::Rasterised;
 use tandoor_core::scene::{Material, Scene};
-use tandoor_core::texture::{MaterialTextureRef, TextureImage, WrapMode};
+use tandoor_core::texture::{MaterialTextureRef, TextureFilter, TextureImage, WrapMode};
 use wgpu::util::DeviceExt;
+
 use wgpu::{
     BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
     BindingResource, BindingType, Buffer, BufferBindingType, BufferDescriptor, BufferUsages,
@@ -53,6 +54,13 @@ const VARIANT_MARKER: &str = "// INSERT: trace_ray";
 /// another surface at the same hit distance. The ray masks use the low
 /// eight bits, so the flag never selects a surface.
 const AMBIGUOUS_FLAG: u32 = 0x8000_0000;
+/// The high bit below the ambiguity flag marks a surface that takes part in a
+/// coplanar overlap. Its rays use the deterministic hierarchy so coincident
+/// sheets resolve to one triangle in every structure build.
+const COPLANAR_OVERLAP_FLAG: u32 = 0x4000_0000;
+/// Marks a repeated triangle that the hardware structure collapses. The
+/// software hierarchy must ignore it too, so the two paths see one surface.
+const DUPLICATE_FLAG: u32 = 0x2000_0000;
 /// The most ray-accounting work one direction dispatch may hold, so its 32-bit
 /// counter cannot wrap.
 const DIRECTION_MAX_TEXELS: usize = 1 << 20;
@@ -70,6 +78,25 @@ const EDGE_TIE: f32 = 0.00001;
 /// on an edge that another triangle may also claim. The world-space check
 /// protects thin triangles as well as large ones.
 const EDGE_TIE_DISTANCE: f32 = 1e-5;
+/// The relative and absolute bounds of the hit-distance window whose
+/// candidates are compared together. The window covers the float distance
+/// rounding of a tie, so every surface that any structure build could commit
+/// is compared, and the choice does not depend on the build.
+const TIE_WINDOW_RELATIVE: f32 = 1e-4;
+const TIE_WINDOW_ABSOLUTE: f32 = 1e-4;
+
+/// The deterministic choice over the candidates in one tie window.
+struct TieChoice {
+    hit: Hit,
+    t: f32,
+    /// One when a candidate failed the watertight test; the caller then takes
+    /// the deterministic hierarchy.
+    fallback: u32,
+};
+
+fn tie_window(t: f32) -> f32 {
+    return max(TIE_WINDOW_ABSOLUTE, TIE_WINDOW_RELATIVE * t);
+}
 
 fn near_edge_tie(triangle: Triangle, bary: vec2f, t: f32) -> bool {
     let edge_a = triangle.p1.xyz - triangle.p0.xyz;
@@ -89,6 +116,69 @@ fn near_edge_tie(triangle: Triangle, bary: vec2f, t: f32) -> bool {
     return smallest < EDGE_TIE || edge_distance < EDGE_TIE_DISTANCE * max(1.0, t);
 }
 
+/// Choose the nearest surface among every hardware candidate within the tie
+/// window of the committed hit.
+///
+/// A hardware ray query commits one triangle when surfaces tie, and the choice
+/// can differ between acceleration-structure builds. Enumerating every
+/// candidate in the window and comparing the watertight hit distance, then
+/// the flat triangle index, makes the choice independent of the build.
+fn nearest_tied_candidate(
+    origin: vec3f,
+    direction: vec3f,
+    t_min: f32,
+    t_max: f32,
+    committed_t: f32,
+    mask: u32,
+    excluded_triangle: u32,
+) -> TieChoice {
+    let window_end = min(t_max, committed_t + tie_window(committed_t));
+    var query: ray_query;
+    rayQueryInitialize(
+        &query,
+        accel,
+        RayDesc(RAY_FLAG_FORCE_NO_OPAQUE, mask, t_min, window_end, origin, direction),
+    );
+    var best = miss();
+    var best_t = window_end;
+    var fallback = 0u;
+    while rayQueryProceed(&query) {
+        let candidate = rayQueryGetCandidateIntersection(&query);
+        if candidate.kind != RAY_QUERY_INTERSECTION_TRIANGLE {
+            continue;
+        }
+        let triangle_id =
+            triangle_starts[candidate.instance_index] + candidate.primitive_index;
+        if triangle_id == excluded_triangle {
+            continue;
+        }
+        let triangle = triangles[triangle_id];
+        if (triangle.info.z & mask) == 0u {
+            continue;
+        }
+        let recomputed = intersect_triangle_from(origin, direction, triangle, t_min);
+        if recomputed.hit == 0u {
+            fallback = 1u;
+            continue;
+        }
+        if !(recomputed.t <= window_end) {
+            continue;
+        }
+        if best.hit == 0u {
+            best_t = recomputed.t;
+            best = Hit(1u, triangle_id, recomputed.bary, recomputed.front);
+            continue;
+        }
+        if recomputed.t < best_t
+            || (recomputed.t == best_t && triangle_id < best.triangle)
+        {
+            best_t = recomputed.t;
+            best = Hit(1u, triangle_id, recomputed.bary, recomputed.front);
+        }
+    }
+    return TieChoice(best, best_t, fallback);
+}
+
 fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
     var query: ray_query;
     rayQueryInitialize(&query, accel, RayDesc(0u, mask, T_MIN, t_max, origin, direction));
@@ -97,30 +187,39 @@ fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
     if intersection.kind == RAY_QUERY_INTERSECTION_NONE {
         return miss();
     }
-    // The hardware's barycentrics are not stable between acceleration-structure
-    // builds, so recompute them from the committed triangle with the same
-    // watertight test the software path uses.
     let triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
-    // Two surfaces that can tie carry the same hit distance, and the
-    // structure build may commit either one. Walk the deterministic hierarchy
-    // instead, so the choice does not depend on the build.
+    // A surface that can tie with another is resolved through the
+    // deterministic hierarchy, which also covers structure misses at a
+    // boundary.
     if (triangles[triangle].info.z & AMBIGUOUS_FLAG) != 0u {
         return software_trace_ray(origin, direction, t_max, mask);
     }
-    let recomputed = intersect_triangle(origin, direction, triangles[triangle]);
+    // The hardware's barycentrics and distance rounding are not stable between
+    // structure builds, so recompute from the committed triangle with the
+    // watertight test the software path uses.
+    let recomputed = intersect_triangle_from(origin, direction, triangles[triangle], T_MIN);
     if recomputed.hit == 0u {
-        // A boundary triangle that our watertight test rejects can still be
-        // the committed one in another build, whose neighbour answers a hit.
-        // Walk the hierarchy so both builds answer the same way.
         return software_trace_ray(origin, direction, t_max, mask);
     }
-    // A hit near a triangle edge belongs to either neighbouring triangle, and
-    // the structure build may commit either one. Walk the deterministic
-    // hierarchy so the choice does not depend on the build.
-    if near_edge_tie(triangles[triangle], recomputed.bary, recomputed.t) {
+    let choice = nearest_tied_candidate(
+        origin,
+        direction,
+        T_MIN,
+        t_max,
+        intersection.t,
+        mask,
+        NO_TRIANGLE,
+    );
+    if choice.fallback != 0u || choice.hit.hit == 0u {
         return software_trace_ray(origin, direction, t_max, mask);
     }
-    return Hit(1u, triangle, recomputed.bary, recomputed.front);
+    let chosen = triangles[choice.hit.triangle];
+    if (chosen.info.z & AMBIGUOUS_FLAG) != 0u
+        || near_edge_tie(chosen, choice.hit.bary, choice.t)
+    {
+        return software_trace_ray(origin, direction, t_max, mask);
+    }
+    return choice.hit;
 }
 
 /// A shadow ray skips the triangle it starts from, as Cycles does with
@@ -160,13 +259,33 @@ fn trace_shadow_ray(
         return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
     }
     let recomputed = intersect_triangle_from(origin, direction, triangles[triangle], 0.0);
-    if recomputed.hit == 0u {
+    // A shadow hit at exact zero distance is a coplanar surface at the ray
+    // origin, including the source triangle when the ray does not skip it.
+    // The hardware query can report it with a tiny rounded distance, so the
+    // zero check runs on the recomputed distance and the software walk
+    // resolves every candidate that remains.
+    if recomputed.hit == 0u || recomputed.t <= 0.0 {
         return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
     }
-    if near_edge_tie(triangles[triangle], recomputed.bary, recomputed.t) {
+    let choice = nearest_tied_candidate(
+        origin,
+        direction,
+        0.0,
+        t_max,
+        intersection.t,
+        mask,
+        excluded_triangle,
+    );
+    if choice.fallback != 0u || choice.hit.hit == 0u || choice.t <= 0.0 {
         return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
     }
-    return Hit(1u, triangle, recomputed.bary, recomputed.front);
+    let chosen = triangles[choice.hit.triangle];
+    if (chosen.info.z & AMBIGUOUS_FLAG) != 0u
+        || near_edge_tie(chosen, choice.hit.bary, choice.t)
+    {
+        return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
+    }
+    return choice.hit;
 }
 
 /// A gather ray skips its source triangle and uses the small positive path
@@ -222,10 +341,25 @@ fn trace_path_ray(
     if recomputed.hit == 0u {
         return software_trace_path(origin, direction, t_max, mask, excluded_triangle);
     }
-    if near_edge_tie(triangles[triangle], recomputed.bary, recomputed.t) {
+    let choice = nearest_tied_candidate(
+        origin,
+        direction,
+        PATH_T_MIN,
+        t_max,
+        intersection.t,
+        mask,
+        excluded_triangle,
+    );
+    if choice.fallback != 0u || choice.hit.hit == 0u {
         return software_trace_path(origin, direction, t_max, mask, excluded_triangle);
     }
-    return Hit(1u, triangle, recomputed.bary, recomputed.front);
+    let chosen = triangles[choice.hit.triangle];
+    if (chosen.info.z & AMBIGUOUS_FLAG) != 0u
+        || near_edge_tie(chosen, choice.hit.bary, choice.t)
+    {
+        return software_trace_path(origin, direction, t_max, mask, excluded_triangle);
+    }
+    return choice.hit;
 }
 "#;
 
@@ -256,11 +390,17 @@ fn trace_path_ray(
 }
 "#;
 
-/// Build one shader variant from the shared source and the path's intersection.
+/// Build one shader variant from the shared source and the path's intersection
+/// with every feature branch present.
 ///
-/// The offline variant test calls this, so the composition rule it validates is
-/// the one a device compiles.
+/// The offline variant test calls this to validate the full source; a device
+/// compiles the per-scene selection applied by `select_shader_features`.
 pub fn shader_source(software: bool) -> String {
+    select_shader_features(&shader_variant_source(software), ShaderFeatures::all())
+}
+
+/// Build one variant with its feature directives still in place.
+fn shader_variant_source(software: bool) -> String {
     let shared = include_str!("trace.wgsl");
     let (head, tail) = shared
         .split_once(VARIANT_MARKER)
@@ -270,6 +410,277 @@ pub fn shader_source(software: bool) -> String {
     } else {
         format!("enable wgpu_ray_query;\n{head}{HARDWARE_BODY}{tail}")
     }
+}
+
+/// The shader branches and helpers a scene's materials and lights can reach.
+///
+/// A branch or helper whose feature is false is removed before the shader
+/// reaches the device.
+#[derive(Clone, Copy, Default)]
+struct ShaderFeatures {
+    general: bool,
+    sheen: bool,
+    anisotropy: bool,
+    coat: bool,
+    transmission: bool,
+    dispersion: bool,
+    subsurface: bool,
+    subsurface_disk: bool,
+    thin_film: bool,
+    textures: bool,
+    filter_modes: u32,
+    mip_filtering: bool,
+    debug: bool,
+    general_metal: bool,
+    diffuse_roughness: bool,
+    thin_wall: bool,
+    extra_slots: bool,
+    alpha: bool,
+    buckets: u8,
+    single_light: bool,
+    light_sphere: bool,
+    light_rectangle: bool,
+    light_delta: bool,
+    finite_lights: bool,
+    shadows: bool,
+    subsurface_scalar: bool,
+    subsurface_skin: bool,
+    batched: bool,
+    coat_tint: bool,
+    general_alpha: bool,
+}
+
+impl ShaderFeatures {
+    fn all() -> Self {
+        Self {
+            general: true,
+            sheen: true,
+            anisotropy: true,
+            coat: true,
+            transmission: true,
+            dispersion: true,
+            subsurface: true,
+            subsurface_disk: true,
+            thin_film: true,
+            textures: true,
+            filter_modes: 0xF,
+            mip_filtering: true,
+            debug: true,
+            general_metal: true,
+            diffuse_roughness: true,
+            thin_wall: true,
+            extra_slots: true,
+            alpha: true,
+            buckets: 0xFF,
+            single_light: true,
+            light_sphere: true,
+            light_rectangle: true,
+            light_delta: true,
+            finite_lights: true,
+            shadows: true,
+            subsurface_scalar: true,
+            subsurface_skin: true,
+            batched: true,
+            coat_tint: true,
+            general_alpha: true,
+        }
+    }
+
+    fn from_materials(materials: &[GpuMaterial]) -> Self {
+        const CLOSURE_WEIGHT_CUTOFF: f32 = 1.0e-5;
+        const THINFILM_THICKNESS_CUTOFF: f32 = 0.1;
+        let mut features = Self::default();
+        let mut transmission = false;
+        let mut dispersion = false;
+        for material in materials {
+            let slot_texture = [
+                material.emissive_meta,
+                material.specular_meta,
+                material.specular_color_meta,
+                material.transmission_meta,
+                material.coat_weight_meta,
+                material.coat_roughness_meta,
+                material.sheen_color_meta,
+                material.sheen_roughness_meta,
+            ]
+            .iter()
+            .any(|meta| meta[0] != NO_TEXTURE);
+            let specular_tint = material.spec[0..3] != [1.0; 3];
+            let general = specular_tint
+                || material.spec[3] >= CLOSURE_WEIGHT_CUTOFF
+                || material.general[0] != 0.0
+                || material.general[2] >= CLOSURE_WEIGHT_CUTOFF
+                || material.dispersion[2] >= CLOSURE_WEIGHT_CUTOFF
+                || material.subsurface_params[2] >= CLOSURE_WEIGHT_CUTOFF
+                || material.sheen[0] >= CLOSURE_WEIGHT_CUTOFF
+                || material.sheen2[1] > THINFILM_THICKNESS_CUTOFF
+                || material.params[1..4] != [0.0; 3]
+                || material.normal[3] > 0.5
+                || material.coat_normal[3] > 0.5
+                || slot_texture;
+            features.general |= general;
+            features.sheen |= material.sheen[0] >= CLOSURE_WEIGHT_CUTOFF
+                || material.sheen_color_meta[0] != NO_TEXTURE
+                || material.sheen_roughness_meta[0] != NO_TEXTURE;
+            features.anisotropy |= material.general[0] != 0.0;
+            features.coat |= material.subsurface_params[2] >= CLOSURE_WEIGHT_CUTOFF
+                || material.coat_weight_meta[0] != NO_TEXTURE
+                || material.coat_roughness_meta[0] != NO_TEXTURE;
+            transmission |= material.general[2] >= CLOSURE_WEIGHT_CUTOFF
+                || material.general[3] > 0.5
+                || material.transmission_meta[0] != NO_TEXTURE;
+            dispersion |= material.dispersion[0] > 0.0;
+            features.subsurface |= material.dispersion[2] >= CLOSURE_WEIGHT_CUTOFF;
+            features.subsurface_disk |= material.dispersion[2] >= CLOSURE_WEIGHT_CUTOFF
+                && material.subsurface_params[1] == 1.0;
+            features.subsurface_scalar |= material.dispersion[2] >= CLOSURE_WEIGHT_CUTOFF
+                && (material.subsurface_params[1] != 0.0 || material.subsurface[3] < 0.0);
+            features.subsurface_skin |= material.dispersion[2] >= CLOSURE_WEIGHT_CUTOFF
+                && material.subsurface_params[1] == 3.0;
+            features.coat_tint |= general && material.coat[1..4] != [1.0; 3];
+            features.general_alpha |= general && material.alpha[0] != 0.0;
+            features.thin_film |= material.sheen2[1] > THINFILM_THICKNESS_CUTOFF;
+            features.general_metal |= general && material.base[3] > CLOSURE_WEIGHT_CUTOFF;
+            features.diffuse_roughness |= material.spec[3] >= CLOSURE_WEIGHT_CUTOFF;
+            features.thin_wall |= material.general[3] > 0.5;
+            features.extra_slots |= slot_texture;
+            features.alpha |= material.alpha[0] != 0.0;
+            if material.texture[0] != NO_TEXTURE {
+                features.buckets |= 1 << material.buckets[0];
+            }
+            if material.texture[1] != NO_TEXTURE {
+                features.buckets |= 1 << material.buckets[1];
+            }
+            for meta in [
+                material.emissive_meta,
+                material.specular_meta,
+                material.specular_color_meta,
+                material.transmission_meta,
+                material.coat_weight_meta,
+                material.coat_roughness_meta,
+                material.sheen_color_meta,
+                material.sheen_roughness_meta,
+            ] {
+                if meta[0] != NO_TEXTURE {
+                    features.buckets |= 1 << meta[1];
+                }
+            }
+            features.textures |= material.texture[0] != NO_TEXTURE
+                || material.texture[1] != NO_TEXTURE
+                || slot_texture;
+            if material.texture[0] != NO_TEXTURE {
+                features.filter_modes |= 1 << material.filter_mode[0];
+            }
+            if material.texture[1] != NO_TEXTURE {
+                features.filter_modes |= 1 << material.filter_mode[1];
+            }
+            for meta in [
+                material.emissive_meta,
+                material.specular_meta,
+                material.specular_color_meta,
+                material.transmission_meta,
+                material.coat_weight_meta,
+                material.coat_roughness_meta,
+                material.sheen_color_meta,
+                material.sheen_roughness_meta,
+            ] {
+                if meta[0] != NO_TEXTURE {
+                    features.filter_modes |= 1 << meta[3];
+                }
+            }
+        }
+        features.transmission = transmission;
+        features.dispersion = transmission && dispersion;
+        features.mip_filtering = features.filter_modes & 0b0110 != 0;
+        features
+    }
+
+    fn enabled(&self, name: &str) -> bool {
+        match name {
+            "GENERAL" => self.general,
+            "SHEEN" => self.sheen,
+            "ANISOTROPY" => self.anisotropy,
+            "COAT" => self.coat,
+            "TRANSMISSION" => self.transmission,
+            "DISPERSION" => self.dispersion,
+            "SUBSURFACE" => self.subsurface,
+            "SUBSURFACE_DISK" => self.subsurface_disk,
+            "THIN_FILM" => self.thin_film,
+            "TEXTURES" => self.textures,
+            "FILTER_LEVEL0" => self.filter_modes & 1 != 0,
+            "FILTER_TRILINEAR" => self.filter_modes & 2 != 0,
+            "FILTER_ANISOTROPIC" => self.filter_modes & 4 != 0,
+            "FILTER_NEAREST" => self.filter_modes & 8 != 0,
+            "MIP_FILTERING" => self.mip_filtering,
+            "DEBUG" => self.debug,
+            "GENERAL_METAL" => self.general_metal,
+            "DIFFUSE_ROUGHNESS" => self.diffuse_roughness,
+            "THIN_WALL" => self.thin_wall,
+            "EXTRA_SLOTS" => self.extra_slots,
+            "ALPHA" => self.alpha,
+            "BUCKET_0" => self.buckets & 1 != 0,
+            "BUCKET_1" => self.buckets & 2 != 0,
+            "BUCKET_2" => self.buckets & 4 != 0,
+            "BUCKET_3" => self.buckets & 8 != 0,
+            "BUCKET_4" => self.buckets & 16 != 0,
+            "BUCKET_5" => self.buckets & 32 != 0,
+            "BUCKET_6" => self.buckets & 64 != 0,
+            "BUCKET_7" => self.buckets & 128 != 0,
+            "SINGLE_LIGHT" => self.single_light,
+            "LIGHT_SPHERE" => self.light_sphere,
+            "LIGHT_RECTANGLE" => self.light_rectangle,
+            "LIGHT_DELTA" => self.light_delta,
+            "FINITE_LIGHTS" => self.finite_lights,
+            "SHADOWS" => self.shadows,
+            "SUBSURFACE_SCALAR" => self.subsurface_scalar,
+            "SUBSURFACE_SKIN" => self.subsurface_skin,
+            "BATCHED" => self.batched,
+            "COAT_TINT" => self.coat_tint,
+            "GENERAL_ALPHA" => self.general_alpha,
+            _ => panic!("unknown shader feature {name}"),
+        }
+    }
+}
+
+/// Apply the shader's feature directives to one source string.
+///
+/// A directive line is `// #if NAME`, `// #if !NAME`, `// #else` or
+/// `// #endif`. Directives nest, and their lines are removed from the result.
+fn select_shader_features(source: &str, features: ShaderFeatures) -> String {
+    let mut output = String::with_capacity(source.len());
+    let mut stack: Vec<(bool, bool)> = Vec::new();
+    for line in source.split_inclusive('\n') {
+        let directive = line.trim_start();
+        if let Some(condition) = directive.strip_prefix("// #if ") {
+            let (name, negate) = match condition.trim().strip_prefix('!') {
+                Some(name) => (name.trim(), true),
+                None => (condition.trim(), false),
+            };
+            let enabled = features.enabled(name) != negate;
+            let parent = stack.last().is_none_or(|&(active, _)| active);
+            stack.push((parent && enabled, parent && enabled));
+            continue;
+        }
+        if directive.starts_with("// #else") {
+            let depth = stack.len();
+            let parent = stack
+                .get(depth.wrapping_sub(2))
+                .is_none_or(|&(active, _)| active);
+            let entry = stack.last_mut().expect("a feature #else has an #if");
+            entry.0 = parent && !entry.1;
+            entry.1 = entry.1 || entry.0;
+            continue;
+        }
+        if directive.starts_with("// #endif") {
+            stack.pop().expect("a feature #endif has an #if");
+            continue;
+        }
+        if stack.iter().all(|&(active, _)| active) {
+            output.push_str(line);
+        }
+    }
+    assert!(stack.is_empty(), "all shader feature directives close");
+    output
 }
 
 #[repr(C)]
@@ -290,6 +701,8 @@ struct GpuTriangle {
 
 /// No texture layer is bound to a material slot.
 const NO_TEXTURE: u32 = u32::MAX;
+/// The number of material texture slots the shader's slot loop samples.
+const TEXTURE_SLOT_COUNT: u32 = 10;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -322,6 +735,56 @@ struct GpuMaterial {
     /// The base and metallic-roughness bucket indices, the glTF specular
     /// factor's bits and a spare word.
     buckets: [u32; 4],
+    /// The base and metallic-roughness filter codes, then two spare words.
+    filter_mode: [u32; 4],
+    /// The specular tint's rgb and the diffuse roughness.
+    spec: [f32; 4],
+    /// The anisotropy amount and rotation, the transmission weight and the
+    /// thin-wall flag.
+    general: [f32; 4],
+    /// The dispersion scale and Abbe number, the subsurface weight and scale.
+    dispersion: [f32; 4],
+    /// The subsurface radius's rgb and the subsurface anisotropy.
+    subsurface: [f32; 4],
+    /// The subsurface IOR, its method code, the coat weight and roughness.
+    subsurface_params: [f32; 4],
+    /// The coat IOR and the coat tint's rgb.
+    coat: [f32; 4],
+    /// The sheen weight and roughness and the sheen tint's red and green.
+    sheen: [f32; 4],
+    /// The sheen tint's blue, the thin-film thickness and IOR and the emission
+    /// strength.
+    sheen2: [f32; 4],
+    /// The shading normal override's xyz and a valid flag.
+    normal: [f32; 4],
+    /// The coat normal override's xyz and a valid flag.
+    coat_normal: [f32; 4],
+    /// Each extra texture slot's layer, bucket, wrap packing and filter mode
+    /// code.
+    emissive_meta: [u32; 4],
+    emissive_xform: [f32; 4],
+    emissive_scale: [f32; 4],
+    specular_meta: [u32; 4],
+    specular_xform: [f32; 4],
+    specular_scale: [f32; 4],
+    specular_color_meta: [u32; 4],
+    specular_color_xform: [f32; 4],
+    specular_color_scale: [f32; 4],
+    transmission_meta: [u32; 4],
+    transmission_xform: [f32; 4],
+    transmission_scale: [f32; 4],
+    coat_weight_meta: [u32; 4],
+    coat_weight_xform: [f32; 4],
+    coat_weight_scale: [f32; 4],
+    coat_roughness_meta: [u32; 4],
+    coat_roughness_xform: [f32; 4],
+    coat_roughness_scale: [f32; 4],
+    sheen_color_meta: [u32; 4],
+    sheen_color_xform: [f32; 4],
+    sheen_color_scale: [f32; 4],
+    sheen_roughness_meta: [u32; 4],
+    sheen_roughness_xform: [f32; 4],
+    sheen_roughness_scale: [f32; 4],
 }
 
 #[repr(C)]
@@ -417,7 +880,12 @@ struct Uniforms {
     direct_tree_root: u32,
     /// The number of selected finite lights that can be forward-hit.
     finite_light_count: u32,
-    padding0: u32,
+    /// One when any material slot selects a mip-filtering mode.
+    texture_mip_filtering: u32,
+    /// One when any scene material has a nonzero emissive colour and strength.
+    has_emissive: u32,
+    /// The number of per-material texture slots the material loop samples.
+    texture_slot_count: u32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -590,6 +1058,8 @@ pub struct TraceReport {
     pub direction: Option<DirectionTrace>,
     /// The outside-hit distance histogram, when the diagnostic was asked for.
     pub footprint_distance: Option<FootprintDistance>,
+    /// The largest mip level index any texture bucket allocated.
+    pub texture_max_level: u32,
 }
 
 /// What one direction pass measured and produced.
@@ -856,7 +1326,7 @@ fn trace_page_batched(
         anyhow::bail!("the direction request selects no lights");
     }
 
-    let trace = GpuTrace::new_with_debug(device, queue, inputs, software, debug)?;
+    let trace = GpuTrace::new_with_debug(device, queue, inputs, software, batched, debug)?;
     // The loop runs the total depth; each lobe stops at its own limit. Zero
     // diffuse bounces keeps the direct-only fast path that the fixture
     // comparison uses.
@@ -1104,7 +1574,9 @@ fn trace_page_batched(
                     light_tree_root: trace.light_tree_root,
                     direct_tree_root: trace.direct_tree_root,
                     finite_light_count: trace.finite_light_count,
-                    padding0: 0,
+                    texture_mip_filtering: u32::from(trace.texture_mip_filtering),
+                    has_emissive: u32::from(trace.has_emissive),
+                    texture_slot_count: TEXTURE_SLOT_COUNT,
                 };
 
                 gpu_scope(device, "a trace dispatch", || {
@@ -1363,6 +1835,15 @@ fn trace_page_batched(
             bvh_seconds: trace.bvh_seconds,
             direction,
             footprint_distance,
+            texture_max_level: trace
+                .textures_memory
+                .base
+                .buckets
+                .iter()
+                .chain(&trace.textures_memory.metallic.buckets)
+                .map(TextureBucketMemory::max_level)
+                .max()
+                .unwrap_or(0),
         },
         debug_dump,
     ))
@@ -1526,7 +2007,9 @@ fn trace_direction(
                 light_tree_root: NO_TREE_ROOT,
                 direct_tree_root: NO_TREE_ROOT,
                 finite_light_count: 0,
-                padding0: 0,
+                texture_mip_filtering: 0,
+                has_emissive: 0,
+                texture_slot_count: TEXTURE_SLOT_COUNT,
             };
             expected += (chunk_end - chunk_start) as u64;
 
@@ -1746,6 +2229,7 @@ pub fn probe_ray_hits(
 
     let uniform = Uniforms {
         cull_mask,
+        texture_slot_count: TEXTURE_SLOT_COUNT,
         ..Uniforms::zeroed()
     };
     gpu_scope(device, "the probe dispatch", || {
@@ -1831,6 +2315,10 @@ struct GpuTrace {
     direct_tree_root: u32,
     /// The number of selected finite lights that can be forward-hit.
     finite_light_count: u32,
+    /// True when any material slot selects a mip-filtering mode.
+    texture_mip_filtering: bool,
+    /// True when any scene material has a nonzero emissive colour and strength.
+    has_emissive: bool,
     /// The direction page's valid texels, or an empty placeholder.
     direction_texels: Buffer,
     /// The direction lights, or an empty placeholder.
@@ -1866,7 +2354,7 @@ impl GpuTrace {
         inputs: &TraceInputs<'_>,
         software: bool,
     ) -> Result<Self> {
-        Self::new_with_debug(device, queue, inputs, software, None)
+        Self::new_with_debug(device, queue, inputs, software, false, None)
     }
 
     fn new_with_debug(
@@ -1874,10 +2362,11 @@ impl GpuTrace {
         queue: &Queue,
         inputs: &TraceInputs<'_>,
         software: bool,
+        batched: bool,
         debug: Option<&DebugInputs<'_>>,
     ) -> Result<Self> {
         gpu_scope(device, "the trace setup", || {
-            Self::new_inner(device, queue, inputs, software, debug)
+            Self::new_inner(device, queue, inputs, software, batched, debug)
         })
     }
 
@@ -1886,6 +2375,7 @@ impl GpuTrace {
         queue: &Queue,
         inputs: &TraceInputs<'_>,
         software: bool,
+        batched: bool,
         debug: Option<&DebugInputs<'_>>,
     ) -> Result<Self> {
         if !software && inputs.uploaded.is_none() {
@@ -1893,15 +2383,23 @@ impl GpuTrace {
         }
         let (target_indices, target_meshes) = target_order(inputs.scene);
         let (bvh, bvh_seconds) = build_hierarchy(inputs.raster);
-        let ambiguous = ambiguous_triangles(inputs.raster, &bvh);
+        let (ambiguous, coplanar_overlap, duplicate) = tie_triangle_flags(inputs.raster, &bvh);
         let mut triangles = triangle_records(inputs.scene, inputs.raster, &target_indices)?;
-        for (record, &can_tie) in triangles.iter_mut().zip(&ambiguous) {
-            if can_tie {
+        for (index, record) in triangles.iter_mut().enumerate() {
+            if ambiguous[index] {
                 record.info[2] |= AMBIGUOUS_FLAG;
+            }
+            if coplanar_overlap[index] {
+                record.info[2] |= COPLANAR_OVERLAP_FLAG;
+            }
+            if duplicate[index] {
+                record.info[2] |= DUPLICATE_FLAG;
             }
         }
         let textures = upload_textures(device, queue, inputs.scene)?;
         let textures_memory = texture_memory(inputs.scene)?;
+        let texture_mip_filtering = scene_uses_mip_filtering(inputs.scene);
+        let has_emissive = scene_has_emission(inputs.scene);
         let materials = material_records(inputs.scene, &textures);
         let tables = light_records(
             inputs.lights,
@@ -2103,13 +2601,36 @@ impl GpuTrace {
             empty_storage(device, "debug counter placeholder")
         };
 
+        let mut shader_features = ShaderFeatures::from_materials(&materials);
+        shader_features.debug = debug_enabled;
+        shader_features.batched = batched;
+        shader_features.finite_lights = tables.records.iter().any(|light| {
+            light.params[3] > 0.0
+                && (light.params3[2] == 1.0 || light.params3[2] == 2.0)
+                && (light.color[0] != 0.0 || light.color[1] != 0.0 || light.color[2] != 0.0)
+        });
+        shader_features.shadows = tables.records.iter().any(|light| light.params2[0] > 0.5);
+        shader_features.single_light = tables.direct_count <= 1
+            && tables
+                .emitters
+                .len()
+                .saturating_sub(tables.direct_count as usize)
+                <= 1;
+        for light in &tables.records {
+            let kind = light.params[0] as u32;
+            let extent = light.params3[2] as u32;
+            shader_features.light_sphere |= (kind == 0 || kind == 1) && extent == 1;
+            shader_features.light_rectangle |= kind == 3 && extent == 2;
+            shader_features.light_delta |= kind == 0 || kind == 1;
+        }
+        let source = select_shader_features(&shader_variant_source(software), shader_features);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some(if software {
                 "trace software"
             } else {
                 "trace hardware"
             }),
-            source: ShaderSource::Wgsl(shader_source(software).into()),
+            source: ShaderSource::Wgsl(source.into()),
         });
         let entries = bind_group_entries(software);
         let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -2162,6 +2683,8 @@ impl GpuTrace {
                         && (light.color[0] != 0.0 || light.color[1] != 0.0 || light.color[2] != 0.0)
                 })
                 .count() as u32,
+            texture_mip_filtering,
+            has_emissive,
             direction_texels,
             direction_lights,
             direction_count: direction_records.len() as u32,
@@ -2821,19 +3344,23 @@ fn corner_meets_surface(
         .any(|&point| point_meets_triangle(point, surface, normal, tolerance))
 }
 
-/// Mark the triangles whose surface can tie with another surface.
+/// Mark the triangles whose surface can tie with another surface, the subset
+/// that takes part in a coplanar overlap, and the exact repeats collapsed by
+/// the hardware structure.
 ///
-/// A ray that meets such a triangle takes the deterministic hierarchy,
+/// A ray that meets a tied triangle takes the deterministic hierarchy,
 /// because the hardware structure build can commit either surface at the same
 /// distance and the choice can differ between processes. Two shapes make a
 /// tie: a corner that two meshes share, and two coplanar surfaces that overlap
 /// in area, in one mesh or across meshes. The set over-approximates the ties,
-/// so a flagged ray still takes the exact nearest hit.
-fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
+/// so a flagged ray still takes the exact nearest hit. A coplanar overlap
+/// pair is marked in both vectors; other tie kinds are marked only ambiguous.
+fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
     let triangles = &raster.triangles;
     let mut flagged = vec![false; triangles.len()];
+    let mut coplanar_overlap = vec![false; triangles.len()];
     if triangles.is_empty() {
-        return flagged;
+        return (flagged, coplanar_overlap, vec![false; triangles.len()]);
     }
 
     // A triangle that repeats an earlier one exactly is collapsed from the
@@ -2843,6 +3370,7 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
     for (index, triangle) in triangles.iter().enumerate() {
         present[index] = seen.insert(canonical_vertices(triangle.positions));
     }
+    let duplicate: Vec<bool> = present.iter().map(|present| !present).collect();
 
     // Every triangle at a corner that two meshes share can return the same
     // distance to a ray through the contact, so flag both sides.
@@ -2901,6 +3429,7 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
         .map(|axis| scene_max[axis] - scene_min[axis])
         .fold(0.0_f32, f32::max);
     let tolerance = (extent * 1e-4).max(1e-6);
+    let coincident_tolerance = (extent * 1e-6).max(1e-6);
 
     let node_overlaps = |first: usize, second: usize| -> bool {
         let a = &bvh.nodes()[first];
@@ -3039,14 +3568,32 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
         // a corner share no area, and the edge check in the shader covers a
         // ray that lands there. Overlap at or below the roundoff floor is
         // float clipping noise, not a shared patch.
-        if coplanar_overlap_area(
+        let overlap = coplanar_overlap_area(
             normal,
             triangles[index].positions,
             triangles[other].positions,
-        ) > COPLANAR_OVERLAP_FLOOR
-        {
+        );
+        if overlap > COPLANAR_OVERLAP_FLOOR {
             flagged[index] = true;
             flagged[other] = true;
+        }
+        // Coincident coplanar overlapping triangles can tie at the same hit
+        // distance. Mark both sides so gather and shadow rays take the
+        // deterministic hierarchy rather than a structure-dependent choice.
+        let coincident = triangle_coplanar(
+            triangles[other].positions,
+            triangles[index].positions[0],
+            normal,
+            coincident_tolerance,
+        ) && triangle_coplanar(
+            triangles[index].positions,
+            triangles[other].positions[0],
+            other_normal,
+            coincident_tolerance,
+        );
+        if coincident && overlap > COPLANAR_OVERLAP_FLOOR {
+            coplanar_overlap[index] = true;
+            coplanar_overlap[other] = true;
         }
     };
     while let Some((first, second)) = stack.pop() {
@@ -3089,7 +3636,7 @@ fn ambiguous_triangles(raster: &Rasterised, bvh: &Bvh) -> Vec<bool> {
         }
     }
 
-    flagged
+    (flagged, coplanar_overlap, duplicate)
 }
 
 /// Build the deterministic hierarchy over the flat triangle list.
@@ -3518,6 +4065,7 @@ impl TextureRole {
 struct PlannedBucket {
     side: u32,
     images: Vec<u32>,
+    mip_levels: u32,
 }
 
 /// One role's plan: where each image lives and the arrays to build.
@@ -3539,7 +4087,8 @@ impl RolePlan {
                 TextureBucketMemory {
                     side: bucket.side,
                     layers,
-                    bytes: u64::from(bucket.side) * u64::from(bucket.side) * 4 * u64::from(layers),
+                    mip_levels: bucket.mip_levels,
+                    bytes: mip_chain_bytes(bucket.side, bucket.mip_levels, layers),
                 }
             })
             .collect();
@@ -3555,15 +4104,17 @@ impl RolePlan {
 /// image side in the class, so a class of small images stays small. Each image
 /// keeps its native resolution: the bucket never resamples, so an image above
 /// the ladder's top rung is a named error rather than a larger array.
-fn plan_role(
-    scene: &Scene,
-    slot: impl Fn(&Material) -> Option<MaterialTextureRef>,
-    label: &str,
-) -> Result<RolePlan> {
+fn plan_role(scene: &Scene, base: bool, label: &str) -> Result<RolePlan> {
+    let mip_filtering = scene
+        .materials
+        .iter()
+        .flat_map(|material| role_textures(material, base))
+        .flatten()
+        .any(|texture| texture.filter.uses_mips());
     let mut placements = vec![None; scene.images.len()];
     let mut referenced = vec![false; scene.images.len()];
     for material in &scene.materials {
-        if let Some(texture) = slot(material) {
+        for texture in role_textures(material, base).into_iter().flatten() {
             referenced[texture.image as usize] = true;
         }
     }
@@ -3593,7 +4144,7 @@ fn plan_role(
         if images.is_empty() {
             continue;
         }
-        let side = images
+        let max_side = images
             .iter()
             .map(|image| {
                 let image = &scene.images[*image as usize];
@@ -3601,11 +4152,23 @@ fn plan_role(
             })
             .max()
             .unwrap_or(1);
+        // A power-of-two array side guarantees every image's ceil-halved mip
+        // level fits the array's floor-shifted level dimensions.
+        let side = if mip_filtering {
+            max_side.next_power_of_two()
+        } else {
+            max_side
+        };
+        let mip_levels = if mip_filtering { side.ilog2() + 1 } else { 1 };
         let bucket = buckets.len() as u32;
         for (layer, image) in images.iter().enumerate() {
             placements[*image as usize] = Some((bucket, layer as u32));
         }
-        buckets.push(PlannedBucket { side, images });
+        buckets.push(PlannedBucket {
+            side,
+            images,
+            mip_levels,
+        });
     }
     // The class list has one slot per rung and every array fills one slot.
     debug_assert!(buckets.len() <= MAX_TEXTURE_BUCKETS);
@@ -3622,8 +4185,47 @@ pub struct TextureBucketMemory {
     pub side: u32,
     /// The array's layers.
     pub layers: u32,
-    /// The array's bytes.
+    /// The array's mip levels. One in the level-zero reference mode.
+    pub mip_levels: u32,
+    /// The array's bytes across every layer and mip level.
     pub bytes: u64,
+}
+
+impl TextureBucketMemory {
+    /// The last mip level index the array holds.
+    pub fn max_level(&self) -> u32 {
+        self.mip_levels.saturating_sub(1)
+    }
+}
+
+/// The bytes one square array of `layers` layers and `mip_levels` levels keeps.
+fn mip_chain_bytes(side: u32, mip_levels: u32, layers: u32) -> u64 {
+    let mut texels = 0_u64;
+    for level in 0..mip_levels {
+        let level_side = u64::from((side >> level).max(1));
+        texels += level_side * level_side;
+    }
+    texels * 4 * u64::from(layers)
+}
+
+/// True when any scene material can emit light: its emissive colour factor
+/// and its strength are both nonzero. An emissive texture multiplies the
+/// factor, so a zero factor stays dark.
+fn scene_has_emission(scene: &Scene) -> bool {
+    scene.materials.iter().any(|material| {
+        material.emission_strength != 0.0 && material.emissive.iter().any(|channel| *channel != 0.0)
+    })
+}
+
+/// True when any material slot selects a mip-filtering mode.
+fn scene_uses_mip_filtering(scene: &Scene) -> bool {
+    scene.materials.iter().any(|material| {
+        role_textures(material, true)
+            .into_iter()
+            .chain(role_textures(material, false))
+            .flatten()
+            .any(|texture| texture.filter.uses_mips())
+    })
 }
 
 /// One colour role's array buckets and total size.
@@ -3654,14 +4256,31 @@ impl TextureMemory {
 /// The material texture arrays that a scene would upload.
 pub fn texture_memory(scene: &Scene) -> Result<TextureMemory> {
     Ok(TextureMemory {
-        base: plan_role(scene, |material| material.base_color_texture, "base colour")?.memory(),
-        metallic: plan_role(
-            scene,
-            |material| material.metallic_roughness_texture,
-            "metallic-roughness",
-        )?
-        .memory(),
+        base: plan_role(scene, true, "base colour")?.memory(),
+        metallic: plan_role(scene, false, "metallic-roughness")?.memory(),
     })
+}
+
+/// The texture references a colour role carries. The base role carries every
+/// sRGB colour map; the metallic role carries every linear data map.
+fn role_textures(material: &Material, base: bool) -> Vec<Option<MaterialTextureRef>> {
+    if base {
+        vec![
+            material.base_color_texture,
+            material.specular_color_texture,
+            material.sheen_color_texture,
+            material.emissive_texture,
+        ]
+    } else {
+        vec![
+            material.metallic_roughness_texture,
+            material.specular_texture,
+            material.transmission_texture,
+            material.coat_weight_texture,
+            material.coat_roughness_texture,
+            material.sheen_roughness_texture,
+        ]
+    }
 }
 
 /// One built texture array.
@@ -3695,22 +4314,8 @@ struct UploadedTextures {
 /// image is resampled: a source texel keeps its value and its centre.
 fn upload_textures(device: &Device, queue: &Queue, scene: &Scene) -> Result<UploadedTextures> {
     let limits = device.limits();
-    let base = upload_role(
-        device,
-        queue,
-        scene,
-        |material| material.base_color_texture,
-        TextureRole::Base,
-        &limits,
-    )?;
-    let metallic = upload_role(
-        device,
-        queue,
-        scene,
-        |material| material.metallic_roughness_texture,
-        TextureRole::Metallic,
-        &limits,
-    )?;
+    let base = upload_role(device, queue, scene, true, TextureRole::Base, &limits)?;
+    let metallic = upload_role(device, queue, scene, false, TextureRole::Metallic, &limits)?;
     // Wrapping happens in the shader, so the sampler only clamps. Filtering is
     // bilinear at level zero: the reference samplers are mag LINEAR with min
     // LINEAR_MIPMAP_LINEAR, but a bake never reads a mip, and a point shade has
@@ -3738,12 +4343,12 @@ fn upload_role(
     device: &Device,
     queue: &Queue,
     scene: &Scene,
-    slot: impl Fn(&Material) -> Option<MaterialTextureRef>,
+    base_role: bool,
     role: TextureRole,
     limits: &wgpu::Limits,
 ) -> Result<UploadedRole> {
     let label = role.label();
-    let plan = plan_role(scene, slot, label)?;
+    let plan = plan_role(scene, base_role, label)?;
     let format = role.format();
     let mut buckets = Vec::with_capacity(plan.buckets.len());
     for planned in &plan.buckets {
@@ -3762,7 +4367,7 @@ fn upload_role(
                 height: planned.side,
                 depth_or_array_layers: layers,
             },
-            mip_level_count: 1,
+            mip_level_count: planned.mip_levels,
             sample_count: 1,
             dimension: TextureDimension::D2,
             format,
@@ -3771,10 +4376,28 @@ fn upload_role(
         });
         for (layer, image) in planned.images.iter().enumerate() {
             let image = &scene.images[*image as usize];
-            match place_layer(image, planned.side) {
-                None => write_layer(queue, &texture, planned.side, layer as u32, &image.rgba),
-                Some(pixels) => {
-                    write_layer(queue, &texture, planned.side, layer as u32, &pixels);
+            let layer = layer as u32;
+            if planned.mip_levels == 1 {
+                match place_layer(image, planned.side) {
+                    None => write_mip(queue, &texture, planned.side, 0, layer, &image.rgba),
+                    Some(pixels) => write_mip(queue, &texture, planned.side, 0, layer, &pixels),
+                }
+            } else {
+                let chain = image.mip_chain(image.max_mip_level());
+                for level in 0..planned.mip_levels {
+                    let Some(mip) = chain.get(level as usize) else {
+                        break;
+                    };
+                    let level_side = (planned.side >> level).max(1);
+                    let pixels = tandoor_core::texture::pad_layer(
+                        mip.width, mip.height, &mip.rgba, level_side,
+                    );
+                    match pixels {
+                        None => write_mip(queue, &texture, level_side, level, layer, &mip.rgba),
+                        Some(padded) => {
+                            write_mip(queue, &texture, level_side, level, layer, &padded)
+                        }
+                    }
                 }
             }
         }
@@ -3818,7 +4441,7 @@ fn dummy_array(
         usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    write_layer(queue, &texture, 1, 0, &[255, 255, 255, 255]);
+    write_mip(queue, &texture, 1, 0, 0, &[255, 255, 255, 255]);
     texture.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(TextureViewDimension::D2Array),
         ..Default::default()
@@ -3852,36 +4475,7 @@ fn check_bucket_limits(
 /// same one-texel edge the sampler clamps to when the image filled the layer,
 /// so a smaller image samples at the same values for the same coordinates.
 fn place_layer(image: &TextureImage, side: u32) -> Option<Vec<u8>> {
-    let width = image.width as usize;
-    let height = image.height as usize;
-    let side = side as usize;
-    if width == side && height == side {
-        return None;
-    }
-    let mut out = vec![0_u8; side * side * 4];
-    for y in 0..height {
-        let from = y * width * 4;
-        out[y * side * 4..y * side * 4 + width * 4]
-            .copy_from_slice(&image.rgba[from..from + width * 4]);
-    }
-    // The tap a bilinear filter takes past the right edge repeats the last
-    // column; past the bottom edge it repeats the last row. The corner is the
-    // last texel on both axes.
-    if width < side {
-        for y in 0..height {
-            let from = (y * width + width - 1) * 4;
-            let to = (y * side + width) * 4;
-            out[to..to + 4].copy_from_slice(&image.rgba[from..from + 4]);
-        }
-    }
-    if height < side {
-        for x in 0..=width.min(side - 1) {
-            let source = (height - 1) * width + x.min(width - 1);
-            let to = (height * side + x) * 4;
-            out[to..to + 4].copy_from_slice(&image.rgba[source * 4..source * 4 + 4]);
-        }
-    }
-    Some(out)
+    tandoor_core::texture::pad_layer(image.width, image.height, &image.rgba, side)
 }
 
 /// An image's rectangle in its bucket, as origin and size in layer fractions.
@@ -3894,12 +4488,19 @@ fn texture_rect(image: &TextureImage, side: u32) -> [f32; 4] {
     ]
 }
 
-/// Write one square layer of RGBA bytes into an array texture.
-fn write_layer(queue: &Queue, texture: &wgpu::Texture, side: u32, layer: u32, pixels: &[u8]) {
+/// Write one square mip level of RGBA bytes into an array texture layer.
+fn write_mip(
+    queue: &Queue,
+    texture: &wgpu::Texture,
+    side: u32,
+    mip_level: u32,
+    layer: u32,
+    pixels: &[u8],
+) {
     queue.write_texture(
         TexelCopyTextureInfo {
             texture,
-            mip_level: 0,
+            mip_level,
             origin: Origin3d {
                 x: 0,
                 y: 0,
@@ -3921,19 +4522,64 @@ fn write_layer(queue: &Queue, texture: &wgpu::Texture, side: u32, layer: u32, pi
     );
 }
 
+/// One material texture role's image placements and bucket sides, as the
+/// material record builder reads them.
+struct RoleLayout {
+    placements: Vec<Option<(u32, u32)>>,
+    bucket_sides: Vec<u32>,
+}
+
+impl RoleLayout {
+    /// The layout of an uploaded role.
+    fn from_uploaded(role: &UploadedRole) -> Self {
+        Self {
+            placements: role.placements.clone(),
+            bucket_sides: role.buckets.iter().map(|bucket| bucket.side).collect(),
+        }
+    }
+}
+
 /// Build the GPU's material records from the shared material model.
 fn material_records(scene: &Scene, textures: &UploadedTextures) -> Vec<GpuMaterial> {
+    material_records_for(
+        scene,
+        &RoleLayout::from_uploaded(&textures.base),
+        &RoleLayout::from_uploaded(&textures.metallic),
+    )
+}
+
+/// Build the GPU's material records from the two roles' layouts.
+fn material_records_for(
+    scene: &Scene,
+    base_role: &RoleLayout,
+    metallic_role: &RoleLayout,
+) -> Vec<GpuMaterial> {
     scene
         .materials
         .iter()
         .map(|material| {
             let (base_layer, base_bucket, base_rect) =
-                texture_record(scene, &textures.base, material.base_color_texture);
-            let (metallic_layer, metallic_bucket, metallic_rect) = texture_record(
-                scene,
-                &textures.metallic,
-                material.metallic_roughness_texture,
-            );
+                texture_record(scene, base_role, material.base_color_texture);
+            let (metallic_layer, metallic_bucket, metallic_rect) =
+                texture_record(scene, metallic_role, material.metallic_roughness_texture);
+            let (emissive_meta, emissive_xform, emissive_scale) =
+                slot_record(scene, base_role, material.emissive_texture);
+            let (specular_color_meta, specular_color_xform, specular_color_scale) =
+                slot_record(scene, base_role, material.specular_color_texture);
+            let (specular_meta, specular_xform, specular_scale) =
+                slot_record(scene, metallic_role, material.specular_texture);
+            let (transmission_meta, transmission_xform, transmission_scale) =
+                slot_record(scene, metallic_role, material.transmission_texture);
+            let (coat_weight_meta, coat_weight_xform, coat_weight_scale) =
+                slot_record(scene, metallic_role, material.coat_weight_texture);
+            let (coat_roughness_meta, coat_roughness_xform, coat_roughness_scale) =
+                slot_record(scene, metallic_role, material.coat_roughness_texture);
+            let (sheen_color_meta, sheen_color_xform, sheen_color_scale) =
+                slot_record(scene, base_role, material.sheen_color_texture);
+            let (sheen_roughness_meta, sheen_roughness_xform, sheen_roughness_scale) =
+                slot_record(scene, metallic_role, material.sheen_roughness_texture);
+            let normal = material.normal.unwrap_or([0.0; 3]);
+            let coat_normal = material.coat_normal.unwrap_or([0.0; 3]);
             GpuMaterial {
                 base: [
                     material.base_color[0],
@@ -3971,15 +4617,148 @@ fn material_records(scene: &Scene, textures: &UploadedTextures) -> Vec<GpuMateri
                     material.base_color_alpha,
                     material.ior,
                 ],
+                filter_mode: [
+                    material
+                        .base_color_texture
+                        .map_or(TextureFilter::Level0EncodedBilinear.code(), |texture| {
+                            texture.filter.code()
+                        }),
+                    material
+                        .metallic_roughness_texture
+                        .map_or(TextureFilter::Level0EncodedBilinear.code(), |texture| {
+                            texture.filter.code()
+                        }),
+                    0,
+                    0,
+                ],
+                spec: [
+                    material.specular_tint[0],
+                    material.specular_tint[1],
+                    material.specular_tint[2],
+                    material.diffuse_roughness,
+                ],
+                general: [
+                    material.anisotropic,
+                    material.anisotropic_rotation,
+                    material.transmission_weight,
+                    if material.thin_wall { 1.0 } else { 0.0 },
+                ],
+                dispersion: [
+                    material.transmission_dispersion_scale,
+                    material.transmission_dispersion_abbe,
+                    material.subsurface_weight,
+                    material.subsurface_scale,
+                ],
+                subsurface: [
+                    material.subsurface_radius[0],
+                    material.subsurface_radius[1],
+                    material.subsurface_radius[2],
+                    material.subsurface_anisotropy,
+                ],
+                subsurface_params: [
+                    material.subsurface_ior,
+                    subsurface_method_code(material.subsurface_method),
+                    material.coat_weight,
+                    material.coat_roughness,
+                ],
+                coat: [
+                    material.coat_ior,
+                    material.coat_tint[0],
+                    material.coat_tint[1],
+                    material.coat_tint[2],
+                ],
+                sheen: [
+                    material.sheen_weight,
+                    material.sheen_roughness,
+                    material.sheen_tint[0],
+                    material.sheen_tint[1],
+                ],
+                sheen2: [
+                    material.sheen_tint[2],
+                    material.thin_film_thickness,
+                    material.thin_film_ior,
+                    material.emission_strength,
+                ],
+                normal: [normal[0], normal[1], normal[2], md(normal)],
+                coat_normal: [
+                    coat_normal[0],
+                    coat_normal[1],
+                    coat_normal[2],
+                    md(coat_normal),
+                ],
+                emissive_meta,
+                emissive_xform,
+                emissive_scale,
+                specular_meta,
+                specular_xform,
+                specular_scale,
+                specular_color_meta,
+                specular_color_xform,
+                specular_color_scale,
+                transmission_meta,
+                transmission_xform,
+                transmission_scale,
+                coat_weight_meta,
+                coat_weight_xform,
+                coat_weight_scale,
+                coat_roughness_meta,
+                coat_roughness_xform,
+                coat_roughness_scale,
+                sheen_color_meta,
+                sheen_color_xform,
+                sheen_color_scale,
+                sheen_roughness_meta,
+                sheen_roughness_xform,
+                sheen_roughness_scale,
             }
         })
         .collect()
 }
 
+/// The numerical code of a subsurface method.
+fn subsurface_method_code(method: tandoor_core::closure::SubsurfaceMethod) -> f32 {
+    use tandoor_core::closure::SubsurfaceMethod;
+    match method {
+        SubsurfaceMethod::RandomWalk => 0.0,
+        SubsurfaceMethod::Burley => 1.0,
+        SubsurfaceMethod::RandomWalkLegacy => 2.0,
+        SubsurfaceMethod::RandomWalkSkin => 3.0,
+    }
+}
+
+/// A normal override's valid flag.
+fn md(normal: [f32; 3]) -> f32 {
+    if length3(normal) > 0.0 { 1.0 } else { 0.0 }
+}
+
+/// The length of a three-component vector.
+fn length3(v: [f32; 3]) -> f32 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+/// One extra texture slot's metadata, transform and scale with rectangle size.
+fn slot_record(
+    scene: &Scene,
+    role: &RoleLayout,
+    texture: Option<MaterialTextureRef>,
+) -> ([u32; 4], [f32; 4], [f32; 4]) {
+    let (layer, bucket, rect) = texture_record(scene, role, texture);
+    let xform = transform_record(texture);
+    let scale = scale_record(texture);
+    let filter = texture.map_or(TextureFilter::Level0EncodedBilinear.code(), |texture| {
+        texture.filter.code()
+    });
+    (
+        [layer, bucket, pack_wrap(texture), filter],
+        xform,
+        [scale[0], scale[1], rect[2], rect[3]],
+    )
+}
+
 /// One material texture's layer, bucket and rectangle.
 fn texture_record(
     scene: &Scene,
-    role: &UploadedRole,
+    role: &RoleLayout,
     texture: Option<MaterialTextureRef>,
 ) -> (u32, u32, [f32; 4]) {
     let Some(texture) = texture else {
@@ -3988,7 +4767,7 @@ fn texture_record(
     let Some((bucket, layer)) = role.placements[texture.image as usize] else {
         return (NO_TEXTURE, 0, [0.0, 0.0, 1.0, 1.0]);
     };
-    let side = role.buckets[bucket as usize].side;
+    let side = role.bucket_sides[bucket as usize];
     (
         layer,
         bucket,
@@ -4191,6 +4970,247 @@ fn read_values<T: Pod>(device: &Device, buffer: &Buffer, bytes: u64) -> Result<V
 
 #[cfg(test)]
 mod tests {
+    /// The shader source parses and validates on the CPU for both trace paths.
+    #[test]
+    fn the_shader_source_parses_and_validates_for_both_paths() {
+        for software in [false, true] {
+            let source = shader_source(software);
+            let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|error| {
+                panic!(
+                    "the {} shader does not parse: {error}",
+                    if software { "software" } else { "hardware" }
+                )
+            });
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator.validate(&module).unwrap_or_else(|error| {
+                panic!(
+                    "the {} shader does not validate: {error:?}",
+                    if software { "software" } else { "hardware" }
+                )
+            });
+        }
+    }
+
+    /// The shader's fixed layer array holds every layer the CPU closure can
+    /// build, including the fullest optional stack.
+    #[test]
+    fn the_general_closure_layer_capacity_matches_its_maximum_stack() {
+        let max = 9;
+        let expected = format!("layers: array<GeneralLobe, {max}>,");
+        for software in [false, true] {
+            let source = shader_source(software);
+            assert!(
+                source.contains(&expected),
+                "the {} shader layer array matches the CPU maximum {max}",
+                if software { "software" } else { "hardware" }
+            );
+        }
+    }
+
+    #[test]
+    fn a_scene_selects_the_features_its_materials_use() {
+        let mut material = GpuMaterial::zeroed();
+        material.spec = [1.0, 1.0, 1.0, 0.0];
+        material.texture = [NO_TEXTURE, NO_TEXTURE, 0, 0];
+        for meta in [
+            &mut material.emissive_meta,
+            &mut material.specular_meta,
+            &mut material.specular_color_meta,
+            &mut material.transmission_meta,
+            &mut material.coat_weight_meta,
+            &mut material.coat_roughness_meta,
+            &mut material.sheen_color_meta,
+            &mut material.sheen_roughness_meta,
+        ] {
+            meta[0] = NO_TEXTURE;
+        }
+        let none = ShaderFeatures::from_materials(std::slice::from_ref(&material));
+        assert!(!none.general && !none.textures);
+
+        let mut coat = material;
+        coat.subsurface_params[2] = 0.5;
+        let coat_features = ShaderFeatures::from_materials(std::slice::from_ref(&coat));
+        assert!(coat_features.general && coat_features.coat);
+        assert!(!coat_features.transmission);
+
+        let mut glass = material;
+        glass.general[2] = 1.0;
+        glass.dispersion[0] = 0.5;
+        let glass_features = ShaderFeatures::from_materials(std::slice::from_ref(&glass));
+        assert!(glass_features.general && glass_features.transmission);
+        assert!(glass_features.dispersion);
+
+        let mut skin = material;
+        skin.dispersion[2] = 0.5;
+        skin.subsurface_params[1] = 1.0;
+        let skin_features = ShaderFeatures::from_materials(std::slice::from_ref(&skin));
+        assert!(skin_features.subsurface && skin_features.subsurface_disk);
+
+        let mut textured = material;
+        textured.texture[0] = 0;
+        let textured_features = ShaderFeatures::from_materials(std::slice::from_ref(&textured));
+        assert!(textured_features.textures && !textured_features.general);
+        assert_eq!(textured_features.filter_modes, 1 << 0);
+    }
+
+    #[test]
+    fn every_feature_selection_validates() {
+        let mut profiles = vec![ShaderFeatures::default(), ShaderFeatures::all()];
+        for field in [
+            "general",
+            "sheen",
+            "anisotropy",
+            "coat",
+            "transmission",
+            "dispersion",
+            "subsurface",
+            "subsurface_disk",
+            "thin_film",
+            "textures",
+            "mip_filtering",
+            "debug",
+            "general_metal",
+            "diffuse_roughness",
+            "thin_wall",
+            "extra_slots",
+            "alpha",
+            "single_light",
+            "light_sphere",
+            "light_rectangle",
+            "light_delta",
+            "finite_lights",
+            "shadows",
+            "subsurface_scalar",
+            "subsurface_skin",
+            "batched",
+            "coat_tint",
+            "general_alpha",
+        ] {
+            let mut single = ShaderFeatures::default();
+            match field {
+                "general" => single.general = true,
+                "sheen" => single.sheen = true,
+                "anisotropy" => single.anisotropy = true,
+                "coat" => single.coat = true,
+                "transmission" => single.transmission = true,
+                "dispersion" => single.dispersion = true,
+                "subsurface" => single.subsurface = true,
+                "subsurface_disk" => single.subsurface_disk = true,
+                "thin_film" => single.thin_film = true,
+                "textures" => single.textures = true,
+                "mip_filtering" => single.mip_filtering = true,
+                "debug" => single.debug = true,
+                "general_metal" => single.general_metal = true,
+                "diffuse_roughness" => single.diffuse_roughness = true,
+                "thin_wall" => single.thin_wall = true,
+                "extra_slots" => single.extra_slots = true,
+                "alpha" => single.alpha = true,
+                "single_light" => single.single_light = true,
+                "light_sphere" => single.light_sphere = true,
+                "light_rectangle" => single.light_rectangle = true,
+                "light_delta" => single.light_delta = true,
+                "finite_lights" => single.finite_lights = true,
+                "shadows" => single.shadows = true,
+                "subsurface_scalar" => single.subsurface_scalar = true,
+                "subsurface_skin" => single.subsurface_skin = true,
+                "batched" => single.batched = true,
+                "coat_tint" => single.coat_tint = true,
+                "general_alpha" => single.general_alpha = true,
+                _ => unreachable!(),
+            }
+            profiles.push(single);
+        }
+        for filter_bits in [0u32, 1, 0b0010, 0b0100, 0b1000, 0b1111] {
+            for buckets in [0u8, 1, 0b1010_1010, 0xFF] {
+                profiles.push(ShaderFeatures {
+                    general: true,
+                    textures: true,
+                    filter_modes: filter_bits,
+                    buckets,
+                    alpha: true,
+                    extra_slots: true,
+                    mip_filtering: filter_bits & 0b0110 != 0,
+                    ..ShaderFeatures::default()
+                });
+            }
+        }
+        profiles.push(ShaderFeatures {
+            general: true,
+            textures: true,
+            filter_modes: 0b0001,
+            buckets: 1,
+            alpha: true,
+            light_sphere: true,
+            light_rectangle: true,
+            light_delta: true,
+            finite_lights: true,
+            shadows: true,
+            ..ShaderFeatures::default()
+        });
+        profiles.push(ShaderFeatures {
+            single_light: true,
+            light_sphere: true,
+            light_rectangle: true,
+            light_delta: true,
+            finite_lights: true,
+            shadows: true,
+            ..ShaderFeatures::default()
+        });
+        profiles.push(ShaderFeatures {
+            general: true,
+            general_alpha: true,
+            general_metal: true,
+            coat: true,
+            coat_tint: true,
+            sheen: true,
+            anisotropy: true,
+            transmission: true,
+            thin_wall: true,
+            dispersion: true,
+            subsurface: true,
+            subsurface_disk: true,
+            subsurface_scalar: true,
+            subsurface_skin: true,
+            thin_film: true,
+            diffuse_roughness: true,
+            textures: true,
+            filter_modes: 0b1111,
+            buckets: 0xFF,
+            mip_filtering: true,
+            extra_slots: true,
+            alpha: true,
+            batched: true,
+            debug: true,
+            ..ShaderFeatures::default()
+        });
+        for software in [false, true] {
+            let source = shader_variant_source(software);
+            for features in &profiles {
+                let selected = select_shader_features(&source, *features);
+                assert!(!selected.contains("// #if"), "every directive is removed");
+                let module = naga::front::wgsl::parse_str(&selected).unwrap_or_else(|error| {
+                    panic!(
+                        "a {} shader feature selection does not parse: {error}",
+                        if software { "software" } else { "hardware" }
+                    )
+                });
+                let mut validator = naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                );
+                validator.validate(&module).unwrap_or_else(|error| {
+                    panic!(
+                        "a {} shader feature selection does not validate: {error:?}",
+                        if software { "software" } else { "hardware" }
+                    )
+                });
+            }
+        }
+    }
+
     use super::*;
     use tandoor_core::raster::Triangle;
     use tandoor_core::scene::AlphaMode;
@@ -4277,6 +5297,122 @@ mod tests {
             ),
             ("alpha", std::mem::offset_of!(GpuMaterial, alpha)),
             ("buckets", std::mem::offset_of!(GpuMaterial, buckets)),
+            (
+                "filter_mode",
+                std::mem::offset_of!(GpuMaterial, filter_mode),
+            ),
+            ("spec", std::mem::offset_of!(GpuMaterial, spec)),
+            ("general", std::mem::offset_of!(GpuMaterial, general)),
+            ("dispersion", std::mem::offset_of!(GpuMaterial, dispersion)),
+            ("subsurface", std::mem::offset_of!(GpuMaterial, subsurface)),
+            (
+                "subsurface_params",
+                std::mem::offset_of!(GpuMaterial, subsurface_params),
+            ),
+            ("coat", std::mem::offset_of!(GpuMaterial, coat)),
+            ("sheen", std::mem::offset_of!(GpuMaterial, sheen)),
+            ("sheen2", std::mem::offset_of!(GpuMaterial, sheen2)),
+            ("normal", std::mem::offset_of!(GpuMaterial, normal)),
+            (
+                "coat_normal",
+                std::mem::offset_of!(GpuMaterial, coat_normal),
+            ),
+            (
+                "emissive_meta",
+                std::mem::offset_of!(GpuMaterial, emissive_meta),
+            ),
+            (
+                "emissive_xform",
+                std::mem::offset_of!(GpuMaterial, emissive_xform),
+            ),
+            (
+                "emissive_scale",
+                std::mem::offset_of!(GpuMaterial, emissive_scale),
+            ),
+            (
+                "specular_meta",
+                std::mem::offset_of!(GpuMaterial, specular_meta),
+            ),
+            (
+                "specular_xform",
+                std::mem::offset_of!(GpuMaterial, specular_xform),
+            ),
+            (
+                "specular_scale",
+                std::mem::offset_of!(GpuMaterial, specular_scale),
+            ),
+            (
+                "specular_color_meta",
+                std::mem::offset_of!(GpuMaterial, specular_color_meta),
+            ),
+            (
+                "specular_color_xform",
+                std::mem::offset_of!(GpuMaterial, specular_color_xform),
+            ),
+            (
+                "specular_color_scale",
+                std::mem::offset_of!(GpuMaterial, specular_color_scale),
+            ),
+            (
+                "transmission_meta",
+                std::mem::offset_of!(GpuMaterial, transmission_meta),
+            ),
+            (
+                "transmission_xform",
+                std::mem::offset_of!(GpuMaterial, transmission_xform),
+            ),
+            (
+                "transmission_scale",
+                std::mem::offset_of!(GpuMaterial, transmission_scale),
+            ),
+            (
+                "coat_weight_meta",
+                std::mem::offset_of!(GpuMaterial, coat_weight_meta),
+            ),
+            (
+                "coat_weight_xform",
+                std::mem::offset_of!(GpuMaterial, coat_weight_xform),
+            ),
+            (
+                "coat_weight_scale",
+                std::mem::offset_of!(GpuMaterial, coat_weight_scale),
+            ),
+            (
+                "coat_roughness_meta",
+                std::mem::offset_of!(GpuMaterial, coat_roughness_meta),
+            ),
+            (
+                "coat_roughness_xform",
+                std::mem::offset_of!(GpuMaterial, coat_roughness_xform),
+            ),
+            (
+                "coat_roughness_scale",
+                std::mem::offset_of!(GpuMaterial, coat_roughness_scale),
+            ),
+            (
+                "sheen_color_meta",
+                std::mem::offset_of!(GpuMaterial, sheen_color_meta),
+            ),
+            (
+                "sheen_color_xform",
+                std::mem::offset_of!(GpuMaterial, sheen_color_xform),
+            ),
+            (
+                "sheen_color_scale",
+                std::mem::offset_of!(GpuMaterial, sheen_color_scale),
+            ),
+            (
+                "sheen_roughness_meta",
+                std::mem::offset_of!(GpuMaterial, sheen_roughness_meta),
+            ),
+            (
+                "sheen_roughness_xform",
+                std::mem::offset_of!(GpuMaterial, sheen_roughness_xform),
+            ),
+            (
+                "sheen_roughness_scale",
+                std::mem::offset_of!(GpuMaterial, sheen_roughness_scale),
+            ),
         ];
         assert_eq!(
             shader.len(),
@@ -4308,10 +5444,12 @@ mod tests {
     #[test]
     fn the_closure_tables_match_the_shader_offsets() {
         use tandoor_core::closure::{
-            CLOSURE_TABLE_FLOATS, TABLE_GGX_E_AVG_OFFSET, TABLE_GGX_E_OFFSET,
-            TABLE_GGX_GEN_SCHLICK_IOR_S_OFFSET, TABLE_GGX_GEN_SCHLICK_S_OFFSET,
-            closure_table_values, ggx_average_reflectance, ggx_dielectric_interpolation,
-            ggx_directional_reflectance, ggx_metal_interpolation,
+            CLOSURE_TABLE_FLOATS, TABLE_CIE_COLOR_MATCH_OFFSET, TABLE_CIE_D65_SPD_OFFSET,
+            TABLE_GGX_E_AVG_OFFSET, TABLE_GGX_E_OFFSET, TABLE_GGX_GEN_SCHLICK_IOR_S_OFFSET,
+            TABLE_GGX_GEN_SCHLICK_S_OFFSET, TABLE_GGX_GLASS_E_AVG_OFFSET, TABLE_GGX_GLASS_E_OFFSET,
+            TABLE_GGX_GLASS_INV_E_AVG_OFFSET, TABLE_GGX_GLASS_INV_E_OFFSET, TABLE_SHEEN_LTC_OFFSET,
+            TABLE_THIN_FILM_CMF_OFFSET, closure_table_values, ggx_average_reflectance,
+            ggx_dielectric_interpolation, ggx_directional_reflectance, ggx_metal_interpolation,
         };
         let values = closure_table_values();
         assert_eq!(values.len(), CLOSURE_TABLE_FLOATS);
@@ -4327,6 +5465,17 @@ mod tests {
                 "TABLE_GGX_GEN_SCHLICK_S_OFFSET",
                 TABLE_GGX_GEN_SCHLICK_S_OFFSET,
             ),
+            ("TABLE_GGX_GLASS_E_OFFSET", TABLE_GGX_GLASS_E_OFFSET),
+            ("TABLE_GGX_GLASS_E_AVG_OFFSET", TABLE_GGX_GLASS_E_AVG_OFFSET),
+            ("TABLE_GGX_GLASS_INV_E_OFFSET", TABLE_GGX_GLASS_INV_E_OFFSET),
+            (
+                "TABLE_GGX_GLASS_INV_E_AVG_OFFSET",
+                TABLE_GGX_GLASS_INV_E_AVG_OFFSET,
+            ),
+            ("TABLE_SHEEN_LTC_OFFSET", TABLE_SHEEN_LTC_OFFSET),
+            ("TABLE_THIN_FILM_CMF_OFFSET", TABLE_THIN_FILM_CMF_OFFSET),
+            ("TABLE_CIE_COLOR_MATCH_OFFSET", TABLE_CIE_COLOR_MATCH_OFFSET),
+            ("TABLE_CIE_D65_SPD_OFFSET", TABLE_CIE_D65_SPD_OFFSET),
         ] {
             let declaration = format!("const {name}: u32 = {expected}u;");
             assert!(
@@ -4354,6 +5503,48 @@ mod tests {
         assert!((ggx_average_reflectance(1.0) - 0.409_137).abs() < 2e-6);
         assert!((ggx_dielectric_interpolation(1.0, 1.0, 1.5) - 0.001_382_315).abs() < 2e-6);
         assert!((ggx_metal_interpolation(1.0, 1.0) - 0.000_172).abs() < 2e-6);
+        assert!(
+            (values[TABLE_CIE_COLOR_MATCH_OFFSET] - 0.0014).abs() < 1e-6,
+            "the CIE colour-matching table starts at 380 nm"
+        );
+        assert!(
+            (values[TABLE_CIE_D65_SPD_OFFSET] - 49.9755).abs() < 1e-4,
+            "the D65 table starts at 380 nm"
+        );
+        assert!(
+            (values[TABLE_THIN_FILM_CMF_OFFSET] - 1.0).abs() < 1e-5,
+            "the normalized thin-film table starts at its first entry"
+        );
+    }
+
+    /// The path sampler uses the Cycles blue-noise-pure coordinates and slots.
+    #[test]
+    fn the_shader_path_sampler_uses_the_cycles_slots() {
+        for software in [false, true] {
+            let source = shader_source(software);
+            for needle in [
+                "let film_y = height - 1u - page_y;",
+                "let primary_direction = path_rng_3d(rng.index, PRNG_BOUNCE_NUM + PRNG_SURFACE_BSDF);",
+                "let exit_direction = path_rng_3d(",
+                "rng.offset + 2u * PRNG_BOUNCE_NUM,",
+                "rng.offset = exit_rng.offset;",
+                "hash_uint3(rng.pixel ^ 0x68bc21ebu, rng.offset, rng.sample)",
+                "lcg_state = lcg_state * 1103515245u + 12345u;",
+                "let offset = vec2f(pixel_filter.x, 1.0 - pixel_filter.y);",
+                "pixel_filter = hash_float2_to_float2(pixel_filter);",
+                "gsample_cos_hemisphere(",
+            ] {
+                assert!(
+                    source.contains(needle),
+                    "the shader must contain {needle:?} for the {} path",
+                    if software { "software" } else { "hardware" }
+                );
+            }
+            assert!(
+                !source.contains("fn cosine_hemisphere("),
+                "the polar cosine helper must not remain"
+            );
+        }
     }
 
     /// A dropped command names the batch that dropped it.
@@ -4729,10 +5920,13 @@ mod tests {
                     uv_set: 0,
                     wrap: [WrapMode::Repeat; 2],
                     transform: TextureTransform::default(),
+                    filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
                 }),
                 metallic_roughness_texture: None,
                 specular_factor: 1.0,
                 ior: 1.5,
+
+                ..Material::default()
             })
             .collect();
         Scene {
@@ -4746,12 +5940,7 @@ mod tests {
     #[test]
     fn a_shared_image_holds_one_layer() {
         let scene = scene_with_base_images(vec![striped(4, 2), striped(8, 4)], &[0, 0, 1]);
-        let plan = plan_role(
-            &scene,
-            |material| material.base_color_texture,
-            "base colour",
-        )
-        .expect("the images sit on the ladder");
+        let plan = plan_role(&scene, true, "base colour").expect("the images sit on the ladder");
         assert_eq!(
             plan.placements,
             vec![Some((0, 0)), Some((0, 1))],
@@ -4775,13 +5964,9 @@ mod tests {
             rgba: vec![0; 4],
         };
         let scene = scene_with_base_images(vec![huge], &[0]);
-        let error = plan_role(
-            &scene,
-            |material| material.base_color_texture,
-            "base colour",
-        )
-        .expect_err("no ladder class can hold the image without resampling")
-        .to_string();
+        let error = plan_role(&scene, true, "base colour")
+            .expect_err("no ladder class can hold the image without resampling")
+            .to_string();
         assert!(error.contains("huge"), "{error}");
         assert!(error.contains("20000"), "{error}");
         assert!(error.contains("16384"), "{error}");
@@ -4834,6 +6019,7 @@ mod tests {
                 buckets: vec![TextureBucketMemory {
                     side: 4096,
                     layers: 128,
+                    mip_levels: 1,
                     bytes: 8 * gib,
                 }],
                 bytes: 8 * gib,
@@ -4842,6 +6028,7 @@ mod tests {
                 buckets: vec![TextureBucketMemory {
                     side: 128,
                     layers: 127,
+                    mip_levels: 1,
                     bytes: gib,
                 }],
                 bytes: gib,
@@ -4886,7 +6073,7 @@ mod tests {
         }
     }
 
-    fn ambiguous_set(triangles: Vec<Triangle>) -> Vec<bool> {
+    fn tie_sets(triangles: Vec<Triangle>) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
         let raster = Rasterised {
             width: 1,
             height: 1,
@@ -4907,7 +6094,11 @@ mod tests {
             .map(|triangle| triangle.positions)
             .collect();
         let bvh = Bvh::build(&positions);
-        ambiguous_triangles(&raster, &bvh)
+        tie_triangle_flags(&raster, &bvh)
+    }
+
+    fn ambiguous_set(triangles: Vec<Triangle>) -> Vec<bool> {
+        tie_sets(triangles).0
     }
 
     #[test]
@@ -4926,6 +6117,75 @@ mod tests {
             raster_triangle(0, [[0.05, 0.05, 0.0], [0.3, 0.05, 0.0], [0.05, 0.3, 0.0]]),
         ]);
         assert_eq!(flagged, vec![true, true]);
+    }
+
+    #[test]
+    fn coincident_coplanar_sheets_are_flagged_for_shadow_ties() {
+        let inner = [
+            [-1.2_f32, 1.0, 1.2],
+            [1.2, 1.0, 1.2],
+            [-1.2, 1.0, -1.2],
+            [1.2, 1.0, -1.2],
+        ];
+        let outer = [
+            [-1.3_f32, 1.0, 1.3],
+            [1.3, 1.0, 1.3],
+            [-1.3, 1.0, -1.3],
+            [1.3, 1.0, -1.3],
+        ];
+        let triangle = |corners: &[[f32; 3]; 4], ids: [usize; 3]| {
+            raster_triangle(0, [corners[ids[0]], corners[ids[1]], corners[ids[2]]])
+        };
+        let (ambiguous, coplanar, duplicate) = tie_sets(vec![
+            triangle(&inner, [0, 2, 1]),
+            triangle(&inner, [1, 2, 3]),
+            triangle(&outer, [0, 2, 3]),
+            triangle(&outer, [0, 3, 1]),
+        ]);
+        assert_eq!(ambiguous, vec![true; 4]);
+        assert_eq!(coplanar, vec![true; 4]);
+        assert_eq!(duplicate, vec![false; 4]);
+    }
+
+    #[test]
+    fn shared_vertex_coplanar_neighbours_are_not_shadow_ties() {
+        let corners = [
+            [-1.2_f32, 1.0, 1.2],
+            [1.2, 1.0, 1.2],
+            [-1.2, 1.0, -1.2],
+            [1.2, 1.0, -1.2],
+        ];
+        let triangle = |ids: [usize; 3]| {
+            raster_triangle(0, [corners[ids[0]], corners[ids[1]], corners[ids[2]]])
+        };
+        // The two halves of one square share the diagonal corners and an edge
+        // but cover no common area.
+        let (ambiguous, coplanar, duplicate) =
+            tie_sets(vec![triangle([0, 2, 1]), triangle([1, 2, 3])]);
+        assert_eq!(ambiguous, vec![false, false]);
+        assert_eq!(coplanar, vec![false, false]);
+        assert_eq!(duplicate, vec![false, false]);
+    }
+
+    #[test]
+    fn overlapping_shared_vertex_coplanar_sheets_are_flagged_for_shadow_ties() {
+        let first = [[0.0_f32, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0]];
+        let second = [[0.0_f32, 1.0, 0.0], [1.0, 1.0, 0.5], [0.5, 1.0, 1.0]];
+        let (ambiguous, coplanar, duplicate) =
+            tie_sets(vec![raster_triangle(1, first), raster_triangle(2, second)]);
+        assert_eq!(ambiguous, vec![true, true]);
+        assert_eq!(coplanar, vec![true, true]);
+        assert_eq!(duplicate, vec![false, false]);
+    }
+
+    #[test]
+    fn repeated_triangles_are_flagged_for_duplicate_collapse() {
+        let first = raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let second = raster_triangle(1, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let (ambiguous, coplanar, duplicate) = tie_sets(vec![first, second]);
+        assert_eq!(ambiguous, vec![false, false]);
+        assert_eq!(coplanar, vec![false, false]);
+        assert_eq!(duplicate, vec![false, true]);
     }
 
     #[test]
@@ -5146,6 +6406,18 @@ mod tests {
     }
 
     #[test]
+    fn a_crossing_inside_the_shared_corner_tolerance_is_not_ambiguous() {
+        // The contact lies within the seam tolerance of the shared corner, so
+        // the scanner treats the pair as adjacency; the tie window resolves
+        // the hit.
+        let flagged = ambiguous_set(vec![
+            raster_triangle(0, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            raster_triangle(0, [[0.0, 0.0, 0.0], [5e-7, 5e-7, 1.0], [5e-7, -5e-7, -1.0]]),
+        ]);
+        assert_eq!(flagged, vec![false, false]);
+    }
+
+    #[test]
     fn a_gate_room_corner_offset_crossing_is_ambiguous() {
         // A fourteen-metre room gives a face tolerance of 1.4 mm and a seam
         // tolerance of 14 um; a 0.3 mm corner offset is not a shared fan, so
@@ -5187,5 +6459,307 @@ mod tests {
             raster_triangle(0, [[0.0, 0.0, 0.0], [1e-7, 0.0, 0.0], [0.0, 1e-7, 0.0]]),
         ]);
         assert_eq!(flagged, vec![false, false]);
+    }
+    fn filtered_scene(image: TextureImage, filter: TextureFilter) -> Scene {
+        Scene {
+            meshes: Vec::new(),
+            materials: vec![Material {
+                name: "filtered".to_owned(),
+                base_color: [1.0; 3],
+                base_color_alpha: 1.0,
+                metallic: 0.0,
+                roughness: 1.0,
+                emissive: [0.0; 3],
+                alpha_mode: tandoor_core::scene::AlphaMode::Opaque,
+                alpha_cutoff: 0.5,
+                base_color_texture: Some(MaterialTextureRef {
+                    image: 0,
+                    uv_set: 0,
+                    wrap: [WrapMode::Repeat; 2],
+                    transform: TextureTransform::default(),
+                    filter,
+                }),
+                metallic_roughness_texture: None,
+                specular_factor: 1.0,
+                ior: 1.5,
+                ..Material::default()
+            }],
+            images: vec![image],
+            triangle_count: 0,
+        }
+    }
+
+    #[test]
+    fn the_memory_report_adds_the_mip_chain_and_rounds_the_bucket_side() {
+        let square = TextureImage {
+            name: "square".to_owned(),
+            width: 16,
+            height: 16,
+            rgba: vec![0; 16 * 16 * 4],
+        };
+        let level_zero = texture_memory(&filtered_scene(
+            square.clone(),
+            TextureFilter::Level0EncodedBilinear,
+        ))
+        .expect("level-zero memory");
+        let bucket = &level_zero.base.buckets[0];
+        assert_eq!(bucket.side, 16);
+        assert_eq!(bucket.mip_levels, 1);
+        assert_eq!(bucket.max_level(), 0);
+        assert_eq!(bucket.bytes, 16 * 16 * 4);
+        assert!(!scene_uses_mip_filtering(&filtered_scene(
+            square.clone(),
+            TextureFilter::Nearest,
+        )));
+
+        for filter in [TextureFilter::Trilinear, TextureFilter::Anisotropic] {
+            let scene = filtered_scene(square.clone(), filter);
+            assert!(scene_uses_mip_filtering(&scene));
+            let memory = texture_memory(&scene).expect("mip memory");
+            let bucket = &memory.base.buckets[0];
+            assert_eq!(bucket.side, 16);
+            assert_eq!(bucket.mip_levels, 5);
+            assert_eq!(bucket.max_level(), 4);
+            assert_eq!(bucket.bytes, (256 + 64 + 16 + 4 + 1) * 4);
+            assert!(memory.bytes() > level_zero.bytes());
+        }
+
+        // A non-power-of-two side rounds up to the next power of two so the
+        // ceil-halved image levels fit the array's floor-shifted mip levels.
+        let odd = TextureImage {
+            name: "odd".to_owned(),
+            width: 6,
+            height: 6,
+            rgba: vec![0; 6 * 6 * 4],
+        };
+        let level_zero_odd = texture_memory(&filtered_scene(
+            odd.clone(),
+            TextureFilter::Level0EncodedBilinear,
+        ))
+        .expect("odd level zero");
+        assert_eq!(level_zero_odd.base.buckets[0].side, 6);
+        assert_eq!(level_zero_odd.base.buckets[0].bytes, 6 * 6 * 4);
+        let mip_odd =
+            texture_memory(&filtered_scene(odd, TextureFilter::Trilinear)).expect("odd mip");
+        let bucket = &mip_odd.base.buckets[0];
+        assert_eq!(bucket.side, 8);
+        assert_eq!(bucket.mip_levels, 4);
+        assert_eq!(bucket.bytes, (64 + 16 + 4 + 1) * 4);
+    }
+
+    #[test]
+    fn each_extra_texture_slot_carries_its_filter_code() {
+        let image = TextureImage {
+            name: "slot".to_owned(),
+            width: 4,
+            height: 4,
+            rgba: vec![255; 4 * 4 * 4],
+        };
+        let texture = |filter| MaterialTextureRef {
+            image: 0,
+            uv_set: 0,
+            wrap: [WrapMode::Repeat; 2],
+            transform: TextureTransform::default(),
+            filter,
+        };
+        let filters = [
+            TextureFilter::Level0EncodedBilinear,
+            TextureFilter::Trilinear,
+            TextureFilter::Anisotropic,
+            TextureFilter::Nearest,
+            TextureFilter::Trilinear,
+            TextureFilter::Nearest,
+            TextureFilter::Anisotropic,
+            TextureFilter::Nearest,
+            TextureFilter::Trilinear,
+            TextureFilter::Anisotropic,
+        ];
+        let material = Material {
+            name: "filtered-slots".to_owned(),
+            base_color_texture: Some(texture(filters[0])),
+            metallic_roughness_texture: Some(texture(filters[1])),
+            emissive_texture: Some(texture(filters[2])),
+            specular_color_texture: Some(texture(filters[3])),
+            specular_texture: Some(texture(filters[4])),
+            transmission_texture: Some(texture(filters[5])),
+            coat_weight_texture: Some(texture(filters[6])),
+            coat_roughness_texture: Some(texture(filters[7])),
+            sheen_color_texture: Some(texture(filters[8])),
+            sheen_roughness_texture: Some(texture(filters[9])),
+            ..Material::default()
+        };
+        let scene = Scene {
+            meshes: Vec::new(),
+            materials: vec![material, Material::default()],
+            images: vec![image],
+            triangle_count: 0,
+        };
+        let layout = |base: bool| {
+            let plan = plan_role(&scene, base, "test").expect("the image plans");
+            RoleLayout {
+                placements: plan.placements,
+                bucket_sides: plan.buckets.iter().map(|bucket| bucket.side).collect(),
+            }
+        };
+        let records = material_records_for(&scene, &layout(true), &layout(false));
+        let record = &records[0];
+        assert_eq!(record.filter_mode[0], filters[0].code());
+        assert_eq!(record.filter_mode[1], filters[1].code());
+        for (name, meta, filter) in [
+            ("emissive", record.emissive_meta, filters[2]),
+            ("specular color", record.specular_color_meta, filters[3]),
+            ("specular", record.specular_meta, filters[4]),
+            ("transmission", record.transmission_meta, filters[5]),
+            ("coat weight", record.coat_weight_meta, filters[6]),
+            ("coat roughness", record.coat_roughness_meta, filters[7]),
+            ("sheen color", record.sheen_color_meta, filters[8]),
+            ("sheen roughness", record.sheen_roughness_meta, filters[9]),
+        ] {
+            assert_ne!(meta[0], NO_TEXTURE, "the {name} slot has a layer");
+            assert_eq!(meta[3], filter.code(), "the {name} slot's filter code");
+        }
+        // A material without extra slots writes the reference filter code.
+        let empty = &records[1];
+        assert_eq!(empty.filter_mode, [0, 0, 0, 0]);
+        for (name, meta) in [
+            ("emissive", empty.emissive_meta),
+            ("specular color", empty.specular_color_meta),
+            ("specular", empty.specular_meta),
+            ("transmission", empty.transmission_meta),
+            ("coat weight", empty.coat_weight_meta),
+            ("coat roughness", empty.coat_roughness_meta),
+            ("sheen color", empty.sheen_color_meta),
+            ("sheen roughness", empty.sheen_roughness_meta),
+        ] {
+            assert_eq!(meta[0], NO_TEXTURE, "the {name} slot has no layer");
+            assert_eq!(
+                meta[3],
+                TextureFilter::Level0EncodedBilinear.code(),
+                "the absent {name} slot writes the reference filter code"
+            );
+        }
+    }
+
+    /// The diffuse depth counts the primary receiver's cosine continuation
+    /// as the first bounce, matching Cycles' path state. An all-diffuse path
+    /// with `diffuseBounces = D` therefore shades D secondary surfaces. A
+    /// surface at either depth limit still samples its continuation for a
+    /// finite-emitter forward hit, so its MIS-weighted NEE keeps both
+    /// strategies.
+    #[test]
+    fn the_shader_diffuse_depth_matches_the_cycles_bounce_limits() {
+        for software in [false, true] {
+            let source = shader_source(software);
+            assert!(source.contains("var specular_depth = 0u;"));
+            assert!(
+                source.contains("var diffuse_depth = 1u;"),
+                "the primary cosine continuation is the first diffuse bounce"
+            );
+            assert_eq!(
+                source
+                    .matches("diffuse_depth > uniforms.diffuse_bounces")
+                    .count(),
+                1,
+                "the depth gate ends a path whose diffuse depth exceeds its limit"
+            );
+            assert_eq!(
+                source
+                    .matches("diffuse_depth < uniforms.diffuse_bounces")
+                    .count(),
+                0,
+                "a diffuse continuation at the depth limit still samples its direction"
+            );
+            assert_eq!(
+                source
+                    .matches("diffuse_depth >= uniforms.diffuse_bounces")
+                    .count(),
+                2,
+                "both continuations stop surface shading at the diffuse depth limit"
+            );
+            assert_eq!(
+                source
+                    .matches("specular_depth >= uniforms.glossy_bounces")
+                    .count(),
+                2,
+                "both continuations stop surface shading at the glossy depth limit"
+            );
+            assert_eq!(
+                source.matches("var terminate_after = false;").count(),
+                1,
+                "the path records a continuation at a depth limit"
+            );
+            assert_eq!(
+                source
+                    .matches("let lamp_only = bounce == uniforms.bounces || terminate_after;")
+                    .count(),
+                1,
+                "the continuation at a depth limit runs the finite-emitter pass"
+            );
+            assert_eq!(
+                source.matches("terminate_after = true;").count(),
+                3,
+                "the general and legacy continuations each set the emitter-only leg"
+            );
+            assert_eq!(
+                source.matches("uniforms.has_emissive == 0u").count(),
+                3,
+                "the emitter-only leg runs for finite lights or emissive materials"
+            );
+        }
+    }
+
+    /// A shadow ray applies the gather-ray origin offset after the smooth lift
+    /// and the direction setup, and only when it skips its source triangle.
+    #[test]
+    fn the_shader_shadow_ray_origin_follows_the_cycles_offset_order() {
+        for software in [false, true] {
+            let source = shader_source(software);
+            let helper_start = source
+                .find("fn shadow_ray_origin(")
+                .expect("the shader has a shadow origin helper");
+            let helper = &source[helper_start..];
+            assert!(
+                helper.contains("if start.skip_self {"),
+                "the shadow offset applies only to a self-skipping ray"
+            );
+            assert!(
+                helper.contains(
+                    "return path_ray_origin(start.origin, direction, geometric, triangle);"
+                ),
+                "the self-skipping shadow ray uses the Cycles gather-ray offset"
+            );
+            assert!(
+                helper.contains("return start.origin;"),
+                "a shadow ray that keeps its source starts at the lifted point"
+            );
+            let body_start = source
+                .find("fn shadow_transmission(")
+                .expect("the shader has a shadow transmission function");
+            let body = &source[body_start..];
+            let body_end = body.find("\n}\n").expect("the shadow function ends");
+            let body = &body[..body_end];
+            let delta = body
+                .find("let delta = emitter - start.origin;")
+                .expect("the finite shadow direction starts at the lifted point");
+            let direction = body
+                .find("direction = delta / distance;")
+                .expect("the finite shadow direction is set from the lifted point");
+            let origin = body
+                .find("let origin = shadow_ray_origin(start, direction, geometric, triangle);")
+                .expect("the shadow ray applies the origin offset after direction setup");
+            assert!(
+                delta < direction && direction < origin,
+                "direction and length precede the origin offset"
+            );
+            assert_eq!(
+                body.matches("shadow_ray_origin(").count(),
+                1,
+                "the shadow ray uses the origin helper once"
+            );
+            assert!(
+                body.contains("let is_distant = u32(light.params.x) == 2u;"),
+                "a distant light keeps its direction and length"
+            );
+        }
     }
 }

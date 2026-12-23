@@ -10,11 +10,12 @@ use tandoor_core::RowRange;
 use tandoor_core::bake::{
     BakeDescription, Light, LightGroup, LightKind, LightMode, Page, PageLights, SceneRef, Settings,
 };
-use tandoor_core::bvh::{Bvh, Ray};
+use tandoor_core::bvh::{Bvh, Hit, Ray};
 use tandoor_core::light::{LightRecord, LightSet, Random, clamp_indirect, effective_clamp};
 use tandoor_core::light_tree::LightTree;
 use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
+use tandoor_gpu::trace::{DEBUG_STRIDE, DebugInputs, trace_page_debug};
 use tandoor_gpu::{TraceInputs, open_device, trace_page, trace_page_with_batch};
 
 const SHADOW_MASK: u32 = 0xFF;
@@ -34,6 +35,7 @@ fn fixture_page() -> Page {
         no_shadow_cast: Vec::new(),
         light_groups: Vec::new(),
         placement: None,
+        filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
     }
 }
 
@@ -55,6 +57,8 @@ fn white_material() -> Material {
         metallic_roughness_texture: None,
         specular_factor: 1.0,
         ior: 1.5,
+
+        ..Material::default()
     }
 }
 
@@ -134,6 +138,91 @@ fn tilted_ceiling_scene(geometric_up: bool, smooth_normal: [f32; 3]) -> Scene {
     };
     Scene {
         meshes: vec![fixture_floor(), ceiling],
+        materials: vec![white_material()],
+        images: Vec::new(),
+        triangle_count: 4,
+    }
+}
+
+/// A floor under a tilted-normal ceiling panel with a lit plate above it.
+///
+/// The ceiling's smooth normal leans 30 degrees from its downward geometric
+/// face, so cosine sampling around the smooth normal can send a bounce
+/// direction above the geometric face. The upper plate and its small lamp make
+/// such a direction visible; a direction on the geometric side cannot reach
+/// them.
+fn tilted_panel_scene(ceiling_material: usize) -> Scene {
+    let mut floor = fixture_floor();
+    floor.material = 0;
+    let ceiling = Mesh {
+        name: "ceiling".to_owned(),
+        positions: vec![
+            [-1.0, 2.0, 1.0],
+            [1.0, 2.0, 1.0],
+            [-1.0, 2.0, -1.0],
+            [1.0, 2.0, -1.0],
+        ],
+        normals: vec![[0.5, -0.866_025_4, 0.0]; 4],
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices: vec![0, 2, 3, 0, 3, 1],
+        material: ceiling_material,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    let plate = Mesh {
+        name: "plate".to_owned(),
+        positions: vec![
+            [-1.0, 2.5, 1.0],
+            [1.0, 2.5, 1.0],
+            [-1.0, 2.5, -1.0],
+            [1.0, 2.5, -1.0],
+        ],
+        normals: vec![[0.0, -1.0, 0.0]; 4],
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices: vec![0, 2, 3, 0, 3, 1],
+        material: 2,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    Scene {
+        meshes: vec![floor, ceiling, plate],
+        materials: vec![white_material(); 3],
+        images: Vec::new(),
+        triangle_count: 6,
+    }
+}
+
+/// A floor target whose smooth normal leans 30 degrees from its upward
+/// geometric face, over a lit blocker below that face.
+fn tilted_floor_scene() -> Scene {
+    let mut floor = fixture_floor();
+    floor.normals = vec![[0.5, 0.866_025_4, 0.0]; 4];
+    let under = Mesh {
+        name: "under".to_owned(),
+        positions: vec![
+            [-2.0, -0.5, 2.0],
+            [2.0, -0.5, 2.0],
+            [-2.0, -0.5, -2.0],
+            [2.0, -0.5, -2.0],
+        ],
+        normals: vec![[0.0, 1.0, 0.0]; 4],
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices: vec![0, 1, 3, 0, 3, 2],
+        material: 0,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    Scene {
+        meshes: vec![floor, under],
         materials: vec![white_material()],
         images: Vec::new(),
         triangle_count: 4,
@@ -419,7 +508,114 @@ fn fixture_bake(radius: f32, samples: u32, bounces: u32, cast_shadows: bool) -> 
             ..Settings::default()
         },
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     }
+}
+
+/// The area lamp just below a thin ceiling, for the bounce-limit runs.
+fn finite_lamp() -> Light {
+    Light {
+        name: "panel".to_owned(),
+        kind: LightKind::Area,
+        group: Some("bake".to_owned()),
+        mode: None,
+        position: Some([-0.5, 1.5, -0.5]),
+        target: None,
+        direction: Some([0.0, 1.0, 0.0]),
+        color: [1.0, 1.0, 1.0],
+        watts: 10.0,
+        radius: 0.0,
+        spot_size_deg: None,
+        spot_blend: None,
+        range: None,
+        cast_shadows: false,
+        area: Some([1.0, 1.0]),
+    }
+}
+
+/// A 2x2 indirect page with the finite area lamp.
+fn finite_lamp_bake(samples: u32) -> BakeDescription {
+    let mut bake = fixture_bake(0.0, samples, 1, false);
+    bake.groups = vec![LightGroup {
+        name: "bake".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    bake.pages[0].width = 2;
+    bake.pages[0].height = 2;
+    bake.lights = vec![finite_lamp()];
+    bake
+}
+
+/// Two page results that should agree because they differ only in whether a
+/// limit allowed another surface bounce that no surface was there to take.
+fn assert_page_agrees(limited: [f32; 4], open: [f32; 4], label: &str) {
+    for channel in 0..3 {
+        let tolerance = 1e-4_f32.max(open[channel].abs() * 1e-3);
+        assert!(
+            (limited[channel] - open[channel]).abs() <= tolerance,
+            "{label} channel {channel}: limited {limited:?} against open {open:?}"
+        );
+    }
+}
+
+/// The NEE-only Monte Carlo of one bounce under the finite area lamp.
+fn finite_emitter_nee_reference(
+    bake: &BakeDescription,
+    raster: &Rasterised,
+    page: u32,
+    height: f32,
+    albedo: [f32; 3],
+    cpu_samples: u32,
+) -> [f32; 3] {
+    let index = find_texel(raster, page);
+    let texel = raster.texels[index];
+    let triangle = &raster.triangles[texel.triangle as usize];
+    let set = LightSet::build(bake, [0.0; 3]);
+    let light = &set.lights[0];
+    let ceiling_normal = [0.0, -1.0, 0.0];
+    let floor_normal = [0.0, 1.0, 0.0];
+    let mut sums = [0.0_f64; 3];
+    let mut accepted = 0_u64;
+    for path in 0..cpu_samples {
+        let Some(weights) = primary_weights(
+            bake.settings.seed,
+            raster.width,
+            raster.height,
+            page,
+            triangle.uvs,
+            path,
+            cpu_samples,
+        ) else {
+            continue;
+        };
+        accepted += 1;
+        let point = triangle_point(&triangle.positions, weights);
+        let mut rng = Random::new(sample_state(0x00C0_FFEE, path));
+        let (direction, _) = tandoor_core::light::sample_cosine_hemisphere(
+            floor_normal,
+            rng.uniform(),
+            rng.uniform(),
+        );
+        if direction[1] <= 1e-6 || direction[1].is_nan() {
+            continue;
+        }
+        let t = (height - point[1]) / direction[1];
+        if t <= 0.0 || t.is_nan() {
+            continue;
+        }
+        let hit = add(point, mul(direction, t));
+        let Some(sample) = light.sample(hit, ceiling_normal, rng.uniform(), rng.uniform(), false)
+        else {
+            continue;
+        };
+        let contribution = light.sampled_contribution_over_pi(hit, ceiling_normal, &sample);
+        for channel in 0..3 {
+            sums[channel] += f64::from(albedo[channel]) * f64::from(contribution[channel]);
+        }
+    }
+    assert!(accepted > u64::from(cpu_samples) * 9 / 10);
+    sums.map(|sum| (sum / accepted as f64) as f32)
 }
 
 fn raster(bake: &BakeDescription, scene: &Scene) -> Rasterised {
@@ -554,18 +750,6 @@ fn sample_state(seed: u32, index: u32) -> u32 {
     (h ^ (h >> 16)) | 1
 }
 
-fn radical_inverse(index: u32, base: u32) -> f32 {
-    let mut value = index;
-    let mut result = 0.0_f32;
-    let mut denominator = 1.0_f32;
-    while value > 0 {
-        denominator *= base as f32;
-        result += (value % base) as f32 / denominator;
-        value /= base;
-    }
-    result
-}
-
 /// The barycentric weights of one primary sample in the texel's footprint,
 /// mirroring `primary_weights` in the kernel.
 fn primary_weights(
@@ -575,24 +759,18 @@ fn primary_weights(
     page: u32,
     uvs: [[f32; 2]; 3],
     sample: u32,
-    stream: u32,
+    samples: u32,
 ) -> Option<[f32; 3]> {
-    let mut shift_rng = Random::new(sample_state(
-        page_seed ^ page.wrapping_mul(2_654_435_761),
-        stream,
-    ));
-    let shift = [shift_rng.uniform(), shift_rng.uniform()];
-    let offset = [
-        (radical_inverse(sample, 2) + shift[0]).fract(),
-        (radical_inverse(sample, 3) + shift[1]).fract(),
-    ];
     let page_x = page % width;
     let page_y = page / width;
-    let point = [
-        (page_x as f32 + offset[0]) / width as f32,
-        (page_y as f32 + offset[1]) / height as f32,
-    ];
-    chart_weights(point, uvs)
+    tandoor_core::path_rng::primary_footprint_weights(
+        uvs,
+        [page_x, page_y],
+        [width, height],
+        sample,
+        samples,
+        page_seed,
+    )
 }
 
 /// The surface point and normal of one accepted primary footprint sample.
@@ -601,6 +779,7 @@ fn primary_surface(
     page_seed: u32,
     index: usize,
     sample: u32,
+    samples: u32,
 ) -> Option<([f32; 3], [f32; 3])> {
     let texel = raster.texels[index];
     let triangle = raster.triangles[texel.triangle as usize];
@@ -611,7 +790,7 @@ fn primary_surface(
         texel.page,
         triangle.uvs,
         sample,
-        0,
+        samples,
     )?;
     let point = triangle_point(&triangle.positions, weights);
     let normal = std::array::from_fn(|axis| {
@@ -633,7 +812,7 @@ fn accepted_primary_samples(raster: &Rasterised, page_seed: u32, samples: u32) -
     let mut total = 0_u64;
     for index in 0..raster.texels.len() {
         for sample in 0..samples {
-            if primary_surface(raster, page_seed, index, sample).is_some() {
+            if primary_surface(raster, page_seed, index, sample, samples).is_some() {
                 total += 1;
             }
         }
@@ -662,7 +841,7 @@ fn the_direct_pass_matches_the_core_model() {
 
     let mut checked = 0;
     for (index, texel) in raster.texels.iter().enumerate() {
-        let expected = match primary_surface(&raster, bake.settings.seed, index, 0) {
+        let expected = match primary_surface(&raster, bake.settings.seed, index, 0, 1) {
             Some((point, normal)) => light.contribution_over_pi(point, normal, light.position),
             None => [0.0; 3],
         };
@@ -1032,7 +1211,8 @@ fn the_direct_pass_matches_the_core_model_for_every_kind() {
         assert_eq!(report.bounces, 0);
         for (index, texel) in raster.texels.iter().enumerate() {
             let mut expected = [0.0_f32; 3];
-            if let Some((point, normal)) = primary_surface(&raster, bake.settings.seed, index, 0) {
+            if let Some((point, normal)) = primary_surface(&raster, bake.settings.seed, index, 0, 1)
+            {
                 let light = &set.lights[0];
                 if light.kind == LightKind::Sun {
                     expected = light.contribution_over_pi(point, normal, light.position);
@@ -1075,7 +1255,8 @@ fn direct_footprint_mean(
     let mut total = [0.0_f32; 3];
     let mut accepted = 0_u32;
     for attempt in 0..samples {
-        let Some((point, normal)) = primary_surface(raster, page_seed, index, attempt) else {
+        let Some((point, normal)) = primary_surface(raster, page_seed, index, attempt, samples)
+        else {
             continue;
         };
         let value = light.contribution_over_pi(point, normal, light.position);
@@ -1172,15 +1353,16 @@ fn the_direct_pass_averages_the_accepted_footprint_samples() {
 }
 
 #[test]
-fn the_direct_pass_rejects_footprint_samples_outside_the_triangle() {
+fn the_direct_pass_retries_footprint_samples_outside_the_triangle() {
     let Ok((_adapter, device, queue)) = open_device(false) else {
-        tandoor_gpu::skip_without_adapter("the footprint rejection run: no GPU adapter");
+        tandoor_gpu::skip_without_adapter("the footprint retry run: no GPU adapter");
         return;
     };
     let samples = 256_u32;
     let scene = fixture_scene();
     // Row 15, column 16 straddles the floor's chart diagonal, so the texel's
-    // owning triangle covers about half its square.
+    // owning triangle covers about half its square and many unretried filter
+    // positions fall outside it.
     let bake = direct_footprint_bake(samples, [0.02, 0.08, 0.04]);
     let raster = raster(&bake, &scene);
     let page = 15 * 32 + 16;
@@ -1191,9 +1373,9 @@ fn the_direct_pass_rejects_footprint_samples_outside_the_triangle() {
     let light = &set.lights[0];
     let (expected, accepted) =
         direct_footprint_mean(&raster, light, index, bake.settings.seed, samples);
-    assert!(
-        accepted > samples / 4 && accepted < samples * 3 / 4,
-        "a diagonal texel accepts about half its samples: {accepted} of {samples}"
+    assert_eq!(
+        accepted, samples,
+        "retries and the centre fallback keep a diagonal texel covered"
     );
     let actual = report.radiance[page as usize];
     for channel in 0..3 {
@@ -1203,15 +1385,38 @@ fn the_direct_pass_rejects_footprint_samples_outside_the_triangle() {
             "channel {channel}: {actual:?} against accepted mean {expected:?}"
         );
     }
-    let biased = mul(expected, accepted as f32 / samples as f32);
-    let gap = (expected[0] - biased[0]).abs() / expected[0].max(1e-4);
+
+    // Count how many raw filter positions lie outside the owning triangle.
+    let texel = raster.texels[index];
+    let triangle = raster.triangles[texel.triangle as usize];
+    let page_x = page % raster.width;
+    let page_y = page / raster.width;
+    let rng_pixel =
+        tandoor_core::path_rng::page_rng_pixel(page_x, page_y, raster.height, bake.settings.seed);
+    let sequence_length = tandoor_core::path_rng::blue_noise_sequence_length(samples);
+    let (u0, u1, u2) = (triangle.uvs[0], triangle.uvs[1], triangle.uvs[2]);
+    let denominator = (u1[0] - u0[0]) * (u2[1] - u0[1]) - (u2[0] - u0[0]) * (u1[1] - u0[1]);
+    let mut outside = 0_u32;
+    for sample in 0..samples {
+        let rng_index =
+            tandoor_core::path_rng::blue_noise_index(rng_pixel, sample, sequence_length);
+        let offset = tandoor_core::path_rng::page_footprint_offset(rng_index, sample);
+        let point = [
+            (page_x as f32 + offset[0]) / raster.width as f32,
+            (page_y as f32 + offset[1]) / raster.height as f32,
+        ];
+        let l1 = ((point[0] - u0[0]) * (u2[1] - u0[1]) - (u2[0] - u0[0]) * (point[1] - u0[1]))
+            / denominator;
+        let l2 = ((u1[0] - u0[0]) * (point[1] - u0[1]) - (point[0] - u0[0]) * (u1[1] - u0[1]))
+            / denominator;
+        let l0 = 1.0 - l1 - l2;
+        if l0 <= 0.0 || l1 <= 0.0 || l2 <= 0.0 {
+            outside += 1;
+        }
+    }
     assert!(
-        gap > 0.1,
-        "the rejection must change the estimate: accepted {expected:?} against {biased:?}"
-    );
-    assert!(
-        (actual[0] - expected[0]).abs() < (actual[0] - biased[0]).abs(),
-        "the estimate did not divide by its accepted count: {actual:?} against          accepted {expected:?} and zero-filled {biased:?}"
+        outside > samples / 4,
+        "the fixture must place many filter positions outside the triangle: {outside} of {samples}"
     );
 }
 
@@ -2096,6 +2301,7 @@ fn a_sub_sample_only_texel_traces_its_footprint_sample() {
     let set = LightSet::build(&bake, [0.0; 3]);
     let light = &set.lights[0];
     let mut shading_only = 0;
+    let mut traced_edges = 0;
     for (index, texel) in raster.texels.iter().enumerate() {
         let page_x = texel.page % raster.width;
         let page_y = texel.page / raster.width;
@@ -2103,8 +2309,11 @@ fn a_sub_sample_only_texel_traces_its_footprint_sample() {
             continue;
         }
         shading_only += 1;
-        let expected = match primary_surface(&raster, bake.settings.seed, index, 0) {
-            Some((point, normal)) => light.contribution_over_pi(point, normal, light.position),
+        let expected = match primary_surface(&raster, bake.settings.seed, index, 0, 1) {
+            Some((point, normal)) => {
+                traced_edges += 1;
+                light.contribution_over_pi(point, normal, light.position)
+            }
             None => [0.0; 3],
         };
         let actual = report.radiance[texel.page as usize];
@@ -2121,6 +2330,10 @@ fn a_sub_sample_only_texel_traces_its_footprint_sample() {
     assert!(
         shading_only > 0,
         "the fixture holds no texel that shading alone emits"
+    );
+    assert!(
+        traced_edges > 0,
+        "the centre retry must find a covered footprint sample on at least one edge texel"
     );
 }
 
@@ -2241,6 +2454,56 @@ struct CpuWorld {
     page_seed: u32,
 }
 
+/// A Cycles shadow ray after the smooth-surface lift and the gather-ray origin
+/// offset.
+struct ShadowRay {
+    origin: [f32; 3],
+    direction: [f32; 3],
+    t_max: f32,
+    skip_self: bool,
+}
+
+/// A shadow ray whose smooth-lifted point and bit-offset origin straddle a
+/// small shield, so the shield separates the Cycles offset from the lifted
+/// start alone.
+struct ShadowOffsetProbe {
+    scene: Scene,
+    bake: BakeDescription,
+    raster: Rasterised,
+    world: CpuWorld,
+    source: u32,
+    point: [f32; 3],
+    weights: [f32; 3],
+    normal: [f32; 3],
+    lifted: [f32; 3],
+    ray: ShadowRay,
+}
+
+/// The nearest hit of a CPU shadow-rule ray: exact zero distance is ignored,
+/// while every positive distance is an occluder.
+fn shadow_rule_hit(
+    bvh: &Bvh,
+    triangles: &[[[f32; 3]; 3]],
+    masks: &[u32],
+    ray: &Ray,
+    cull_mask: u32,
+    excluded: Option<u32>,
+) -> Option<Hit> {
+    let hit = bvh.intersect_excluding(triangles, masks, ray, cull_mask, excluded)?;
+    if hit.t > 0.0 {
+        return Some(hit);
+    }
+    // Retry above zero with the smallest positive float: every positive
+    // distance remains accepted, and only the exact zero hit is dropped.
+    let positive = Ray {
+        origin: ray.origin,
+        direction: ray.direction,
+        t_min: f32::from_bits(1),
+        t_max: ray.t_max,
+    };
+    bvh.intersect_excluding(triangles, masks, &positive, cull_mask, excluded)
+}
+
 impl CpuWorld {
     fn new(scene: &Scene, raster: &Rasterised, bake: &BakeDescription) -> Self {
         let triangles: Vec<[[f32; 3]; 3]> = raster
@@ -2292,7 +2555,23 @@ impl CpuWorld {
         }
     }
 
-    /// The Cycles shadow-ray start and self-skip flag for one primary sample.
+    /// The geometric normal of a primary triangle, oriented toward its shading
+    /// normal like the kernel's face normal.
+    fn primary_geometric(&self, triangle: u32, normal: [f32; 3]) -> [f32; 3] {
+        let positions = &self.triangles[triangle as usize];
+        let geometric = normalize(cross(
+            sub(positions[1], positions[0]),
+            sub(positions[2], positions[0]),
+        ));
+        if dot(geometric, normal) < 0.0 {
+            mul(geometric, -1.0)
+        } else {
+            geometric
+        }
+    }
+
+    /// The Cycles shadow-ray start and self-skip flag for one primary sample,
+    /// before the gather-ray origin offset.
     fn shadow_ray_start(
         &self,
         point: [f32; 3],
@@ -2304,15 +2583,7 @@ impl CpuWorld {
     ) -> ([f32; 3], bool) {
         let positions = &self.triangles[triangle as usize];
         let normals = &self.normals[triangle as usize];
-        let geometric = normalize(cross(
-            sub(positions[1], positions[0]),
-            sub(positions[2], positions[0]),
-        ));
-        let geometric = if dot(geometric, normal) < 0.0 {
-            mul(geometric, -1.0)
-        } else {
-            geometric
-        };
+        let geometric = self.primary_geometric(triangle, normal);
         let toward_light = if light.kind == LightKind::Sun {
             light.direction
         } else {
@@ -2384,6 +2655,45 @@ impl CpuWorld {
         (point, true)
     }
 
+    /// The final shadow ray: the smooth-surface lift sets the point and the ray
+    /// direction and length, then a self-skipping ray applies the Cycles
+    /// gather-ray origin offset along the geometric normal.
+    fn shadow_ray(
+        &self,
+        point: [f32; 3],
+        triangle: u32,
+        weights: [f32; 3],
+        normal: [f32; 3],
+        light: &LightRecord,
+        emitter: [f32; 3],
+    ) -> ShadowRay {
+        let (lifted, skip_self) =
+            self.shadow_ray_start(point, triangle, weights, normal, light, emitter);
+        let (direction, t_max) = if light.kind == LightKind::Sun {
+            (light.direction, 1e30)
+        } else {
+            let delta = sub(emitter, lifted);
+            let distance = length(delta);
+            (div(delta, distance), distance)
+        };
+        let origin = if skip_self {
+            path_ray_origin(
+                lifted,
+                direction,
+                self.primary_geometric(triangle, normal),
+                self.triangles[triangle as usize],
+            )
+        } else {
+            lifted
+        };
+        ShadowRay {
+            origin,
+            direction,
+            t_max,
+            skip_self,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn shadowed(
         &self,
@@ -2394,38 +2704,43 @@ impl CpuWorld {
         light: &LightRecord,
         emitter: [f32; 3],
     ) -> bool {
-        let (origin, skip_self) =
-            self.shadow_ray_start(point, triangle, weights, normal, light, emitter);
-        let excluded = if skip_self { Some(triangle) } else { None };
-        let (direction, t_max) = if light.kind == LightKind::Sun {
-            (light.direction, 1e30)
+        let ray_start = self.shadow_ray(point, triangle, weights, normal, light, emitter);
+        let excluded = if ray_start.skip_self {
+            Some(triangle)
         } else {
-            let delta = sub(emitter, origin);
-            let distance = length(delta);
-            (div(delta, distance), distance)
+            None
         };
         let ray = Ray {
-            origin,
-            direction,
+            origin: ray_start.origin,
+            direction: ray_start.direction,
             t_min: 0.0,
-            t_max,
+            t_max: ray_start.t_max,
         };
-        self.bvh
-            .intersect_excluding(&self.triangles, &self.masks, &ray, SHADOW_CULL, excluded)
-            .is_some()
+        shadow_rule_hit(
+            &self.bvh,
+            &self.triangles,
+            &self.masks,
+            &ray,
+            SHADOW_CULL,
+            excluded,
+        )
+        .is_some()
     }
 
     /// The kernel's direct pass: one light-tree sample for each accepted
     /// footprint attempt, shadows against the same hierarchy, divided by the
     /// selection density. A rejected primary sample leaves the emitter stream
     /// untouched.
-    fn direct(&self, page: u32, triangle: u32, samples: u32, seed: u32) -> [f32; 3] {
+    fn direct(&self, page: u32, triangle: u32, samples: u32, _seed: u32) -> [f32; 3] {
         if self.direct_tree.is_empty() {
             return [0.0; 3];
         }
         let uvs = self.uvs[triangle as usize];
-        // The page seed in the kernel is the uniforms seed; callers pass it.
-        let texel_seed = seed ^ page.wrapping_mul(747_796_405).wrapping_add(1);
+        let page_x = page % self.width;
+        let page_y = page / self.width;
+        let rng_pixel =
+            tandoor_core::path_rng::page_rng_pixel(page_x, page_y, self.height, self.page_seed);
+        let sequence_length = tandoor_core::path_rng::blue_noise_sequence_length(samples.max(1));
         let mut accumulated = [0.0_f32; 3];
         let mut accepted = 0_u32;
         for attempt in 0..samples.max(1) {
@@ -2436,7 +2751,7 @@ impl CpuWorld {
                 page,
                 uvs,
                 attempt,
-                0,
+                samples.max(1),
             ) else {
                 continue;
             };
@@ -2455,10 +2770,15 @@ impl CpuWorld {
             } else {
                 div(normal, magnitude)
             };
-            let mut rng = Random::new(sample_state(texel_seed, attempt));
-            let ux = rng.uniform();
-            let uy = rng.uniform();
-            let usel = rng.uniform();
+            let index =
+                tandoor_core::path_rng::blue_noise_index(rng_pixel, attempt, sequence_length);
+            let light_rand = tandoor_core::path_rng::path_rng_3d(
+                index,
+                tandoor_core::path_rng::PRNG_BOUNCE_NUM + tandoor_core::path_rng::PRNG_LIGHT,
+            );
+            let ux = light_rand[0];
+            let uy = light_rand[1];
+            let usel = light_rand[2];
             let Some(selection) =
                 self.direct_tree
                     .sample(&self.lights.lights, point, normal, false, usel)
@@ -2873,11 +3193,12 @@ fn a_grazing_wall_patch_uses_the_cycles_smooth_shadow_offset() {
             texel.page,
             triangle.uvs,
             0,
-            0,
+            1,
         ) else {
             continue;
         };
-        let Some((sample_point, sample_normal)) = primary_surface(&raster, seed, index, 0) else {
+        let Some((sample_point, sample_normal)) = primary_surface(&raster, seed, index, 0, 1)
+        else {
             continue;
         };
         let unlifted_ray = Ray {
@@ -2918,6 +3239,52 @@ fn a_grazing_wall_patch_uses_the_cycles_smooth_shadow_offset() {
 
 fn direct_bake_for_scene() -> BakeDescription {
     fixture_bake(0.0, 1, 0, true)
+}
+
+/// Whether a ray leaving a surface point meets its own source triangle, using
+/// the edge half-spaces and ignoring the hit distance.
+fn ray_hits_self(origin: [f32; 3], direction: [f32; 3], positions: [[f32; 3]; 3]) -> bool {
+    let v0 = sub(positions[0], origin);
+    let v1 = sub(positions[1], origin);
+    let v2 = sub(positions[2], origin);
+    let e0 = sub(v2, v0);
+    let e1 = sub(v0, v1);
+    let e2 = sub(v1, v2);
+    let u = dot(cross(add(v2, v0), e0), direction);
+    let v = dot(cross(add(v0, v1), e1), direction);
+    let w = dot(cross(add(v1, v2), e2), direction);
+    let eps = f32::EPSILON * (u + v + w).abs();
+    u.min(v).min(w) >= eps || u.max(v).max(w) <= -eps
+}
+
+/// The integer-bit offset along a geometric normal, from Cycles `ray_offset`.
+fn ray_offset_bits(point: [f32; 3], normal: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|axis| {
+        let of = (256.0 * normal[axis]) as i32;
+        let step = if point[axis] < 0.0 { -of } else { of };
+        let bits = (point[axis].to_bits() as i32).wrapping_add(step);
+        let shifted = f32::from_bits(bits as u32);
+        if point[axis].abs() < 1.0 / 32.0 {
+            point[axis] + (1.0 / 65536.0) * normal[axis]
+        } else {
+            shifted
+        }
+    })
+}
+
+/// The start of a ray leaving a surface, following Cycles
+/// `integrate_surface_ray_offset`.
+fn path_ray_origin(
+    point: [f32; 3],
+    direction: [f32; 3],
+    geometric: [f32; 3],
+    positions: [[f32; 3]; 3],
+) -> [f32; 3] {
+    if ray_hits_self(point, direction, positions) {
+        point
+    } else {
+        ray_offset_bits(point, geometric)
+    }
 }
 
 fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -3343,93 +3710,386 @@ fn a_finite_emitter_combines_nee_and_forward_hits() {
     let height = 2.0_f32;
     let scene = thin_ceiling_scene(height);
     let samples = 65_536_u32;
-    let mut bake = fixture_bake(0.0, samples, 1, false);
-    bake.groups = vec![LightGroup {
-        name: "bake".to_owned(),
-        mode: LightMode::Indirect,
-    }];
+    let mut bake = finite_lamp_bake(samples);
     bake.settings.specular_transport = false;
-    bake.pages[0].width = 2;
-    bake.pages[0].height = 2;
-    bake.lights = vec![Light {
-        name: "panel".to_owned(),
-        kind: LightKind::Area,
-        group: Some("bake".to_owned()),
-        mode: None,
-        position: Some([-0.5, 1.5, -0.5]),
-        target: None,
-        direction: Some([0.0, 1.0, 0.0]),
-        color: [1.0, 1.0, 1.0],
-        watts: 10.0,
-        radius: 0.0,
-        spot_size_deg: None,
-        spot_blend: None,
-        range: None,
-        cast_shadows: false,
-        area: Some([1.0, 1.0]),
-    }];
     let raster = raster(&bake, &scene);
     let page = 0_u32;
-    let index = find_texel(&raster, page);
-    let texel = raster.texels[index];
-    let triangle = &raster.triangles[texel.triangle as usize];
     let report = trace(&device, &queue, &bake, &scene, &raster, samples, true, None);
     let actual = report.radiance[page as usize];
 
     // Independent NEE-only Monte Carlo of the same one-bounce integral.
-    let set = LightSet::build(&bake, [0.0; 3]);
-    let light = &set.lights[0];
-    let albedo = scene.materials[0].base_color;
-    let ceiling_normal = [0.0, -1.0, 0.0];
-    let floor_normal = [0.0, 1.0, 0.0];
-    let cpu_samples = 262_144_u32;
-    let mut sums = [0.0_f64; 3];
-    let mut accepted = 0_u64;
-    for path in 0..cpu_samples {
-        let Some(weights) = primary_weights(
-            bake.settings.seed,
-            raster.width,
-            raster.height,
-            page,
-            triangle.uvs,
-            path,
-            0,
-        ) else {
-            continue;
-        };
-        accepted += 1;
-        let point = triangle_point(&triangle.positions, weights);
-        let mut rng = Random::new(sample_state(0x00C0_FFEE, path));
-        let (direction, _) = tandoor_core::light::sample_cosine_hemisphere(
-            floor_normal,
-            rng.uniform(),
-            rng.uniform(),
-        );
-        if direction[1] <= 1e-6 || direction[1].is_nan() {
-            continue;
-        }
-        let t = (height - point[1]) / direction[1];
-        if t <= 0.0 || t.is_nan() {
-            continue;
-        }
-        let hit = add(point, mul(direction, t));
-        let Some(sample) = light.sample(hit, ceiling_normal, rng.uniform(), rng.uniform(), false)
-        else {
-            continue;
-        };
-        let contribution = light.sampled_contribution_over_pi(hit, ceiling_normal, &sample);
-        for channel in 0..3 {
-            sums[channel] += f64::from(albedo[channel]) * f64::from(contribution[channel]);
-        }
-    }
-    assert!(accepted > u64::from(cpu_samples) * 9 / 10);
-    let expected = sums.map(|sum| (sum / accepted as f64) as f32);
+    let expected = finite_emitter_nee_reference(
+        &bake,
+        &raster,
+        page,
+        height,
+        scene.materials[0].base_color,
+        262_144_u32,
+    );
     for channel in 0..3 {
         let tolerance = (expected[channel] * 0.04).max(1e-4);
         assert!(
             (actual[channel] - expected[channel]).abs() <= tolerance,
             "channel {channel}: GPU {actual:?} against NEE-only reference {expected:?}"
         );
+    }
+}
+
+#[test]
+fn a_legacy_glossy_limit_keeps_the_forward_hit() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the glossy limit run: no GPU adapter is available");
+        return;
+    };
+    // A metal ceiling sends its glossy continuation toward the lamp below it.
+    // With no glossy depth left the emitter-only leg still samples the same
+    // continuation and counts its forward hit, so the page equals the run with
+    // room for one more glossy bounce.
+    let mut scene = thin_ceiling_scene(2.0);
+    let mut metal = white_material();
+    metal.name = "metal".to_owned();
+    metal.base_color = [0.8; 3];
+    metal.metallic = 1.0;
+    metal.roughness = 1.0;
+    scene.materials.push(metal);
+    scene.meshes[1].material = 1;
+    let samples = 32_768_u32;
+    let mut limited = finite_lamp_bake(samples);
+    // A broad lamp gives the glossy continuation a large target to meet.
+    limited.lights[0].area = Some([4.0, 4.0]);
+    limited.settings.bounces = 1;
+    limited.settings.diffuse_bounces = 1;
+    limited.settings.glossy_bounces = 0;
+    let mut open = limited.clone();
+    open.settings.glossy_bounces = 1;
+    let raster = raster(&limited, &scene);
+    let page = 0_u32;
+    let _ = find_texel(&raster, page);
+    let lights = limited
+        .lights_for_page(&limited.pages[0])
+        .expect("page lights");
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &limited,
+        page_name: limited.pages[0].name.as_str(),
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+        rows: None,
+    };
+    let debug = DebugInputs {
+        texels: &[page],
+        path_limit: samples,
+        record_limit: samples,
+    };
+    let (report, dump) =
+        trace_page_debug(&device, &queue, &inputs, samples, true, &debug, |_, _| true)
+            .expect("debug trace");
+    let left = report.radiance[page as usize];
+    // The debug records hold each path's NEE value; the page above that NEE
+    // average is the forward-hit contribution the emitter-only leg adds.
+    let stride = DEBUG_STRIDE;
+    let mut nee = 0.0_f64;
+    for record in dump.records.chunks_exact(stride) {
+        if record[0] == page as f32 && record[2] == 0.0 {
+            nee += f64::from(record[21]);
+        }
+    }
+    let nee_average = (nee / f64::from(samples)) as f32;
+    assert!(
+        left[0] > nee_average * 1.05,
+        "the glossy continuation must add a forward hit: {} against NEE {nee_average}",
+        left[0]
+    );
+    let right =
+        trace(&device, &queue, &open, &scene, &raster, samples, true, None).radiance[page as usize];
+    assert!(
+        right[0] > 1e-4,
+        "the glossy fixture must carry light: {right:?}"
+    );
+    assert_page_agrees(left, right, "legacy glossy limit");
+}
+
+#[test]
+fn a_general_bounce_rejects_directions_below_the_geometric_face() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the general geometric bounce run: no GPU adapter");
+        return;
+    };
+    // The ceiling's smooth normal leans over its downward geometric face. The
+    // upper plate is lit only for a bounce direction that crosses above that
+    // face, so the general closure must reject such directions as the legacy
+    // closure does. The ceiling's tilt is 30 degrees and the upper plate sits
+    // close, so allowing those directions adds light visibly.
+    let mut scene = tilted_panel_scene(1);
+    let legacy_ceiling = white_material();
+    let mut general_ceiling = legacy_ceiling.clone();
+    general_ceiling.name = "general".to_owned();
+    general_ceiling.specular_factor = 0.0;
+    general_ceiling.specular_tint = [0.9, 1.0, 1.0];
+    scene.materials[1] = general_ceiling;
+    let mut bake = fixture_bake(0.0, 1024, 2, false);
+    bake.groups = vec![LightGroup {
+        name: "bake".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    bake.settings.specular_transport = false;
+    bake.settings.glossy_bounces = 0;
+    bake.pages[0].width = 8;
+    bake.pages[0].height = 8;
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["ceiling".to_owned(), "plate".to_owned()];
+    let mut lower = fixture_point_light("lower", "bake", [0.0, 0.8, 0.0], [1.0; 3]);
+    lower.watts = 100.0;
+    let mut upper = fixture_point_light("upper", "bake", [0.0, 2.25, 0.0], [1.0; 3]);
+    upper.watts = 5.0;
+    bake.lights = vec![lower, upper];
+    let raster = raster(&bake, &scene);
+    let general = trace(&device, &queue, &bake, &scene, &raster, 1024, true, None);
+    scene.materials[1] = legacy_ceiling;
+    let legacy = trace(&device, &queue, &bake, &scene, &raster, 1024, true, None);
+    assert!(
+        legacy.radiance.iter().all(|pixel| pixel[0] > 1e-4),
+        "the lower lamp must light the floor through the ceiling: {:?}",
+        legacy
+            .radiance
+            .iter()
+            .map(|pixel| pixel[0])
+            .collect::<Vec<_>>()
+    );
+    for (index, (left, right)) in general
+        .radiance
+        .iter()
+        .zip(legacy.radiance.iter())
+        .enumerate()
+    {
+        for channel in 0..3 {
+            let tolerance = 1e-4_f32.max(right[channel].abs() * 1e-3);
+            assert!(
+                (left[channel] - right[channel]).abs() <= tolerance,
+                "general bounce floor texel {index} channel {channel}: {} against legacy {}",
+                left[channel],
+                right[channel]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_primary_bounce_rejects_directions_below_the_geometric_face() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the primary geometric bounce run: no GPU adapter");
+        return;
+    };
+    // The floor target's smooth normal leans over its upward geometric face,
+    // and the only surface within reach is a lit blocker below that face. A
+    // direction on the geometric side of the face reaches nothing; a direction
+    // below it reaches the blocker. The stored value must therefore be zero.
+    let scene = tilted_floor_scene();
+    let mut bake = fixture_bake(0.0, 1024, 1, false);
+    bake.groups = vec![LightGroup {
+        name: "bake".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    bake.settings.specular_transport = false;
+    bake.settings.glossy_bounces = 0;
+    bake.pages[0].width = 8;
+    bake.pages[0].height = 8;
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["under".to_owned()];
+    let mut under = fixture_point_light("under", "bake", [0.0, -0.25, 0.0], [1.0; 3]);
+    under.watts = 100.0;
+    bake.lights = vec![under];
+    let scene_raster = raster(&bake, &scene);
+    let report = trace(
+        &device,
+        &queue,
+        &bake,
+        &scene,
+        &scene_raster,
+        1024,
+        true,
+        None,
+    );
+    for (index, pixel) in report.radiance.iter().enumerate() {
+        assert!(
+            pixel[..3].iter().all(|value| *value == 0.0),
+            "floor texel {index} must not take a below-face direction: {pixel:?}"
+        );
+    }
+    // The same scene with the floor's geometric face turned toward the blocker
+    // does carry light, so the zero above is the geometric-face rule.
+    let mut facing = scene.clone();
+    facing.meshes[0].indices = vec![0, 3, 1, 0, 2, 3];
+    facing.meshes[0].normals = vec![[0.5, -0.866_025_4, 0.0]; 4];
+    let facing_raster = raster(&bake, &facing);
+    let control = trace(
+        &device,
+        &queue,
+        &bake,
+        &facing,
+        &facing_raster,
+        1024,
+        true,
+        None,
+    );
+    assert!(
+        control.radiance.iter().any(|pixel| pixel[0] > 1e-3),
+        "the control floor facing the blocker must carry light"
+    );
+}
+
+#[test]
+fn a_general_closure_limit_keeps_the_forward_hit() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the general limit run: no GPU adapter is available");
+        return;
+    };
+    // A non-neutral specular tint puts the ceiling on the general closure.
+    // With no dielectric or metal layer its only lobe is the same Lambert
+    // diffuse as the legacy closure, so the legacy render and the NEE-only
+    // reference both describe the same integral. The floor is black so the
+    // two-bounce run adds no surface lighting; the two runs differ only in
+    // whether an over-limit continuation is sampled and its forward hit
+    // counted. Without that leg the one-bounce page falls about a fifth below
+    // the NEE-only reference, as the legacy diffuse test also checks.
+    let mut scene = thin_ceiling_scene(2.0);
+    let mut floor = white_material();
+    floor.name = "floor".to_owned();
+    floor.base_color = [0.0; 3];
+    floor.specular_factor = 0.0;
+    let mut general = white_material();
+    general.name = "general".to_owned();
+    general.base_color = [0.8; 3];
+    general.specular_factor = 0.0;
+    general.specular_tint = [0.9, 1.0, 1.0];
+    scene.materials = vec![floor, general];
+    scene.meshes[0].material = 0;
+    scene.meshes[1].material = 1;
+    let samples = 65_536_u32;
+    let mut limited = finite_lamp_bake(samples);
+    limited.settings.bounces = 1;
+    limited.settings.diffuse_bounces = 1;
+    limited.settings.glossy_bounces = 1;
+    let mut open = limited.clone();
+    open.settings.bounces = 2;
+    open.settings.diffuse_bounces = 2;
+    open.settings.glossy_bounces = 2;
+    let raster = raster(&limited, &scene);
+    let page = 0_u32;
+    let _ = find_texel(&raster, page);
+    let left = trace(
+        &device, &queue, &limited, &scene, &raster, samples, true, None,
+    )
+    .radiance[page as usize];
+    let right =
+        trace(&device, &queue, &open, &scene, &raster, samples, true, None).radiance[page as usize];
+    assert!(
+        right[0] > 1e-4,
+        "the general fixture must carry light: {right:?}"
+    );
+    assert_page_agrees(left, right, "general closure limit");
+    let mut legacy_scene = scene.clone();
+    legacy_scene.materials[1].specular_tint = [1.0; 3];
+    let legacy = trace(
+        &device,
+        &queue,
+        &limited,
+        &legacy_scene,
+        &raster,
+        samples,
+        true,
+        None,
+    )
+    .radiance[page as usize];
+    assert_page_agrees(left, legacy, "general against legacy diffuse");
+    let expected =
+        finite_emitter_nee_reference(&limited, &raster, page, 2.0, [0.8; 3], 262_144_u32);
+    for channel in 0..3 {
+        let tolerance = (expected[channel] * 0.04).max(1e-4);
+        assert!(
+            (left[channel] - expected[channel]).abs() <= tolerance,
+            "general closure limit channel {channel}: {} against NEE-only reference {expected:?}",
+            left[channel]
+        );
+    }
+}
+
+#[test]
+fn the_lamp_only_pass_adds_emission_from_an_emissive_surface() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the lamp-emission run: no GPU adapter is available");
+        return;
+    };
+    // The ceiling sends the final continuation back to an emissive general
+    // floor. A terminated path still adds that floor's emission, so the
+    // one-bounce run equals the run that shades the floor as a surface; the
+    // dark floor control shows the fixture reaches it.
+    let mut scene = thin_ceiling_scene(2.0);
+    let mut floor = white_material();
+    floor.name = "emissive".to_owned();
+    floor.base_color = [0.0; 3];
+    floor.specular_factor = 0.0;
+    floor.emissive = [1.0; 3];
+    floor.emission_strength = 4.0;
+    let ceiling = white_material();
+    scene.materials = vec![floor, ceiling];
+    scene.meshes[0].material = 0;
+    scene.meshes[1].material = 1;
+    let samples = 32_768_u32;
+    let mut delta = finite_lamp();
+    delta.name = "delta".to_owned();
+    delta.kind = LightKind::Point;
+    delta.position = Some([-0.1, 1.5, -0.1]);
+    delta.direction = None;
+    delta.area = None;
+    delta.radius = 0.0;
+    delta.watts = 200.0;
+    let page = 0_u32;
+    let mut dark_scene = scene.clone();
+    dark_scene.materials[0].emissive = [0.0; 3];
+    for (label, light) in [("finite", finite_lamp()), ("delta", delta)] {
+        let mut limited = finite_lamp_bake(samples);
+        limited.lights = vec![light];
+        assert_eq!(
+            limited.lights[0].radius == 0.0 && limited.lights[0].area.is_none(),
+            label == "delta",
+            "{label}: the delta light has no finite extent"
+        );
+        limited.settings.bounces = 1;
+        limited.settings.diffuse_bounces = 1;
+        limited.settings.glossy_bounces = 1;
+        let mut deep = limited.clone();
+        deep.settings.bounces = 2;
+        deep.settings.diffuse_bounces = 2;
+        deep.settings.glossy_bounces = 2;
+        let raster = raster(&limited, &scene);
+        let _ = find_texel(&raster, page);
+        let limited_value = trace(
+            &device, &queue, &limited, &scene, &raster, samples, true, None,
+        )
+        .radiance[page as usize];
+        let deep_value = trace(&device, &queue, &deep, &scene, &raster, samples, true, None)
+            .radiance[page as usize];
+        let dark_value = trace(
+            &device,
+            &queue,
+            &deep,
+            &dark_scene,
+            &raster,
+            samples,
+            true,
+            None,
+        )
+        .radiance[page as usize];
+        let gain = deep_value[0] - dark_value[0];
+        assert!(
+            gain > 0.05,
+            "{label}: the final continuation must reach the emissive floor: {deep_value:?} against {dark_value:?}"
+        );
+        assert_page_agrees(limited_value, deep_value, label);
     }
 }
 
@@ -3842,4 +4502,424 @@ fn an_empty_row_band_succeeds_and_scopes_its_progress() {
     assert_eq!(report.traced_rows, (256, 512));
     assert!(report.radiance.iter().all(|pixel| *pixel == [0.0; 4]));
     assert_eq!(events, vec![((256, 512), 0, 1.0)]);
+}
+
+#[test]
+fn the_shadow_origin_and_light_tree_pdf_match_the_cpu_oracle() {
+    // A smooth normal tilts from the geometric normal at a grazing light.
+    let scene = terminator_scene(true);
+    let mut bake = direct_bake_for_scene();
+    bake.settings.samples = 4;
+    bake.settings.bounces = 0;
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["wall_near".to_owned()];
+    let bake = single_point_bake(bake, [2.0, 0.05, -0.2]);
+    let raster = raster(&bake, &scene);
+    let source = source_triangle(&raster);
+    let world = CpuWorld::new(&scene, &raster, &bake);
+    let light = &world.lights.lights[0];
+    let weights = [0.3_f32, 0.4, 0.3];
+    let point = [-0.4_f32, 0.0, -0.2];
+    let normal = [0.6_f32, 0.8, 0.0];
+
+    let (origin, skip_self) =
+        world.shadow_ray_start(point, source, weights, normal, light, light.position);
+    assert!(skip_self, "a light over the geometric face keeps self-skip");
+    assert!(
+        length(sub(origin, point)) > 0.1,
+        "the smooth-normal offset lifts the shadow ray start"
+    );
+    assert!(
+        !world.shadowed(point, source, weights, normal, light, light.position),
+        "the lifted shadow ray clears the upright wall"
+    );
+    let direction = normalize(sub(light.position, point));
+    let unlifted = world
+        .bvh
+        .intersect_excluding(
+            &world.triangles,
+            &world.masks,
+            &Ray {
+                origin: point,
+                direction,
+                t_min: 0.0,
+                t_max: length(sub(light.position, point)),
+            },
+            SHADOW_CULL,
+            Some(source),
+        )
+        .expect("the unlifted grazing ray meets the wall");
+    assert_ne!(unlifted.triangle, source, "the source triangle is excluded");
+
+    // The reversed smooth normal turns the ray toward the back of the face,
+    // so Cycles does not skip the source triangle.
+    let reversed = [-0.6_f32, 0.8, 0.0];
+    let (back_origin, back_skip) =
+        world.shadow_ray_start(point, source, weights, reversed, light, light.position);
+    assert!(
+        !back_skip,
+        "a light behind the geometric face must not skip the source"
+    );
+    assert!(length(sub(back_origin, point)) > 0.1);
+    assert!(back_origin[1] < point[1]);
+
+    // Away from the terminator the shadow ray starts at the exact point.
+    let overhead_bake = single_point_bake(bake.clone(), [-0.4, 2.0, -0.2]);
+    let overhead_world = CpuWorld::new(&scene, &raster, &overhead_bake);
+    let overhead_light = &overhead_world.lights.lights[0];
+    let (exact_origin, exact_skip) = overhead_world.shadow_ray_start(
+        point,
+        source,
+        weights,
+        normal,
+        overhead_light,
+        overhead_light.position,
+    );
+    assert_eq!(
+        exact_origin, point,
+        "away from the terminator the shadow ray starts at the exact point"
+    );
+    assert!(exact_skip);
+
+    // The selection density the shader divides by equals the sampled density.
+    let tree = &world.lights.tree;
+    let lights = &world.lights.lights;
+    let pdf = tree.pdf_for_light(lights, point, normal, false, 0);
+    assert!(pdf > 0.0);
+    let mut rng = tandoor_core::light::Random::new(0x51AD);
+    let draws = 10_000_u32;
+    for _ in 0..draws {
+        let sample = tree
+            .sample(lights, point, normal, false, rng.uniform())
+            .expect("the single light is selectable");
+        assert_eq!(sample.light_index, 0);
+        assert!(
+            (sample.pdf_selection - pdf).abs() <= 1e-5 * pdf.max(1e-6),
+            "sampled density {} against PDF {pdf}",
+            sample.pdf_selection
+        );
+    }
+}
+
+/// Build a grazing floor scene with a small shield between the smooth-lifted
+/// point and the bit-offset origin of one accepted primary shadow ray.
+fn shadow_offset_probe() -> ShadowOffsetProbe {
+    let mut scene = terminator_scene(false);
+    let mut bake = direct_bake_for_scene();
+    bake.settings.samples = 4;
+    bake.settings.bounces = 0;
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = Vec::new();
+    let mut bake = single_point_bake(bake, [2.0, 0.05, -0.2]);
+    let base_raster = raster(&bake, &scene);
+    let base_source = source_triangle(&base_raster);
+    let base_world = CpuWorld::new(&scene, &base_raster, &bake);
+    let light = &base_world.lights.lights[0];
+    let emitter = light.position;
+    let mut chosen = None;
+    for (index, texel) in base_raster.texels.iter().enumerate() {
+        if texel.triangle != base_source {
+            continue;
+        }
+        for sample in 0..bake.settings.samples {
+            let uvs = base_raster.triangles[base_source as usize].uvs;
+            let Some(weights) = primary_weights(
+                bake.settings.seed,
+                base_raster.width,
+                base_raster.height,
+                texel.page,
+                uvs,
+                sample,
+                bake.settings.samples,
+            ) else {
+                continue;
+            };
+            let Some((point, normal)) = primary_surface(
+                &base_raster,
+                bake.settings.seed,
+                index,
+                sample,
+                bake.settings.samples,
+            ) else {
+                continue;
+            };
+            let (lifted, skip_self) =
+                base_world.shadow_ray_start(point, base_source, weights, normal, light, emitter);
+            if !skip_self || lifted[1] <= emitter[1] + 0.01 {
+                continue;
+            }
+            let ray = base_world.shadow_ray(point, base_source, weights, normal, light, emitter);
+            if ray.origin == lifted || ray.origin[1] <= lifted[1] {
+                continue;
+            }
+            if ray_hits_self(
+                lifted,
+                ray.direction,
+                base_world.triangles[base_source as usize],
+            ) {
+                continue;
+            }
+            if ray.direction[1].is_nan() || ray.direction[1] >= -1e-3 {
+                continue;
+            }
+            chosen = Some((point, normal, weights, lifted, ray));
+            break;
+        }
+        if chosen.is_some() {
+            break;
+        }
+    }
+    let (point, normal, weights, lifted, ray) =
+        chosen.expect("a grazing sample with a downward offset shadow ray");
+
+    let shield_y = 0.5 * (lifted[1] + ray.origin[1]);
+    let t_shield = (ray.origin[1] - shield_y) / (-ray.direction[1]);
+    assert!(t_shield > 0.0, "the shield lies ahead of the offset ray");
+    let center = add(ray.origin, mul(ray.direction, t_shield));
+    let half = 0.02_f32;
+    let shield = Mesh {
+        name: "shield".to_owned(),
+        positions: vec![
+            [center[0] - half, shield_y, center[2] - half],
+            [center[0], shield_y, center[2] + half],
+            [center[0] + half, shield_y, center[2] - half],
+        ],
+        normals: vec![[0.0, 1.0, 0.0]; 3],
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices: vec![0, 1, 2],
+        material: 0,
+        target: false,
+        blocker: true,
+        casts_shadow: true,
+        group: 0,
+    };
+    scene.meshes.push(shield);
+    scene.triangle_count += 1;
+    bake.pages[0].blockers = vec!["shield".to_owned()];
+    let raster = raster(&bake, &scene);
+    let source = source_triangle(&raster);
+    assert_eq!(source, base_source, "the floor triangle keeps its index");
+    let world = CpuWorld::new(&scene, &raster, &bake);
+    ShadowOffsetProbe {
+        scene,
+        bake,
+        raster,
+        world,
+        source,
+        point,
+        weights,
+        normal,
+        lifted,
+        ray,
+    }
+}
+
+/// The shield must miss the smooth-lifted ray and meet the bit-offset ray.
+fn assert_shadow_offset_shield(probe: &ShadowOffsetProbe) {
+    let smooth_ray = Ray {
+        origin: probe.lifted,
+        direction: probe.ray.direction,
+        t_min: 0.0,
+        t_max: probe.ray.t_max,
+    };
+    assert!(
+        probe
+            .world
+            .bvh
+            .intersect_excluding(
+                &probe.world.triangles,
+                &probe.world.masks,
+                &smooth_ray,
+                SHADOW_CULL,
+                Some(probe.source),
+            )
+            .is_none(),
+        "the smooth-lifted ray misses the shield"
+    );
+    let offset_ray = Ray {
+        origin: probe.ray.origin,
+        direction: probe.ray.direction,
+        t_min: 0.0,
+        t_max: probe.ray.t_max,
+    };
+    let hit = probe
+        .world
+        .bvh
+        .intersect_excluding(
+            &probe.world.triangles,
+            &probe.world.masks,
+            &offset_ray,
+            SHADOW_CULL,
+            Some(probe.source),
+        )
+        .expect("the bit-offset ray meets the shield");
+    assert_ne!(hit.triangle, probe.source);
+    let light = &probe.world.lights.lights[0];
+    assert!(
+        probe.world.shadowed(
+            probe.point,
+            probe.source,
+            probe.weights,
+            probe.normal,
+            light,
+            light.position,
+        ),
+        "the CPU oracle blocks the offset ray"
+    );
+}
+
+#[test]
+fn the_shadow_offset_shield_separates_the_lifted_and_offset_origins() {
+    let probe = shadow_offset_probe();
+    assert_shadow_offset_shield(&probe);
+}
+
+#[test]
+fn the_gpu_shadow_ray_starts_at_the_cycles_offset() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter(
+            "the shadow origin offset run: no GPU adapter is available",
+        );
+        return;
+    };
+    let probe = shadow_offset_probe();
+    assert_shadow_offset_shield(&probe);
+    let checked = assert_direct_matches_cpu(
+        &device,
+        &queue,
+        &probe.scene,
+        &probe.bake,
+        &probe.raster,
+        &probe.world,
+        probe.source,
+        "shadow origin offset",
+    );
+    assert!(checked > 0, "the shield scene has a source texel");
+}
+
+#[test]
+fn a_shadow_ray_applies_the_cycles_offset_after_the_smooth_lift() {
+    let scene = terminator_scene(true);
+    let mut bake = direct_bake_for_scene();
+    bake.settings.samples = 4;
+    bake.settings.bounces = 0;
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["wall_near".to_owned()];
+    let bake = single_point_bake(bake, [2.0, 0.05, -0.2]);
+    let raster = raster(&bake, &scene);
+    let source = source_triangle(&raster);
+    let world = CpuWorld::new(&scene, &raster, &bake);
+    let light = &world.lights.lights[0];
+    let emitter = light.position;
+    let weights = [0.3_f32, 0.4, 0.3];
+    let point = [-0.4_f32, 0.0, -0.2];
+    let normal = [0.6_f32, 0.8, 0.0];
+    let geometric = world.primary_geometric(source, normal);
+    assert!(
+        (geometric[1] - 1.0).abs() < 1e-6,
+        "the floor face normal points up"
+    );
+
+    let (lifted, skip_self) =
+        world.shadow_ray_start(point, source, weights, normal, light, emitter);
+    assert!(skip_self, "a light over the geometric face keeps self-skip");
+    assert!(lifted[1] > 0.1, "the smooth normal lifts the start upward");
+    let ray = world.shadow_ray(point, source, weights, normal, light, emitter);
+    let positions = world.triangles[source as usize];
+    assert!(
+        !ray_hits_self(lifted, ray.direction, positions),
+        "the lifted ray misses its source triangle"
+    );
+    let expected_origin = ray_offset_bits(lifted, geometric);
+    assert_eq!(
+        ray.origin, expected_origin,
+        "the self-skipping shadow ray starts at the integer-bit offset along the geometric normal"
+    );
+    assert_ne!(ray.origin, lifted);
+    assert_eq!(ray.origin[0], lifted[0]);
+    assert_eq!(ray.origin[2], lifted[2]);
+    assert!(ray.origin[1] > lifted[1]);
+
+    // Direction and length come from the lifted point, before the origin
+    // offset, as Cycles orders shadow_ray_setup before integrate_surface_ray_offset.
+    let expected_direction = normalize(sub(emitter, lifted));
+    let expected_distance = length(sub(emitter, lifted));
+    assert!(
+        length(sub(ray.direction, expected_direction)) < 1e-6,
+        "the shadow direction uses the lifted point"
+    );
+    assert!(
+        (ray.t_max - expected_distance).abs() < 1e-5,
+        "the shadow length uses the lifted point"
+    );
+    let offset_direction = normalize(sub(emitter, ray.origin));
+    assert!(
+        length(sub(ray.direction, offset_direction)) > 1e-7,
+        "the offset origin must be distinguishable from the direction source"
+    );
+    assert!(
+        (ray.t_max - length(sub(emitter, ray.origin))).abs() > 1e-8,
+        "the offset origin must be distinguishable from the length source"
+    );
+
+    // A ray that hits its source triangle keeps the lifted point without the
+    // bit offset, even though the source triangle is skipped.
+    let overhead_bake = single_point_bake(bake.clone(), [-0.4, 2.0, -0.2]);
+    let overhead_world = CpuWorld::new(&scene, &raster, &overhead_bake);
+    let overhead_light = &overhead_world.lights.lights[0];
+    let (overhead_lifted, overhead_skip) = overhead_world.shadow_ray_start(
+        point,
+        source,
+        weights,
+        normal,
+        overhead_light,
+        overhead_light.position,
+    );
+    assert!(overhead_skip);
+    assert_eq!(overhead_lifted, point);
+    let overhead_ray = overhead_world.shadow_ray(
+        point,
+        source,
+        weights,
+        normal,
+        overhead_light,
+        overhead_light.position,
+    );
+    assert!(
+        ray_hits_self(
+            overhead_lifted,
+            overhead_ray.direction,
+            overhead_world.triangles[source as usize]
+        ),
+        "an interior point's overhead ray meets its source triangle"
+    );
+    assert_eq!(
+        overhead_ray.origin, overhead_lifted,
+        "a self-hitting ray keeps the lifted point without the bit offset"
+    );
+    assert_ne!(
+        overhead_ray.origin,
+        ray_offset_bits(
+            overhead_lifted,
+            overhead_world.primary_geometric(source, normal)
+        )
+    );
+
+    // A light behind the face turns off self-skip, so the ray keeps the lifted
+    // point and does not apply the offset.
+    let reversed = [-0.6_f32, 0.8, 0.0];
+    let (back_lifted, back_skip) =
+        world.shadow_ray_start(point, source, weights, reversed, light, emitter);
+    assert!(!back_skip);
+    assert!(back_lifted[1] < point[1]);
+    let back_ray = world.shadow_ray(point, source, weights, reversed, light, emitter);
+    assert_eq!(
+        back_ray.origin, back_lifted,
+        "a ray that does not skip its source skips the gather-ray offset"
+    );
+    assert_ne!(
+        back_ray.origin,
+        ray_offset_bits(back_lifted, world.primary_geometric(source, reversed))
+    );
 }

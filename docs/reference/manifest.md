@@ -19,9 +19,9 @@ Schema version 0 is a draft.
 | `baker` | The baker's name and version. |
 | `adapter` | The GPU's name, backend, driver, driver info and device type. |
 | `inputs` | The scene and bake-description SHA-256 hashes, plus the description's `sources` entries. |
-| `settings` | The settings the tracer ran with: `mode`, `samples`, `diffuseBounces`, `glossyBounces`, `seed`, `indirectClamp`, `gain`, `denoise`, `footprintRingTexels`, `footprintLoadedSize`, `footprintEpsilon`, `footprintTargetEpsilon` and `maxOutsideChartShare` (a diagnostic). |
+| `settings` | The settings the tracer ran with: `mode`, `samples`, `diffuseBounces`, `glossyBounces`, `seed`, `indirectClamp`, `gain`, `denoise`, `footprintRingTexels`, `footprintLoadedSize`, `footprintEpsilon`, `footprintTargetEpsilon`, `textureFilter`, `textureMaxLevel` and `maxOutsideChartShare` (a diagnostic). |
 | `trace` | The actual path and counts: `mode` (`hardware` or `software`), `diffuseBounces`, `samples` and `bvhNodes` (0 on the hardware path). |
-| `page` | The page's `name`, `width`, `height`, `uvSet` and the light rig it traced, below. |
+| `page` | The page's `name`, `width`, `height`, `uvSet`, resolved `filter` (default `level0_encoded_bilinear`), `textureMaxLevel` and the light rig it traced, below. |
 | `audit` | The input audit's counts, density-report size and per-model densities, below. |
 | `calibration` | The radiance convention and intensity convention, below. |
 | `direction` | The direction map's record, when one was written, below. |
@@ -48,7 +48,7 @@ names the lights a named page left out because they belong to no group.
 | --- | --- |
 | `shippedSize` | The page side at which each model's density is reported. It defaults to the bake page's side and comes from `--shipped-size`. |
 | `bakeSize` | The bake page's larger side. |
-| `sampledSizes` | The page sides the audit rasterised, ascending. The default is the page side only: Tandoor writes radiance, so it does not require a map it does not write. A page whose consumers sample a half-size direction level lists that side in its own `sampledSizes`, and the caller's `--sampled-size` values are added. The page side is always included. |
+| `sampledSizes` | The page sides the audit rasterised, ascending. The set is the shipped size (default the page side), the page's `sampledSizes`, the caller's `--sampled-size` values and, when the description has a direction block and the direction output is enabled, the direction side. The bake page side is not added unless one of those names it. |
 | `coarsestSize` | The smallest sampled page. |
 | `chartOverlaps` | Over every sampled size, the triangle pairs that cover the same texel and are faults. The rasteriser checks every triangle on the page, so two different models and two copies of one mesh at one atlas placement are both found. A pair is exempt when the triangles are in one light-map island without positive-area overlap, when they share a 3D edge, or when their light-map areas touch at a single point. A same-mesh pair is also allowed when the smaller triangle is below one square texel at that size and their UV interiors do not overlap; those pairs are counted in `subTexelShares`, not here. A UV-only weld across non-adjacent 3D positions fails only when its smaller triangle is at or above one square texel. A positive-area UV overlap and a shared texel between different meshes are faults. |
 | `subTexelShares` | Present when the audit allowed a same-mesh sub-texel share, otherwise absent. `count` sums the shared texel centres over the allowed pairs. `worstUvArea` is the largest smaller-triangle area among the allowed pairs, in square texels at the sampled size named by `worstUvAreaSize`; this is the resolution loss. `worstLargerArea` is the larger triangle's area for the pair that set `worstUvArea`, in square texels at the same size. `worstGap` is the least UV gap, in texels at the sampled size named by `worstGapSize`. A size record names its own size for these; the page record can name two different sizes, because the worst area and the least gap can come from different sampled sizes. |
@@ -60,8 +60,11 @@ names the lights a named page left out because they belong to no group.
 | `sizes` | One entry for each sampled size: `size`, `marginTexels` (the margin that size was audited with), `charts`, `chartOverlaps`, `subTexelShares` (when any), `marginConflicts` and `worstMarginTexels`. |
 | `models` | One entry for each mesh with chart texels: `mesh`, `name`, `density` (chart texels at the density-report size per square metre of world surface) and `worstMarginTexels` (the least distance from one of its charts to another chart, at the coarsest sampled size; `null` when no pair came within the margin). |
 
-A page that fails any audit stops the bake with an error that names the triangle,
-material indices and sampled size. A chart pair disjoint at a large sampled page
+A page that fails any audit stops the bake before tracing (except a non-finite
+radiance fault, which is checked after tracing). Overlap and margin errors name
+the sampled size and the triangles and materials; zero-area errors name the
+triangle and material; target-coverage errors name the target; UV-set errors
+name the material and texture. A chart pair disjoint at a large sampled page
 can share a texel at a coarser one, so the overlap and margin checks run at every
 sampled size; the per-model density uses the density-report size. In diagnostic
 row-band mode the audit counts are recorded but an audit failure and a target

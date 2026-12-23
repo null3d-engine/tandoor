@@ -630,6 +630,8 @@ fn shared_edge_scene() -> (Scene, Page) {
             metallic_roughness_texture: None,
             specular_factor: 1.0,
             ior: 1.5,
+
+            ..Material::default()
         }],
         images: Vec::new(),
         triangle_count: 4,
@@ -645,6 +647,7 @@ fn shared_edge_scene() -> (Scene, Page) {
         no_shadow_cast: Vec::new(),
         light_groups: Vec::new(),
         placement: None,
+        filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
         chart_margin_texels: Default::default(),
     };
     (scene, page)
@@ -682,6 +685,8 @@ fn shared_edge_bake(page: Page) -> BakeDescription {
         direction: None,
         settings: Settings::default(),
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     }
 }
 

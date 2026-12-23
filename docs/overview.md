@@ -43,6 +43,8 @@ Metals are lit by the engine's live reflection probe, not the baked map.
 
 ## Where to start
 
+- [Light-map baking features](concepts/features.md) is the complete feature
+  reference.
 - [Install](getting-started/install.md) builds the command from source.
 - [Your first bake](getting-started/first-bake.md) shows the input and the
   commands.

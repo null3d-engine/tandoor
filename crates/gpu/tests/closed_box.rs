@@ -150,6 +150,8 @@ fn box_material(name: &str, base_color: [f32; 3], metallic: f32, specular_factor
         metallic_roughness_texture: None,
         specular_factor,
         ior: 1.5,
+
+        ..Material::default()
     }
 }
 
@@ -255,6 +257,7 @@ fn box_bake(bounces: u32) -> BakeDescription {
             no_shadow_cast: Vec::new(),
             light_groups: Vec::new(),
             placement: None,
+            filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
         }],
         lights: vec![Light {
             name: "lamp".to_owned(),
@@ -292,6 +295,8 @@ fn box_bake(bounces: u32) -> BakeDescription {
             ..Settings::default()
         },
         sources: BTreeMap::new(),
+
+        materials: BTreeMap::new(),
     }
 }
 

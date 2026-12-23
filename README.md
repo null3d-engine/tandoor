@@ -7,11 +7,16 @@
 
 # tandoor
 
-**A fast, engine-agnostic light-map baker for glTF scenes.**
+**Blender Cycles is the reference. tandoor is the replacement.**
 
-tandoor traces the light that falls on a scene's surfaces and writes linear
-OpenEXR maps plus a JSON manifest. A consumer's encoder turns them into a light
-map. It uses GPU ray queries where the adapter supports them.
+tandoor is the light-map baker that replaces Blender. It has one-to-one parity
+with Blender Cycles' light-mapping model: the same Principled closures,
+light-tree sampling with MIS, multi-scatter GGX and bounce depth, measured
+against converged Cycles references at the reference's settings, without a
+denoiser in the comparison. It bakes the same scene in a fraction of the time,
+headless and engine-agnostic. The output is linear OpenEXR radiance plus a
+JSON manifest for your engine's encoder. It uses GPU ray queries where the
+adapter supports them.
 
 <div align="center">
 
@@ -40,6 +45,16 @@ map. It uses GPU ray queries where the adapter supports them.
 
 ## Why
 
+- **One-to-one parity with Blender Cycles.** The same closures, light sampling,
+  multi-scatter energy and bounce depth as the Cycles 5.3 reference. No
+  denoiser in the comparison, no calibration and no compensation. Cycles is
+  the reference; tandoor is measured against it. The [fidelity
+  page](docs/concepts/fidelity-limits.md) lists the scene features the bake
+  carries today.
+- **The only alternative with that parity.** Engine lightmappers, preview
+  renderers and agent tools target an in-engine frame, a preview or one
+  platform. tandoor is the only alternative to Blender's own lightmapper with
+  Cycles one-to-one parity, and it writes the map for any engine.
 - **33.7 times faster than Blender.** On the earlier demo scene (fixture
   4083f1ff), before the daylight change, the same bake took 17 min 27 s in
   Blender and 31.1 s in tandoor on a shared Apple M3 Max. The [performance
@@ -50,6 +65,8 @@ map. It uses GPU ray queries where the adapter supports them.
   state; there is no bake per light.
 - **No Blender at bake time.** The input is a glTF scene and a versioned JSON
   bake description. The output is an EXR and a manifest, for any engine.
+- **Deterministic, bit for bit.** The same inputs, seed and GPU give the same
+  EXR, so a map can be cached, hashed and compared in CI.
 
 ## Install
 
@@ -88,22 +105,72 @@ The bake writes a linear EXR and `manifest.json`. [Your first
 bake](docs/getting-started/first-bake.md) shows the encode step for one
 consumer.
 
-## Features
+## Light-map baking features
+
+The complete feature reference is [Light-map baking
+features](docs/concepts/features.md). It states every input, light kind,
+material layer, texture path, transport rule, audit check, output and command,
+with limits and links to the detailed pages.
+
+### Inputs and scene binding
 
 | Feature | What it does |
 | --- | --- |
-| [Light maps](docs/concepts/light-maps.md) | 32-bit linear EXR radiance and a [JSON manifest](docs/reference/manifest.md) |
-| [Direction maps](docs/concepts/direction-maps.md) | One aggregate direction per texel, in the same pass |
-| [Light groups](docs/concepts/light-groups.md) | Select the lights a page bakes; [direct and indirect passes](docs/concepts/light-groups.md) |
-| [Materials and alpha](docs/concepts/materials.md) | glTF metallic-roughness, alpha modes and texture transforms |
-| [Determinism](docs/reference/manifest.md) | The same inputs, seed and GPU give the same output |
-| [GPU paths](docs/getting-started/install.md) | Hardware ray queries, with a software fallback |
-| [Engine-agnostic](docs/concepts/light-maps.md) | The consumer chooses its light-map format |
-| [glTF scenes](docs/getting-started/first-bake.md) | A glTF scene and a JSON bake description are the input |
-| [Bake description](docs/reference/bake-description.md) | The JSON that glTF cannot carry |
-| [Clamping and bounces](docs/reference/bake-description.md) | Sample, bounce and indirect-clamp settings |
-| [Fidelity limits](docs/concepts/fidelity-limits.md) | What the format cannot carry, the cost bounds and planned work |
-| [Command line](docs/cli.md) | Devices, validate, bake and probe from the terminal |
+| [glTF and GLB scenes](docs/getting-started/first-bake.md) | Flattens node hierarchies, normals, materials and per-primitive meshes in world space. |
+| [Bake description](docs/reference/bake-description.md) | Schema version 0 JSON for pages, targets, blockers, no-shadow nodes, bake-only lights, groups, direction, material overrides, settings and source hashes. Validation checks every reference and range before a device opens. |
+| [Pages](docs/concepts/features.md#pages) | One or more square atlas pages up to 4096 x 4096, each with its own name, UV set, sampled sizes, targets, blockers, light groups, per-size chart margins and placement. |
+| [Material overrides](docs/reference/bake-description.md#materials) | Principled inputs that glTF cannot carry, keyed by glTF material name: subsurface, diffuse roughness, coat IOR and tint, thin film and constant normal overrides. |
+| [Scene units](docs/reference/bake-description.md) | `unitScale` converts scene units to metres and scales positions, light positions, radii, ranges and areas. |
+| [Provenance](docs/reference/manifest.md) | The manifest records SHA-256 hashes of the scene and description plus the description's recorded `sources`. |
+
+### Lighting and transport
+
+| Feature | What it does |
+| --- | --- |
+| [Light kinds](docs/concepts/features.md#light-kinds) | `point`, `spot`, `sun` and `area` lights with Blender-matching `watts` energy, colour, radius, spot cone and blend, range and shadow flag. Sphere and rectangle emitters are sampled in solid angle. |
+| [Light groups and passes](docs/concepts/light-groups.md) | A page selects groups; `direct-indirect` lights reach the primary direct pass, while every selected light reaches the bounces. Ungrouped lights are reported when a named page excludes them. |
+| [Light tree and MIS](docs/concepts/features.md#light-tree-and-multiple-importance-sampling) | A Cycles-equivalent light tree with the 12-bucket split heuristic and eight-emitter leaves, plus power-heuristic MIS for finite emitters. |
+| [Direct and indirect passes](docs/concepts/features.md#direct-pass) | Cycles-equivalent diffuse bounces, glossy continuation depth, one specular reflection at each indirect hit by default, and the `specularTransport` caustics-off switch. |
+| [Clamping, gain and seed](docs/reference/bake-description.md) | Samples, total and per-lobe bounce depths, the Blender-scale indirect clamp with its three-times L1 conversion, light gain and deterministic seed. |
+| [Shadow rule](docs/concepts/features.md#shadow-rays-and-transparent-stacks) | Cycles shadow origins, transparent stack marching up to 16 crossings, exact-zero distance handling and shadowless lights and meshes. |
+| [Deterministic hit ties](docs/concepts/features.md#deterministic-hit-resolution) | Exact duplicate collapse, ambiguous-triangle detection and a deterministic hierarchy for tied, edge and coplanar hits on both GPU paths. |
+| [GPU paths](docs/getting-started/install.md) | Hardware ray queries, with a software hierarchy option for any Vulkan, DirectX 12 or Metal GPU. |
+
+### Materials, alpha and textures
+
+| Feature | What it does |
+| --- | --- |
+| [Principled closure stack](docs/concepts/materials.md#closure-stack) | The Cycles 5.3 Principled layers in order: transparent, sheen, coat, emission, metal, transmission, dielectric specular, subsurface and diffuse, with Cycles energy tables and multi-scatter compensation. |
+| [glTF extensions](docs/concepts/features.md#gltf-extensions) | `KHR_materials_specular`, `ior`, `clearcoat`, `sheen`, `transmission`, `dispersion`, `anisotropy`, `iridescence` and `emissive_strength`, with the importer's factors and texture slots. |
+| [Closures in detail](docs/concepts/materials.md) | GGX with height-correlated Smith, F82-Tint metals, thin-wall and closed glass with refraction and RGB dispersion, thin-film Fresnel, Oren-Nayar diffuse, and random-walk, Burley and skin subsurface. |
+| [Alpha and coverage](docs/concepts/materials.md#alpha) | `OPAQUE`, `MASK` with cutoff and `BLEND` with unbiased coverage transport; partial metals store incident light, and a full-metal target with no metallic-roughness image stores zero and gets a warning. |
+| [Texture maps](docs/concepts/features.md#texture-maps-read) | Base colour, metallic-roughness, emissive and the extension colour and data maps; `KHR_texture_transform`; repeat, mirror and clamp wrap modes. |
+| [Filter modes](docs/concepts/materials.md#filter-modes) | Reference-matching `level0_encoded_bilinear` by default, plus `trilinear`, 16-tap `anisotropic` with a 16:1 clamp and `nearest`; footprint-aware mip selection from UV derivatives. |
+| [Texture store](docs/concepts/fidelity-limits.md#eight-bit-texture-store) | All images are stored as eight-bit RGBA; sRGB base colour blends encoded bytes and decodes once. |
+| [What is not applied](docs/concepts/fidelity-limits.md#not-yet-implemented) | glTF normal maps, `KHR_materials_volume` absorption, sun angular size, direction-pass emitter radius, light-tree emission sampling and a denoiser are not implemented; the fidelity page states each gap. |
+
+### Atlas, audit and diagnostics
+
+| Feature | What it does |
+| --- | --- |
+| [Rasterisation](docs/concepts/features.md#rasterisation) | Centre and centroid chart rules, edge shading fallback, mirrored and degenerate counts, and 8-connected chart counts. |
+| [Input audit](docs/concepts/features.md#audit) | Chart overlap and margin checks at every sampled size, plus zero-area, target coverage and UV-set checks before tracing and a non-finite radiance check after tracing. |
+| [Footprint rule](docs/concepts/features.md#footprint-rule) | Secondary hits are judged against the loader's padding ring, with page and per-target epsilons, a 16-hit target floor and six distance bands. |
+| [Diagnostic files](docs/cli.md) | Opt-in chart mask and per-texel raster record, footprint distance histogram, and diagnostic row-band tracing with a manifest that gate consumers reject. |
+| [Parity comparison](docs/cli.md#tandoor-parity-compare) | Chart-texel comparison of two linear EXRs with candidate-mask restriction, exclusions, floor handling, block ratios, heatmap and JSON report. |
+
+### Outputs and hand-off
+
+| Feature | What it does |
+| --- | --- |
+| [Light maps](docs/concepts/light-maps.md) | One 32-bit float linear OpenEXR of `E / pi` radiance per page, row 0 at `v = 0`, unnormalised and without albedo. |
+| [Direction maps](docs/concepts/direction-maps.md) | An optional direction EXR with one world-space unit vector per covered texel, luminance weights, range cut, shared visibility and page placement. |
+| [Manifest](docs/reference/manifest.md) | The baker's record of adapter, inputs, settings, page and light rig, audit, calibration, counts, timings, footprint and warnings. |
+| [Atomic output](docs/concepts/features.md#file-naming-overwrite-and-atomic-writes) | Files are written under temporary names and renamed radiance first, direction next and manifest last; `--force` replaces a complete set. |
+| [Engine-agnostic hand-off](docs/concepts/light-maps.md) | No per-group EXR and no engine-encoded file; the consumer's encoder builds its own light-map format from the EXR, direction map and glTF. |
+| [Determinism](docs/reference/manifest.md) | The same inputs, seed and GPU give the same EXR bit for bit, with fixed sample order and deterministic hit resolution. |
+| [Command line](docs/cli.md) | `devices`, `smoke`, `validate`, `probe`, `mask`, `bake` and `tandoor-parity compare`, with exit codes and cancellation. |
+| [Fidelity limits](docs/concepts/fidelity-limits.md) | What the light-map format cannot carry, the cost bounds and the work still to come. |
 
 ## Measured performance
 

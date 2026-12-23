@@ -1989,6 +1989,81 @@ mod tests {
         );
     }
 
+    /// A 42-emitter mixed point/spot rig, like the clean room's light set,
+    /// selects every light with the density the tree reports for it.
+    #[test]
+    fn the_selection_pdf_matches_the_sampled_distribution_on_a_large_rig() {
+        let mut lights = Vec::with_capacity(42);
+        for index in 0..42_usize {
+            let angle = index as f32 * 2.0 * PI / 42.0;
+            let radius = 2.0 + 0.25 * (index % 5) as f32;
+            let height = 0.5 + 0.35 * (index % 4) as f32;
+            let position = [radius * angle.cos(), height, radius * angle.sin()];
+            let color = [
+                1.0,
+                0.6 + 0.02 * (index % 7) as f32,
+                0.3 + 0.03 * (index % 5) as f32,
+            ];
+            let watts = 50.0 + ((index * 37) % 400) as f32;
+            let mut light = if index % 3 == 0 {
+                point_light(position, watts, color)
+            } else {
+                let target = [0.3 * angle.sin(), 0.0, -0.3 * angle.cos()];
+                spot_light(
+                    position,
+                    target,
+                    35.0 + (index % 3) as f32 * 15.0,
+                    0.2 + 0.1 * (index % 4) as f32,
+                    watts,
+                )
+            };
+            light.color = color;
+            lights.push(light);
+        }
+        let tree = LightTree::build(&lights);
+        assert_eq!(tree.emitters.len(), 42);
+        for (point, normal) in [
+            ([0.0_f32, 0.0, 0.0], [0.0_f32, 1.0, 0.0]),
+            ([1.2, 0.1, -0.7], [0.2, 0.9, 0.3]),
+            ([-0.8, 0.0, 1.1], [-0.4, 0.7, -0.5]),
+        ] {
+            let normal = normalize_or(normal, [0.0, 1.0, 0.0]);
+            let pdfs: Vec<f32> = (0..42)
+                .map(|index| tree.pdf_for_light(&lights, point, normal, false, index))
+                .collect();
+            let total: f32 = pdfs.iter().sum();
+            // Unreachable selections return no emitter, so the reachable
+            // densities may sum below one; that wasted mass is unbiased.
+            assert!(
+                total <= 1.0 + 1e-4,
+                "the reachable selection PDFs sum to {total}"
+            );
+            let samples = 200_000_u32;
+            let mut counts = [0_u32; 42];
+            let mut rng = Random::new(0x5EED);
+            for _ in 0..samples {
+                if let Some(selected) = tree.sample(&lights, point, normal, false, rng.uniform()) {
+                    let index = selected.light_index;
+                    let expected = tree.pdf_for_light(&lights, point, normal, false, index);
+                    assert!(
+                        (selected.pdf_selection - expected).abs() <= 1e-4 * expected.max(1e-6),
+                        "light {index}: sampled density {} against PDF {expected}",
+                        selected.pdf_selection
+                    );
+                    counts[index] += 1;
+                }
+            }
+            for (index, &pdf) in pdfs.iter().enumerate() {
+                let empirical = counts[index] as f32 / samples as f32;
+                let tolerance = 4.0 * (pdf * (1.0 - pdf) / samples as f32).sqrt() + 1.0e-3;
+                assert!(
+                    (empirical - pdf).abs() <= tolerance,
+                    "light {index}: empirical {empirical} against PDF {pdf}"
+                );
+            }
+        }
+    }
+
     impl LightTree {
         fn sample_light_frequency(
             &self,
