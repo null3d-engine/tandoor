@@ -1,8 +1,8 @@
-# Phase 2 programme
+# Phase 2 program
 
 Living document, updated 23 December 2026. It defines the work after the Phase 1
 parity gate: carry-over verification, denoise, speed and the public deliverables.
-The Phase 1 programme, acceptance bars and settled map content are in the
+The Phase 1 program, acceptance bars and settled map content are in the
 [implementation plan](implementation-plan.md). Decision D-0011 governs the
 order.
 
@@ -18,8 +18,13 @@ order.
 
 ## Carry-over items
 
-Phase 1 left these items open or not refreshed. Phase 2 closes them early. They
-do not change the passed gate result.
+Phase 1 left these items open or not refreshed. Phase 2 tracks them all; they
+do not change the passed gate result. Reference-limited bars and descriptive
+per-group exceedances stay recorded as reference-precision properties, not work
+items. The open remaining work in the [implementation plan](implementation-plan.md)
+— the physical-target measurements (box physical level, one-glossy target,
+beauty proof, pass-factor table), the engine check and the production queue —
+stays in that plan and is cited where it gates a Phase 2 item below.
 
 1. **Full determinism group at the merged main head.** Close this first. Only a
    64-sample band check ran at the fixed validation head. The full 1024-sample
@@ -29,27 +34,47 @@ do not change the passed gate result.
 2. **Merged-head per-texel and auxiliary diagnostics.** Per-texel and auxiliary
    diagnostics are measured at the fixed validation head. A paired head-delta
    probe bounds the aggregate difference, but the heads are not
-   texel-equivalent. Refresh the diagnostics with one fresh 1024-sample pair at
-   the merged head: block gate, firefly counts, exact residuals, encoded gaps
-   and caustic share. Cost: high. It takes two full pages and the analysis.
-3. **Physical-target body bar and look gate.** The 3 per cent body bar is
+   texel-equivalent. Refresh the diagnostics with one fresh 1024-sample product
+   pair at the merged head, plus the diffuse-control page if the
+   control-over-companion terms are quoted: block gate, firefly counts, exact
+   residuals, encoded gaps and caustic share. Cost: high. It takes two or three
+   full pages and the analysis.
+3. **Not-refreshed checks.** The one-specular baseline pair, the crop ten-run
+   row-band check, the residual profile and the site and fixture pages were not
+   re-run at the fixed validation head. Re-run the baseline pair and the crop
+   check at the merged head. Refresh the site and fixture pages with the public
+   deliverables. Cost: medium. It takes two baseline pages and the crop runs.
+4. **Physical-target body bar and look gate.** The 3 per cent body bar is
    defined against the physical target, not the Cycles reference, and is not
    assessed. The look gate was not refreshed at the fixed head. Assess the body
    bar against the physical target and run the look review on the physical
-   maps. Cost: medium. It needs the open physical-target measurements and a
-   review.
-4. **Firefly noise level against the reference.** The product pages have more
+   maps. Cost: medium. It needs the open physical-target measurements in the
+   implementation plan and a review.
+5. **Firefly noise level against the reference.** The product pages have more
    firefly-rule replacements than the reference and companion pages. This is a
    noise reading, not a bias reading. Measure the noise level at equal samples
    and record the result. Cost: medium. It uses existing pages and analysis
    tools.
-5. **Equal-sample block-gate flag count.** The informative equal-sample block
-   gate flag count is above the frozen allowance. The owner ruling keeps the
-   block gate informative and the allowance untouched. Find the cause of the
-   remaining flags, or show that they come from sampling noise. Do not tune a
-   threshold or the allowance. Cost: low to medium. It is analysis on measured
-   pairs.
-6. **Two deferred code nits.** The engine review deferred a stale shader comment
+6. **Judgeably off blocks and block-gate flags.** At the equal-sample probe,
+   individual 64 by 64 blocks remain judgeably off the 0.5 per cent block-mean
+   bar on the accepted half-bar rule. The informative equal-sample block-gate
+   flag count is also above the frozen allowance; the 8192 primary block gate
+   is inside it. The block gate stays informative and the allowance stays
+   untouched. Find the cause of the judgeably off blocks and the remaining
+   flags, and close them with a model or sampling fix, or show their physical
+   cause. Do not dismiss judgeably off blocks as sampling noise, and do not
+   tune a threshold or the allowance. Cost: low to medium, analysis on measured
+   pairs; any model or sampling fix re-opens the bias gate.
+7. **Fixture emissive gap (owner-ruled).** The validation fixtures carry
+   emissive materials that emit at indirect hits while the reference set
+   silences their emission. The owner recorded this as a known gap for now and
+   keeps an override plan for a future re-freeze. The override zeroes the
+   emissive colour and strength on those fixture materials and then re-freezes
+   the descriptions, references and manifests. Close the gap by applying the
+   override and re-freezing the validation set, or record an owner decision
+   that keeps it out of Phase 2. Cost: high when closed. It invalidates the
+   frozen descriptions, manifests and determinism proof.
+8. **Two deferred code nits.** The engine review deferred a stale shader comment
    and an unused shader uniform, because a WGSL edit could change Metal codegen
    rounding. Fix both. Either combine them with the next accepted shader change
    or make one change with a paired output check and fresh validation evidence.
@@ -70,12 +95,13 @@ against the decision criteria:
   filtering and multiply after.
 - Any other spatial filter that meets the constraints below.
 
-**Decision criteria.** Compare candidates on bias measured on the undenoised
-output against the reference, noise reduction at equal sample count, edge, seam
-and contact-shadow preservation, cost per page, determinism and cross-GPU
-repeatability, and simplicity and fit with the engine-agnostic boundary. Reject
-a filter that only moves the result closer to Cycles sums. Cycles is a
-reference, not a target.
+**Decision criteria.** Compare candidates on noise reduction at equal sample
+count, the bias or drift the filter introduces (denoised output against the
+undenoised input and the reference; the bias gate itself is always measured on
+the undenoised output), edge, seam and contact-shadow preservation, cost per
+page, determinism and cross-GPU repeatability, and simplicity and fit with the
+engine-agnostic boundary. Reject a filter that only moves the result closer to
+Cycles sums. Cycles is a reference, not a target.
 
 **Design constraints.**
 
@@ -104,10 +130,12 @@ GPUs, and a denoise win can hide an estimator regression. The guide buffers need
 per-texel geometry and material data that the radiance path does not write
 today.
 
-**Exit criteria.** A selected approach, or a recorded decision not to ship one,
-with a measured sample-count reduction, a passing undenoised bias gate,
-determinism evidence, a closed look review, manifest and documentation updates,
-tests and a closed adversarial review.
+**Exit criteria.** A selected approach with a measured sample-count reduction,
+a passing undenoised bias gate, determinism evidence, a closed look review,
+manifest and documentation updates, tests and a closed adversarial review. If
+no candidate meets the decision criteria and design constraints, an
+owner-recorded decision not to ship a denoiser, backed by the candidate
+evaluation, with the public docs updated to say so.
 
 ## Speed workstream
 
@@ -140,15 +168,28 @@ earlier demo scene.
 
 **Correctness rule.** Each optimisation keeps the output deterministic and
 unchanged. Prove it with a paired output check against the current build: bitwise
-where possible, and within the acceptance bars where codegen rounding differs.
-Run the full test suite. Show no accuracy regression. Any change to the
-estimator or sampling re-opens the bias gate and the validation evidence
-requirements.
+where possible, and otherwise within the measured paired bounds for that change,
+with fresh validation evidence. Several acceptance bars are reference-limited or
+unassessed, so they are not a substitute for the paired bound. All CI jobs must
+pass, including the Metal runner. Run the full test suite and show no accuracy
+regression. Any change to the estimator or sampling re-opens the bias gate and
+the validation evidence requirements.
+
+**Risks.** The GitHub runner's paravirtual Metal compiler has a compile budget.
+The validated trace shader does not compile there without scene-feature
+specialization, and every source reduction tested that made the runner compile
+changed Metal floating-point codegen by about one ULP on a subset of pixels; on
+the validation scene at 64 samples most kept texels differed. A shader,
+specialization or wavefront change can therefore break the Metal CI jobs or
+change the output beyond a bitwise check. Such a change must pass the Metal CI
+jobs and a paired output check, bitwise where possible and otherwise within
+measured paired bounds with fresh validation evidence and adversarial review.
 
 **Exit criteria.** A repeatable public-fixture benchmark table in the
 [performance reference](../docs/reference/performance.md), with device, settings
 and load stated; each accepted optimisation passes the paired output check, the
-full test suite and the accuracy check; a closed adversarial review.
+full test suite and the accuracy check; all CI jobs pass, including the Metal
+runner; a closed adversarial review.
 
 ## Public deliverables workstream
 
@@ -160,12 +201,13 @@ users. Keep every claim public-safe and reproducible.
 - **Published docs refresh.** Update the feature reference, parity status,
   fidelity limits and performance reference. Replace the no-denoiser limit when
   a denoiser ships. Align the README claims with the measured benchmark.
-- **Demo scene and look review.** Bake the current public demo fixture, review
-  the day and night looks, and regenerate site assets and pictures from scripts.
+- **Demo scene and look review.** Bake the current public demo fixtures
+  (`fixtures/demo/` and `fixtures/home/`), review the site's day and night looks
+  on the home room, and regenerate site assets and pictures from scripts.
 - **Launch-facing material.** Keep the README, overview page and gallery
   consistent with the measured results.
 
-Every published figure comes from the public demo fixture or another public
+Every published figure comes from the public demo fixtures or another public
 source. No private measurement, hash, path, log or scene name enters a published
 page.
 
@@ -177,13 +219,16 @@ and docs check pass.
 
 Suggested order:
 
-1. Carry-over determinism group and merged-head diagnostics refresh. They close
-   the Phase 1 evidence gap and give the baseline that Phase 2 changes are
-   measured against.
-2. Denoise prototypes and speed profiling in parallel. Both start against that
-   baseline.
-3. Public deliverables, after the denoise and speed results are settled, so the
-   published pages state final features and figures.
+1. Carry-over items 1 and 2: the determinism group and the merged-head
+   diagnostics refresh. They close the Phase 1 evidence gap and give the
+   baseline that Phase 2 changes are measured against.
+2. Carry-over items 3 to 8 run alongside stage 1 or before the public
+   deliverables. The code nits combine with the next accepted shader change.
+   The fixture emissive gap is scheduled only if the owner chooses to close it.
+3. Denoise prototypes and speed profiling in parallel. Both start against the
+   stage 1 baseline.
+4. Public deliverables, after the carry-over checks and the denoise and speed
+   results are settled, so the published pages state final features and figures.
 
 Rules for every change:
 
@@ -195,8 +240,9 @@ Rules for every change:
 - **Determinism and boundaries hold.** Keep the bitwise EXR rule for the same
   inputs, seed and GPU (rule 10) and the engine-agnostic output boundary
   (rule 8).
-- **No fitted scales or tuned thresholds.** Do not fit a model to Cycles sums or
-  move an allowance to pass a check (rule 11).
+- **Close fundamental gaps without calibration.** Close the gap with a model or
+  sampling fix. Do not calibrate, compensate, fit a scale to Cycles sums or
+  tune an allowance to pass a check (rule 11).
 - **The full test suite passes** at the change head, and private evidence stays
   out of the repository.
 
