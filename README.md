@@ -147,7 +147,7 @@ with limits and links to the detailed pages.
 | [Texture maps](docs/concepts/features.md#texture-maps-read) | Base colour, metallic-roughness, emissive and the extension colour and data maps; `KHR_texture_transform`; repeat, mirror and clamp wrap modes. |
 | [Filter modes](docs/concepts/materials.md#filter-modes) | Reference-matching `level0_encoded_bilinear` by default, plus `trilinear`, 16-tap `anisotropic` with a 16:1 clamp and `nearest`; footprint-aware mip selection from UV derivatives. |
 | [Texture store](docs/concepts/fidelity-limits.md#eight-bit-texture-store) | All images are stored as eight-bit RGBA; sRGB base colour blends encoded bytes and decodes once. |
-| [What is not applied](docs/concepts/fidelity-limits.md#not-yet-implemented) | glTF normal maps, `KHR_materials_volume` absorption, sun angular size, direction-pass emitter radius, light-tree emission sampling and a denoiser are not implemented; the fidelity page states each gap. |
+| [What is not applied](docs/concepts/fidelity-limits.md#not-yet-implemented) | glTF normal maps, `KHR_materials_volume` absorption, sun angular size, direction-pass emitter radius and light-tree emission sampling are not implemented; the fidelity page states each gap. No denoiser ships (D-0021). |
 
 ### Atlas, audit and diagnostics
 

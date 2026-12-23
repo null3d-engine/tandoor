@@ -83,59 +83,85 @@ stays in that plan and is cited where it gates a Phase 2 item below.
 ## Denoise workstream
 
 **Goal.** Use fewer samples for release bakes while the unbiased-input bias gate
-stays measured without a denoiser, as D-0011 requires. A later sign-off may use
-fewer samples with the denoiser once the bias gate has passed.
+stays measured without a denoiser, as D-0011 requires. The owner closed the
+workstream on 23 December 2026: no denoiser ships. A lower-sample tier is
+future work only and needs the direct/indirect split guide first.
 
-**Candidates to evaluate.** No filter is settled yet. Evaluate these candidates
-against the decision criteria:
+**Decision (owner, 23 December 2026).** The 1024-sample raw page stays the
+default and parity path. No denoiser ships, and no accuracy, edge or tail bars
+are waived. The evaluated deterministic CPU geometry-guided linear À-Trous
+prototype, with a symmetric footprint and alpha-times-presence demodulation,
+improved the median error at lower sample counts but missed the absolute
+per-texel median accuracy bar at every tested sample count. It also failed
+the contact-shadow, high-gradient edge, halo and tail bars. It is not shipped
+as the default or as a lower-sample quality path, and its evaluation is
+private evidence. If a lower-sample denoise tier is later required, a
+direct/indirect split guide comes first; that needs shader work and a paired
+output check. See D-0021.
+
+**Candidates to evaluate.** The evaluation is closed and no filter is shipped.
+Any future evaluation compares these candidates against the decision criteria:
 
 - An edge-aware filter, such as À-Trous, wavelet or cross-bilateral filtering,
-  guided by the page's texel geometry: world position, geometric normal,
-  material and albedo. Use albedo demodulation: divide by albedo before
-  filtering and multiply after.
+  guided by the page's texel geometry: chart or island identity, world
+  position and local footprint, geometric and shading normals, the material
+  and the map's own primary modulation, alpha times full-metal presence. The
+  map stores incident E/pi with no primary surface albedo, so albedo
+  demodulation does not apply: divide by alpha times presence before filtering
+  and reapply it after. Material and roughness guides are not primary
+  modulations of E/pi.
 - Any other spatial filter that meets the constraints below.
 
-**Decision criteria.** Compare candidates on noise reduction at equal sample
-count, the bias or drift the filter introduces (denoised output against the
-undenoised input and the reference; the bias gate itself is always measured on
-the undenoised output), edge, seam and contact-shadow preservation, cost per
-page, determinism and cross-GPU repeatability, and simplicity and fit with the
-engine-agnostic boundary. Reject a filter that only moves the result closer to
-Cycles sums. Cycles is a reference, not a target.
+**Decision criteria.** A future evaluation compares candidates on noise
+reduction at equal sample count, the bias or drift the filter introduces
+(denoised output against the undenoised input and the reference; the bias gate
+itself is always measured on the undenoised output), edge, seam and
+contact-shadow preservation, cost per page, determinism and cross-GPU
+repeatability, and simplicity and fit with the engine-agnostic boundary. A
+future evaluation rejects a filter that only moves the result closer to Cycles
+sums. Cycles is a reference, not a target.
 
 **Design constraints.**
 
 - The denoiser is an explicit post-process after the unbiased radiance EXR. It
-  is never silently mixed into the radiance estimator, and the unbiased output
-  stays available for the bias gate and parity checks.
+  is never silently mixed into the radiance estimator. The raw page stays
+  canonical and byte-identical at `<stem>.exr`; a denoised result is written
+  separately at `<stem>-denoised.exr`, and the bias and parity gates stay
+  denoise-off.
 - The manifest records whether denoise was applied and its settings. Today
   `settings.denoise` is accepted but no denoiser runs, and the manifest records
-  `denoise: false` with a warning. Change both when a denoiser lands.
+  `denoise: false` with a warning. If a denoiser is later approved, change both.
 - The denoiser is deterministic across runs, and across GPU hardware where
   possible, under the same inputs, seed and GPU.
 - The baker stays engine- and game-agnostic. No engine-specific behaviour enters
   the filter or its defaults. Look and quality gates apply.
 - A denoiser hides bias. The bias gate is always measured without it.
 
-**Evaluation method.** Use a sample ladder on the public demo fixture and the
-validation scene; the validation evidence stays private. Measure reference error
-and bias without denoise at each rung. Measure noise reduction, view the denoised
-pages in the look review, repeat the denoise stage and confirm the same bytes,
-and confirm that the denoised aggregate does not drift beyond the bias gate.
+**Evaluation method.** If the owner reopens the workstream, use a sample ladder
+on the public demo fixture and the validation scene; the validation evidence
+stays private. Measure reference error and bias without denoise at each rung.
+Measure noise reduction, view the denoised pages in the look review, repeat the
+denoise stage and confirm the same bytes, and confirm that the denoised
+aggregate does not drift beyond the bias gate.
 
-**Risks.** Over-smoothing loses fine light detail and contact shadows. A filter
-can blur across chart seams, UV islands or material boundaries, and guides can
-be wrong at mirrored or stretched charts. Denoise results can differ across
-GPUs, and a denoise win can hide an estimator regression. The guide buffers need
-per-texel geometry and material data that the radiance path does not write
-today.
+**Risks.** If the owner reopens the workstream, over-smoothing loses fine light
+detail and contact shadows. A filter can blur across chart seams, UV islands
+or material boundaries, and guides can be wrong at mirrored or stretched
+charts. Denoise results can differ across GPUs, and a denoise win can hide an
+estimator regression. The geometry, alpha and presence guides already exist in
+the raster and scene data in memory after tracing, so a geometry-guided filter
+needs no new GPU buffers. A direct/indirect split or per-texel variance guide
+needs shader work and a paired output check.
 
-**Exit criteria.** A selected approach with a measured sample-count reduction,
-a passing undenoised bias gate, determinism evidence, a closed look review,
-manifest and documentation updates, tests and a closed adversarial review. If
-no candidate meets the decision criteria and design constraints, an
-owner-recorded decision not to ship a denoiser, backed by the candidate
-evaluation, with the public docs updated to say so.
+**Exit criteria.** The workstream is closed by the owner's decision (D-0021):
+the 1024-sample raw page stays the default and parity path, and no denoiser
+ships. A future selected approach needs a measured sample-count reduction, a
+passing undenoised bias gate, determinism evidence, a closed look review,
+manifest and documentation updates, tests and a closed adversarial review. Any
+future denoiser also needs a decision record for the denoised product contract
+(raw canonical, separate denoised output, gate refusal, denoise-off bias check
+at the selected rung), and the raw page at the selected rung validated
+denoise-off against the reference before the denoised product is signed off.
 
 ## Speed workstream
 
@@ -225,10 +251,11 @@ Suggested order:
 2. Carry-over items 3 to 8 run alongside stage 1 or before the public
    deliverables. The code nits combine with the next accepted shader change.
    The fixture emissive gap is scheduled only if the owner chooses to close it.
-3. Denoise prototypes and speed profiling in parallel. Both start against the
-   stage 1 baseline.
-4. Public deliverables, after the carry-over checks and the denoise and speed
-   results are settled, so the published pages state final features and figures.
+3. Speed profiling starts against the stage 1 baseline. Denoise work is closed
+   by D-0021; a lower-sample tier starts only if the owner later reopens it with
+   the direct/indirect split guide.
+4. Public deliverables, after the carry-over checks and the speed results are
+   settled, so the published pages state final features and figures.
 
 Rules for every change:
 
