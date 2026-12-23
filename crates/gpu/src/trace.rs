@@ -6023,7 +6023,18 @@ mod tests {
         // chunk-local batch path: the chunk stays wide, the batch covers many
         // samples, the memory is bounded by the chunk width and the dispatch
         // count stays far below one dispatch per sample.
-        let shading_texels = 5_230_535_usize;
+        let bands = [
+            332_107_usize,
+            1_085_176,
+            724_267,
+            606_670,
+            1_091_567,
+            282_191,
+            291_892,
+            816_665,
+        ];
+        let shading_texels: usize = bands.iter().sum();
+        assert_eq!(shading_texels, 5_230_535);
         let band_texels = 1_091_567_usize;
         let large = dispatch_plan(
             1024,
@@ -6038,33 +6049,25 @@ mod tests {
             large.batched,
             "the large page must use the chunk-local batch"
         );
-        assert!(
-            large.sample_batch > 1,
-            "the large page must not fall to a one-sample batch"
+        assert_eq!(large.chunk_texels, 22_429);
+        assert_eq!(large.sample_batch, 178);
+        assert_eq!(
+            large.chunk_texels as u64 * u64::from(large.sample_batch),
+            3_992_362
         );
-        assert!(large.sample_batch < 1024);
-        assert!(large.chunk_texels <= hardware_texels);
-        assert!(
-            large.chunk_texels >= 16_384,
-            "the dispatch chunk must stay wide: {}",
-            large.chunk_texels
-        );
-        assert!(
-            large.chunk_texels as u64 * u64::from(large.sample_batch) <= hardware_paths,
-            "the large-page paths exceed the budget"
-        );
+        assert!(large.chunk_texels as u64 * u64::from(large.sample_batch) <= hardware_paths);
         let chunk_batch_bytes = large.chunk_texels as u64 * 96;
-        assert!(
-            chunk_batch_bytes <= 4 * 1024 * 1024,
-            "chunk-local batch memory is {chunk_batch_bytes} bytes"
-        );
+        assert_eq!(chunk_batch_bytes, 2_153_184);
+        assert!(chunk_batch_bytes <= 4 * 1024 * 1024);
         let batches = 1024_u32.div_ceil(large.sample_batch);
-        let chunks = shading_texels.div_ceil(large.chunk_texels) + 8;
+        assert_eq!(batches, 6);
+        let chunks: usize = bands
+            .iter()
+            .map(|band| band.div_ceil(large.chunk_texels))
+            .sum();
+        assert_eq!(chunks, 238);
         let dispatches = chunks * batches as usize;
-        assert!(
-            dispatches <= 1_500,
-            "the large page would need {dispatches} dispatches"
-        );
+        assert_eq!(dispatches, 1_428);
         // A page above the sample batch still covers several samples per
         // dispatch instead of falling to one sample.
         let batched = dispatch_plan(
