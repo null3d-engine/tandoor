@@ -1,6 +1,6 @@
 # Implementation plan
 
-Living document, updated 22 December 2026. It records the current Phase 1
+Living document, updated 23 December 2026. It records the current Phase 1
 program: the estimator parity gate that must pass before denoise, speed work and
 the public deliverables.
 
@@ -11,67 +11,89 @@ the scene, lights, bake settings, map meaning or shader, and it must carry the
 same physical light transport. Byte equality is not the target; no systematic
 bias is. The acceptance bars are below.
 
-## Current state (22 December 2026)
+## Current state (23 December 2026)
 
-The Phase 1 clean-scene validation run has baked and compared the two-seed
-1024-sample product pair on the physical settings against the eight-seed
-8192-sample Cycles reference. The product pair and the analyses that read it
-were refreshed at the final head. The owner's model-equality check (the
-eight-seed equal-sample probe and the matched-sample comparison) has not been
-run; see Open verification items. The evidence is private and stays outside
-this repository.
+The clean-scene validation was re-baked and analysed at the fixed validation
+head after the geometric-face diffuse fix. On the owner's recorded acceptance
+rule (the eight-seed equal-sample probe and the matched-sample comparison), the
+aggregate model-equality check passes: the equal-sample probe aggregate and the
+primary aggregate against the eight-seed 8192-sample reference are both inside
+the references' measured error. The previously judgeable red channel-mean
+failure is gone. The merged main head differs from the fixed validation head
+only at the level of Metal codegen rounding and path-boundary flips; aggregate
+metrics move far below the bars, but the two heads are not texel-equivalent.
+Shader specialization is required by the GitHub runner's Metal compiler, and
+bitwise identity across it is not achievable. The evidence is private and stays
+outside this repository.
 
 Checks that pass:
 
-- **Determinism.** The full 1024-sample determinism runs gave the same EXR on
-  the first-measurement binary. At the final head, the 64-sample seed 0 band
+- **Encoded mechanical gate.** At the fixed validation head, the encoder
+  layout, the source hashes and the floor-safe rule pass. The
+  product-versus-reference differences are informative: the reference is a
+  validation check, not a target, and the reference's own error is above the
+  half-bar on some channels.
+- **Caustic share.** Inside its bar at the fixed validation head.
+- **Test suite.** The full Rust test suite passes at the fixed validation
+  head, including the new geometric-face estimator tests. It carries the
+  earlier two engine fixes from the validation test failures, two stale
+  test-fixture updates, and two engine fixes from the review of those fixes
+  (emissive luminance at the bounce limit including delta-light emissive
+  scenes, and a software tie rule that matches the hardware rule).
+- **Determinism.** At the fixed validation head, the 64-sample seed 0 band
   checks give the same band EXR on both runs, match the 64-sample full page
-  bitwise and zero the rows outside the band. The refreshed product pages are
-  one run per seed; the 1024-sample determinism group was not re-run at the
-  final head.
+  bitwise and zero the rows outside the band. The full 1024-sample
+  determinism group was measured on an earlier binary and was not re-run at
+  the fixed head.
 - **Baseline pair and frozen allowance.** At the earlier validation head, the
   baseline provenance and manifest settings pass; the frozen geometry-basis
-  allowance is unchanged. The baseline pair was not refreshed.
-- **Encoded mechanical gate.** At the final head, the encoder layout, the
-  source hashes and the floor-safe rule pass. The product-versus-reference
-  differences are informative: the reference is a validation check, not a
-  target, and the reference's own error is above the half-bar on two channels.
-- **Caustic share.** Inside its bar, refreshed at the final head.
+  allowance is unchanged. The baseline pair was not re-baked at the fixed
+  head.
 - **Row-band equality.** At the earlier validation head, the repeated crop
   runs gave the same EXR; the band matches the full page bitwise and the rows
-  outside it are zero.
-- **Test suite.** The full Rust test suite passes at the final head. It
-  carries two engine fixes from the validation test failures (forward MIS at
-  the bounce limit for finite emitters, exact-zero shadow-hit handling on
-  hardware), two stale test-fixture updates, and two engine fixes from the
-  review of those fixes (emissive luminance at the bounce limit including
-  delta-light emissive scenes, and a software tie rule that matches the
-  hardware rule).
+  outside it are zero. The crop check was not re-run at the fixed head.
+
+Closed item:
+
+- **Red diffuse mid-luminance body residual.** Closed. The root cause was a
+  missing geometric-face rejection for diffuse bounces in the general closure,
+  and on the primary continuation: cosine samples around a tilted shading
+  normal were traced behind the geometric face. The fix rejects them, matching
+  the Cycles diffuse sampler. The floor-ring halo is gone and no positive red
+  excess remains. The investigation also found a selection bias in the earlier
+  body-bin reading: part of the excess came from binning on the same noisy
+  reference mean used to score it. Residual readings should use held-out bins
+  or symmetric caps, and the whole-page aggregate.
 
 Open verification items:
 
-- **Red diffuse mid-luminance body residual.** Open. The cause is not
-  identified and no fix was made. The equal-sample luma-bin profile and the
-  diffuse control page were not refreshed at the final head.
-- **Surface residual.** On the refreshed per-texel surface residuals against
-  the reference, one surface channel is slightly above 3 per cent. The earlier
-  reference measurement was also above 3 per cent, so this is not a
-  regression. The 3 per cent body bar itself is measured against the physical
-  target; the reference comparison is a validation check, not that bar.
-- **Not refreshed at the final head.** The baseline pair, diffuse control,
-  1024-sample determinism group, crop stage, look gate and site/fixture pages
-  remain measured at the earlier validation head. The seed 0 equal-sample
-  quick compare remains at the earlier head; the eight-seed equal-sample probe
-  and the matched-sample comparison were not run. The refreshed product pages
-  are one run per seed; determinism at the final head rests on the 64-sample
-  seed 0 band checks.
-- **Model-equality check.** The eight-seed equal-sample probe and the
-  matched-sample comparison remain the acceptance check for model equality.
-  They have not been run.
-- **Block gate.** Informative only and above the frozen allowance. The
-  allowance was not changed and no threshold was tuned.
-- **Firefly count.** The product pages have more firefly-rule replacements
-  than the reference and companion pages.
+- **Merged-head per-texel and auxiliary diagnostics.** Per-texel and
+  auxiliary diagnostics (block gate, firefly counts, exact residuals, encoded
+  gaps and caustic share) are measured at the fixed validation head, not
+  refreshed at the merged main head. A paired probe bounds the aggregate
+  difference: aggregate shifts are far below the bars, though the two heads
+  are not texel-equivalent. The probe covers one seed at 64 samples on the
+  hardware path.
+- **Not re-run at the fixed head.** The full 1024-sample determinism group,
+  baseline pair, crop stage, look gate and site/fixture pages were not re-run.
+  The 1024-sample determinism group remains measured on an earlier binary; the
+  fixed-head determinism evidence is the 64-sample seed 0 band check.
+- **Physical body target.** The 3 per cent room-body bar is defined against
+  the physical target and is not assessed. The reference comparison is a
+  validation check, not that bar.
+- **Reference-limited bars.** The reference's own error is above the 0.25 per
+  cent half-bar on some channels, so the channel-mean, per-texel median and
+  percentile and block-mean population bars cannot be judged on those
+  channels. Per-group reference-interval exceedances are descriptive; the
+  parity bar is aggregate.
+- **Block gate.** Informative only. The primary-reference block gate is
+  inside the frozen allowance; the equal-sample block gate flag count is
+  still above it. The allowance was not changed and no threshold was tuned.
+- **Firefly count.** The product pages still have more firefly-rule
+  replacements than the reference and companion pages.
+- **Deferred code nits.** The engine review accepted deferring a stale shader
+  comment and an unused shader uniform: a WGSL edit could alter Metal codegen
+  and rounding, so they stay to keep the verified shader source identical.
 
 ## Rules the program obeys
 
@@ -141,10 +163,11 @@ Open verification items:
 | Partition | The old split's box match was a diffuse inflation, not a physical weight; retired. |
 | Glossy filter | The glossy filter was on in the references used earlier this cycle; the unfiltered references change the result and are now the domain. The source values are kept with the private references. |
 | Reference deficit | The reference's diffuse-indirect pass under-reports the specular-origin path, measured on a synthetic dielectric probe and recorded as a diagnostic. Its scope per scene is still to measure; the numbers are kept with the private references. |
+| Diffuse face | The general closure continuation and the primary continuation reject cosine directions below the geometric face, matching the Cycles diffuse sampler. The floor-ring halo and the positive red excess are gone at the fixed validation head. |
 
 ## Remaining work, in order
 
-Status at 22 December 2026. Items marked done are settled by the validation
+Status at 23 December 2026. Items marked done are settled by the validation
 and the test suite; items marked open remain verification work.
 
 1. **Default depth. Done.** The continuation depth is a bake-description
@@ -168,31 +191,35 @@ and the test suite; items marked open remain verification work.
    Record the factors as diagnostics; do not apply them to the model.
 6. **Errors. Done.** Independent-seed errors for the references and the bake's
    own standard error are reported in the validation.
-7. **Acceptance run. Partly done.** The primary validation run is two product
-   seeds at 1024 samples against the eight-seed 8192-sample Cycles reference
-   and the analyses that read it. The product pair was refreshed at the final
-   head; see Current state for what passed and what remains open. Under the
-   owner's acceptance rule, the model-equality check is the eight-seed
-   equal-sample probe and the matched-sample comparison, which have not been
-   run. The analytic box acceptance waits on item 2.
+7. **Acceptance run. Aggregate model-equality check passed.** The primary
+   validation run is two product seeds at 1024 samples against the eight-seed
+   8192-sample Cycles reference, re-baked and analysed at the fixed validation
+   head. Under the owner's acceptance rule, the matched-sample comparison
+   against the eight-seed equal-sample probe was run at the fixed head (the
+   eight-seed Cycles probe pages were unchanged), and the aggregate
+   model-equality check passes on both references; the previously judgeable
+   red channel-mean failure is gone. The remaining open items are listed
+   under Current state: some channel-mean, per-texel and block-mean bars are
+   reference-limited, the 3 per cent physical-target bar is not assessed, and
+   the analytic box acceptance waits on item 2.
 8. **Room and prop tables. Partly done.** The clean-scene tables are measured
-   against the unfiltered physical-settings references and refreshed at the
-   final head, with the reference's measured errors stated beside the gaps.
-   The reference's own error is above the 0.25 per cent half-bar on two
-   channels, so those channels are reference-limited. The 3 per cent body bar
-   against the physical target is not measured here. The pass factor (item 5)
-   and the prop-scene tables remain open.
+   at the fixed validation head against the unfiltered physical-settings
+   references, with the reference's measured errors stated beside the gaps.
+   Some channels are reference-limited, and the 3 per cent body bar against
+   the physical target is not measured here. The pass factor (item 5) and the
+   prop-scene tables remain open.
 9. **Engine check. Open.** Re-derive the engine's weight on the new map content,
    render against the physical reference, and confirm the map range and
    encoding hold the physical peaks.
 10. **Tests and docs. Done.** Public tests cover the physics-first content: the
     closed-box series, the one-specular default, the continuation depth, the
-    diffuse-only switch, the lobe check and the full and partial metal texels.
-    The maintainer guides state the physics-first rule and the reference
+    diffuse-only switch, the lobe check, the geometric-face rejection on the
+    general and primary bounces, and the full and partial metal texels. The
+    maintainer guides state the physics-first rule and the reference
     diagnostics.
-11. **Commit, adversarial review, push.** The validation report and the engine
-    fixes passed their adversarial reviews. This plan update waits on its own
-    review before push.
+11. **Commit, adversarial review, push.** The validation report, the
+    geometric-face fix and the engine fixes passed their adversarial reviews.
+    This plan update waits on its own review before push.
 
 ## The production queue
 
@@ -201,8 +228,8 @@ and the test suite; items marked open remain verification work.
    32) with the tail report; the chosen depth follows the saturation evidence.
 3. The room sample ladder (1024, 2048, 4096, and 8192 only if needed) with the
    measured error at or below 0.25 per cent. The 8192-sample references are
-   measured; the reference error is above the 0.25 per cent half-bar on two
-   channels.
+   measured; the 8192 reference error is above the 0.25 per cent half-bar on
+   two channels.
 4. The prop reference at the proven rung.
 5. The re-bakes at the converged depth, after a fresh page freeze.
 6. The look review; the current maps remain for rollback; the map switches to
@@ -212,27 +239,37 @@ and the test suite; items marked open remain verification work.
 
 The Cycles reference is a validation check, not a target; the block gate is
 informative only. The owner's acceptance rule sets the model-equality check as
-the eight-seed equal-sample probe and the matched-sample comparison. The bars
-below remain the targets.
+the eight-seed equal-sample probe and the matched-sample comparison. At the
+fixed validation head the aggregate model-equality check passes on both
+references; this is not a clean pass of every bar. The bars below remain the
+targets.
 
 - Estimator, physical domain, chart texels, raw: median relative error at most
   2 per cent, 99th percentile at most 5 per cent, channel means within 0.5 per
   cent of one; each bar against the reference's own measured error at half the
-  bar. The 64 by 64 block gate is informative only.
+  bar. The 64 by 64 block gate is informative only. At the fixed head, the
+  per-texel median and percentile bars and the block-mean population bar are
+  reference-limited and cannot be judged. Against the 8192 reference, the
+  judgeable channel mean passes and the other channels are reference-limited;
+  against the equal-sample probe, all three channel means are reference-limited.
 - Analytical boxes: specular-zero within 0.5 per cent; specular-0.5 and the
   directional level within 1.5 per cent; the directional ratio within 0.5 per
   cent; the box total within 1.5 per cent and 0.5 per cent per face of the
   physical level.
-- Room: the body within 3 per cent of the physical target, depth-matched. On
-  the refreshed per-surface comparison against the reference, one surface
-  channel is slightly above 3 per cent; this is a validation comparison, not
-  the body bar, which is measured against the physical target.
+- Room: the body within 3 per cent of the physical target, depth-matched. Not
+  assessed: the physical target is not part of the reference validation, and
+  the reference comparison is a validation check, not this bar.
 - Cycles parity: the same scene, lights, bake settings and light-map meaning,
   with the result within the reference's measured error. Where a recorded Cycles
-  artifact contributes to a gap, its measured size is stated with the gap.
+  artifact contributes to a gap, its measured size is stated with the gap. At
+  the fixed head the aggregate result is inside the reference's measured error
+  on both references; per-group status is descriptive, because the parity bar
+  is aggregate.
 - Encoded file: the same encoder options, zero masks and metadata; the diff
-  tool's defaults.
-- Determinism: the same inputs, seed and GPU give the same EXR.
+  tool's defaults. The mechanical gate passes at the fixed head.
+- Determinism: the same inputs, seed and GPU give the same EXR. The 64-sample
+  seed 0 band check passes at the fixed head; the 1024-sample group was not
+  re-run there.
 
 ## Open risks
 
@@ -252,7 +289,7 @@ programme risks still open are:
   remains open verification (item 3).
 - The physical maps change the look at reflections; the judged-frame review is
   the acceptance gate, and the old maps remain for rollback. The look gate was
-  not refreshed at the final head.
+  not refreshed at the fixed head.
 
 ## Where the detail lives
 
