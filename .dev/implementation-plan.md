@@ -1,8 +1,9 @@
 # Implementation plan
 
-Living document, updated 23 December 2026. It records the current Phase 1
-program: the estimator parity gate, which has passed and is the condition for
-denoise, speed work and the public deliverables under decision D-0011.
+Living document, updated 23 December 2026. It records the Phase 1 program: the
+estimator parity gate, which has passed and is the condition for denoise, speed
+work and the public deliverables under decision D-0011. Those follow-on
+workstreams are in the [Phase 2 programme](phase2-plan.md).
 
 ## Goal
 

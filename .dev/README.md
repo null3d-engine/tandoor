@@ -18,6 +18,7 @@ the rules and links here.
 ## Guides
 
 - [Implementation plan](implementation-plan.md)
+- [Phase 2 programme](phase2-plan.md)
 - [Code conventions](code.md)
 - [Commands](commands.md)
 - [Documentation conventions](documentation.md)

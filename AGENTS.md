@@ -52,7 +52,8 @@ maintainer guides under [`.dev/`](.dev/README.md).
 ## Guides
 
 - [The maintainer guides](.dev/README.md): what belongs in `.dev/` and where.
-- [Implementation plan](.dev/implementation-plan.md): the current Phase 1 program.
+- [Implementation plan](.dev/implementation-plan.md): the Phase 1 program.
+- [Phase 2 programme](.dev/phase2-plan.md): denoise, speed and public deliverables after the parity gate.
 - [Code conventions](.dev/code.md): toolchain, formatting, comments, test skips.
 - [Commands](.dev/commands.md): build, test, the CLI, regenerating the demo scene.
 - [Documentation conventions](.dev/documentation.md): pages, decisions, pictures.
