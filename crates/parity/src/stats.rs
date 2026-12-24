@@ -526,10 +526,16 @@ pub fn compare_with(
     let near_black = NearBlackLeak {
         texels: leak.texels,
         candidate_above_epsilon: leak.candidate_above_epsilon,
-        candidate_luminance_mean: (leak.texels > 0)
-            .then(|| leak.candidate_luminance_sum / leak.texels as f64),
-        candidate_luminance_mean_above_epsilon: (leak.candidate_above_epsilon > 0)
-            .then(|| leak.candidate_above_sum / leak.candidate_above_epsilon as f64),
+        candidate_luminance_mean: if leak.texels > 0 {
+            Some(leak.candidate_luminance_sum / leak.texels as f64)
+        } else {
+            None
+        },
+        candidate_luminance_mean_above_epsilon: if leak.candidate_above_epsilon > 0 {
+            Some(leak.candidate_above_sum / leak.candidate_above_epsilon as f64)
+        } else {
+            None
+        },
         candidate_luminance_max: leak.max.map(|(value, _)| value),
         worst: leak.max.map(|(value, index)| {
             let reference_pixel = floored(reference.pixels[index], options.floor);
