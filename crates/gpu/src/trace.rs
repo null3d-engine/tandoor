@@ -16,6 +16,8 @@
 //! overlap. The structure build can commit either surface, in an order that
 //! differs between processes, so those hits take the deterministic traversal.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -26,6 +28,7 @@ use tandoor_core::bvh::{Bvh, LEAF_FLAG};
 use tandoor_core::direction::DirectionLight;
 use tandoor_core::light::{Extent, LightSet, kind_index};
 use tandoor_core::light_tree::{LightTree, TreeNodeKind};
+use tandoor_core::parallel::{for_each_chunk_mut, worker_count};
 use tandoor_core::raster::Rasterised;
 use tandoor_core::scene::{Material, Scene};
 use tandoor_core::texture::{MaterialTextureRef, TextureFilter, TextureImage, WrapMode};
@@ -3686,6 +3689,98 @@ fn corner_meets_surface(
         .any(|&point| point_meets_triangle(point, surface, normal, tolerance))
 }
 
+/// Triangle flags packed into 64-bit words so a worker keeps a small local
+/// set and the results combine by bitwise OR.
+struct FlagWords {
+    words: Vec<u64>,
+}
+
+impl FlagWords {
+    /// An empty flag set with one bit for each triangle.
+    fn new(count: usize) -> Self {
+        Self {
+            words: vec![0_u64; count.div_ceil(64)],
+        }
+    }
+
+    /// Mark one triangle.
+    #[inline]
+    fn set(&mut self, index: usize) {
+        self.words[index / 64] |= 1_u64 << (index % 64);
+    }
+
+    /// True when the triangle is marked.
+    #[inline]
+    fn get(&self, index: usize) -> bool {
+        self.words[index / 64] & (1_u64 << (index % 64)) != 0
+    }
+
+    /// OR another flag set into this one.
+    fn merge(&mut self, other: &Self) {
+        for (word, other_word) in self.words.iter_mut().zip(&other.words) {
+            *word |= *other_word;
+        }
+    }
+
+    /// Expand the flag set into one value for each triangle.
+    fn to_bools(&self, count: usize) -> Vec<bool> {
+        (0..count).map(|index| self.get(index)).collect()
+    }
+}
+
+/// The first occurrence of each canonical triangle key in flat index order.
+///
+/// Each triangle is present when its canonical vertex key first appears at
+/// that index. A parallel scan keeps the smallest index for each key across
+/// its chunks, so the result does not depend on worker completion order.
+fn first_occurrence_mask(
+    triangles: &[tandoor_core::raster::Triangle],
+    workers: usize,
+) -> Vec<bool> {
+    if workers <= 1 || triangles.len() <= 1 {
+        let mut seen = HashSet::new();
+        return triangles
+            .iter()
+            .map(|triangle| seen.insert(canonical_vertices(triangle.positions)))
+            .collect();
+    }
+    let stripe_count = workers.min(triangles.len());
+    let total = triangles.len();
+    let mut maps: Vec<HashMap<[u32; 9], u32>> = (0..stripe_count).map(|_| HashMap::new()).collect();
+    for_each_chunk_mut(
+        &mut maps,
+        1,
+        workers,
+        || (),
+        |_, stripe, slot| {
+            let begin = stripe * total / stripe_count;
+            let end = (stripe + 1) * total / stripe_count;
+            let map = &mut slot[0];
+            for (offset, triangle) in triangles[begin..end].iter().enumerate() {
+                let key = canonical_vertices(triangle.positions);
+                let index = (begin + offset) as u32;
+                map.entry(key)
+                    .and_modify(|first| *first = (*first).min(index))
+                    .or_insert(index);
+            }
+        },
+    );
+    let mut first: HashMap<[u32; 9], u32> = HashMap::new();
+    for map in maps {
+        for (key, index) in map {
+            first
+                .entry(key)
+                .and_modify(|minimum| *minimum = (*minimum).min(index))
+                .or_insert(index);
+        }
+    }
+    let mut present = vec![false; triangles.len()];
+    for &index in first.values() {
+        present[index as usize] = true;
+    }
+    present
+}
+
 /// Mark the triangles whose surface can tie with another surface, the subset
 /// that takes part in a coplanar overlap, and the exact repeats collapsed by
 /// the hardware structure.
@@ -3698,21 +3793,72 @@ fn corner_meets_surface(
 /// so a flagged ray still takes the exact nearest hit. A coplanar overlap
 /// pair is marked in both vectors; other tie kinds are marked only ambiguous.
 fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+    let workers = if raster.triangles.len() < 512 {
+        1
+    } else {
+        worker_count()
+    };
+    tie_triangle_flags_with_workers(raster, bvh, workers)
+}
+
+/// Push the children of an overlapping node pair, or report a leaf pair.
+///
+/// Returns true when both nodes are leaves; the caller then tests the pair.
+fn expand_pair_children(
+    first: u32,
+    second: u32,
+    bvh: &Bvh,
+    mut push: impl FnMut((u32, u32)),
+) -> bool {
+    let nodes = bvh.nodes();
+    let a = &nodes[first as usize];
+    let b = &nodes[second as usize];
+    let a_leaf = Bvh::is_leaf(a);
+    let b_leaf = Bvh::is_leaf(b);
+    if a_leaf && b_leaf {
+        return true;
+    }
+    if a_leaf {
+        push((first, b.left));
+        push((first, b.right));
+    } else if b_leaf {
+        push((a.left, second));
+        push((a.right, second));
+    } else if first == second {
+        push((a.left, a.left));
+        push((a.left, a.right));
+        push((a.right, a.right));
+    } else {
+        push((a.left, b.left));
+        push((a.left, b.right));
+        push((a.right, b.left));
+        push((a.right, b.right));
+    }
+    false
+}
+
+/// The tie flag scan with an explicit pool size.
+fn tie_triangle_flags_with_workers(
+    raster: &Rasterised,
+    bvh: &Bvh,
+    workers: usize,
+) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
     let triangles = &raster.triangles;
-    let mut flagged = vec![false; triangles.len()];
-    let mut coplanar_overlap = vec![false; triangles.len()];
+    let mut flagged = FlagWords::new(triangles.len());
+    let mut coplanar_overlap = FlagWords::new(triangles.len());
     if triangles.is_empty() {
-        return (flagged, coplanar_overlap, vec![false; triangles.len()]);
+        return (
+            flagged.to_bools(0),
+            coplanar_overlap.to_bools(0),
+            Vec::new(),
+        );
     }
 
     // A triangle that repeats an earlier one exactly is collapsed from the
-    // hardware structure, so it cannot take part in a tie.
-    let mut present = vec![false; triangles.len()];
-    let mut seen = std::collections::HashSet::new();
-    for (index, triangle) in triangles.iter().enumerate() {
-        present[index] = seen.insert(canonical_vertices(triangle.positions));
-    }
-    let duplicate: Vec<bool> = present.iter().map(|present| !present).collect();
+    // hardware structure, so it cannot take part in a tie. The single hash-set
+    // pass measured faster than parallel stripes plus a merge.
+    let present = first_occurrence_mask(triangles, 1);
+    let duplicate: Vec<bool> = present.iter().map(|&present| !present).collect();
 
     // Every triangle at a corner that two meshes share can return the same
     // distance to a ray through the contact, so flag both sides.
@@ -3738,7 +3884,7 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
             .any(|entry| entry.1 != first_mesh)
         {
             for entry in &corners[start..end] {
-                flagged[entry.2 as usize] = true;
+                flagged.set(entry.2 as usize);
             }
         }
         start = end;
@@ -3780,8 +3926,10 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
             a.min[axis] <= b.max[axis] + tolerance && b.min[axis] <= a.max[axis] + tolerance
         })
     };
-    let mut stack: Vec<(u32, u32)> = vec![(0, 0)];
-    let mut test_pair = |index: usize, other: usize| {
+    let test_pair = |index: usize,
+                     other: usize,
+                     flagged: &mut FlagWords,
+                     coplanar_overlap: &mut FlagWords| {
         if index == other || !present[index] || !present[other] {
             return;
         }
@@ -3848,8 +3996,8 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
                 shared,
                 seam_tolerance,
             ) {
-                flagged[index] = true;
-                flagged[other] = true;
+                flagged.set(index);
+                flagged.set(other);
                 return;
             }
             if alignment.abs() < 0.999 {
@@ -3879,8 +4027,8 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
                             tolerance,
                         ))
                     {
-                        flagged[index] = true;
-                        flagged[other] = true;
+                        flagged.set(index);
+                        flagged.set(other);
                     }
                     return;
                 }
@@ -3898,8 +4046,8 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
                     normal,
                     tolerance,
                 ) {
-                    flagged[index] = true;
-                    flagged[other] = true;
+                    flagged.set(index);
+                    flagged.set(other);
                 }
                 return;
             }
@@ -3916,8 +4064,8 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
             triangles[other].positions,
         );
         if overlap > COPLANAR_OVERLAP_FLOOR {
-            flagged[index] = true;
-            flagged[other] = true;
+            flagged.set(index);
+            flagged.set(other);
         }
         // Coincident coplanar overlapping triangles can tie at the same hit
         // distance. Mark both sides so gather and shadow rays take the
@@ -3934,20 +4082,15 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
             coincident_tolerance,
         );
         if coincident && overlap > COPLANAR_OVERLAP_FLOOR {
-            coplanar_overlap[index] = true;
-            coplanar_overlap[other] = true;
+            coplanar_overlap.set(index);
+            coplanar_overlap.set(other);
         }
     };
-    while let Some((first, second)) = stack.pop() {
-        if !node_overlaps(first as usize, second as usize) {
-            continue;
-        }
-        let nodes = bvh.nodes();
-        let a = &nodes[first as usize];
-        let b = &nodes[second as usize];
-        let a_leaf = Bvh::is_leaf(a);
-        let b_leaf = Bvh::is_leaf(b);
-        if a_leaf && b_leaf {
+    let process_leaf =
+        |first: u32, second: u32, flagged: &mut FlagWords, coplanar_overlap: &mut FlagWords| {
+            let nodes = bvh.nodes();
+            let a = &nodes[first as usize];
+            let b = &nodes[second as usize];
             let a_first = (a.left & !LEAF_FLAG) as usize;
             let b_first = (b.left & !LEAF_FLAG) as usize;
             for left in 0..a.right as usize {
@@ -3957,28 +4100,86 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
                     }
                     let left_triangle = bvh.order()[a_first + left] as usize;
                     let right_triangle = bvh.order()[b_first + right] as usize;
-                    test_pair(left_triangle, right_triangle);
+                    test_pair(left_triangle, right_triangle, flagged, coplanar_overlap);
                 }
             }
-        } else if a_leaf {
-            stack.push((first, b.left));
-            stack.push((first, b.right));
-        } else if b_leaf {
-            stack.push((a.left, second));
-            stack.push((a.right, second));
-        } else if first == second {
-            stack.push((a.left, a.left));
-            stack.push((a.left, a.right));
-            stack.push((a.right, a.right));
-        } else {
-            stack.push((a.left, b.left));
-            stack.push((a.left, b.right));
-            stack.push((a.right, b.left));
-            stack.push((a.right, b.right));
+        };
+
+    if workers <= 1 {
+        let mut stack: Vec<(u32, u32)> = vec![(0, 0)];
+        while let Some((first, second)) = stack.pop() {
+            if !node_overlaps(first as usize, second as usize) {
+                continue;
+            }
+            if expand_pair_children(first, second, bvh, |child| stack.push(child)) {
+                process_leaf(first, second, &mut flagged, &mut coplanar_overlap);
+            }
+        }
+    } else {
+        let mut tasks: Vec<(u32, u32)> = Vec::new();
+        let mut queue: VecDeque<(u32, u32)> = VecDeque::new();
+        queue.push_back((0, 0));
+        let frontier_target = workers.saturating_mul(8);
+        while tasks.len() < frontier_target {
+            let Some((first, second)) = queue.pop_front() else {
+                break;
+            };
+            if !node_overlaps(first as usize, second as usize) {
+                continue;
+            }
+            if expand_pair_children(first, second, bvh, |child| queue.push_back(child)) {
+                tasks.push((first, second));
+            }
+        }
+        tasks.extend(queue);
+        let next_task = AtomicUsize::new(0);
+        let worker_count = workers.min(tasks.len()).max(1);
+        let mut locals: Vec<(FlagWords, FlagWords)> = Vec::with_capacity(worker_count);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(scope.spawn(|| {
+                    let mut local_flagged = FlagWords::new(triangles.len());
+                    let mut local_coplanar = FlagWords::new(triangles.len());
+                    let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64);
+                    loop {
+                        let task = next_task.fetch_add(1, AtomicOrdering::Relaxed);
+                        let Some(&(first, second)) = tasks.get(task) else {
+                            break;
+                        };
+                        stack.push((first, second));
+                        while let Some((first, second)) = stack.pop() {
+                            if !node_overlaps(first as usize, second as usize) {
+                                continue;
+                            }
+                            if expand_pair_children(first, second, bvh, |child| stack.push(child)) {
+                                process_leaf(
+                                    first,
+                                    second,
+                                    &mut local_flagged,
+                                    &mut local_coplanar,
+                                );
+                            }
+                        }
+                    }
+                    (local_flagged, local_coplanar)
+                }));
+            }
+            for handle in handles {
+                locals.push(handle.join().expect("the tie flag worker completed"));
+            }
+        });
+        for (local_flagged, local_coplanar) in locals {
+            flagged.merge(&local_flagged);
+            coplanar_overlap.merge(&local_coplanar);
         }
     }
 
-    (flagged, coplanar_overlap, duplicate)
+    (
+        flagged.to_bools(triangles.len()),
+        coplanar_overlap.to_bools(triangles.len()),
+        duplicate,
+    )
 }
 
 /// Build the deterministic hierarchy over the flat triangle list.
@@ -6611,7 +6812,7 @@ mod tests {
         }
     }
 
-    fn tie_sets(triangles: Vec<Triangle>) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+    fn tie_raster(triangles: Vec<Triangle>) -> (Rasterised, Bvh) {
         let raster = Rasterised {
             width: 1,
             height: 1,
@@ -6632,7 +6833,175 @@ mod tests {
             .map(|triangle| triangle.positions)
             .collect();
         let bvh = Bvh::build(&positions);
+        (raster, bvh)
+    }
+
+    fn tie_sets(triangles: Vec<Triangle>) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+        let (raster, bvh) = tie_raster(triangles);
         tie_triangle_flags(&raster, &bvh)
+    }
+
+    fn tie_sets_with_workers(
+        triangles: Vec<Triangle>,
+        workers: usize,
+    ) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+        let (raster, bvh) = tie_raster(triangles);
+        tie_triangle_flags_with_workers(&raster, &bvh, workers)
+    }
+
+    #[test]
+    fn the_parallel_tie_scan_matches_the_serial_scan_on_synthetic_cases() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32 / (1_u32 << 31) as f32) * 4.0
+        };
+        let mut triangles = Vec::new();
+        for index in 0..600_u32 {
+            let base = [next(), next(), next()];
+            let triangle = [base, [next(), next(), next()], [next(), next(), next()]];
+            triangles.push(raster_triangle(index % 5, triangle));
+            if index % 23 == 0 {
+                triangles.push(raster_triangle(
+                    index % 5 + 1,
+                    [triangle[2], triangle[0], triangle[1]],
+                ));
+            }
+        }
+        let first = triangles[0].positions;
+        let duplicate_index = triangles.len();
+        triangles.push(raster_triangle(7, first));
+        // Add explicit coplanar overlap, crossing, shared-corner and T-junction
+        // shapes so the parallel path sees every flag kind.
+        let coplanar = triangles.len();
+        triangles.push(raster_triangle(
+            0,
+            [[100.0, 0.0, 0.0], [100.4, 0.0, 0.0], [100.0, 0.4, 0.0]],
+        ));
+        triangles.push(raster_triangle(
+            0,
+            [[100.05, 0.05, 0.0], [100.3, 0.05, 0.0], [100.05, 0.3, 0.0]],
+        ));
+        let crossing = triangles.len();
+        triangles.push(raster_triangle(
+            0,
+            [[200.0, 0.0, 0.0], [202.0, 0.0, 0.0], [200.0, 2.0, 0.0]],
+        ));
+        triangles.push(raster_triangle(
+            1,
+            [[200.5, 0.5, -1.0], [200.5, 0.5, 1.0], [201.5, 0.5, 0.0]],
+        ));
+        let shared = triangles.len();
+        triangles.push(raster_triangle(
+            0,
+            [[300.0, 0.0, 0.0], [301.0, 0.0, 0.0], [300.0, 1.0, 0.0]],
+        ));
+        triangles.push(raster_triangle(
+            1,
+            [[301.0, 0.0, 0.0], [301.0, 1.0, 0.0], [301.0, 0.0, 1.0]],
+        ));
+        let t_junction = triangles.len();
+        triangles.push(raster_triangle(
+            0,
+            [[400.0, 0.0, 0.0], [402.0, 0.0, 0.0], [400.0, 2.0, 0.0]],
+        ));
+        triangles.push(raster_triangle(
+            1,
+            [[400.5, 0.5, 0.0], [400.5, 0.5, 2.0], [401.5, 0.5, 2.0]],
+        ));
+        let serial = tie_sets_with_workers(triangles.clone(), 1);
+        let parallel = tie_sets_with_workers(triangles, 4);
+        assert_eq!(parallel, serial);
+        assert!(parallel.0[coplanar] && parallel.1[coplanar]);
+        assert!(parallel.0[crossing]);
+        assert!(parallel.0[shared]);
+        assert!(parallel.0[t_junction]);
+        assert!(!parallel.2[0], "the first triangle is not a duplicate");
+        assert!(parallel.2[duplicate_index], "the repeat is a duplicate");
+        assert_eq!(serial.2, parallel.2);
+    }
+
+    #[test]
+    fn duplicate_detection_keeps_the_first_occurrence_across_stripes() {
+        let mut triangles = Vec::new();
+        for index in 0..10_000_u32 {
+            let x = index as f32;
+            let base = [[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 1.0, 0.0]];
+            let positions = match index {
+                0 | 2_499 => [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                5_000 => [[1.0_f32, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                7_499 => [[0.0_f32, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                _ => base,
+            };
+            triangles.push(raster_triangle(0, positions));
+        }
+        let serial = first_occurrence_mask(&triangles, 1);
+        let parallel = first_occurrence_mask(&triangles, 4);
+        assert_eq!(parallel, serial);
+        assert!(parallel[0], "index 0 is the first occurrence");
+        for index in [2_499_usize, 5_000, 7_499] {
+            assert!(
+                !parallel[index],
+                "a repeated triangle keeps only its first index, got index {index}"
+            );
+        }
+        assert!(parallel[1]);
+        assert!(parallel[9_999]);
+    }
+
+    #[test]
+    fn parallel_first_occurrence_handles_small_counts() {
+        for count in 1..=140_usize {
+            let mut triangles = Vec::with_capacity(count);
+            for index in 0..count {
+                let x = (index % 7) as f32;
+                let y = (index / 7) as f32;
+                let positions = if index % 11 == 10 {
+                    [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+                } else {
+                    [[x, y, 0.0], [x + 1.0, y, 0.0], [x, y + 1.0, 0.0]]
+                };
+                triangles.push(raster_triangle(0, positions));
+            }
+            let sequential = first_occurrence_mask(&triangles, 1);
+            for workers in [2, 4, 12] {
+                assert_eq!(
+                    first_occurrence_mask(&triangles, workers),
+                    sequential,
+                    "count {count} workers {workers}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_parallel_tie_scan_matches_the_serial_scan_on_the_demo_raster() {
+        let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo");
+        let bake =
+            BakeDescription::load(demo.join("demo-room.bake.json")).expect("bake description");
+        let scene = Scene::load(demo.join("demo-room.glb"), &bake.pages[0]).expect("demo scene");
+        let raster = tandoor_core::raster::rasterise(&scene, &bake.pages[0]).expect("demo raster");
+        let positions: Vec<[[f32; 3]; 3]> = raster
+            .triangles
+            .iter()
+            .map(|triangle| triangle.positions)
+            .collect();
+        let bvh = Bvh::build(&positions);
+        let serial = tie_triangle_flags_with_workers(&raster, &bvh, 1);
+        let parallel = tie_triangle_flags_with_workers(&raster, &bvh, worker_count());
+        assert_eq!(parallel, serial);
+        let mut seen = HashSet::new();
+        let present_expected: Vec<bool> = raster
+            .triangles
+            .iter()
+            .map(|triangle| seen.insert(canonical_vertices(triangle.positions)))
+            .collect();
+        assert_eq!(
+            parallel.2,
+            present_expected.iter().map(|p| !p).collect::<Vec<_>>()
+        );
     }
 
     fn ambiguous_set(triangles: Vec<Triangle>) -> Vec<bool> {
