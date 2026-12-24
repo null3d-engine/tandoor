@@ -60,21 +60,40 @@ stays in that plan and is cited where it gates a Phase 2 item below.
    bar against the physical target and run the look review on the physical
    maps. Cost: medium. It needs the open physical-target measurements in the
    implementation plan and a review.
-5. **Firefly noise level against the reference.** The product pages have more
-   firefly-rule replacements than the reference and companion pages. This is a
-   noise reading, not a bias reading. Measure the noise level at equal samples
-   and record the result. Cost: medium. It uses existing pages and analysis
-   tools.
-6. **Judgeably off blocks and block-gate flags.** At the equal-sample probe,
-   individual 64 by 64 blocks remain judgeably off the 0.5 per cent block-mean
-   bar on the accepted half-bar rule. The informative equal-sample block-gate
-   flag count is also above the frozen allowance; the 8192 primary block gate
-   is inside it. The block gate stays informative and the allowance stays
-   untouched. Find the cause of the judgeably off blocks and the remaining
-   flags, and close them with a model or sampling fix, or show their physical
-   cause. Do not dismiss judgeably off blocks as sampling noise, and do not
-   tune a threshold or the allowance. Cost: low to medium, analysis on measured
-   pairs; any model or sampling fix re-opens the bias gate.
+5. **Firefly noise level against the reference. Done.** The product pages have
+   more firefly-rule replacements than the reference and companion pages. The
+   noise level was measured at equal samples with zero-mean estimators that
+   are insensitive to a mean shift. The noise measurement is a reading of
+   noise, not of bias. On the main estimators the product noise is not higher
+   than the equal-sample reference. A block-mean seed summary compares unequal
+   seed counts and is not a noise-level reading, and the aggregate page-sum
+   result rests on one product pair inside the spread across the equal-sample
+   reference seed pairs, so the ratio is tail-driven. The higher firefly-rule
+   replacement count is a page-layout effect at chart edges: the rule sees
+   out-of-chart zeros as neighbours on the product page, while the Cycles
+   pages carry a bake margin. Controlled page-layout checks support the cause
+   in direction and order of magnitude. It is not higher sampling noise. Mean
+   bias was not changed or re-assessed. Cost: medium. It used existing pages
+   and analysis tools.
+6. **Judgeably off blocks and block-gate flags. Cause investigated; residual
+   open.** At the equal-sample probe, individual 64 by 64 blocks remain
+   judgeably off the 0.5 per cent block-mean bar on the accepted half-bar
+   rule. The informative equal-sample block-gate flag count is also above the
+   frozen allowance; the 8192 primary block gate is inside it. The block gate
+   stays informative and the allowance stays untouched. The cause
+   investigation is done and reviewed. The non-model parts are accounted for.
+   The equal-sample probe sitting slightly below the eight-seed 8192-sample
+   reference at block level explains part of the gap, with further
+   contributions from selection effects and reference-precision tails. The
+   blocks are smooth, low-gradient and not tied to specular, boundary, caustic
+   or fixture features. A small, seed-consistent diffuse residual remains
+   open, robust on one channel and weak or split-dependent on the others. No
+   blind code fix was made. The next step is a controlled same-domain diffuse
+   probe to separate engine bias from reference deficit, then a fix only with
+   a paired output check and a fresh bias gate. Do not dismiss judgeably off
+   blocks as sampling noise, and do not tune a threshold or the allowance.
+   Cost: the controlled probe is cheaper than the full evidence refresh that
+   any fix needs; any model or sampling fix re-opens the bias gate.
 7. **Fixture emissive gap (owner-ruled).** The validation fixtures carry
    emissive materials that emit at indirect hits while the reference set
    silences their emission. The owner recorded this as a known gap for now and
@@ -258,10 +277,11 @@ Suggested order:
 1. Carry-over items 1 and 2: done. The determinism group and the merged-head
    diagnostics refresh closed the Phase 1 evidence gap and gave the baseline
    that Phase 2 changes are measured against.
-2. Carry-over items 3 to 8 run before or alongside the public deliverables.
-   The site and fixture page refresh in item 3 goes with the public
-   deliverables. The code nits combine with the next accepted shader change.
-   The fixture emissive gap is scheduled only if the owner chooses to close it.
+2. The remaining carry-over items 3, 4 and 6 to 8 run before or alongside the
+   public deliverables. The site and fixture page refresh in item 3 goes with
+   the public deliverables. The code nits combine with the next accepted
+   shader change. The fixture emissive gap is scheduled only if the owner
+   chooses to close it.
 3. Speed profiling starts against that baseline. Denoise work is closed by
    D-0021; a lower-sample tier starts only if the owner later reopens it with
    the direct/indirect split guide.
