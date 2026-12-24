@@ -1,6 +1,6 @@
 # Implementation plan
 
-Living document, updated 23 December 2026. It records the Phase 1 program: the
+Living document, updated 24 December 2026. It records the Phase 1 program: the
 estimator parity gate, which has passed and is the condition for denoise, speed
 work and the public deliverables under decision D-0011. Those follow-on
 workstreams are in the [Phase 2 program](phase2-plan.md).
@@ -73,22 +73,32 @@ Closed item:
   reference mean used to score it. Residual readings should use held-out bins
   or symmetric caps, and the whole-page aggregate.
 
-Open verification items:
+Verification items after the gate pass:
 
-The items below remain follow-ups after the gate pass; they do not change the
-gate result.
+The items below were follow-ups after the gate pass; the
+[Phase 2 program](phase2-plan.md) tracks their later status. They do not change
+the gate result.
 
-- **Merged-head per-texel and auxiliary diagnostics.** Per-texel and
-  auxiliary diagnostics (block gate, firefly counts, exact residuals, encoded
-  gaps and caustic share) are measured at the fixed validation head, not
-  refreshed at the merged main head. A paired probe bounds the aggregate
-  difference: aggregate shifts are far below the bars, though the two heads
-  are not texel-equivalent. The probe covers one seed at 64 samples on the
-  hardware path.
-- **Not re-run at the fixed head.** The full 1024-sample determinism group,
-  baseline pair, crop stage, look gate and site/fixture pages were not re-run.
-  The 1024-sample determinism group remains measured on an earlier binary; the
-  fixed-head determinism evidence is the 64-sample seed 0 band check.
+- **Merged-head per-texel and auxiliary diagnostics. Done under the Phase 2
+  program.** At the fixed validation head, per-texel and auxiliary diagnostics
+  (block gate, firefly counts, exact residuals, encoded gaps and caustic share)
+  were measured and had not yet been refreshed at the merged main head. A
+  paired probe bounded the aggregate difference: aggregate shifts were far
+  below the bars, though the two heads are not texel-equivalent. The probe
+  covered one seed at 64 samples on the hardware path. The
+  [Phase 2 program](phase2-plan.md) carry-over item 2 refreshed the diagnostics
+  at the merged main head: every diagnostic bar and status is unchanged from
+  the fixed head and the frozen allowance is untouched.
+- **Not re-run at the fixed head. Partly done under the Phase 2 program.** The
+  full 1024-sample determinism group, baseline pair, crop stage, look gate and
+  site/fixture pages were not re-run at the fixed head. Before the Phase 2
+  re-run, the 1024-sample determinism group was measured on an earlier binary;
+  the fixed-head determinism evidence was the 64-sample seed 0 band check. The
+  [Phase 2 program](phase2-plan.md) re-ran the full 1024-sample determinism
+  group at the merged main head as carry-over item 1: three fresh runs in
+  separate processes gave identical map bytes. The baseline pair, crop check,
+  look gate and site and fixture pages remain tracked as Phase 2 carry-over
+  items.
 - **Physical body target.** The 3 per cent room-body bar is defined against
   the physical target and is not assessed. The reference comparison is a
   validation check, not that bar.

@@ -1,6 +1,6 @@
 # Phase 2 program
 
-Living document, updated 23 December 2026. It defines the work after the Phase 1
+Living document, updated 24 December 2026. It defines the work after the Phase 1
 parity gate: carry-over verification, denoise, speed and the public deliverables.
 The Phase 1 program, acceptance bars and settled map content are in the
 [implementation plan](implementation-plan.md). Decision D-0011 governs the
@@ -26,19 +26,29 @@ items. The open remaining work in the [implementation plan](implementation-plan.
 beauty proof, pass-factor table), the engine check and the production queue —
 stays in that plan and is cited where it gates a Phase 2 item below.
 
-1. **Full determinism group at the merged main head.** Close this first. Only a
-   64-sample band check ran at the fixed validation head. The full 1024-sample
-   group ran on an earlier binary. Re-run the group at the merged head and
-   record the result. Cost: high. It takes three full pages, run one after
-   another on a quiet machine.
-2. **Merged-head per-texel and auxiliary diagnostics.** Per-texel and auxiliary
-   diagnostics are measured at the fixed validation head. A paired head-delta
-   probe bounds the aggregate difference, but the heads are not
-   texel-equivalent. Refresh the diagnostics with one fresh 1024-sample product
-   pair at the merged head, plus the diffuse-control page if the
-   control-over-companion terms are quoted: block gate, firefly counts, exact
-   residuals, encoded gaps and caustic share. Cost: high. It takes two or three
-   full pages and the analysis.
+1. **Full determinism group at the merged main head. Done.** Only a 64-sample
+   band check ran at the fixed validation head, and the full 1024-sample group
+   ran on an earlier binary. The group was re-run at the merged main head:
+   three fresh runs in separate processes gave identical map bytes. The run
+   took place on a loaded shared machine rather than a quiet machine.
+   Determinism does not depend on load, and the Phase 2 lead accepted the
+   deviation for the determinism result. The quiet-machine timing gap stays
+   open and is not needed for items 1 and 2. The run's wall times are not
+   quiet-machine figures, and no timing claim uses them.
+2. **Merged-head per-texel and auxiliary diagnostics. Done.** Per-texel and
+   auxiliary diagnostics were measured at the fixed validation head, and a
+   paired head-delta probe bounded the aggregate difference, but the heads are
+   not texel-equivalent. The diagnostics were refreshed on fresh merged-head
+   pages from one 1024-sample product pair plus the diffuse-control page: block
+   gate, firefly counts, exact residuals, encoded gaps and caustic share. Every
+   diagnostic bar and status is unchanged from the fixed head and the frozen
+   allowance is untouched. The unchanged exceedances remain recorded: the
+   informative equal-sample block gate is above its frozen allowance. At the
+   equal-sample probe all three channel-mean bars are reference-limited at that
+   reference's precision. Only the encoded-gate comparison against the
+   eight-seed 8192-sample reference is judgeable on one channel, and that
+   reference's own error is above the half-bar on two channels. The per-texel
+   and block bars also remain reference-limited.
 3. **Not-refreshed checks.** The one-specular baseline pair, the crop ten-run
    row-band check, the residual profile and the site and fixture pages were not
    re-run at the fixed validation head. Re-run the baseline pair and the crop
@@ -245,17 +255,19 @@ and docs check pass.
 
 Suggested order:
 
-1. Carry-over items 1 and 2: the determinism group and the merged-head
-   diagnostics refresh. They close the Phase 1 evidence gap and give the
-   baseline that Phase 2 changes are measured against.
-2. Carry-over items 3 to 8 run alongside stage 1 or before the public
+1. Carry-over items 1 and 2: done. The determinism group and the merged-head
+   diagnostics refresh closed the Phase 1 evidence gap and gave the baseline
+   that Phase 2 changes are measured against.
+2. Carry-over items 3 to 8 run before or alongside the public deliverables.
+   The site and fixture page refresh in item 3 goes with the public
    deliverables. The code nits combine with the next accepted shader change.
    The fixture emissive gap is scheduled only if the owner chooses to close it.
-3. Speed profiling starts against the stage 1 baseline. Denoise work is closed
-   by D-0021; a lower-sample tier starts only if the owner later reopens it with
+3. Speed profiling starts against that baseline. Denoise work is closed by
+   D-0021; a lower-sample tier starts only if the owner later reopens it with
    the direct/indirect split guide.
-4. Public deliverables, after the carry-over checks and the speed results are
-   settled, so the published pages state final features and figures.
+4. Public deliverables, including the site and fixture page refresh in item 3,
+   after the other carry-over checks and the speed results are settled, so the
+   published pages state final features and figures.
 
 Rules for every change:
 
