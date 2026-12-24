@@ -41,6 +41,7 @@ use wgpu::{
     TextureUsages, TextureView, TextureViewDimension,
 };
 
+use crate::host_hash;
 use crate::scene::{NO_SHADOW_MASK, SHADOW_MASK, UploadedScene, canonical_vertices};
 
 const WORKGROUP: u32 = 64;
@@ -2717,17 +2718,37 @@ impl GpuTrace {
         // The distance diagnostic is off for every production bake, so it
         // keeps only a one-word placeholder and one lookup does nothing.
         let footprint_distance = inputs.footprint_distance;
-        let chart_distance = if footprint_distance {
-            let distance = crate::footprint_distance::chart_distance_squared(
+        let distance_words: Vec<u32> = if footprint_distance {
+            crate::footprint_distance::chart_distance_squared(
                 &inputs.raster.covered,
                 inputs.raster.width,
                 inputs.raster.height,
-            );
-            check_storage_limit("the chart distance map", distance.len() as u64 * 4, &limits)?;
-            create_storage(device, "chart distance", bytemuck::cast_slice(&distance))
+            )
         } else {
-            create_storage(device, "chart distance placeholder", &[0_u8; 4])
+            vec![0]
         };
+        if footprint_distance {
+            check_storage_limit(
+                "the chart distance map",
+                distance_words.len() as u64 * 4,
+                &limits,
+            )?;
+        }
+        let chart_distance_digest = if host_hash::enabled() {
+            Some(host_hash::digest(bytemuck::cast_slice(&distance_words)))
+        } else {
+            None
+        };
+        let chart_distance = create_storage(
+            device,
+            if footprint_distance {
+                "chart distance"
+            } else {
+                "chart distance placeholder"
+            },
+            bytemuck::cast_slice(&distance_words),
+        );
+        drop(distance_words);
         let distance_bucket_bytes = if footprint_distance {
             (target_meshes.len() as u64 + 1) * FOOTPRINT_DISTANCE_WORDS as u64 * 4
         } else {
@@ -2832,6 +2853,33 @@ impl GpuTrace {
         let direction_pipeline =
             create_pipeline(device, &pipeline_layout, &shader, "direction_main");
 
+        let finite_light_count = tables
+            .records
+            .iter()
+            .filter(|light| {
+                light.params[3] > 0.0
+                    && (light.params3[2] == 1.0 || light.params3[2] == 2.0)
+                    && (light.color[0] != 0.0 || light.color[1] != 0.0 || light.color[2] != 0.0)
+            })
+            .count() as u32;
+        if host_hash::enabled() {
+            report_host_hashes(HostHashInputs {
+                scene: inputs.scene,
+                ambiguous: &ambiguous,
+                coplanar_overlap: &coplanar_overlap,
+                duplicate: &duplicate,
+                triangles: &triangles,
+                materials: &materials,
+                tables: &tables,
+                bvh: &bvh,
+                mask_words: &mask_words,
+                chart_distance_digest: chart_distance_digest.as_deref(),
+                triangle_starts: &triangle_starts,
+                finite_light_count,
+                textures: &textures,
+            });
+        }
+
         Ok(Self {
             bind_group_layout,
             main_pipeline,
@@ -2859,15 +2907,7 @@ impl GpuTrace {
             tree_emitters: tree_emitters_buffer,
             light_tree_root: tables.indirect_root,
             direct_tree_root: tables.direct_root,
-            finite_light_count: tables
-                .records
-                .iter()
-                .filter(|light| {
-                    light.params[3] > 0.0
-                        && (light.params3[2] == 1.0 || light.params3[2] == 2.0)
-                        && (light.color[0] != 0.0 || light.color[1] != 0.0 || light.color[2] != 0.0)
-                })
-                .count() as u32,
+            finite_light_count,
             texture_mip_filtering,
             has_emissive,
             direction_texels,
@@ -3062,6 +3102,106 @@ impl GpuTrace {
             }))
         })
     }
+}
+
+/// The host inputs whose digests identify one trace setup.
+struct HostHashInputs<'a> {
+    scene: &'a Scene,
+    ambiguous: &'a [bool],
+    coplanar_overlap: &'a [bool],
+    duplicate: &'a [bool],
+    triangles: &'a [GpuTriangle],
+    materials: &'a [GpuMaterial],
+    tables: &'a LightTables,
+    bvh: &'a Bvh,
+    mask_words: &'a [u32],
+    chart_distance_digest: Option<&'a str>,
+    triangle_starts: &'a [u32],
+    finite_light_count: u32,
+    textures: &'a UploadedTextures,
+}
+
+/// Print the digests of every GPU-visible host input.
+fn report_host_hashes(inputs: HostHashInputs<'_>) {
+    host_hash::report("triangles", bytemuck::cast_slice(inputs.triangles));
+    host_hash::report("materials", bytemuck::cast_slice(inputs.materials));
+    host_hash::report("lights", bytemuck::cast_slice(&inputs.tables.records));
+    host_hash::report("light_nodes", bytemuck::cast_slice(&inputs.tables.nodes));
+    host_hash::report(
+        "light_emitters",
+        bytemuck::cast_slice(&inputs.tables.emitters),
+    );
+    let node_count = (inputs.bvh.nodes().len() as u32).to_le_bytes();
+    host_hash::report_chunks(
+        "hierarchy",
+        [
+            node_count.as_slice(),
+            bytemuck::cast_slice(inputs.bvh.nodes()),
+            bytemuck::cast_slice(inputs.bvh.order()),
+        ],
+    );
+    host_hash::report("chart_mask", bytemuck::cast_slice(inputs.mask_words));
+    if let Some(digest) = inputs.chart_distance_digest {
+        host_hash::report_digest("chart_distance", digest);
+    }
+    host_hash::report(
+        "triangle_starts",
+        bytemuck::cast_slice(inputs.triangle_starts),
+    );
+    let roots = [
+        inputs.tables.indirect_root,
+        inputs.tables.direct_root,
+        inputs.tables.direct_count,
+        inputs.finite_light_count,
+        inputs.tables.records.len() as u32,
+        inputs.tables.nodes.len() as u32,
+        inputs.tables.emitters.len() as u32,
+    ];
+    host_hash::report("light_roots", bytemuck::cast_slice(&roots));
+    for (name, flags) in [
+        ("flags_ambiguous", inputs.ambiguous),
+        ("flags_coplanar", inputs.coplanar_overlap),
+        ("flags_duplicate", inputs.duplicate),
+    ] {
+        let bytes: Vec<u8> = flags.iter().map(|&flag| u8::from(flag)).collect();
+        host_hash::report(name, &bytes);
+    }
+    report_texture_hashes(inputs.scene, inputs.textures);
+}
+
+/// Print the digest of the texture layers and their layout.
+fn report_texture_hashes(scene: &Scene, textures: &UploadedTextures) {
+    let mut layout = Vec::new();
+    for image in &scene.images {
+        layout.extend_from_slice(&(image.name.len() as u64).to_le_bytes());
+        layout.extend_from_slice(image.name.as_bytes());
+        layout.extend_from_slice(&(image.width as u64).to_le_bytes());
+        layout.extend_from_slice(&(image.height as u64).to_le_bytes());
+        layout.extend_from_slice(&(image.rgba.len() as u64).to_le_bytes());
+    }
+    for role in [&textures.base, &textures.metallic] {
+        layout.extend_from_slice(&(role.placements.len() as u64).to_le_bytes());
+        for placement in &role.placements {
+            match placement {
+                None => layout.push(0),
+                Some((bucket, layer)) => {
+                    layout.push(1);
+                    layout.extend_from_slice(&bucket.to_le_bytes());
+                    layout.extend_from_slice(&layer.to_le_bytes());
+                }
+            }
+        }
+        layout.extend_from_slice(&(role.buckets.len() as u64).to_le_bytes());
+        for bucket in &role.buckets {
+            layout.extend_from_slice(&bucket.side.to_le_bytes());
+        }
+    }
+    let mut chunks: Vec<&[u8]> = Vec::with_capacity(1 + scene.images.len());
+    chunks.push(&layout);
+    for image in &scene.images {
+        chunks.push(&image.rgba);
+    }
+    host_hash::report_chunks("textures", chunks);
 }
 
 /// The target index of each scene mesh, and the mesh index of each target in

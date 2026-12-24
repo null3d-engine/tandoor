@@ -2,6 +2,7 @@
 
 pub mod device;
 pub mod footprint_distance;
+mod host_hash;
 pub mod scene;
 pub mod smoke;
 pub mod trace;
