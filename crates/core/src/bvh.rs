@@ -82,8 +82,12 @@ impl Bvh {
             });
             return bvh;
         }
+        let centroids: Vec<[f32; 3]> = triangles
+            .iter()
+            .map(|&triangle| centroid(triangle))
+            .collect();
         let mut indices: Vec<u32> = (0..triangles.len() as u32).collect();
-        bvh.build_node(&mut indices, triangles);
+        bvh.build_node(&mut indices, triangles, |index| centroids[index]);
         bvh
     }
 
@@ -179,7 +183,12 @@ impl Bvh {
         best
     }
 
-    fn build_node(&mut self, indices: &mut [u32], triangles: &[[[f32; 3]; 3]]) -> u32 {
+    fn build_node<C: Fn(usize) -> [f32; 3] + Copy>(
+        &mut self,
+        indices: &mut [u32],
+        triangles: &[[[f32; 3]; 3]],
+        centroid_of: C,
+    ) -> u32 {
         let index = self.nodes.len() as u32;
         self.nodes.push(Node::default());
         let (min, max) = bounds(indices, triangles);
@@ -195,17 +204,17 @@ impl Bvh {
             return index;
         }
 
-        let (centroid_min, centroid_max) = centroid_bounds(indices, triangles);
+        let (centroid_min, centroid_max) = centroid_bounds(indices, centroid_of);
         let axis = longest_axis(centroid_min, centroid_max);
         indices.sort_unstable_by(|&a, &b| {
-            centroid(triangles[a as usize])[axis]
-                .total_cmp(&centroid(triangles[b as usize])[axis])
+            centroid_of(a as usize)[axis]
+                .total_cmp(&centroid_of(b as usize)[axis])
                 .then_with(|| a.cmp(&b))
         });
         let middle = indices.len() / 2;
         let (left_indices, right_indices) = indices.split_at_mut(middle);
-        let left = self.build_node(left_indices, triangles);
-        let right = self.build_node(right_indices, triangles);
+        let left = self.build_node(left_indices, triangles, centroid_of);
+        let right = self.build_node(right_indices, triangles, centroid_of);
         self.nodes[index as usize] = Node {
             min,
             left,
@@ -230,11 +239,14 @@ fn bounds(indices: &[u32], triangles: &[[[f32; 3]; 3]]) -> ([f32; 3], [f32; 3]) 
     (min, max)
 }
 
-fn centroid_bounds(indices: &[u32], triangles: &[[[f32; 3]; 3]]) -> ([f32; 3], [f32; 3]) {
+fn centroid_bounds<C: Fn(usize) -> [f32; 3]>(
+    indices: &[u32],
+    centroid_of: C,
+) -> ([f32; 3], [f32; 3]) {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     for &index in indices {
-        let centre = centroid(triangles[index as usize]);
+        let centre = centroid_of(index as usize);
         for ((low, high), &value) in min.iter_mut().zip(max.iter_mut()).zip(centre.iter()) {
             *low = (*low).min(value);
             *high = (*high).max(value);
@@ -796,5 +808,86 @@ mod tests {
             "the near hit is at t = {}",
             hit.t
         );
+    }
+
+    /// The hierarchy built while recomputing every triangle centroid.
+    fn reference_build(triangles: &[[[f32; 3]; 3]]) -> (Vec<Node>, Vec<u32>) {
+        let mut bvh = Bvh {
+            nodes: Vec::new(),
+            order: Vec::with_capacity(triangles.len()),
+        };
+        if triangles.is_empty() {
+            bvh.nodes.push(Node {
+                left: LEAF_FLAG,
+                ..Node::default()
+            });
+            return (bvh.nodes, bvh.order);
+        }
+        let mut indices: Vec<u32> = (0..triangles.len() as u32).collect();
+        bvh.build_node(&mut indices, triangles, |index| centroid(triangles[index]));
+        (bvh.nodes, bvh.order)
+    }
+
+    #[test]
+    fn precomputed_centroids_build_the_same_nodes_and_order() {
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32 / (1_u32 << 31) as f32 - 0.5) * 20.0
+        };
+        let mut triangles: Vec<[[f32; 3]; 3]> = Vec::new();
+        for index in 0..300 {
+            let centre = [next(), next(), next()];
+            let triangle = [
+                [centre[0] + next(), centre[1] + next(), centre[2] + next()],
+                [centre[0] + next(), centre[1] + next(), centre[2] + next()],
+                [centre[0] + next(), centre[1] + next(), centre[2] + next()],
+            ];
+            triangles.push(triangle);
+            if index % 17 == 0 {
+                triangles.push([triangle[2], triangle[0], triangle[1]]);
+            }
+            if index % 29 == 0 {
+                let tied = [
+                    [centre[0], centre[1], centre[2]],
+                    [centre[0] + 1.0, centre[1], centre[2]],
+                    [centre[0], centre[1] + 1.0, centre[2]],
+                ];
+                triangles.push(tied);
+                let shifted = [
+                    [centre[0] + 0.5, centre[1] + 0.5, centre[2]],
+                    [centre[0] + 1.5, centre[1] + 0.5, centre[2]],
+                    [centre[0] + 0.5, centre[1] + 1.5, centre[2]],
+                ];
+                triangles.push(shifted);
+            }
+        }
+        for geometry in [Vec::new(), triangles[..1].to_vec(), triangles] {
+            let built = Bvh::build(&geometry);
+            let (nodes, order) = reference_build(&geometry);
+            assert_eq!(built.nodes(), nodes.as_slice());
+            assert_eq!(built.order(), order.as_slice());
+        }
+    }
+
+    #[test]
+    fn precomputed_centroids_match_the_reference_on_the_demo_scene() {
+        let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo");
+        let bake = crate::bake::BakeDescription::load(demo.join("demo-room.bake.json"))
+            .expect("bake description");
+        let scene = crate::scene::Scene::load(demo.join("demo-room.glb"), &bake.pages[0])
+            .expect("demo scene");
+        let raster = crate::raster::rasterise(&scene, &bake.pages[0]).expect("demo raster");
+        let triangles: Vec<[[f32; 3]; 3]> = raster
+            .triangles
+            .iter()
+            .map(|triangle| triangle.positions)
+            .collect();
+        let built = Bvh::build(&triangles);
+        let (nodes, order) = reference_build(&triangles);
+        assert_eq!(built.nodes(), nodes.as_slice());
+        assert_eq!(built.order(), order.as_slice());
     }
 }
