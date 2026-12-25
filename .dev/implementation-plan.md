@@ -1,6 +1,6 @@
 # Implementation plan
 
-Living document, updated 24 December 2026. It records the Phase 1 program: the
+Living document, updated 25 December 2026. It records the Phase 1 program: the
 estimator parity gate, which has passed and is the condition for denoise, speed
 work and the public deliverables under decision D-0011. Those follow-on
 workstreams are in the [Phase 2 program](phase2-plan.md).
@@ -96,9 +96,13 @@ the gate result.
   the fixed-head determinism evidence was the 64-sample seed 0 band check. The
   [Phase 2 program](phase2-plan.md) re-ran the full 1024-sample determinism
   group at the merged main head as carry-over item 1: three fresh runs in
-  separate processes gave identical map bytes. The baseline pair, crop check,
-  look gate and site and fixture pages remain tracked as Phase 2 carry-over
-  items.
+  separate processes gave identical map bytes. The
+  [Phase 2 program](phase2-plan.md) carry-over item 3 re-ran the one-specular
+  baseline pair and the crop ten-run row-band check at the merged main head:
+  the baseline provenance and manifest checks pass, and the crop runs gave
+  identical map bytes, with the traced band matching the full page bitwise and
+  the rows outside the traced band zero. The residual profile, look gate and
+  site and fixture pages remain tracked as Phase 2 carry-over items.
 - **Physical body target.** The 3 per cent room-body bar is defined against
   the physical target and is not assessed. The reference comparison is a
   validation check, not that bar.

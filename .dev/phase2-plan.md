@@ -1,6 +1,6 @@
 # Phase 2 program
 
-Living document, updated 24 December 2026. It defines the work after the Phase 1
+Living document, updated 25 December 2026. It defines the work after the Phase 1
 parity gate: carry-over verification, denoise, speed and the public deliverables.
 The Phase 1 program, acceptance bars and settled map content are in the
 [implementation plan](implementation-plan.md). Decision D-0011 governs the
@@ -49,11 +49,21 @@ stays in that plan and is cited where it gates a Phase 2 item below.
    eight-seed 8192-sample reference is judgeable on one channel, and that
    reference's own error is above the half-bar on two channels. The per-texel
    and block bars also remain reference-limited.
-3. **Not-refreshed checks.** The one-specular baseline pair, the crop ten-run
-   row-band check, the residual profile and the site and fixture pages were not
-   re-run at the fixed validation head. Re-run the baseline pair and the crop
-   check at the merged head. Refresh the site and fixture pages with the public
-   deliverables. Cost: medium. It takes two baseline pages and the crop runs.
+3. **Not-refreshed checks. Partly done.** The one-specular baseline pair, the
+   crop ten-run row-band check, the residual profile and the site and fixture
+   pages were not re-run at the fixed validation head. At the merged main head,
+   the one-specular baseline pair was re-baked and its provenance and manifest
+   checks pass. The baseline bias reading against the reference shifted from
+   the older reading because the old baseline pair predated the accepted
+   geometric-face fix. A diagnostic recomputation of the allowance from the
+   refreshed pair sits above the frozen allowance on the flag count; the frozen
+   allowance is unchanged and the product gate stays inside it. The block gate
+   stays informative. The crop ten-run row-band check passed: repeated runs
+   gave identical map bytes, the traced band matches the full page bitwise,
+   and rows outside the traced band are zero. The residual profile and the site
+   and fixture pages remain to refresh; the site and fixture pages go with the
+   public deliverables. Cost: medium. It needs the residual profile and the
+   page refresh.
 4. **Physical-target body bar and look gate.** The 3 per cent body bar is
    defined against the physical target, not the Cycles reference, and is not
    assessed. The look gate was not refreshed at the fixed head. Assess the body
@@ -277,11 +287,11 @@ Suggested order:
 1. Carry-over items 1 and 2: done. The determinism group and the merged-head
    diagnostics refresh closed the Phase 1 evidence gap and gave the baseline
    that Phase 2 changes are measured against.
-2. The remaining carry-over items 3, 4 and 6 to 8 run before or alongside the
-   public deliverables. The site and fixture page refresh in item 3 goes with
-   the public deliverables. The code nits combine with the next accepted
-   shader change. The fixture emissive gap is scheduled only if the owner
-   chooses to close it.
+2. The remaining carry-over items 4, 6, 7 and 8 and the residual profile in
+   item 3 run before or alongside the public deliverables. The site and fixture
+   page refresh in item 3 goes with the public deliverables. The code nits
+   combine with the next accepted shader change. The fixture emissive gap is
+   scheduled only if the owner chooses to close it.
 3. Speed profiling starts against that baseline. Denoise work is closed by
    D-0021; a lower-sample tier starts only if the owner later reopens it with
    the direct/indirect split guide.
