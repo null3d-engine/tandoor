@@ -27,6 +27,11 @@ A Cycles run measured elsewhere can be merged instead of repeated:
     python3 scripts/visuals/tandoor_vs_cycles.py \\
         --cycles-report out/visuals/cycles-full/cycles.json --cycles-wall 1480.2
 
+The record's commit is the commit whose compiled tree produced the measured
+binary: HEAD by default, or ``--source-commit`` when scripts or docs changed
+after the code freeze. The working tree's HEAD is recorded separately as the
+tooling commit.
+
 The script records every command, the machine, the inputs, the settings, the
 device and build, each run's gate readings and times, and the ratio in
 ``scripts/visuals/tandoor-vs-cycles.measurements.json``. A dirty working tree
@@ -59,6 +64,7 @@ from benchmark_common import (
     git_state,
     machine_info,
     reading_record,
+    resolve_commits,
     sample_reading,
     sha256_file,
     summarize_run_times,
@@ -235,17 +241,21 @@ def compare_notes(dirty: bool) -> List[str]:
 
 
 def make_inputs(
-    scene: Path, description: Path, scene_sha: str, description_sha: str
-) -> Tuple[dict, dict]:
-    """Return the input record and the git state."""
-    state = git_state()
+    scene: Path,
+    description: Path,
+    scene_sha: str,
+    description_sha: str,
+    commit: str,
+    state: dict,
+) -> dict:
+    """Return the input record with the binary's source commit."""
     dirty = bool(state["tree"]["dirty"])
-    inputs = {
+    return {
         "scene": common.display_path(scene),
         "sceneSha256": scene_sha,
         "description": common.display_path(description),
         "descriptionSha256": description_sha,
-        "commit": state["commit"],
+        "commit": {"full": commit, "short": commit[:7]},
         "tree": state["tree"]["state"],
         "dirty": dirty,
         "dirtyNote": (
@@ -255,7 +265,16 @@ def make_inputs(
             else "The working tree was clean."
         ),
     }
-    return inputs, state
+
+
+def tooling_record(worktree_commit: str) -> dict:
+    """Return the tooling commit record."""
+    return {
+        "commit": {
+            "full": worktree_commit,
+            "short": worktree_commit[:7],
+        }
+    }
 
 
 def assemble_compare_document(
@@ -265,6 +284,7 @@ def assemble_compare_document(
     machine: dict,
     inputs: dict,
     build: dict,
+    tooling: dict,
     device: dict,
     trace_mode: str,
     settings: dict,
@@ -284,6 +304,7 @@ def assemble_compare_document(
         "machine": machine,
         "inputs": inputs,
         "build": build,
+        "tooling": tooling,
         "device": device,
         "traceMode": trace_mode,
         "settings": settings,
@@ -508,6 +529,7 @@ def finalize_compare(
         machine=partial["machine"],
         inputs=partial["inputs"],
         build=partial["build"],
+        tooling=partial["tooling"],
         device=partial["device"],
         trace_mode=partial["traceMode"],
         settings=settings,
@@ -614,21 +636,26 @@ def self_test() -> None:
         31.5 / tandoor_block["medianWallSeconds"], 2
     )
 
-    inputs, _ = make_inputs(
+    state = git_state()
+    inputs = make_inputs(
         ROOT / "fixtures" / "demo" / "demo-room.glb",
         ROOT / "fixtures" / "demo" / "demo-room.bake.json",
         sample["rows"][0]["sceneSha256"],
         sample["rows"][0]["descriptionSha256"],
+        sample["measurement"]["commit"]["full"],
+        state,
     )
     protocol = sample["protocol"]
     machine = sample["measurement"]["machine"]
     build = sample["measurement"]["build"]
+    tooling = sample["measurement"]["tooling"]
     partial = assemble_compare_document(
         stage_format=COMPARE_TANDOOR_FORMAT,
         generated_at="2026-12-27T01:00:00Z",
         machine=machine,
         inputs=inputs,
         build=build,
+        tooling=tooling,
         device=device,
         trace_mode="hardware",
         settings=settings_partial,
@@ -643,6 +670,7 @@ def self_test() -> None:
         machine=machine,
         inputs=inputs,
         build=build,
+        tooling=tooling,
         device=device,
         trace_mode="hardware",
         settings=settings_final,
@@ -814,6 +842,15 @@ def run(args) -> int:
         "gate": thresholds.as_dict(),
     }
 
+    state_before = git_state()
+    try:
+        source_commit, worktree_commit = resolve_commits(
+            args.source_commit, state_before["commit"]["full"]
+        )
+    except MeasureError as error:
+        fail(str(error))
+    tooling = tooling_record(worktree_commit)
+
     runner = common.GatedBakeRunner(
         binary=binary,
         scene=scene,
@@ -851,7 +888,12 @@ def run(args) -> int:
         f"{runner.radiance_files[first_accepted]}"
     )
     tandoor_block = build_tandoor_block(runs, reveal_exr)
-    inputs, state = make_inputs(scene, description, scene_sha, description_sha)
+    state = git_state()
+    if state["commit"]["full"] != worktree_commit:
+        raise MeasureError("the git HEAD changed while the benchmark ran")
+    inputs = make_inputs(
+        scene, description, scene_sha, description_sha, source_commit, state
+    )
     if state["tree"]["dirty"]:
         print(
             "tandoor_vs_cycles: warning: the working tree is dirty; the record "
@@ -876,6 +918,7 @@ def run(args) -> int:
             machine=machine_info(),
             inputs=inputs,
             build=build_info(binary),
+            tooling=tooling,
             device=runner.device,
             trace_mode=runner.trace_mode,
             settings=settings_partial,
@@ -952,6 +995,7 @@ def run(args) -> int:
         machine=machine_info(),
         inputs=inputs,
         build=build_info(binary),
+        tooling=tooling,
         device=runner.device,
         trace_mode=runner.trace_mode,
         settings=settings_final,
@@ -1060,6 +1104,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=int,
         default=2,
         help="replacement runs allowed when a timed run is load-affected",
+    )
+    parser.add_argument(
+        "--source-commit",
+        default=None,
+        help=(
+            "the commit whose compiled tree produced the measured binary; "
+            "defaults to HEAD and is refused when the compiled tree differs"
+        ),
     )
     parser.add_argument("--max-load", type=float, default=5.0)
     parser.add_argument("--max-gpu", type=int, default=10)

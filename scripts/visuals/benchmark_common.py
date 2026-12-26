@@ -166,6 +166,57 @@ def git_state(root: Path = ROOT) -> Dict[str, object]:
     }
 
 
+COMPILED_TREE_PATHS = (
+    "crates",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo",
+)
+
+
+def resolve_commits(
+    source_ref: Optional[str], worktree_head: str, root: Path = ROOT
+) -> Tuple[str, str]:
+    """Resolve the binary's source commit and the tooling commit.
+
+    The source commit is the commit whose compiled tree produced the measured
+    binary. Without an explicit ref it is the working tree's HEAD. When the
+    committed scripts or docs changed after the code freeze, the working tree
+    is the tooling commit; the source commit differs only outside the compiled
+    paths. A source commit whose compiled tree differs from the working tree is
+    refused, because it cannot describe the measured binary.
+    """
+    if source_ref is None:
+        return worktree_head, worktree_head
+    source = command_output(
+        ["git", "-C", str(root), "rev-parse", "--verify", f"{source_ref}^{{commit}}"]
+    )
+    if not source:
+        raise MeasureError(f"cannot resolve the source commit {source_ref!r}")
+    if source != worktree_head:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "diff",
+                "--quiet",
+                source,
+                worktree_head,
+                "--",
+                *COMPILED_TREE_PATHS,
+            ],
+            check=False,
+        )
+        if result.returncode != 0:
+            raise MeasureError(
+                f"the compiled tree of {source_ref} differs from the working "
+                "tree; it cannot be the measured binary's commit"
+            )
+    return source, worktree_head
+
+
 def build_info(binary: Path) -> Dict[str, object]:
     """Read the binary identity and build profile."""
     resolved = binary.resolve()
@@ -1082,6 +1133,12 @@ def _validate_commit(commit, where: str) -> dict:
     return obj
 
 
+def _validate_tooling(tooling, where: str) -> dict:
+    obj = _expect_keys(tooling, where, ("commit",))
+    _validate_commit(obj["commit"], f"{where}.commit")
+    return obj
+
+
 def _validate_tree(tree, where: str, require_clean: bool) -> dict:
     obj = _expect_keys(tree, where, ("state", "dirty"))
     if obj["state"] not in ("clean", "dirty"):
@@ -1122,11 +1179,20 @@ def _validate_measurement_header(
     obj = _expect_keys(
         measurement,
         where,
-        ("machine", "build", "commit", "tree", "device", "traceMode"),
+        (
+            "machine",
+            "build",
+            "commit",
+            "tooling",
+            "tree",
+            "device",
+            "traceMode",
+        ),
     )
     _validate_machine(obj["machine"], f"{where}.machine")
     _validate_build(obj["build"], f"{where}.build")
     _validate_commit(obj["commit"], f"{where}.commit")
+    _validate_tooling(obj["tooling"], f"{where}.tooling")
     _validate_tree(obj["tree"], f"{where}.tree", require_clean)
     _validate_device(obj["device"], f"{where}.device")
     _validate_trace_mode(obj["traceMode"], f"{where}.traceMode")
@@ -1673,6 +1739,7 @@ def _validate_compare_partial(data, require_clean: bool) -> dict:
             "machine",
             "inputs",
             "build",
+            "tooling",
             "device",
             "traceMode",
             "settings",
@@ -1719,6 +1786,7 @@ def _validate_compare_partial(data, require_clean: bool) -> dict:
     if require_clean and inputs["dirty"]:
         _schema_fail("the comparison was taken on a dirty tree")
     _validate_build(obj["build"], "build")
+    _validate_tooling(obj["tooling"], "tooling")
     _validate_device(obj["device"], "device")
     _validate_trace_mode(obj["traceMode"], "traceMode")
     settings = _validate_compare_settings(obj["settings"], "settings")
@@ -1969,6 +2037,12 @@ def sample_benchmark_measurements() -> dict:
             "commit": {
                 "full": "78e492d71849d7a74b87b817af5f677457684f45",
                 "short": "78e492d",
+            },
+            "tooling": {
+                "commit": {
+                    "full": "6a2f16dd7abd613f1743eb34d21a877550ee5156",
+                    "short": "6a2f16d",
+                }
             },
             "tree": {"state": "clean", "dirty": False},
             "device": {
@@ -2237,6 +2311,40 @@ def self_test() -> None:
     reject_manifest(lambda m: m["footprint"].update(status="failed"), "footprint")
     reject_manifest(lambda m: m["adapter"].pop("driverInfo"), "driverInfo")
 
+    reject(
+        lambda d: d["measurement"]["tooling"]["commit"].update(short="0000000"),
+        "not the start of the full commit",
+    )
+    head = git_state()["commit"]["full"]
+    assert resolve_commits(None, head) == (head, head)
+    assert resolve_commits(head, head) == (head, head)
+    root_commit = command_output(["git", "-C", str(ROOT), "rev-list", "--max-parents=0", "HEAD"])
+    if root_commit and root_commit != head:
+        root_tree_equal = (
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(ROOT),
+                    "diff",
+                    "--quiet",
+                    root_commit,
+                    head,
+                    "--",
+                    *COMPILED_TREE_PATHS,
+                ],
+                check=False,
+            ).returncode
+            == 0
+        )
+        if not root_tree_equal:
+            try:
+                resolve_commits(root_commit, head)
+            except MeasureError as error:
+                assert "compiled tree" in str(error), error
+            else:
+                raise AssertionError("a different compiled tree was accepted")
+
     # The compare schema: a synthetic complete document.
     payload = sample_benchmark_measurements()
     runs = payload["rows"][0]["runs"]
@@ -2287,6 +2395,7 @@ def self_test() -> None:
             "dirtyNote": "The working tree was clean.",
         },
         "build": payload["measurement"]["build"],
+        "tooling": payload["measurement"]["tooling"],
         "device": payload["measurement"]["device"],
         "traceMode": "hardware",
         "settings": settings,

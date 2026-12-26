@@ -20,6 +20,11 @@ manifest and wall seconds, and rays per second. The rows are written to
 schema; with ``--update`` a row is added to an existing file that has the same
 machine, build, commit, device and protocol.
 
+The record's commit is the commit whose compiled tree produced the measured
+binary: HEAD by default, or ``--source-commit`` when scripts or docs changed
+after the code freeze. The working tree's HEAD is recorded separately as the
+tooling commit.
+
 Exit codes: 0 when the row is recorded; 75 when the quiet window did not stay
 open long enough to start a run; 1 on a measurement or schema error.
 """
@@ -45,6 +50,7 @@ from benchmark_common import (
     machine_info,
     git_state,
     build_info,
+    resolve_commits,
     summarize_run_times,
     validate_measurements,
 )
@@ -338,6 +344,29 @@ def run(args) -> int:
         "gate": thresholds.as_dict(),
     }
 
+    current_state = git_state()
+    try:
+        source_commit, worktree_commit = resolve_commits(
+            args.source_commit, current_state["commit"]["full"]
+        )
+    except MeasureError as error:
+        fail(str(error))
+    current_measurement = {
+        "machine": machine_info(),
+        "build": build_info(binary),
+        "commit": {
+            "full": source_commit,
+            "short": source_commit[:7],
+        },
+        "tooling": {
+            "commit": {
+                "full": worktree_commit,
+                "short": worktree_commit[:7],
+            }
+        },
+        "tree": current_state["tree"],
+    }
+
     existing = None
     if args.update and output.is_file():
         try:
@@ -352,13 +381,7 @@ def run(args) -> int:
                 "the existing measurements used a different protocol; "
                 "write a new file"
             )
-        current_state = git_state()
-        for key, value in (
-            ("machine", machine_info()),
-            ("build", build_info(binary)),
-            ("commit", current_state["commit"]),
-            ("tree", current_state["tree"]),
-        ):
+        for key, value in current_measurement.items():
             if existing["measurement"][key] != value:
                 fail(
                     "the existing measurements were recorded with a different "
@@ -402,20 +425,18 @@ def run(args) -> int:
         runs=runs,
     )
     state = git_state()
+    if state["commit"]["full"] != worktree_commit:
+        raise MeasureError("the git HEAD changed while the benchmark ran")
     if state["tree"]["dirty"]:
         print(
             "benchmark_demo: warning: the working tree is dirty; the record "
             "is marked dirty and cannot be charted",
             file=sys.stderr,
         )
-    measurement = {
-        "machine": machine_info(),
-        "build": build_info(binary),
-        "commit": state["commit"],
-        "tree": state["tree"],
-        "device": runner.device,
-        "traceMode": runner.trace_mode,
-    }
+    measurement = dict(current_measurement)
+    measurement["tree"] = state["tree"]
+    measurement["device"] = runner.device
+    measurement["traceMode"] = runner.trace_mode
     document = merge_benchmark_document(
         existing,
         measurement=measurement,
@@ -487,6 +508,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=int,
         default=2,
         help="replacement runs allowed when a timed run is load-affected",
+    )
+    parser.add_argument(
+        "--source-commit",
+        default=None,
+        help=(
+            "the commit whose compiled tree produced the measured binary; "
+            "defaults to HEAD and is refused when the compiled tree differs"
+        ),
     )
     parser.add_argument("--max-load", type=float, default=5.0)
     parser.add_argument("--max-gpu", type=int, default=10)

@@ -184,7 +184,7 @@ def draw(data: dict) -> str:
     scale = (CHART_RIGHT - CHART_LEFT) / ceiling
     last_row_top = ROW_TOP + (len(rows) - 1) * ROW_HEIGHT
     axis_y = last_row_top + 138.0
-    height = int(round(axis_y + 128.0))
+    height = int(round(axis_y + 150.0))
 
     title = "The measured demo bake time"
     subtitle = (
@@ -340,7 +340,10 @@ def draw(data: dict) -> str:
         f"(SHA-256 {rows[0]['sceneSha256'][:12]}) and a committed public "
         "description; each description hash is in the measurements file.",
         "One warm-up run is excluded from every row; a load-affected run is "
-        f"excluded and replaced. Recorded {data['generatedAt']}.",
+        "excluded and replaced.",
+        f"Binary built from commit {commit}; tooling commit "
+        f"{measurement['tooling']['commit']['short']}; recorded "
+        f"{data['generatedAt']}.",
     ]
     for index, line in enumerate(footer_lines):
         add(
@@ -387,6 +390,7 @@ def self_test() -> None:
     assert "178,270,331 rays" in svg
     assert "14.9 M rays/s median" in svg or "14.5 M rays/s median" in svg
     assert "Apple M3 Max · Metal backend · release build · commit 78e492d" in svg
+    assert "tooling commit 6a2f16d" in svg
     assert "Quiet gate: load1 at or below 5" in svg
     assert draw(sample) == svg
 
@@ -424,6 +428,10 @@ def self_test() -> None:
     reject(
         lambda d: d.update(generatedBy=""),
         "generatedBy must be a non-empty string",
+    )
+    reject(
+        lambda d: d["measurement"].pop("tooling"),
+        "missing tooling",
     )
 
     import tempfile
