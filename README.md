@@ -130,13 +130,13 @@ crate detail and the device and smoke checks.
 
 ## Quickstart
 
-Build the command once, as the [Install](#install) section describes.
-
-Validate and bake the demo scene:
+Install the command as the [Install](#install) section describes, then run it
+from the repository root. If you built from source, use
+`./target/release/tandoor` in place of `tandoor`:
 
 ```sh
-./target/release/tandoor validate fixtures/demo/demo-room.bake.json
-./target/release/tandoor bake fixtures/demo/demo-room.glb \
+tandoor validate fixtures/demo/demo-room.bake.json
+tandoor bake fixtures/demo/demo-room.glb \
   fixtures/demo/demo-room.bake.json --out out/demo
 ```
 

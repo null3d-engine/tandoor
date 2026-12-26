@@ -6,6 +6,9 @@ summary: "The input pair and the commands."
 
 # Your first bake
 
+Install the command as [Install](install.md) describes. From a source build,
+run `./target/release/tandoor` in place of `tandoor` in the commands below.
+
 A bake reads two inputs:
 
 - a glTF scene whose target nodes carry light-map coordinates in the texture
@@ -18,7 +21,7 @@ A bake reads two inputs:
 The repository's demo scene is a complete pair:
 
 ```sh
-./target/release/tandoor validate fixtures/demo/demo-room.bake.json
+tandoor validate fixtures/demo/demo-room.bake.json
 ```
 
 It prints the page, light and group counts.
@@ -26,7 +29,7 @@ It prints the page, light and group counts.
 ## The commands
 
 ```sh
-./target/release/tandoor bake fixtures/demo/demo-room.glb fixtures/demo/demo-room.bake.json --out out/
+tandoor bake fixtures/demo/demo-room.glb fixtures/demo/demo-room.bake.json --out out/
 ```
 
 The bake writes one linear EXR for the page, a direction EXR when the page asks
