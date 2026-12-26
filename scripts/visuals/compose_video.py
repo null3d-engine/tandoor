@@ -9,8 +9,10 @@ Run it from the repository root after the measurement and the reveal frame:
 
 It writes 30 frames a second for 16 seconds, with a dark-to-lit reveal driven by
 tandoor's measured progress and two progress bars that share one clock. The bars
-show each tool's share of its own measured wall time. The clip shows a stated
-part of the Cycles bake, not the whole of it.
+show each tool's share of its own measured wall time. When the measured ratio
+is near parity the clip shows both bakes to completion; at a large ratio it
+shows the whole tandoor bake and a stated part of the Cycles bake, so the
+reveal always finishes.
 
 The README uses a centred picture with three sources from the readme-media
 branch: a still PNG for reduced motion, an animated AVIF at 720 pixels wide, and
@@ -44,6 +46,12 @@ HEIGHT = 676
 FPS = 30
 SECONDS = 16.0
 FADE_SECONDS = 0.6
+# At or below this Cycles-to-tandoor wall-time ratio the clip shows both
+# bakes to completion. Above it, the clip shows all of tandoor and the stated
+# share of Cycles that keeps the reveal complete within the clip.
+BOTH_COMPLETE_MAX_RATIO = 5.0
+FRACTION_CYCLES_SHARE = 0.2
+FRACTION_TANDOOR_FACTOR = 10.7
 
 PANEL = (748, 32, 1172, 644)
 PAD = 26
@@ -96,6 +104,47 @@ def format_short(value: float) -> str:
 def smoothstep(value: float) -> float:
     value = min(max(value, 0.0), 1.0)
     return value * value * (3.0 - 2.0 * value)
+
+
+def clip_window(tandoor: float, cycles: float) -> tuple[float, str]:
+    """Return the clip's simulated end time and the rule that chose it."""
+    if tandoor <= 0.0 or cycles <= 0.0:
+        fail("the measured wall times must be positive")
+    if cycles <= tandoor * BOTH_COMPLETE_MAX_RATIO:
+        return max(tandoor, cycles), "both"
+    return (
+        min(cycles * FRACTION_CYCLES_SHARE, tandoor * FRACTION_TANDOOR_FACTOR),
+        "fraction",
+    )
+
+
+def format_share(share: float) -> str:
+    percent = share * 100.0
+    if percent < 0.1:
+        return "<0.1%"
+    return f"{percent:.1f}%"
+
+
+def window_text(tandoor: float, cycles: float, sim_end: float) -> str:
+    """State what part of each bake the clip shows."""
+    tandoor_share = min(sim_end / tandoor, 1.0)
+    cycles_share = min(sim_end / cycles, 1.0)
+    if tandoor_share >= 1.0 and cycles_share >= 1.0:
+        return "Both bakes complete within the clip."
+    if tandoor_share >= 1.0:
+        return (
+            "tandoor completes; Blender reaches "
+            f"{format_share(cycles_share)}."
+        )
+    if cycles_share >= 1.0:
+        return (
+            "Blender completes; tandoor reaches "
+            f"{format_share(tandoor_share)}."
+        )
+    return (
+        f"tandoor reaches {format_share(tandoor_share)}; "
+        f"Blender {format_share(cycles_share)}."
+    )
 
 
 def sha256(path: Path) -> str:
@@ -168,7 +217,7 @@ def static_overlay(measurements: dict, sim_end: float):
     draw.text((left, 514), "Both bars share one clock.", font=small, fill=MUTED)
     draw.text(
         (left, 534),
-        f"The clip shows {format_short(sim_end)} of bake time.",
+        window_text(tandoor, cycles, sim_end),
         font=small,
         fill=MUTED,
     )
@@ -200,7 +249,8 @@ def render_frame(
     measurements: dict,
     sim: float,
     sim_end: float,
-    done_flash: float,
+    tandoor_flash: float,
+    cycles_flash: float,
 ):
     reveal = smoothstep(sim / measurements["tandoor"]["medianWallSeconds"])
     frame = Image.blend(dark, lit, reveal).convert("RGBA")
@@ -223,8 +273,8 @@ def render_frame(
         draw.rounded_rectangle(
             [left, 262, left + max(fill, 2), 278], radius=8, fill=TEAL
         )
-    if done_flash > 0:
-        glow = int(70 * done_flash)
+    if tandoor_flash > 0:
+        glow = int(70 * tandoor_flash)
         draw.rounded_rectangle(
             [left, 260, right, 280], radius=10, outline=(255, 255, 255, glow), width=1
         )
@@ -232,6 +282,11 @@ def render_frame(
     if fill > 0:
         draw.rounded_rectangle(
             [left, 356, left + max(fill, 2), 372], radius=8, fill=AMBER
+        )
+    if cycles_flash > 0:
+        glow = int(70 * cycles_flash)
+        draw.rounded_rectangle(
+            [left, 354, right, 374], radius=10, outline=(255, 255, 255, glow), width=1
         )
 
     if tandoor_share >= 1.0:
@@ -416,7 +471,7 @@ def main():
     measurements = json.loads(args.measurements.read_text(encoding="utf-8"))
     tandoor = measurements["tandoor"]["medianWallSeconds"]
     cycles = measurements["cycles"]["processWallSeconds"]
-    sim_end = min(cycles * 0.2, tandoor * 10.7)
+    sim_end, window = clip_window(tandoor, cycles)
 
     out = args.out.resolve()
     frames = out / "frames"
@@ -433,17 +488,29 @@ def main():
     static = static_overlay(measurements, sim_end)
     total_frames = int(round(args.seconds * args.fps))
     fade_frames = max(1, int(round(FADE_SECONDS * args.fps)))
-    completion_video = args.seconds * tandoor / sim_end
+    tandoor_completion = args.seconds * min(tandoor, sim_end) / sim_end
+    cycles_completion = args.seconds * min(cycles, sim_end) / sim_end
 
     for index in range(total_frames):
         video_time = args.seconds * index / (total_frames - 1)
         sim = sim_end * video_time / args.seconds
-        elapsed = video_time - completion_video
-        flash = 0.0
+        elapsed = video_time - tandoor_completion
+        tandoor_flash = 0.0
         if 0.0 <= elapsed < 0.4:
-            flash = 1.0 - elapsed / 0.4
+            tandoor_flash = 1.0 - elapsed / 0.4
+        elapsed = video_time - cycles_completion
+        cycles_flash = 0.0
+        if 0.0 <= elapsed < 0.4:
+            cycles_flash = 1.0 - elapsed / 0.4
         frame = render_frame(
-            lit, dark, static, measurements, sim, sim_end, flash
+            lit,
+            dark,
+            static,
+            measurements,
+            sim,
+            sim_end,
+            tandoor_flash,
+            cycles_flash,
         )
         if index >= total_frames - fade_frames:
             factor = (total_frames - 1 - index) / fade_frames
@@ -451,7 +518,7 @@ def main():
         frame.convert("RGB").save(frames / f"frame-{index:04d}.png")
 
     poster_frame = render_frame(
-        lit, dark, static, measurements, sim_end, sim_end, 0.0
+        lit, dark, static, measurements, sim_end, sim_end, 0.0, 0.0
     ).convert("RGB")
     poster_png = out / "poster.png"
     poster_frame.save(poster_png)
@@ -517,7 +584,9 @@ def main():
             "fps": args.fps,
             "frames": total_frames,
             "simulatedEndSeconds": round(sim_end, 3),
-            "shownCyclesShare": round(sim_end / cycles, 4),
+            "window": window,
+            "shownTandoorShare": round(min(sim_end / tandoor, 1.0), 4),
+            "shownCyclesShare": round(min(sim_end / cycles, 1.0), 4),
             "shownAtTimesRealTime": round(sim_end / args.seconds, 3),
         },
     }
@@ -533,6 +602,9 @@ def main():
         "generatedBy": "scripts/visuals/compose_video.py",
         "measurements": measured_path(args.measurements),
         "simulatedEndSeconds": round(sim_end, 3),
+        "window": window,
+        "shownTandoorShare": round(min(sim_end / tandoor, 1.0), 4),
+        "shownCyclesShare": round(min(sim_end / cycles, 1.0), 4),
         "shownAtTimesRealTime": round(sim_end / args.seconds, 3),
         "frames": total_frames,
         "fps": args.fps,

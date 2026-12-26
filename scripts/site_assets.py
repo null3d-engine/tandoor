@@ -9,9 +9,10 @@ scene and the maps into the site's static folder.
 The site bakes the committed description's settings without a change. The day
 page side is 960 and the night page side is 896, rather than the fixture's
 2048, so the maps and the scene stay within the demo's delivery budget; every
-other page, light and setting comes from the committed file. The night
-description is the committed description with its daylight group and lights
-removed and every interior lamp kept.
+other page, light and setting comes from the committed file. The day
+description lights the room with a midday sun and sky; the committed night
+description replaces them with a sunset sun and warm sky and dims the interior
+practical lights.
 
 Run ``--bake`` on a machine with a GPU to trace the scene and encode the map.
 The committed outputs then let a machine without a GPU build the site:
@@ -19,8 +20,14 @@ The committed outputs then let a machine without a GPU build the site:
     python3 scripts/site_assets.py --bake   # bakes, encodes and copies
     python3 scripts/site_assets.py          # copies the committed outputs
 
-The still picture comes from scripts/visuals/render_home.py; this script
-checks that it is present and records it in the manifest.
+After each encode the script reads the baked radiance over the chart-covering
+texels and records its 99.9 percentile and peak against the explicit day and
+night scales. It warns when the percentile is above the scale, because that
+tail clips.
+
+The still picture comes from scripts/visuals/render_home.py, which rebuilds
+the lights from the day description; this script checks that the still is
+present and records it in the manifest.
 
 The encoded map is made only through the pinned Null3D encoder. No engine code
 or game asset is part of this repository.
@@ -31,11 +38,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import zlib
+from array import array
 from pathlib import Path
 
 CLI_VERSION = "0.2.11"
@@ -82,9 +92,13 @@ BRAND = ROOT / "site" / "public" / "brand"
 MANIFEST = ROOT / "site" / "assets.json"
 STILL_COMMAND = (
     "blender --background --python scripts/visuals/render_home.py -- "
-    "fixtures/home/home-room.glb <scratch>/still.png && "
+    "fixtures/home/home-room.glb fixtures/home/home-room.bake.json "
+    "<scratch>/still.png && "
     "cwebp -q 88 <scratch>/still.png -o site/public/demo/still.webp"
 )
+EXR_MAGIC = 0x01312F76
+EXR_ZIP_COMPRESSION = 3
+EXR_SCANLINES_PER_BLOCK = 16
 
 
 def sha256(path: Path) -> str:
@@ -272,9 +286,171 @@ def encode_map(
     return encoded, payload
 
 
+def read_exr_radiance(path: Path) -> tuple[int, int, dict[str, array]]:
+    """Read the 32-bit float RGB ZIP scanline EXR that tandoor writes."""
+    data = path.read_bytes()
+    if len(data) < 8:
+        raise SystemExit(f"{path} is not an OpenEXR file")
+    magic, version = struct.unpack("<II", data[:8])
+    if magic != EXR_MAGIC or (version & 0xFF) != 2:
+        raise SystemExit(f"{path} is not a version 2 OpenEXR file")
+    offset = 8
+    attributes: dict[str, bytes] = {}
+    try:
+        while True:
+            end = data.index(b"\0", offset)
+            name = data[offset:end].decode("ascii")
+            offset = end + 1
+            if not name:
+                break
+            end = data.index(b"\0", offset)
+            offset = end + 1
+            size = struct.unpack("<I", data[offset : offset + 4])[0]
+            offset += 4
+            attributes[name] = data[offset : offset + size]
+            offset += size
+    except (ValueError, UnicodeDecodeError, struct.error) as error:
+        raise SystemExit(f"{path} has an unreadable OpenEXR header: {error}")
+
+    for required in ("channels", "compression", "dataWindow", "lineOrder"):
+        if required not in attributes:
+            raise SystemExit(f"{path} has no {required} attribute")
+    if attributes["compression"][0] != EXR_ZIP_COMPRESSION:
+        raise SystemExit(f"{path} is not a ZIP scanline EXR")
+    if attributes["lineOrder"][0] != 0:
+        raise SystemExit(f"{path} is not written in increasing line order")
+    x_min, y_min, x_max, y_max = struct.unpack("<iiii", attributes["dataWindow"])
+    width = x_max - x_min + 1
+    height = y_max - y_min + 1
+    if width < 1 or height < 1:
+        raise SystemExit(f"{path} has an empty data window")
+
+    channel_data = attributes["channels"]
+    channels: list[tuple[str, int]] = []
+    cursor = 0
+    while cursor < len(channel_data) and channel_data[cursor] != 0:
+        end = channel_data.index(b"\0", cursor)
+        name = channel_data[cursor:end].decode("ascii")
+        cursor = end + 1
+        pixel_type, _linear, x_sampling, y_sampling = struct.unpack(
+            "<iB3xii", channel_data[cursor : cursor + 16]
+        )
+        cursor += 16
+        if pixel_type != 2 or x_sampling != 1 or y_sampling != 1:
+            raise SystemExit(f"{path} channel {name} is not a full float plane")
+        channels.append((name, pixel_type))
+    names = [name for name, _ in channels]
+    if sorted(names) != ["B", "G", "R"]:
+        raise SystemExit(f"{path} channels are {names}, not R, G and B")
+
+    blocks = (height + EXR_SCANLINES_PER_BLOCK - 1) // EXR_SCANLINES_PER_BLOCK
+    table_end = offset + blocks * 8
+    if table_end > len(data):
+        raise SystemExit(f"{path} is too short for its scanline table")
+    offsets = struct.unpack(f"<{blocks}Q", data[offset:table_end])
+    planes = {
+        name: array("f", [0.0]) * (width * height) for name in names
+    }
+    try:
+        for chunk_offset in offsets:
+            y, size = struct.unpack("<ii", data[chunk_offset : chunk_offset + 8])
+            start = chunk_offset + 8
+            compressed = data[start : start + size]
+            if len(compressed) != size:
+                raise SystemExit(f"{path} has a truncated scanline block")
+            rows = min(EXR_SCANLINES_PER_BLOCK, height - (y - y_min))
+            raw_size = rows * width * len(channels) * 4
+            if size == raw_size:
+                raw = bytearray(compressed)
+            else:
+                raw = bytearray(zlib.decompress(compressed))
+                if len(raw) != raw_size:
+                    raise SystemExit(f"{path} scanline block has the wrong size")
+                previous = raw[0]
+                for index in range(1, raw_size):
+                    value = (raw[index] + previous - 128) & 0xFF
+                    previous = value
+                    raw[index] = value
+                half = (raw_size + 1) // 2
+                reordered = bytearray(raw_size)
+                reordered[0::2] = raw[:half]
+                reordered[1::2] = raw[half:]
+                raw = reordered
+            values = struct.unpack(f"<{raw_size // 4}f", raw)
+            row_start = y - y_min
+            stride = width * len(channels)
+            for row in range(rows):
+                base = row * stride
+                target = (row_start + row) * width
+                for channel_index, (name, _) in enumerate(channels):
+                    plane_start = base + channel_index * width
+                    planes[name][target : target + width] = array(
+                        "f", values[plane_start : plane_start + width]
+                    )
+    except (struct.error, zlib.error, ValueError) as error:
+        raise SystemExit(f"{path} has an unreadable scanline block: {error}")
+    return width, height, planes
+
+
+def check_map_range(
+    radiance_path: Path,
+    payload_path: Path,
+    side: int,
+    scale: float,
+    label: str,
+) -> dict:
+    """Check a baked map's 99.9 percentile and peak against its encoded scale."""
+    width, height, planes = read_exr_radiance(radiance_path)
+    if (width, height) != (side, side):
+        raise SystemExit(
+            f"{radiance_path} is {width} x {height}, not {side} x {side}"
+        )
+    payload = payload_path.read_bytes()
+    texels = side * side
+    if len(payload) != texels * 3:
+        raise SystemExit(
+            f"{payload_path} is {len(payload):,} bytes, not {texels * 3:,}"
+        )
+    red, green, blue = planes["R"], planes["G"], planes["B"]
+    values: list[float] = []
+    clipped = 0
+    for index in range(texels):
+        offset = index * 3
+        if not (payload[offset] or payload[offset + 1] or payload[offset + 2]):
+            continue
+        value = max(red[index], green[index], blue[index])
+        if not math.isfinite(value):
+            raise SystemExit(
+                f"the {label} map holds a non-finite texel at "
+                f"({index % side}, {index // side})"
+            )
+        if value > scale:
+            clipped += 1
+        values.append(value)
+    if not values:
+        raise SystemExit(f"the {label} map has no covered texel")
+    values.sort()
+    covered = len(values)
+    percentile = values[min(covered - 1, int(covered * PERCENTILE / 100.0))]
+    peak = values[-1]
+    return {
+        "scale": scale,
+        "coveredTexels": covered,
+        "percentileRadiance": round(percentile, 6),
+        "peakRadiance": round(peak, 6),
+        "mappedPercentile": round(percentile / scale, 6),
+        "clippedTexels": clipped,
+        "clippedShare": round(clipped / covered, 6),
+        "aboveScale": percentile > scale,
+    }
+
+
 def bake_and_encode(
-    site_description: dict, night_description: dict, software: bool
-) -> None:
+    site_description: dict,
+    night_description: dict,
+    software: bool,
+    keep_radiance: Path | None = None,
+) -> dict:
     binary = ROOT / "target" / "release" / "tandoor"
     run(["cargo", "build", "--release", "-p", "tandoor-cli"], cwd=ROOT)
     if not binary.is_file():
@@ -336,12 +512,34 @@ def bake_and_encode(
             NIGHT_PAGE_SIDE,
             NIGHT_SCALE,
         )
+        day_range = check_map_range(
+            day_radiance, day_payload, PAGE_SIDE, DAY_SCALE, "day"
+        )
+        night_range = check_map_range(
+            night_radiance, night_payload, NIGHT_PAGE_SIDE, NIGHT_SCALE, "night"
+        )
+        if keep_radiance is not None:
+            keep_radiance.mkdir(parents=True, exist_ok=True)
+            for source, name in (
+                (day_radiance, "day.exr"),
+                (scratch / "bake" / "manifest.json", "day-manifest.json"),
+                (night_radiance, "night.exr"),
+                (scratch / "bake-night" / "manifest.json", "night-manifest.json"),
+            ):
+                if source.is_file():
+                    shutil.copy2(source, keep_radiance / name)
 
         PUBLIC.mkdir(parents=True, exist_ok=True)
         shutil.copy2(day_metadata, PUBLIC / "light-map.json")
         shutil.copy2(day_payload, PUBLIC / "light-map-radiance.bin")
         shutil.copy2(night_metadata, PUBLIC / "light-map-night.json")
         shutil.copy2(night_payload, PUBLIC / "light-map-night-radiance.bin")
+    return {
+        "percentile": PERCENTILE,
+        "target": TARGET,
+        "day": day_range,
+        "night": night_range,
+    }
 
 
 def copy_textures(external: list[str]) -> None:
@@ -381,6 +579,7 @@ def manifest(
     model: dict,
     external: list[str],
     software: bool,
+    map_range: dict,
 ) -> dict:
     maps: list[tuple[Path, Path]] = []
     for name in ("light-map.json", "light-map-night.json"):
@@ -497,6 +696,7 @@ def manifest(
         "encoding": ENCODING,
         "dayScale": DAY_SCALE,
         "nightScale": NIGHT_SCALE,
+        "mapRangeCheck": map_range,
         "uvSet": UV_SET,
         "texturesInsideScene": not external_textures(model),
         "textures": textures,
@@ -517,6 +717,11 @@ def main() -> None:
         "--software",
         action="store_true",
         help="trace on the CPU instead of the GPU",
+    )
+    parser.add_argument(
+        "--keep-radiance",
+        type=Path,
+        help="copy the baked radiance EXRs and manifests to this folder",
     )
     args = parser.parse_args()
 
@@ -542,7 +747,12 @@ def main() -> None:
         return
 
     write_json(PUBLIC / "demo.json", config)
-    bake_and_encode(site_description, night_description, args.software)
+    map_range = bake_and_encode(
+        site_description,
+        night_description,
+        args.software,
+        args.keep_radiance.resolve() if args.keep_radiance else None,
+    )
     copy_assets(config, site_description, night_description, external)
     data = manifest(
         description,
@@ -552,12 +762,25 @@ def main() -> None:
         model,
         external,
         args.software,
+        map_range,
     )
     write_json(MANIFEST, data)
     print(
         f"wrote {len(data['files'])} site files, {data['totalBytes']:,} bytes "
         f"of a {TOTAL_BUDGET:,}-byte budget"
     )
+    for label in ("day", "night"):
+        stats = map_range[label]
+        print("map range " + label + ": " + json.dumps(stats))
+        if stats["aboveScale"]:
+            print(
+                f"warning: the {label} map's {PERCENTILE} percentile is "
+                f"{stats['percentileRadiance']:g}, above "
+                f"{label.upper()}_SCALE={stats['scale']:g}; the tail clips. "
+                "Check the look review and raise the scale if the clipping "
+                "is visible.",
+                file=sys.stderr,
+            )
     for entry in data["files"]:
         print(f"  {entry['bytes']:>10,}  {entry['url']}")
 
