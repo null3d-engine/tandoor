@@ -10,7 +10,7 @@ members = [
 default-members = ["crates/cli"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/null3d-engine/tandoor"
@@ -30,6 +30,6 @@ sha2 = "0.10"
 thiserror = "2"
 wgpu = "=30.0.2"
 
-tandoor = { path = "crates/tandoor" }
-tandoor-core = { path = "crates/core" }
-tandoor-gpu = { path = "crates/gpu" }
+tandoor = { version = "0.1.0", path = "crates/tandoor" }
+tandoor-core = { version = "0.1.0", path = "crates/core" }
+tandoor-gpu = { version = "0.1.0", path = "crates/gpu" }
