@@ -33,6 +33,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -96,12 +97,24 @@ class SchemaError(ValueError):
 class QuietGateLost(MeasureError):
     """The quiet window closed before a run could start."""
 
+    attempted_runs: List[dict] = []
+
     def __init__(self, reading: Dict[str, object], decision: Dict[str, object]):
         self.reading = reading
         self.decision = decision
+        self.attempted_runs = []
         super().__init__(
             "quiet gate not met: " + describe_gate(reading, decision)
         )
+
+
+class QuietGateExhausted(MeasureError):
+    """Every replacement timed run was load-affected."""
+
+    def __init__(self, runs: List[dict], message: str):
+        self.runs = runs
+        self.attempted_runs = runs
+        super().__init__(message)
 
 
 def sha256_file(path: Path) -> str:
@@ -535,6 +548,76 @@ def build_gate_record(
     }
 
 
+def gate_failure_record(
+    *,
+    generated_by: str,
+    row: str,
+    runs: Sequence[Dict[str, object]],
+    error: Exception,
+    thresholds: GateThresholds,
+) -> Dict[str, object]:
+    """Build a small record of the gate readings that stopped an attempt."""
+    attempted = []
+    for run in runs:
+        gate = run.get("gate") or {}
+        during = gate.get("during") or {}
+        before = gate.get("before") or {}
+        after = gate.get("after") or {}
+        attempted.append(
+            {
+                "index": run.get("index"),
+                "warmup": run.get("warmup"),
+                "excludedReason": run.get("excludedReason"),
+                "load1Max": during.get("load1Max"),
+                "heavy": list(during.get("heavy") or []),
+                "systemBusy": list(during.get("systemBusy") or []),
+                "beforeLoad1": before.get("load1"),
+                "beforeGpuUtil": before.get("gpuUtil"),
+                "afterLoad1": after.get("load1"),
+                "loadAffected": gate.get("loadAffected"),
+                "passed": gate.get("passed"),
+            }
+        )
+    return {
+        "format": "tandoor.gateFailure",
+        "schemaVersion": 0,
+        "generatedBy": generated_by,
+        "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "row": row,
+        "reason": str(error),
+        "thresholds": thresholds.as_dict(),
+        "attemptedRuns": attempted,
+    }
+
+
+def write_gate_failure(
+    folder: Path,
+    *,
+    generated_by: str,
+    row: str,
+    runs: Sequence[Dict[str, object]],
+    error: Exception,
+    thresholds: GateThresholds,
+) -> Path:
+    """Write the gate failure under the row's output folder."""
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    path = folder / f"gate-failure-{stamp}.json"
+    counter = 1
+    while path.exists():
+        path = folder / f"gate-failure-{stamp}-{counter}.json"
+        counter += 1
+    record = gate_failure_record(
+        generated_by=generated_by,
+        row=row,
+        runs=runs,
+        error=error,
+        thresholds=thresholds,
+    )
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 class GatedBakeRunner:
     """Run one gated tandoor bake at a time and record its result."""
 
@@ -774,12 +857,20 @@ def run_tandoor_batch(
     runs: List[Dict[str, object]] = []
     index = 0
     for _ in range(warmup_runs):
-        runs.append(runner.next_run(index, warmup=True))
+        try:
+            runs.append(runner.next_run(index, warmup=True))
+        except QuietGateLost as error:
+            error.attempted_runs = list(runs)
+            raise
         index += 1
     accepted = 0
     retries = gate_retries
     while accepted < timed_runs:
-        record = runner.next_run(index, warmup=False)
+        try:
+            record = runner.next_run(index, warmup=False)
+        except QuietGateLost as error:
+            error.attempted_runs = list(runs)
+            raise
         index += 1
         runs.append(record)
         if not record["excluded"]:
@@ -790,9 +881,10 @@ def run_tandoor_batch(
                 break
             retries -= 1
     if accepted < timed_runs:
-        raise MeasureError(
+        raise QuietGateExhausted(
+            runs,
             f"only {accepted} of {timed_runs} timed runs passed the quiet gate; "
-            "the machine was not quiet enough for a public measurement"
+            "the machine was not quiet enough for a public measurement",
         )
     return runs
 
@@ -2555,6 +2647,76 @@ def self_test() -> None:
         lambda d: d["tandoor"].update(medianWallSeconds=1.0),
         "disagrees with medians",
     )
+
+    thresholds = GateThresholds()
+    with tempfile.TemporaryDirectory() as temporary:
+        written = write_gate_failure(
+            Path(temporary) / "row",
+            generated_by="scripts/visuals/benchmark_common.py",
+            row="demo",
+            runs=retried["rows"][0]["runs"],
+            error=QuietGateExhausted([], "gate exhausted"),
+            thresholds=thresholds,
+        )
+        assert written.is_file() and "gate-failure-" in written.name
+        loaded = json.loads(written.read_text(encoding="utf-8"))
+        assert loaded["format"] == "tandoor.gateFailure"
+        assert loaded["attemptedRuns"][-1]["load1Max"] == 6.5
+
+    failure = gate_failure_record(
+        generated_by="scripts/visuals/benchmark_common.py",
+        row="demo",
+        runs=retried["rows"][0]["runs"],
+        error=QuietGateExhausted([], "only 0 of 3 timed runs passed the quiet gate"),
+        thresholds=thresholds,
+    )
+    assert failure["row"] == "demo"
+    assert len(failure["attemptedRuns"]) == len(retried["rows"][0]["runs"])
+    affected_entry = failure["attemptedRuns"][-1]
+    assert affected_entry["excludedReason"] == "load-affected"
+    assert affected_entry["load1Max"] == 6.5
+    assert affected_entry["heavy"] == []
+    assert isinstance(affected_entry["systemBusy"], list)
+
+    class StubRunner:
+        def __init__(self, fail_mode: str):
+            self.calls = 0
+            self.fail_mode = fail_mode
+
+        def next_run(self, index, warmup):
+            self.calls += 1
+            if self.calls == 1:
+                base = json.loads(json.dumps(document["rows"][0]["runs"][0]))
+                base["index"] = index
+                return base
+            if self.fail_mode == "lost":
+                raise QuietGateLost(
+                    document["rows"][0]["runs"][0]["gate"]["before"],
+                    {"passed": False, "loadOk": False, "gpuOk": True, "heavyOk": True, "reasons": ["busy"]},
+                )
+            record = json.loads(json.dumps(document["rows"][0]["runs"][1]))
+            record["index"] = index
+            record["excluded"] = True
+            record["excludedReason"] = "load-affected"
+            record["gate"]["loadAffected"] = True
+            record["gate"]["passed"] = False
+            record["gate"]["during"]["load1Max"] = 6.5
+            return record
+
+    try:
+        run_tandoor_batch(StubRunner("affected"), warmup_runs=1, timed_runs=1, gate_retries=0)
+    except QuietGateExhausted as error:
+        assert len(error.runs) == 2
+        assert error.runs[1]["excludedReason"] == "load-affected"
+    else:
+        raise AssertionError("exhausted timed runs did not raise")
+    try:
+        run_tandoor_batch(StubRunner("lost"), warmup_runs=1, timed_runs=1, gate_retries=0)
+    except QuietGateLost as error:
+        assert len(error.attempted_runs) == 1
+        assert error.attempted_runs[0]["warmup"] is True
+    else:
+        raise AssertionError("a lost gate did not attach the attempted runs")
 
     # The shared gated-run record builder.
     before = payload["rows"][0]["runs"][0]["gate"]["before"]

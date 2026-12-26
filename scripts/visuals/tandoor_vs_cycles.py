@@ -37,7 +37,9 @@ device and build, each run's gate readings and times, and the ratio in
 ``scripts/visuals/tandoor-vs-cycles.measurements.json``. A dirty working tree
 is recorded clearly. A timed tandoor run whose ambient load rises above the
 quiet gate is kept in the record, marked excluded, and replaced; if the quiet
-window cannot produce every timed run, the script writes nothing and exits.
+window cannot produce every timed run, the script writes the attempted runs'
+gate readings to ``tandoor-runs/gate-failure-*.json`` under the output folder,
+writes no record, and exits 75.
 """
 
 from __future__ import annotations
@@ -57,8 +59,10 @@ from benchmark_common import (
     COMPARE_SCHEMA_VERSION,
     COMPARE_TANDOOR_FORMAT,
     MeasureError,
+    QuietGateExhausted,
     QuietGateLost,
     SchemaError,
+    write_gate_failure,
     build_info,
     expected_bake_settings,
     git_state,
@@ -867,13 +871,29 @@ def run(args) -> int:
         timeout_seconds=args.timeout,
         log=lambda message: print(message, flush=True),
     )
-    runs = common.run_tandoor_batch(
-        runner,
-        warmup_runs=args.warmup,
-        timed_runs=args.runs,
-        gate_retries=args.gate_retries,
-        log=lambda message: print(message, flush=True),
-    )
+    try:
+        runs = common.run_tandoor_batch(
+            runner,
+            warmup_runs=args.warmup,
+            timed_runs=args.runs,
+            gate_retries=args.gate_retries,
+            log=lambda message: print(message, flush=True),
+        )
+    except (QuietGateLost, QuietGateExhausted) as error:
+        failure_path = write_gate_failure(
+            out_root / "tandoor-runs",
+            generated_by=GENERATED_BY,
+            row="tandoor",
+            runs=getattr(error, "attempted_runs", []),
+            error=error,
+            thresholds=thresholds,
+        )
+        print(
+            f"tandoor_vs_cycles: gate failure record "
+            f"{common.display_path(failure_path)}",
+            file=sys.stderr,
+        )
+        raise
     summary = runner.last_summary
     if summary is None or runner.device is None or runner.trace_mode is None:
         raise MeasureError("no tandoor run finished")
@@ -1133,7 +1153,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     try:
         return run(args)
-    except QuietGateLost as error:
+    except (QuietGateLost, QuietGateExhausted) as error:
         print(f"tandoor_vs_cycles: {error}", file=sys.stderr)
         return EXIT_QUIET_LOST
     except (MeasureError, SchemaError) as error:

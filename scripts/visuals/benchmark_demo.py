@@ -25,8 +25,12 @@ binary: HEAD by default, or ``--source-commit`` when scripts or docs changed
 after the code freeze. The working tree's HEAD is recorded separately as the
 tooling commit.
 
-Exit codes: 0 when the row is recorded; 75 when the quiet window did not stay
-open long enough to start a run; 1 on a measurement or schema error.
+A row that fails on the quiet gate writes the attempted runs' gate readings to
+a small ``gate-failure-*.json`` file in the row's output folder.
+
+Exit codes: 0 when the row is recorded; 75 when the quiet gate failed to give
+the required timed runs (including every replacement being load-affected);
+1 on a measurement or schema error.
 """
 
 from __future__ import annotations
@@ -43,8 +47,10 @@ from benchmark_common import (
     BENCHMARK_FORMAT,
     BENCHMARK_SCHEMA_VERSION,
     MeasureError,
+    QuietGateExhausted,
     QuietGateLost,
     SchemaError,
+    write_gate_failure,
     accepted_counts,
     expected_bake_settings,
     machine_info,
@@ -436,13 +442,29 @@ def run(args) -> int:
         timeout_seconds=args.timeout,
         log=lambda message: print(message, flush=True),
     )
-    runs = common.run_tandoor_batch(
-        runner,
-        warmup_runs=args.warmup,
-        timed_runs=args.runs,
-        gate_retries=args.gate_retries,
-        log=lambda message: print(message, flush=True),
-    )
+    try:
+        runs = common.run_tandoor_batch(
+            runner,
+            warmup_runs=args.warmup,
+            timed_runs=args.runs,
+            gate_retries=args.gate_retries,
+            log=lambda message: print(message, flush=True),
+        )
+    except (QuietGateLost, QuietGateExhausted) as error:
+        failure_path = write_gate_failure(
+            args.out.resolve() / row_id,
+            generated_by=GENERATED_BY,
+            row=row_id,
+            runs=getattr(error, "attempted_runs", []),
+            error=error,
+            thresholds=thresholds,
+        )
+        print(
+            f"benchmark_demo: gate failure record "
+            f"{common.display_path(failure_path)}",
+            file=sys.stderr,
+        )
+        raise
     summary = runner.last_summary
     if summary is None:
         raise MeasureError("no run finished")
@@ -569,7 +591,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     try:
         return run(args)
-    except QuietGateLost as error:
+    except (QuietGateLost, QuietGateExhausted) as error:
         print(f"benchmark_demo: {error}", file=sys.stderr)
         return EXIT_QUIET_LOST
     except (MeasureError, SchemaError) as error:
