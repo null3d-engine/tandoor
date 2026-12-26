@@ -12,7 +12,8 @@ light-map bake: the closures, light sampling, bounce depth and energy model
 follow Cycles 5.3, while the output stays engine-agnostic. This page is the
 complete catalogue of what the baker offers. Each section states what a feature
 does, its settings and its limits, gives a short cost note where cost matters,
-and links to the detailed page.
+and links to the detailed page. For the parity gate result and its limits, see
+[Parity with Cycles](parity.md).
 
 ## What you get at a glance
 
@@ -29,7 +30,7 @@ and links to the detailed page.
 | Direction map | One unit vector per covered texel toward the aggregate light, with luminance weights, range cut, visibility and optional placement | [Direction maps](direction-maps.md) |
 | Diagnostics | Chart mask, per-texel raster record, footprint distance histogram, row-band tracing and parity comparison | [Command line](../cli.md) |
 | Determinism | Same inputs, seed and GPU give the same EXR bit for bit | [Manifest](../reference/manifest.md) |
-| Speed | One run per lighting state, not one bake per light; measured 33.7 times faster than Blender on the public demo bake | [Performance](../reference/performance.md) |
+| Speed | One run per lighting state, not one bake per light; public-fixture timings on the performance page | [Performance](../reference/performance.md) |
 
 ## Smallest example
 
@@ -307,7 +308,8 @@ and their continuation, tracing diffuse transport only as a caustics-off
 diagnostic. `specularTransport: true` with an explicit `glossyBounces` above
 zero is the full-look bake. A full-look map measures more than a
 diffuse-indirect reference, so the two are not compared as parity. D-0011
-records the reference quantity.
+records the reference quantity and [Parity with Cycles](parity.md) states the
+gate result and its limits.
 
 Cost: each emitter sample casts a shadow ray, and a shadow ray through a
 transparent stack takes one segment per crossing, up to the 16-crossing cap.
@@ -1052,23 +1054,16 @@ tandoor is a library with a thin command line (D-0014):
 
 ## Measured performance
 
-Two public measurements are recorded in the [performance
-reference](../reference/performance.md):
+The public-fixture measurements are in the [performance
+reference](../reference/performance.md). They give the demo room's 2048 x 2048
+page at 64 and 256 samples and its 4096 x 4096 page at 64 samples, with the
+device, backend, driver, build, commit, binary hash, fixture and description
+hashes, settings, warm-up exclusion, median and range, rays per second and
+observed load.
 
-- On the earlier demo scene (fixture SHA-256 starts `4083f1ff`, before the
-  daylight change), baked at 2048 x 2048 with 256 samples, 10 bounces, 8
-  diffuse bounces, 8 glossy bounces, indirect clamp 1.0 and seed 1 on a shared
-  Apple M3 Max: Blender 5.3.0 on CPU took 1,047.0 s of process wall time, and
-  tandoor on the hardware ray-query path took a median of 31.058 s over three
-  timed runs (range 30.789 to 31.964 s), 33.7 times faster. The machine was
-  shared; the run is labelled as taken under load, not a bound.
-- On the same earlier fixture at 4096 x 4096, 64 samples and one diffuse
-  bounce, on an Apple M3 Max with a release build: 10,574,050 valid texels, 189
-  charts and 982,898,124 rays; trace time 2.11 to 2.46 s and wall time 3.32 to
-  3.70 s over three timed probes after a warm-up.
-
-The current demo fixture has SHA-256 starting `d056f060`; these figures have
-not been re-measured on it. No other performance figure is claimed here.
+TBD (benchmark): quote the measured wall times and the Blender comparison from
+the measurement JSON files once they land. No other performance figure is
+claimed here.
 
 ## Current limits
 
@@ -1093,6 +1088,7 @@ ship: the Phase 2 evaluation kept the 1024-sample raw path (D-0021).
 
 ## Next
 
+- [Parity with Cycles](parity.md)
 - [Light maps](light-maps.md)
 - [Materials and alpha](materials.md)
 - [Light groups and passes](light-groups.md)
