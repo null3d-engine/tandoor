@@ -78,20 +78,44 @@ the adapter supports them.
 
 ## Install
 
-Install the published command with `cargo install tandoor-cli --version 0.1.0`,
-download a prebuilt archive from the
-[releases page](https://github.com/null3d-engine/tandoor/releases), or build
-from source with stable Rust:
+tandoor 0.1.0 is published as release archives for three platforms, four crates
+on crates.io, and the source in this repository. The release is recorded in
+[D-0022](docs/decisions/0022-public-release.md).
+
+Download the archive for your platform from the
+[v0.1.0 release](https://github.com/null3d-engine/tandoor/releases/tag/v0.1.0):
+
+| Platform | Archive | Requirements |
+| --- | --- | --- |
+| macOS (Apple silicon) | [tandoor-0.1.0-aarch64-apple-darwin.tar.gz](https://github.com/null3d-engine/tandoor/releases/download/v0.1.0/tandoor-0.1.0-aarch64-apple-darwin.tar.gz) | macOS 15 or newer. Hardware ray queries need an Apple M3-class GPU or newer; the software path runs on any Metal GPU. |
+| Linux (x86_64) | [tandoor-0.1.0-x86_64-unknown-linux-gnu.tar.gz](https://github.com/null3d-engine/tandoor/releases/download/v0.1.0/tandoor-0.1.0-x86_64-unknown-linux-gnu.tar.gz) | A Vulkan GPU. Built on Ubuntu 24.04; needs glibc 2.39 or newer. |
+| Windows (x86_64) | [tandoor-0.1.0-x86_64-pc-windows-msvc.zip](https://github.com/null3d-engine/tandoor/releases/download/v0.1.0/tandoor-0.1.0-x86_64-pc-windows-msvc.zip) | A DirectX 12 GPU. Hardware ray queries need DirectX 12 ray tracing support. |
+
+Each archive holds a folder named after the archive with the `tandoor` binary,
+`LICENSE-APACHE`, `LICENSE-MIT`, `README.md` and `CHANGELOG.md`. Verify the
+download with the release's
+[SHA256SUMS](https://github.com/null3d-engine/tandoor/releases/download/v0.1.0/SHA256SUMS)
+file (`sha256sum -c SHA256SUMS` on Linux, `shasum -a 256 -c SHA256SUMS` on
+macOS, or `Get-FileHash -Algorithm SHA256` on Windows).
+
+Install the command from crates.io with stable Rust 1.90 or newer:
+
+```sh
+cargo install tandoor-cli --version 0.1.0 --locked
+```
+
+The package is `tandoor-cli`; the installed command is `tandoor`. The library
+crates `tandoor`, `tandoor-core` and `tandoor-gpu` are also published on
+crates.io; the parity-comparison tool is not. Build from source with stable
+Rust 1.90 or newer:
 
 ```sh
 git clone https://github.com/null3d-engine/tandoor
 cd tandoor
-cargo build --release
+cargo build --release --locked
 ```
 
-The library crates `tandoor`, `tandoor-core` and `tandoor-gpu` are published on
-crates.io. TBD (release): confirm the archive platform names and install
-command with `docs/getting-started/install.md`.
+The binary is `target/release/tandoor`.
 
 Requirements:
 
@@ -101,7 +125,8 @@ Requirements:
   newer; Vulkan on Linux and Windows; DirectX 12 on Windows.
 - No GPU is needed for the schema and rasteriser tests.
 
-See [Install](docs/getting-started/install.md) for the device and smoke checks.
+See [Install](docs/getting-started/install.md) for the archive checks, library
+crate detail and the device and smoke checks.
 
 ## Quickstart
 

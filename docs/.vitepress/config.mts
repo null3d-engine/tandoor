@@ -22,6 +22,7 @@ const decisions = [
   ["0019-footprint-padding-ring", "D-0019: The footprint padding ring"],
   ["0020-principled-closure-tables", "D-0020: Read the Cycles Principled closure tables from one buffer"],
   ["0021-denoise-direction", "D-0021: Denoise direction after the Phase 2 evaluation"],
+  ["0022-public-release", "D-0022: First public release and versioning"],
 ].map(([id, text]) => ({ text, link: `/decisions/${id}` }));
 
 export default defineConfig({
