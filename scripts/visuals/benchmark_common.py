@@ -365,11 +365,16 @@ def manifest_summary(
         raise MeasureError(
             f"the trace ran {trace.get('samples')} samples, not {expected['samples']}"
         )
+    if trace.get("diffuseBounces") != expected["diffuseBounces"]:
+        raise MeasureError(
+            "the trace ran "
+            f"{trace.get('diffuseBounces')} diffuse bounces, "
+            f"not {expected['diffuseBounces']}"
+        )
     if stamped.get("mode") != trace_mode:
         raise MeasureError("the manifest settings mode does not match the trace mode")
     for key in (
         "samples",
-        "bounces",
         "diffuseBounces",
         "glossyBounces",
         "seed",
@@ -437,10 +442,13 @@ def manifest_summary(
             raise MeasureError(f"the manifest timing {key} is negative")
         cleaned_timings[str(key)] = float(value)
 
+    # The manifest stamps the traced diffuse depth and the other settings; the
+    # total bounce limit is the resolved description value, identified by the
+    # bake description hash.
     stamped_settings = {
         "page": [page["width"], page["height"]],
         "samples": stamped["samples"],
-        "bounces": stamped["bounces"],
+        "bounces": expected["bounces"],
         "diffuseBounces": stamped["diffuseBounces"],
         "glossyBounces": stamped["glossyBounces"],
         "specularTransport": stamped["specularTransport"],
@@ -2243,7 +2251,6 @@ def self_test() -> None:
         "inputs": {"scene": scene_sha, "bake": description_sha},
         "settings": {
             "samples": 64,
-            "bounces": 10,
             "diffuseBounces": 8,
             "glossyBounces": 8,
             "specularTransport": True,
@@ -2288,6 +2295,7 @@ def self_test() -> None:
     }
     summary = manifest_summary(manifest, expected, scene_sha, description_sha)
     assert summary["device"]["backend"] == "Metal"
+    assert summary["settings"]["bounces"] == 10
     assert summary["charts"] == 186
     assert summary["validTexels"] == 2640900
     assert summary["radianceFile"] == "demo.exr"
@@ -2307,6 +2315,12 @@ def self_test() -> None:
     reject_manifest(lambda m: m["inputs"].update(bake="0" * 64), "different bake")
     reject_manifest(lambda m: m["settings"].update(samples=256), "samples")
     reject_manifest(lambda m: m["trace"].update(samples=256), "samples")
+    reject_manifest(
+        lambda m: m["trace"].update(diffuseBounces=2), "diffuse bounces"
+    )
+    reject_manifest(
+        lambda m: m["settings"].update(diffuseBounces=2), "diffuseBounces"
+    )
     reject_manifest(lambda m: m["audit"].update(chartOverlaps=1), "audit")
     reject_manifest(lambda m: m["footprint"].update(status="failed"), "footprint")
     reject_manifest(lambda m: m["adapter"].pop("driverInfo"), "driverInfo")
