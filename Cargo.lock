@@ -1477,7 +1477,7 @@ dependencies = [
 
 [[package]]
 name = "tandoor"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "exr",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "tandoor-cli"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "tandoor-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "exr",
@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "tandoor-gpu"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "tandoor-parity"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
