@@ -14,9 +14,13 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::bake::Page;
+use crate::parallel::{for_each_chunk_mut, worker_count};
 use crate::texture::{
     MaterialTextureRef, TextureFilter, TextureImage, TextureTransform, UvDerivatives, WrapMode,
 };
+
+/// The most workers that decode scene images at once.
+const IMAGE_DECODE_WORKERS: usize = 8;
 
 /// One texture slot that a material reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -550,16 +554,34 @@ impl Scene {
         page: &Page,
         material_overrides: &BTreeMap<String, crate::bake::MaterialOverride>,
     ) -> Result<Self, SceneError> {
+        let workers = worker_count().min(IMAGE_DECODE_WORKERS);
+        Self::load_with_materials_workers(path, page, material_overrides, workers)
+    }
+
+    /// Read a glTF and apply overrides, decoding referenced images with the
+    /// given pool size.
+    fn load_with_materials_workers(
+        path: impl AsRef<Path>,
+        page: &Page,
+        material_overrides: &BTreeMap<String, crate::bake::MaterialOverride>,
+        workers: usize,
+    ) -> Result<Self, SceneError> {
         let path = path.as_ref();
-        let (document, buffers, mut image_data) =
-            gltf::import(path).map_err(|source| SceneError::Gltf {
-                path: path.display().to_string(),
-                source,
-            })?;
+        let base = gltf_base(path);
+        let error = |source| SceneError::Gltf {
+            path: path.display().to_string(),
+            source,
+        };
+        let gltf::Gltf { document, blob } = gltf::Gltf::open(path).map_err(error)?;
+        let buffers = gltf::import_buffers(&document, Some(base), blob).map_err(error)?;
 
         // Only the images that a sampled slot reads are decoded into the scene.
-        // Normal and emissive images stay out: the bake keeps geometric normals
-        // and traces no emission, so they would cost memory and nothing else.
+        // Normal and occlusion images stay out: the bake keeps geometric
+        // normals and never samples an occlusion slot, so they would cost
+        // memory and nothing else.
+        let referenced = referenced_image_indices(&document, page.filter)?;
+        let mut image_data =
+            decode_referenced_images(path, base, &document, &buffers, &referenced, workers);
         let mut images = Vec::new();
         let mut image_layers: HashMap<usize, u32> = HashMap::new();
         let mut materials = Vec::with_capacity(document.materials().len());
@@ -655,6 +677,8 @@ impl Scene {
                 "emissiveStrength",
                 1.0,
             );
+            let mut resolved_textures =
+                resolve_material_textures(&material, &document, material_name, page.filter)?;
             materials.push(Material {
                 name: material.name().unwrap_or("material").to_owned(),
                 base_color: pbr.base_color_factor()[..3]
@@ -694,93 +718,62 @@ impl Scene {
                 thin_film_ior,
                 normal: None,
                 coat_normal: None,
-                base_color_texture: load_texture_ref(
-                    pbr.base_color_texture(),
-                    page.filter,
+                base_color_texture: texture_ref_slot(
+                    resolved_textures.base_color.take(),
                     &mut image_data,
                     &mut images,
                     &mut image_layers,
                 )?,
-                metallic_roughness_texture: load_texture_ref(
-                    pbr.metallic_roughness_texture(),
-                    page.filter,
+                metallic_roughness_texture: texture_ref_slot(
+                    resolved_textures.metallic_roughness.take(),
                     &mut image_data,
                     &mut images,
                     &mut image_layers,
                 )?,
-                emissive_texture: load_texture_ref(
-                    material.emissive_texture(),
-                    page.filter,
+                emissive_texture: texture_ref_slot(
+                    resolved_textures.emissive.take(),
                     &mut image_data,
                     &mut images,
                     &mut image_layers,
                 )?,
-                specular_texture: load_extension_texture(
-                    specular_ext,
-                    "specularTexture",
-                    material_name,
-                    &document,
-                    page.filter,
+                specular_texture: texture_ref_slot(
+                    resolved_textures.specular.take(),
                     &mut image_data,
                     &mut images,
                     &mut image_layers,
                 )?,
-                specular_color_texture: load_extension_texture(
-                    specular_ext,
-                    "specularColorTexture",
-                    material_name,
-                    &document,
-                    page.filter,
+                specular_color_texture: texture_ref_slot(
+                    resolved_textures.specular_color.take(),
                     &mut image_data,
                     &mut images,
                     &mut image_layers,
                 )?,
-                transmission_texture: load_extension_texture(
-                    transmission_ext,
-                    "transmissionTexture",
-                    material_name,
-                    &document,
-                    page.filter,
+                transmission_texture: texture_ref_slot(
+                    resolved_textures.transmission.take(),
                     &mut image_data,
                     &mut images,
                     &mut image_layers,
                 )?,
-                coat_weight_texture: load_extension_texture(
-                    clearcoat_ext,
-                    "clearcoatTexture",
-                    material_name,
-                    &document,
-                    page.filter,
+                coat_weight_texture: texture_ref_slot(
+                    resolved_textures.coat_weight.take(),
                     &mut image_data,
                     &mut images,
                     &mut image_layers,
                 )?,
-                coat_roughness_texture: load_extension_texture(
-                    clearcoat_ext,
-                    "clearcoatRoughnessTexture",
-                    material_name,
-                    &document,
-                    page.filter,
+                coat_roughness_texture: texture_ref_slot(
+                    resolved_textures.coat_roughness.take(),
                     &mut image_data,
                     &mut images,
                     &mut image_layers,
                 )?,
-                sheen_color_texture: load_extension_texture(
-                    sheen_ext,
-                    "sheenColorTexture",
-                    material_name,
-                    &document,
-                    page.filter,
+                sheen_color_texture: texture_ref_slot(
+                    resolved_textures.sheen_color.take(),
                     &mut image_data,
                     &mut images,
                     &mut image_layers,
                 )?,
-                sheen_roughness_texture: load_extension_texture(
-                    sheen_ext,
-                    "sheenRoughnessTexture",
-                    material_name,
-                    &document,
-                    page.filter,
+                sheen_roughness_texture: texture_ref_slot(
+                    resolved_textures.sheen_roughness.take(),
                     &mut image_data,
                     &mut images,
                     &mut image_layers,
@@ -1071,20 +1064,157 @@ fn compute_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
         .collect()
 }
 
-/// Read one sampled material texture: its image, wrap modes and transform.
-///
-/// The image is decoded once and shared by every slot that reads it.
-fn load_texture_ref(
-    info: Option<gltf::texture::Info<'_>>,
+/// The base path a glTF image source resolves against.
+fn gltf_base(path: &Path) -> &Path {
+    path.parent().unwrap_or_else(|| Path::new("./"))
+}
+
+/// The glTF image indices that sampled material slots read, in first-reference
+/// order without repeats.
+fn referenced_image_indices(
+    document: &gltf::Document,
     page_filter: TextureFilter,
-    decoded: &mut [gltf::image::Data],
-    images: &mut Vec<TextureImage>,
-    layers: &mut HashMap<usize, u32>,
-) -> Result<Option<MaterialTextureRef>, SceneError> {
+) -> Result<Vec<usize>, SceneError> {
+    let mut seen = HashSet::new();
+    let mut indices = Vec::new();
+    for material in document.materials() {
+        let material_name = material.name().unwrap_or("material");
+        let slots = resolve_material_textures(&material, document, material_name, page_filter)?;
+        for texture in slots.slots().into_iter().flatten() {
+            let index = texture.image.index();
+            if seen.insert(index) {
+                indices.push(index);
+            }
+        }
+    }
+    Ok(indices)
+}
+
+/// Decode the referenced images on a bounded pool, indexed by glTF image
+/// number. The RGBA conversion runs on the worker that decoded the image.
+fn decode_referenced_images(
+    path: &Path,
+    base: &Path,
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    referenced: &[usize],
+    workers: usize,
+) -> Vec<Option<Result<TextureImage, SceneError>>> {
+    let images: Vec<gltf::Image<'_>> = document.images().collect();
+    let mut decoded: Vec<Option<Result<TextureImage, SceneError>>> =
+        referenced.iter().map(|_| None).collect();
+    for_each_chunk_mut(
+        &mut decoded,
+        1,
+        workers,
+        || (),
+        |_, slot_index, slot| {
+            let image = &images[referenced[slot_index]];
+            slot[0] = Some(decode_gltf_image(path, image, Some(base), buffers));
+        },
+    );
+    let mut image_data: Vec<Option<Result<TextureImage, SceneError>>> =
+        (0..images.len()).map(|_| None).collect();
+    for (slot, &index) in decoded.into_iter().zip(referenced) {
+        image_data[index] = slot;
+    }
+    image_data
+}
+
+/// Decode one glTF image and convert it to straight eight-bit RGBA.
+fn decode_gltf_image(
+    path: &Path,
+    image: &gltf::Image<'_>,
+    base: Option<&Path>,
+    buffers: &[gltf::buffer::Data],
+) -> Result<TextureImage, SceneError> {
+    let name = image.name().unwrap_or("image");
+    let mut data =
+        gltf::image::Data::from_source(image.source(), base, buffers).map_err(|source| {
+            SceneError::Gltf {
+                path: path.display().to_string(),
+                source,
+            }
+        })?;
+    decode_image(name, &mut data)
+}
+
+/// One material texture slot, resolved from the glTF but not decoded yet.
+struct ResolvedTexture<'a> {
+    image: gltf::Image<'a>,
+    uv_set: u32,
+    transform: TextureTransform,
+    wrap: [WrapMode; 2],
+    filter: TextureFilter,
+}
+
+/// The sampled texture slots of one material, in slot order.
+struct MaterialTextures<'a> {
+    base_color: Option<ResolvedTexture<'a>>,
+    metallic_roughness: Option<ResolvedTexture<'a>>,
+    emissive: Option<ResolvedTexture<'a>>,
+    specular: Option<ResolvedTexture<'a>>,
+    specular_color: Option<ResolvedTexture<'a>>,
+    transmission: Option<ResolvedTexture<'a>>,
+    coat_weight: Option<ResolvedTexture<'a>>,
+    coat_roughness: Option<ResolvedTexture<'a>>,
+    sheen_color: Option<ResolvedTexture<'a>>,
+    sheen_roughness: Option<ResolvedTexture<'a>>,
+}
+
+impl<'a> MaterialTextures<'a> {
+    /// The slots that the glTF material carries, in first-reference order.
+    fn slots(&self) -> [Option<&ResolvedTexture<'a>>; 10] {
+        [
+            self.base_color.as_ref(),
+            self.metallic_roughness.as_ref(),
+            self.emissive.as_ref(),
+            self.specular.as_ref(),
+            self.specular_color.as_ref(),
+            self.transmission.as_ref(),
+            self.coat_weight.as_ref(),
+            self.coat_roughness.as_ref(),
+            self.sheen_color.as_ref(),
+            self.sheen_roughness.as_ref(),
+        ]
+    }
+}
+
+/// Resolve one texture and its coordinate settings into a slot.
+fn resolve_texture<'a>(
+    texture: gltf::Texture<'a>,
+    uv_set: u32,
+    transform: TextureTransform,
+    page_filter: TextureFilter,
+) -> Result<ResolvedTexture<'a>, SceneError> {
+    let Some(image) = texture.source() else {
+        return Err(SceneError::TextureWithoutSource {
+            name: texture
+                .name()
+                .map_or_else(|| format!("texture-{}", texture.index()), str::to_owned),
+        });
+    };
+    let sampler = texture.sampler();
+    Ok(ResolvedTexture {
+        image,
+        uv_set,
+        transform,
+        wrap: [
+            WrapMode::from_gltf(sampler.wrap_s()),
+            WrapMode::from_gltf(sampler.wrap_t()),
+        ],
+        filter: sampled_filter(&sampler, page_filter),
+    })
+}
+
+/// Resolve a glTF texture info and its coordinate transform.
+fn resolve_texture_info<'a>(
+    info: Option<gltf::texture::Info<'a>>,
+    page_filter: TextureFilter,
+) -> Result<Option<ResolvedTexture<'a>>, SceneError> {
     let Some(info) = info else {
         return Ok(None);
     };
-    let texture = info.texture();
     let mut uv_set = info.tex_coord();
     let mut transform = TextureTransform::default();
     if let Some(extension) = info.texture_transform() {
@@ -1097,100 +1227,21 @@ fn load_texture_ref(
             uv_set = set;
         }
     }
-    Ok(Some(texture_ref_for(
-        texture,
-        uv_set,
-        transform,
-        page_filter,
-        decoded,
-        images,
-        layers,
-    )?))
+    resolve_texture(info.texture(), uv_set, transform, page_filter).map(Some)
 }
 
-/// Build a texture reference from a glTF texture and its coordinate settings.
-fn texture_ref_for(
-    texture: gltf::Texture<'_>,
-    uv_set: u32,
-    transform: TextureTransform,
-    page_filter: TextureFilter,
-    decoded: &mut [gltf::image::Data],
-    images: &mut Vec<TextureImage>,
-    layers: &mut HashMap<usize, u32>,
-) -> Result<MaterialTextureRef, SceneError> {
-    let Some(image) = texture.source() else {
-        return Err(SceneError::TextureWithoutSource {
-            name: texture
-                .name()
-                .map_or_else(|| format!("texture-{}", texture.index()), str::to_owned),
-        });
-    };
-    let sampler = texture.sampler();
-    let wrap = [
-        WrapMode::from_gltf(sampler.wrap_s()),
-        WrapMode::from_gltf(sampler.wrap_t()),
-    ];
-    let filter = sampled_filter(&sampler, page_filter);
-    let index = image.index();
-    let layer = match layers.get(&index) {
-        Some(&layer) => layer,
-        None => {
-            let name = image.name().unwrap_or("image").to_owned();
-            let data = decoded
-                .get_mut(index)
-                .ok_or_else(|| SceneError::MissingImage {
-                    name: name.clone(),
-                    image: index,
-                })?;
-            let texture_image = decode_image(&name, data)?;
-            let layer = images.len() as u32;
-            images.push(texture_image);
-            layers.insert(index, layer);
-            layer
-        }
-    };
-    Ok(MaterialTextureRef {
-        image: layer,
-        uv_set,
-        wrap,
-        transform,
-        filter,
-    })
+/// One named texture slot from a material extension's JSON object.
+fn extension_slot<'a>(extension: Option<&'a Map<String, Value>>, slot: &str) -> Option<&'a Value> {
+    extension.and_then(|extension| extension.get(slot))
 }
 
-/// Read one named texture slot from a material extension object.
-#[allow(clippy::too_many_arguments)]
-fn load_extension_texture(
-    extension: Option<&Map<String, Value>>,
-    slot: &str,
-    material_name: &str,
-    document: &gltf::Document,
-    page_filter: TextureFilter,
-    decoded: &mut [gltf::image::Data],
-    images: &mut Vec<TextureImage>,
-    layers: &mut HashMap<usize, u32>,
-) -> Result<Option<MaterialTextureRef>, SceneError> {
-    load_json_texture_ref(
-        extension.and_then(|extension| extension.get(slot)),
-        material_name,
-        document,
-        page_filter,
-        decoded,
-        images,
-        layers,
-    )
-}
-
-/// Read one material-extension texture slot from its glTF JSON object.
-fn load_json_texture_ref(
+/// Resolve one material-extension texture slot from its glTF JSON object.
+fn resolve_json_texture<'a>(
     value: Option<&Value>,
     material_name: &str,
-    document: &gltf::Document,
+    document: &'a gltf::Document,
     page_filter: TextureFilter,
-    decoded: &mut [gltf::image::Data],
-    images: &mut Vec<TextureImage>,
-    layers: &mut HashMap<usize, u32>,
-) -> Result<Option<MaterialTextureRef>, SceneError> {
+) -> Result<Option<ResolvedTexture<'a>>, SceneError> {
     let Some(Value::Object(map)) = value else {
         return Ok(None);
     };
@@ -1233,15 +1284,122 @@ fn load_json_texture_ref(
             uv_set = set as u32;
         }
     }
-    Ok(Some(texture_ref_for(
-        texture,
-        uv_set,
-        transform,
-        page_filter,
-        decoded,
-        images,
-        layers,
-    )?))
+    resolve_texture(texture, uv_set, transform, page_filter).map(Some)
+}
+
+/// Resolve every sampled texture slot of one material in slot order.
+fn resolve_material_textures<'a>(
+    material: &gltf::Material<'a>,
+    document: &'a gltf::Document,
+    material_name: &str,
+    page_filter: TextureFilter,
+) -> Result<MaterialTextures<'a>, SceneError> {
+    let pbr = material.pbr_metallic_roughness();
+    let extensions = material.extensions();
+    let extension_obj = |key: &str| -> Option<&Map<String, Value>> {
+        extensions
+            .and_then(|extensions| extensions.get(key))
+            .and_then(Value::as_object)
+    };
+    let specular = extension_obj("KHR_materials_specular");
+    let transmission = extension_obj("KHR_materials_transmission");
+    let clearcoat = extension_obj("KHR_materials_clearcoat");
+    let sheen = extension_obj("KHR_materials_sheen");
+    Ok(MaterialTextures {
+        base_color: resolve_texture_info(pbr.base_color_texture(), page_filter)?,
+        metallic_roughness: resolve_texture_info(pbr.metallic_roughness_texture(), page_filter)?,
+        emissive: resolve_texture_info(material.emissive_texture(), page_filter)?,
+        specular: resolve_json_texture(
+            extension_slot(specular, "specularTexture"),
+            material_name,
+            document,
+            page_filter,
+        )?,
+        specular_color: resolve_json_texture(
+            extension_slot(specular, "specularColorTexture"),
+            material_name,
+            document,
+            page_filter,
+        )?,
+        transmission: resolve_json_texture(
+            extension_slot(transmission, "transmissionTexture"),
+            material_name,
+            document,
+            page_filter,
+        )?,
+        coat_weight: resolve_json_texture(
+            extension_slot(clearcoat, "clearcoatTexture"),
+            material_name,
+            document,
+            page_filter,
+        )?,
+        coat_roughness: resolve_json_texture(
+            extension_slot(clearcoat, "clearcoatRoughnessTexture"),
+            material_name,
+            document,
+            page_filter,
+        )?,
+        sheen_color: resolve_json_texture(
+            extension_slot(sheen, "sheenColorTexture"),
+            material_name,
+            document,
+            page_filter,
+        )?,
+        sheen_roughness: resolve_json_texture(
+            extension_slot(sheen, "sheenRoughnessTexture"),
+            material_name,
+            document,
+            page_filter,
+        )?,
+    })
+}
+
+/// Assign a decoded image its layer and build the material texture reference.
+fn texture_ref_for(
+    resolved: ResolvedTexture<'_>,
+    decoded: &mut [Option<Result<TextureImage, SceneError>>],
+    images: &mut Vec<TextureImage>,
+    layers: &mut HashMap<usize, u32>,
+) -> Result<MaterialTextureRef, SceneError> {
+    let index = resolved.image.index();
+    let layer = match layers.get(&index) {
+        Some(&layer) => layer,
+        None => {
+            let name = resolved.image.name().unwrap_or("image").to_owned();
+            let result = decoded
+                .get_mut(index)
+                .ok_or_else(|| SceneError::MissingImage {
+                    name: name.clone(),
+                    image: index,
+                })?
+                .take()
+                .ok_or_else(|| SceneError::MissingImage { name, image: index })?;
+            let texture_image = result?;
+            let layer = images.len() as u32;
+            images.push(texture_image);
+            layers.insert(index, layer);
+            layer
+        }
+    };
+    Ok(MaterialTextureRef {
+        image: layer,
+        uv_set: resolved.uv_set,
+        wrap: resolved.wrap,
+        transform: resolved.transform,
+        filter: resolved.filter,
+    })
+}
+
+/// Assign one optional material texture slot when the glTF carries it.
+fn texture_ref_slot(
+    resolved: Option<ResolvedTexture<'_>>,
+    decoded: &mut [Option<Result<TextureImage, SceneError>>],
+    images: &mut Vec<TextureImage>,
+    layers: &mut HashMap<usize, u32>,
+) -> Result<Option<MaterialTextureRef>, SceneError> {
+    resolved
+        .map(|resolved| texture_ref_for(resolved, decoded, images, layers))
+        .transpose()
 }
 
 /// Apply one description material override to a loaded material.
@@ -2038,6 +2196,307 @@ mod tests {
         assert_eq!((image.width, image.height), (256, 256));
         assert_eq!(image.rgba.len(), 256 * 256 * 4);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn referenced_images_decode_in_first_reference_order_on_a_pool() {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("tandoor-decode-{}-{count}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+
+        let text = std::fs::read_to_string(analytic_dir().join("analytic.gltf")).expect("gltf");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        value["images"] = serde_json::json!([
+            { "uri": "wood.png", "name": "wood-image" },
+            { "uri": "cloth.png", "name": "cloth-image" },
+            { "uri": "marble.png", "name": "unused-image" }
+        ]);
+        value["textures"] = serde_json::json!([
+            { "source": 0 },
+            { "source": 1 },
+            { "source": 2 }
+        ]);
+        value["materials"] = serde_json::json!([
+            {
+                "name": "first",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": { "index": 1 },
+                    "metallicRoughnessTexture": { "index": 0 }
+                }
+            },
+            {
+                "name": "second",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": { "index": 1 }
+                },
+                "normalTexture": { "index": 2 }
+            }
+        ]);
+        for file in ["cloth.png", "wood.png", "marble.png"] {
+            std::fs::write(
+                dir.join(file),
+                std::fs::read(demo_dir().join("textures").join(file)).expect("texture"),
+            )
+            .expect("write texture");
+        }
+        std::fs::write(
+            dir.join("analytic.bin"),
+            std::fs::read(analytic_dir().join("analytic.bin")).expect("bin"),
+        )
+        .expect("write bin");
+        std::fs::write(
+            dir.join("scene.gltf"),
+            serde_json::to_string(&value).expect("json"),
+        )
+        .expect("write gltf");
+
+        let page = Page {
+            name: "test".to_owned(),
+            width: 32,
+            height: 32,
+            uv_set: 1,
+            sampled_sizes: Vec::new(),
+            chart_margin_texels: Default::default(),
+            targets: vec!["floor".to_owned()],
+            blockers: Vec::new(),
+            no_shadow_cast: Vec::new(),
+            light_groups: Vec::new(),
+            placement: None,
+            filter: TextureFilter::Level0EncodedBilinear,
+        };
+
+        let (_document, _buffers, mut imported) =
+            gltf::import(dir.join("scene.gltf")).expect("reference import");
+        let expected = [1_usize, 0]
+            .into_iter()
+            .map(|index| {
+                let name = value["images"][index]["name"].as_str().expect("name");
+                decode_image(name, &mut imported[index]).expect("reference decode")
+            })
+            .collect::<Vec<_>>();
+
+        for workers in [1, 4] {
+            let scene = Scene::load_with_materials_workers(
+                dir.join("scene.gltf"),
+                &page,
+                &BTreeMap::new(),
+                workers,
+            )
+            .expect("scene loads");
+            assert_eq!(scene.images.len(), 2, "only referenced images load");
+            for (image, expected) in scene.images.iter().zip(&expected) {
+                assert_eq!(image.name, expected.name);
+                assert_eq!(
+                    (image.width, image.height),
+                    (expected.width, expected.height)
+                );
+                assert_eq!(image.rgba, expected.rgba);
+            }
+            let first = &scene.materials[0];
+            assert_eq!(
+                first.base_color_texture.expect("base").image,
+                0,
+                "the first material reference takes layer zero"
+            );
+            assert_eq!(
+                first.metallic_roughness_texture.expect("metal").image,
+                1,
+                "the second image takes the next layer"
+            );
+            assert_eq!(
+                scene.materials[1].base_color_texture.expect("base").image,
+                0,
+                "a shared image keeps its first layer"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreferenced_image_errors_are_skipped_while_referenced_errors_fail() {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let root =
+            std::env::temp_dir().join(format!("tandoor-images-{}-{count}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("temp folder");
+        let base_text =
+            std::fs::read_to_string(analytic_dir().join("analytic.gltf")).expect("gltf");
+        let page = Page {
+            name: "test".to_owned(),
+            width: 32,
+            height: 32,
+            uv_set: 1,
+            sampled_sizes: Vec::new(),
+            chart_margin_texels: Default::default(),
+            targets: vec!["floor".to_owned()],
+            blockers: Vec::new(),
+            no_shadow_cast: Vec::new(),
+            light_groups: Vec::new(),
+            placement: None,
+            filter: TextureFilter::Level0EncodedBilinear,
+        };
+        let write_case =
+            |name: &str, files: &[(&str, Option<Vec<u8>>)], edit: &dyn Fn(&mut Value)| {
+                let dir = root.join(name);
+                std::fs::create_dir_all(&dir).expect("case folder");
+                let mut value: Value = serde_json::from_str(&base_text).expect("json");
+                edit(&mut value);
+                std::fs::write(
+                    dir.join("analytic.bin"),
+                    std::fs::read(analytic_dir().join("analytic.bin")).expect("bin"),
+                )
+                .expect("write bin");
+                for (file, bytes) in files {
+                    if let Some(bytes) = bytes {
+                        std::fs::write(dir.join(file), bytes).expect("write image");
+                    }
+                }
+                std::fs::write(
+                    dir.join("scene.gltf"),
+                    serde_json::to_string(&value).expect("json"),
+                )
+                .expect("write gltf");
+                dir
+            };
+
+        let cloth = std::fs::read(demo_dir().join("textures/cloth.png")).expect("cloth");
+        let corrupt = b"not an image".to_vec();
+        let skipped_dir = write_case(
+            "skipped",
+            &[
+                ("cloth.png", Some(cloth.clone())),
+                ("corrupt.png", Some(corrupt.clone())),
+            ],
+            &|value| {
+                value["images"] = serde_json::json!([
+                    { "uri": "cloth.png", "name": "cloth-image" },
+                    { "uri": "missing.png", "name": "missing-image" },
+                    { "uri": "corrupt.png", "name": "corrupt-image" }
+                ]);
+                value["textures"] = serde_json::json!([
+                    { "source": 0 },
+                    { "source": 1 },
+                    { "source": 2 }
+                ]);
+                value["materials"] = serde_json::json!([{
+                    "name": "first",
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": { "index": 0 }
+                    }
+                }]);
+            },
+        );
+        let skipped = Scene::load(skipped_dir.join("scene.gltf"), &page)
+            .expect("unreferenced missing and corrupt images are skipped");
+        assert_eq!(skipped.images.len(), 1);
+        assert_eq!(skipped.images[0].name, "cloth-image");
+        let import_error = gltf::import(skipped_dir.join("scene.gltf"))
+            .expect_err("the raw importer decodes every image");
+        assert!(
+            matches!(import_error, gltf::Error::Io(_) | gltf::Error::Image(_)),
+            "{import_error}"
+        );
+        let reference_dir = write_case(
+            "reference",
+            &[("cloth.png", Some(cloth.clone()))],
+            &|value| {
+                value["images"] = serde_json::json!([
+                    { "uri": "cloth.png", "name": "cloth-image" }
+                ]);
+                value["textures"] = serde_json::json!([{ "source": 0 }]);
+                value["materials"] = serde_json::json!([{
+                    "name": "first",
+                    "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } }
+                }]);
+            },
+        );
+        let (_document, _buffers, mut data) =
+            gltf::import(reference_dir.join("scene.gltf")).expect("reference import");
+        let reference_cloth = decode_image("cloth-image", &mut data[0]).expect("reference decode");
+        assert_eq!(skipped.images[0].rgba, reference_cloth.rgba);
+
+        let missing_dir = write_case("referenced-missing", &[], &|value| {
+            value["images"] = serde_json::json!([{ "uri": "missing.png", "name": "missing" }]);
+            value["textures"] = serde_json::json!([{ "source": 0 }]);
+            value["materials"] = serde_json::json!([{
+                "name": "first",
+                "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } }
+            }]);
+        });
+        let error = Scene::load(missing_dir.join("scene.gltf"), &page)
+            .expect_err("a referenced missing image fails the load");
+        assert!(
+            matches!(
+                error,
+                SceneError::Gltf {
+                    source: gltf::Error::Io(_),
+                    ..
+                }
+            ),
+            "{error}"
+        );
+
+        let corrupt_dir = write_case(
+            "referenced-corrupt",
+            &[("corrupt.png", Some(corrupt.clone()))],
+            &|value| {
+                value["images"] = serde_json::json!([{ "uri": "corrupt.png", "name": "corrupt" }]);
+                value["textures"] = serde_json::json!([{ "source": 0 }]);
+                value["materials"] = serde_json::json!([{
+                    "name": "first",
+                    "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } }
+                }]);
+            },
+        );
+        let error = Scene::load(corrupt_dir.join("scene.gltf"), &page)
+            .expect_err("a referenced corrupt image fails the load");
+        assert!(
+            matches!(
+                error,
+                SceneError::Gltf {
+                    source: gltf::Error::Image(_),
+                    ..
+                }
+            ),
+            "{error}"
+        );
+
+        let order_dir = write_case(
+            "reference-order",
+            &[("corrupt.png", Some(corrupt))],
+            &|value| {
+                value["images"] = serde_json::json!([
+                    { "uri": "missing.png", "name": "missing" },
+                    { "uri": "corrupt.png", "name": "corrupt" }
+                ]);
+                value["textures"] = serde_json::json!([
+                    { "source": 0 },
+                    { "source": 1 }
+                ]);
+                value["materials"] = serde_json::json!([{
+                    "name": "first",
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": { "index": 1 },
+                        "metallicRoughnessTexture": { "index": 0 }
+                    }
+                }]);
+            },
+        );
+        let error = Scene::load(order_dir.join("scene.gltf"), &page)
+            .expect_err("two referenced image errors fail on the first slot");
+        assert!(
+            matches!(
+                error,
+                SceneError::Gltf {
+                    source: gltf::Error::Image(_),
+                    ..
+                }
+            ),
+            "the corrupt image in the first slot is reported before the missing lower-numbered image: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn analytic_dir() -> PathBuf {

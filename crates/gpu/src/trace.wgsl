@@ -171,7 +171,7 @@ struct Uniforms {
     total_samples: u32,
     // One when the page accumulates its sample batches in the batch buffers.
     batched: u32,
-    // One when a batch writes the page's accumulated radiance.
+    // One when the batch writes the chunk's accumulated radiance.
     finalize: f32,
     // The per-path diagnostic: one when it runs, the listed texels, the path
     // and record caps.
@@ -188,17 +188,14 @@ struct Uniforms {
     texture_mip_filtering: u32,
     // One when any scene material has a nonzero emissive colour and strength.
     has_emissive: u32,
-    // The number of per-material texture slots the material loop samples.
-    texture_slot_count: u32,
-    // The number of path dimensions the Sobol sampler may read.
 };
 
 /// The per-texel sample-batch accumulators, one set for each of four kinds.
 ///
 /// A batched page adds every path's contribution here in global sample order,
-/// then each batch divides once and writes the radiance; the last batch's
-/// write is the page's result. The addition order is the same as a single
-/// dispatch, so the two agree bit for bit.
+/// then the chunk's last batch divides once and writes the radiance. The
+/// addition order is the same as a single dispatch, so the two agree bit for
+/// bit.
 @group(0) @binding(45) var<storage, read_write> batch_sums: array<vec4f>;
 @group(0) @binding(46) var<storage, read_write> batch_counts: array<u32>;
 /// xyz is the primary direct light, w the primary alpha times the metal
@@ -3555,7 +3552,7 @@ fn material_surface(
     let rects = array<vec4f, 2>(material.base_rect, material.metallic_rect);
     let roles = array<u32, 2>(0u, 1u);
     var slots: array<vec4f, 2>;
-    let slot_count = min(2u, uniforms.texture_slot_count);
+    let slot_count = 2u;
     for (var slot = 0u; slot < slot_count; slot = slot + 1u) {
         let slot_meta = metas[slot];
         if slot_meta.x != NO_TEXTURE {
@@ -3691,7 +3688,7 @@ fn material_principled(material: Material, uv: vec2f, derivatives: UvDerivatives
     );
     let roles = array<u32, 10>(0u, 1u, 1u, 0u, 0u, 1u, 1u, 1u, 1u, 0u);
     var slots: array<vec4f, 10>;
-    let slot_count = uniforms.texture_slot_count;
+    let slot_count = 10u;
     for (var slot = 0u; slot < slot_count; slot = slot + 1u) {
         let slot_meta = metas[slot];
         if slot_meta.x != NO_TEXTURE {
@@ -7143,12 +7140,12 @@ fn surface_general_closure(
     );
 }
 
-fn indirect_lighting(texel: Texel, triangle: Triangle, array_index: u32) -> vec3f {
+fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3f {
     let root = uniforms.light_tree_root;
     if root == NO_TREE_ROOT || uniforms.light_count == 0u {
         return vec3f(0.0);
     }
-    let batch_slot = array_index * 4u;
+    let batch_slot = batch_index * 4u;
     var total_sum = vec3f(0.0);
     var accepted_paths = 0u;
     // #if MIP_FILTERING
@@ -8291,7 +8288,7 @@ fn texel_surface(texel: Texel) -> Surface {
 }
 
 /// Shade one valid texel and store its radiance.
-fn shade(index: u32) {
+fn shade(index: u32, batch_index: u32) {
     let texel = texels[index];
     let triangle = triangles[texel.triangle];
     let surface = texel_surface(texel);
@@ -8331,7 +8328,7 @@ fn shade(index: u32) {
     // #endif
     var indirect = vec3f(0.0);
     if uniforms.bounces > 0u {
-        indirect = indirect_lighting(texel, triangle, index);
+        indirect = indirect_lighting(texel, triangle, batch_index);
     }
 
     // Principled's alpha mixes the surface with a transparent BSDF, so the
@@ -8348,7 +8345,7 @@ fn shade(index: u32) {
         // The single dispatch writes the radiance once. A batched page adds
         // every path to the batch buffers in global sample order; the last
         // batch then divides once and writes the same expression.
-        batch_head[index] = vec4f(direct, alpha * presence);
+        batch_head[batch_index] = vec4f(direct, alpha * presence);
     }
     // #else
     out[texel.page] = vec4f((direct + indirect) * (alpha * presence), 1.0);
@@ -8358,21 +8355,21 @@ fn shade(index: u32) {
 // #if BATCHED
 /// Write one batched texel's radiance from its accumulated paths.
 ///
-/// Each batch calls this for every texel after adding its own paths, so the
-/// page needs no separate finalize dispatch. The stored alpha of one is the
-/// coverage mark: the host reads the page and requires it on every shaded
-/// texel.
-fn finalize_texel(index: u32) {
+/// The last batch of a chunk calls this for every texel after all paths of the
+/// chunk are added, so the page needs no separate finalize dispatch. The
+/// stored alpha of one is the coverage mark: the host reads the page and
+/// requires it on every shaded texel.
+fn finalize_texel(index: u32, batch_index: u32) {
     let texel = texels[index];
     var total = vec3f(0.0);
     for (var kind = 0u; kind < 4u; kind = kind + 1u) {
-        let slot = index * 4u + kind;
+        let slot = batch_index * 4u + kind;
         let count = batch_counts[slot];
         if count > 0u {
             total = total + batch_sums[slot].xyz / f32(count);
         }
     }
-    let head = batch_head[index];
+    let head = batch_head[batch_index];
     out[texel.page] = vec4f((head.xyz + total) * head.w, 1.0);
 }
 // #endif
@@ -8548,14 +8545,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     atomicAdd(&shaded_texels, 1u);
-    shade(index);
+    let batch_index = id.x;
+    shade(index, batch_index);
     // #if BATCHED
     if uniforms.batched != 0u && uniforms.finalize != 0.0 {
-        // This invocation has just added its own paths to its texel's
+        // This invocation has added the chunk's last paths to its texel's
         // accumulators and owns them, so the divide and store are safe here.
-        // Every batch writes, and the last batch's write is the page's result;
-        // the write does not depend on which batch the uniform names as last.
-        finalize_texel(index);
+        // Batch accumulators cover one chunk and are cleared before the chunk.
+        finalize_texel(index, batch_index);
     }
     // #endif
 }
