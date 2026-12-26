@@ -13,10 +13,12 @@ tandoor is the light-map baker that replaces Blender. It has one-to-one parity
 with Blender Cycles' light-mapping model: the same Principled closures,
 light-tree sampling with MIS, multi-scatter GGX and bounce depth, measured
 against converged Cycles references at the reference's settings, without a
-denoiser in the comparison. It bakes the same scene in a fraction of the time,
-headless and engine-agnostic. The output is linear OpenEXR radiance plus a
-JSON manifest for your engine's encoder. It uses GPU ray queries where the
-adapter supports them.
+denoiser in the comparison. The [parity status](docs/concepts/parity.md) page
+records the gate result and its limits. It runs the same bake headless on the
+GPU, engine-agnostic, and the [performance page](docs/reference/performance.md)
+records measured runs against Blender. The output is linear OpenEXR radiance
+plus a JSON manifest for your engine's encoder. It uses GPU ray queries where
+the adapter supports them.
 
 <div align="center">
 
@@ -31,16 +33,19 @@ adapter supports them.
   <a href="https://null3d-engine.github.io/tandoor/">Website</a> · <a href="https://null3d-engine.github.io/tandoor/">Live demo</a> · <a href="https://null3d-engine.github.io/tandoor/overview.html">Docs</a> · <a href="#quickstart">Quickstart</a>
 </p>
 
+<!-- TBD(assets): replace TBD-README-MEDIA-COMMIT with the commit published to the
+     readme-media branch and fill the measured wall times and ratio below. Copy
+     this alt and caption into docs/images/shots.json unchanged. -->
 <p align="center">
   <a href="https://null3d-engine.github.io/tandoor/">
     <picture>
-      <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-still.webp" />
-      <source type="image/avif" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-720.avif" />
-      <img src="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-960.webp" alt="A clip of the demo room filling with light during a bake, with two progress bars. The bars compare measured wall time: tandoor took 31.1 seconds and Blender took 17 minutes 27 seconds on the earlier demo scene (fixture 4083f1ff), before the daylight change, at 2048 x 2048, 256 samples and 10 bounces on a shared machine, so Blender took 33.7 times as long. The clip is compressed in time, shows only part of the Blender bake, and both bars share one clock." width="880" />
+      <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/TBD-README-MEDIA-COMMIT/readme-demo-still.webp" />
+      <source type="image/avif" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/TBD-README-MEDIA-COMMIT/readme-demo-720.avif" />
+      <img src="https://raw.githubusercontent.com/null3d-engine/tandoor/TBD-README-MEDIA-COMMIT/readme-demo-960.webp" alt="A clip of the demo room filling with light during a bake, with two progress bars that share one clock. The bars compare the measured wall time of tandoor and Blender Cycles on the public demo scene at 2048 x 2048, 256 samples and 10 bounces (8 diffuse)." width="880" />
     </picture>
   </a>
   <br />
-  <sub>The demo bake at 2048 x 2048, 256 samples and 10 bounces (8 diffuse) on a shared Apple M3 Max, measured on the earlier demo scene (fixture 4083f1ff): <strong>Tandoor is 33.7 times faster than Blender.</strong></sub>
+  <sub>The demo bake at 2048 x 2048, 256 samples and 10 bounces (8 diffuse) on an Apple M3 Max, measured on the public demo fixture. TBD (assets): measured wall times and speed ratio; the <a href="docs/reference/performance.md#compare-with-blender">performance page</a> records the runs, settings and load readings.</sub>
 </p>
 
 ## Why
@@ -48,18 +53,21 @@ adapter supports them.
 - **One-to-one parity with Blender Cycles.** The same closures, light sampling,
   multi-scatter energy and bounce depth as the Cycles 5.3 reference. No
   denoiser in the comparison, no calibration and no compensation. Cycles is
-  the reference; tandoor is measured against it. The [fidelity
+  the reference; tandoor is measured against it. The [parity
+  status](docs/concepts/parity.md) page records the gate result and the bars
+  that remain reference-limited or unassessed, and the [fidelity
   page](docs/concepts/fidelity-limits.md) lists the scene features the bake
   carries today.
 - **The only alternative with that parity.** Engine lightmappers, preview
   renderers and agent tools target an in-engine frame, a preview or one
   platform. tandoor is the only alternative to Blender's own lightmapper with
   Cycles one-to-one parity, and it writes the map for any engine.
-- **33.7 times faster than Blender.** On the earlier demo scene (fixture
-  4083f1ff), before the daylight change, the same bake took 17 min 27 s in
-  Blender and 31.1 s in tandoor on a shared Apple M3 Max. The [performance
-  page](docs/reference/performance.md#compare-with-blender) records the settings,
-  runs and load readings.
+- **Measured speed on the public demo fixture.** The [performance
+  page](docs/reference/performance.md#compare-with-blender) records the measured
+  wall times for tandoor and Blender Cycles on the same public scene and
+  settings, with the device, build, warm-up, median, range, rays per second and
+  observed load. TBD (benchmark): quote the measured wall times and the speed
+  ratio once the benchmark JSON lands.
 - **One run per lighting state, not one bake per light.** The direct light, the
   diffuse bounces and the direction map are built in one run for each lighting
   state; there is no bake per light.
@@ -70,14 +78,44 @@ adapter supports them.
 
 ## Install
 
-tandoor builds with stable Rust. The npm packages and release archives are not
-published yet.
+tandoor 0.1.0 is published as release archives for three platforms, four crates
+on crates.io, and the source in this repository. The release is recorded in
+[D-0022](docs/decisions/0022-public-release.md).
+
+Download the archive for your platform from the
+[v0.1.0 release](https://github.com/null3d-engine/tandoor/releases/tag/v0.1.0):
+
+| Platform | Archive | Requirements |
+| --- | --- | --- |
+| macOS (Apple silicon) | [tandoor-0.1.0-aarch64-apple-darwin.tar.gz](https://github.com/null3d-engine/tandoor/releases/download/v0.1.0/tandoor-0.1.0-aarch64-apple-darwin.tar.gz) | macOS 15 or newer. Hardware ray queries need an Apple M3-class GPU or newer; the software path runs on any Metal GPU. |
+| Linux (x86_64) | [tandoor-0.1.0-x86_64-unknown-linux-gnu.tar.gz](https://github.com/null3d-engine/tandoor/releases/download/v0.1.0/tandoor-0.1.0-x86_64-unknown-linux-gnu.tar.gz) | A Vulkan GPU. Built on Ubuntu 24.04; needs glibc 2.39 or newer. |
+| Windows (x86_64) | [tandoor-0.1.0-x86_64-pc-windows-msvc.zip](https://github.com/null3d-engine/tandoor/releases/download/v0.1.0/tandoor-0.1.0-x86_64-pc-windows-msvc.zip) | A DirectX 12 GPU. Hardware ray queries need DirectX 12 ray tracing support. |
+
+Each archive holds a folder named after the archive with the `tandoor` binary,
+`LICENSE-APACHE`, `LICENSE-MIT`, `README.md` and `CHANGELOG.md`. Verify the
+download with the release's
+[SHA256SUMS](https://github.com/null3d-engine/tandoor/releases/download/v0.1.0/SHA256SUMS)
+file (`sha256sum -c SHA256SUMS` on Linux, `shasum -a 256 -c SHA256SUMS` on
+macOS, or `Get-FileHash -Algorithm SHA256` on Windows).
+
+Install the command from crates.io with stable Rust 1.90 or newer:
+
+```sh
+cargo install tandoor-cli --version 0.1.0 --locked
+```
+
+The package is `tandoor-cli`; the installed command is `tandoor`. The library
+crates `tandoor`, `tandoor-core` and `tandoor-gpu` are also published on
+crates.io; the parity-comparison tool is not. Build from source with stable
+Rust 1.90 or newer:
 
 ```sh
 git clone https://github.com/null3d-engine/tandoor
 cd tandoor
-cargo build --release
+cargo build --release --locked
 ```
+
+The binary is `target/release/tandoor`.
 
 Requirements:
 
@@ -87,17 +125,18 @@ Requirements:
   newer; Vulkan on Linux and Windows; DirectX 12 on Windows.
 - No GPU is needed for the schema and rasteriser tests.
 
-See [Install](docs/getting-started/install.md) for the device and smoke checks.
+See [Install](docs/getting-started/install.md) for the archive checks, library
+crate detail and the device and smoke checks.
 
 ## Quickstart
 
-Build the command once, as the [Install](#install) section describes.
-
-Validate and bake the demo scene:
+Install the command as the [Install](#install) section describes, then run it
+from the repository root. If you built from source, use
+`./target/release/tandoor` in place of `tandoor`:
 
 ```sh
-./target/release/tandoor validate fixtures/demo/demo-room.bake.json
-./target/release/tandoor bake fixtures/demo/demo-room.glb \
+tandoor validate fixtures/demo/demo-room.bake.json
+tandoor bake fixtures/demo/demo-room.glb \
   fixtures/demo/demo-room.bake.json --out out/demo
 ```
 
@@ -174,16 +213,21 @@ with limits and links to the detailed pages.
 
 ## Measured performance
 
-| Scene | Page | Samples | Bounces | Time |
+| Scene | Page | Samples | Settings | Wall time |
 | --- | --- | --- | --- | --- |
-| The earlier synthetic demo scene | 4096 x 4096 | 64 | 1 | 2.11-2.46 s trace, 3.32-3.70 s wall |
+| Demo room | 2048 x 2048 | 64 | 10 bounces (8 diffuse, 8 glossy), full look | TBD (benchmark) |
+| Demo room | 2048 x 2048 | 256 | committed description, 10 bounces (8 diffuse, 8 glossy), full look | TBD (benchmark) |
+| Demo room | 4096 x 4096 | 64 | 10 bounces (8 diffuse, 8 glossy), full look | TBD (benchmark) |
 
-Measured on an Apple M3 Max. The run used the earlier demo fixture (4083f1ff),
-before the daylight change; the current demo fixture is d056f060. The demo run
-used a release build and hardware ray tracing; it checked 10,574,050 valid
-texels and 189 charts and traced 982,898,124 rays. The [performance
-page](docs/reference/performance.md) records the fixture, build and measurement
-conditions.
+Measured on an Apple M3 Max with the 0.1.0 release build on the public demo
+fixture (`fixtures/demo/`, SHA-256
+`d056f0604e874d7275e2f4d46c8ae3bc171ff99161a9c5818f03d20ac55be5ad`), using
+the hardware ray-query path. The [performance
+page](docs/reference/performance.md) records the device, backend, driver,
+commit, binary hash, baked settings, warm-up exclusion, median and range, rays
+per second and observed load, with the Blender Cycles comparison. TBD
+(benchmark): fill the wall times and the comparison times from the measurement
+JSON.
 
 ## Gallery
 
@@ -195,12 +239,15 @@ through its window. The scene is generated by a script in this repository.*
 Metals are lit by the engine's live reflection probe, not the baked map.
 
 The live demo offers day and night lighting from two bakes of the same scene.
-The night bake removes the sun and keeps all twelve lamps.
+The night description replaces the day sun and sky with a sunset sun and a warm
+sky, and keeps the twelve practical lamps, dimming the room lamps to 30 per
+cent of their day watts.
 
 ## Docs
 
 - [Install](docs/getting-started/install.md)
 - [Your first bake](docs/getting-started/first-bake.md)
+- [Parity with Cycles](docs/concepts/parity.md)
 - [Performance](docs/reference/performance.md)
 - [Decision records](docs/decisions/)
 

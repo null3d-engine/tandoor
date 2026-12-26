@@ -8,9 +8,10 @@ summary: "A fast, engine-agnostic light-map baker for glTF scenes. It writes lin
 
 The <a href="./index.html" target="_blank"
 rel="noreferrer">site home</a> shows a live demo of the repository’s demo room,
-with day and night lighting. Each state comes from its own bake: the night bake
-removes the sun and keeps all twelve lamps. The room is drawn in the browser by
-the null3D engine.
+with day and night lighting. Each state comes from its own bake: the night
+description replaces the day sun and sky with a sunset sun and a warm sky, and
+keeps the twelve practical lamps, dimming the room lamps to 30 per cent of
+their day watts. The room is drawn in the browser by the null3D engine.
 
 tandoor traces the light that falls on a scene's surfaces and writes linear
 OpenEXR maps plus a JSON manifest. It uses GPU ray queries where the adapter
@@ -29,11 +30,14 @@ Metals are lit by the engine's live reflection probe, not the baked map.
 
 ## Why tandoor
 
-- **33.7 times faster than Blender.** On the earlier demo scene (fixture
-  4083f1ff), before the daylight change, the same bake took 17 min 27 s in
-  Blender and 31.1 s in tandoor on a shared Apple M3 Max. The [performance
-  page](reference/performance.md#compare-with-blender) records the settings,
-  runs and load readings.
+- **Measured speed on the public demo fixture.** The [performance
+  page](reference/performance.md#compare-with-blender) records the measured
+  wall times for tandoor and Blender Cycles on the same public scene and
+  settings, with the device, build, warm-up, median, range, rays per second and
+  observed load.
+- **Parity with a defined meaning.** tandoor follows Cycles' light-mapping
+  model and is measured against it; [parity status](concepts/parity.md) states
+  the gate result and the bars that remain reference-limited or unassessed.
 - **One run per lighting state, not one bake per light.** The direct light, the
   diffuse bounces and the direction map are built in one run for each lighting
   state; there is no bake per light.
@@ -45,7 +49,10 @@ Metals are lit by the engine's live reflection probe, not the baked map.
 
 - [Light-map baking features](concepts/features.md) is the complete feature
   reference.
-- [Install](getting-started/install.md) builds the command from source.
+- [Parity with Cycles](concepts/parity.md) states the parity gate result and
+  its limits.
+- [Install](getting-started/install.md) explains how to get the command and
+  check the device.
 - [Your first bake](getting-started/first-bake.md) shows the input and the
   commands.
 - [Light maps](concepts/light-maps.md) explains what the baker writes and how
@@ -67,9 +74,9 @@ Metals are lit by the engine's live reflection probe, not the baked map.
 
 The tests and pictures use `fixtures/demo/`, a synthetic interior that lives in
 this repository. It has 36 light-map targets and four blockers, 197,788
-triangles, 13 lights and a second UV set for the light map. Its 15 materials and
-seven texture images cover matte, textured, metallic, glass, clearcoat, emissive and
-alpha-blended surfaces. Regenerate it with Blender 5.3:
+triangles, 14 lights in three groups and a second UV set for the light map. Its
+15 materials and seven texture images cover matte, textured, metallic, glass,
+clearcoat, emissive and alpha-blended surfaces. Regenerate it with Blender 5.3:
 
 ```sh
 blender --background --python scripts/scenes/demo_room.py -- fixtures/demo
