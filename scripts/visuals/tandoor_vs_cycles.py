@@ -836,10 +836,10 @@ def run(args) -> int:
     )
     protocol = {
         "warmupRuns": args.warmup,
-        "timedRuns": args.runs,
         "cooldownSeconds": args.cooldown,
         "initialCooldownSeconds": args.initial_cooldown,
         "gate": thresholds.as_dict(),
+        "notes": list(args.protocol_note),
     }
 
     state_before = git_state()
@@ -1112,6 +1112,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "the commit whose compiled tree produced the measured binary; "
             "defaults to HEAD and is refused when the compiled tree differs"
         ),
+    )
+    parser.add_argument(
+        "--protocol-note",
+        action="append",
+        default=[],
+        help="a note about this row stored in the protocol block",
     )
     parser.add_argument("--max-load", type=float, default=5.0)
     parser.add_argument("--max-gpu", type=int, default=10)

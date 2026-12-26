@@ -1070,15 +1070,19 @@ def _validate_protocol(protocol, where: str) -> GateThresholds:
         where,
         (
             "warmupRuns",
-            "timedRuns",
             "cooldownSeconds",
             "initialCooldownSeconds",
             "gate",
+            "notes",
         ),
     )
     if not _is_int(obj["warmupRuns"]) or obj["warmupRuns"] < 0:
         _schema_fail(f"{where}.warmupRuns must be a non-negative integer")
-    _expect_positive_int(obj["timedRuns"], f"{where}.timedRuns")
+    notes = obj["notes"]
+    if not isinstance(notes, list) or not all(
+        isinstance(note, str) and note.strip() for note in notes
+    ):
+        _schema_fail(f"{where}.notes must be a list of non-empty strings")
     _expect_nonnegative_number(obj["cooldownSeconds"], f"{where}.cooldownSeconds")
     _expect_nonnegative_number(
         obj["initialCooldownSeconds"], f"{where}.initialCooldownSeconds"
@@ -1341,11 +1345,8 @@ def _validate_runs(
     accepted = [
         run for run in validated if not run["warmup"] and not run["excluded"]
     ]
-    if len(accepted) != protocol["timedRuns"]:
-        _schema_fail(
-            f"{where} has {len(accepted)} accepted timed runs, "
-            f"not {protocol['timedRuns']}"
-        )
+    if not accepted:
+        _schema_fail(f"{where} has no accepted timed runs")
     first = validated[0]
     for run in validated[1:]:
         for key in ("rays", "validTexels", "charts"):
@@ -1457,11 +1458,20 @@ def validate_measurements(data, *, require_clean: bool = True) -> dict:
         )
         for key in ("validTexels", "charts", "rays"):
             _expect_positive_int(counts[key], f"{where}.counts.{key}")
-        if not _is_int(row_obj["timedRuns"]) or row_obj["timedRuns"] != protocol["timedRuns"]:
-            _schema_fail(f"{where}.timedRuns must equal protocol.timedRuns")
+        _expect_positive_int(row_obj["timedRuns"], f"{where}.timedRuns")
         runs = _validate_runs(
             row_obj["runs"], protocol, settings["page"], thresholds, f"{where}.runs"
         )
+        accepted = [
+            run
+            for run in runs
+            if not run["warmup"] and not run["excluded"]
+        ]
+        if row_obj["timedRuns"] != len(accepted):
+            _schema_fail(
+                f"{where}.timedRuns is {row_obj['timedRuns']}, but the runs "
+                f"give {len(accepted)} accepted timed runs"
+            )
         stable = accepted_counts(runs)
         for key in ("validTexels", "charts", "rays"):
             if counts[key] != stable[key]:
@@ -1709,11 +1719,18 @@ def _validate_tandoor_block(
             "revealExr",
         ),
     )
-    if not _is_int(obj["timedRuns"]) or obj["timedRuns"] != protocol["timedRuns"]:
-        _schema_fail(f"{where}.timedRuns must equal protocol.timedRuns")
+    _expect_positive_int(obj["timedRuns"], f"{where}.timedRuns")
     runs = _validate_runs(
         obj["runs"], protocol, settings["page"], thresholds, f"{where}.runs"
     )
+    accepted = [
+        run for run in runs if not run["warmup"] and not run["excluded"]
+    ]
+    if obj["timedRuns"] != len(accepted):
+        _schema_fail(
+            f"{where}.timedRuns is {obj['timedRuns']}, but the runs give "
+            f"{len(accepted)} accepted timed runs"
+        )
     _validate_times_block(obj["medians"], obj["ranges"], runs, where)
     if obj["medianWallSeconds"] != obj["medians"]["wallSeconds"]:
         _schema_fail(f"{where}.medianWallSeconds disagrees with medians")
@@ -1866,10 +1883,10 @@ def sample_benchmark_measurements() -> dict:
     thresholds = GateThresholds()
     protocol = {
         "warmupRuns": 1,
-        "timedRuns": 3,
         "cooldownSeconds": 60.0,
         "initialCooldownSeconds": 60.0,
         "gate": thresholds.as_dict(),
+        "notes": [],
     }
 
     def reading(load1: float, gpu: int) -> dict:
@@ -2138,8 +2155,12 @@ def self_test() -> None:
         "not the start of the full commit",
     )
     reject(
-        lambda d: d["protocol"].update(timedRuns=2),
-        "timedRuns must equal protocol.timedRuns",
+        lambda d: d["rows"][0].update(timedRuns=2),
+        "timedRuns is 2, but the runs give 3",
+    )
+    reject(
+        lambda d: d["protocol"].update(notes="not a list"),
+        "notes must be a list",
     )
     reject(
         lambda d: d["rows"][1].update(id=d["rows"][0]["id"]),
@@ -2220,6 +2241,22 @@ def self_test() -> None:
     affected["excludedReason"] = "load-affected"
     row["runs"].append(affected)
     validate_measurements(retried)
+
+    # A row with two timed runs: the median is their mean.
+    two = json.loads(json.dumps(document))
+    row = two["rows"][1]
+    row["runs"] = row["runs"][:3]
+    row["timedRuns"] = 2
+    row["medians"], row["ranges"] = summarize_run_times(row["runs"])
+    two["protocol"]["notes"] = [
+        "Two timed runs by lead approval; the median of two runs is their mean."
+    ]
+    validate_measurements(two)
+    expected_mean = round(
+        (row["runs"][1]["wallSeconds"] + row["runs"][2]["wallSeconds"]) / 2.0,
+        3,
+    )
+    assert row["medians"]["wallSeconds"] == expected_mean, row["medians"]
 
     # Every manifest check: settings, hashes, audit, footprint, timings.
     expected = {

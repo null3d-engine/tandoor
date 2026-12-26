@@ -120,6 +120,31 @@ def assemble_row(
     }
 
 
+def check_protocol_compatible(existing_protocol: dict, protocol: dict) -> None:
+    """Refuse two protocols that differ beyond their notes."""
+    left = dict(existing_protocol)
+    right = dict(protocol)
+    left.pop("notes", None)
+    right.pop("notes", None)
+    if left != right:
+        raise MeasureError(
+            "the existing measurements used a different protocol; "
+            "write a new file"
+        )
+
+
+def merged_protocol(existing_protocol: dict, protocol: dict) -> dict:
+    """Combine the protocol notes of two rows that share one protocol."""
+    check_protocol_compatible(existing_protocol, protocol)
+    notes = list(existing_protocol.get("notes", []))
+    for note in protocol.get("notes", []):
+        if note not in notes:
+            notes.append(note)
+    result = dict(protocol)
+    result["notes"] = notes
+    return result
+
+
 def merge_benchmark_document(
     existing: Optional[dict],
     *,
@@ -147,11 +172,7 @@ def merge_benchmark_document(
                 "the existing measurements were recorded with a different "
                 "machine, build, commit, tree or device; write a new file"
             )
-        if existing["protocol"] != protocol:
-            raise MeasureError(
-                "the existing measurements used a different protocol; "
-                "write a new file"
-            )
+        protocol = merged_protocol(existing["protocol"], protocol)
         rows = list(existing["rows"])
         for index, current in enumerate(rows):
             if current["id"] == row["id"]:
@@ -257,13 +278,25 @@ def self_test() -> None:
         "demo-2048-s64",
         "demo-4096-s64",
     ]
+    noted_protocol = json.loads(json.dumps(protocol))
+    noted_protocol["notes"] = ["Two timed runs by lead approval."]
+    noted = merge_benchmark_document(
+        fresh,
+        measurement=measurement,
+        protocol=noted_protocol,
+        row=row_c,
+        generated_at="2026-12-27T02:30:00Z",
+    )
+    assert noted["protocol"]["notes"] == ["Two timed runs by lead approval."]
+    check_protocol_compatible(noted["protocol"], protocol)
     replaced = merge_benchmark_document(
-        merged,
+        noted,
         measurement=measurement,
         protocol=protocol,
         row=row_c,
         generated_at="2026-12-27T03:00:00Z",
     )
+    assert replaced["protocol"]["notes"] == ["Two timed runs by lead approval."]
     assert len(replaced["rows"]) == 2
     assert replaced["rows"][1]["id"] == "demo-4096-s64"
     validate_measurements(replaced)
@@ -338,10 +371,10 @@ def run(args) -> int:
     )
     protocol = {
         "warmupRuns": args.warmup,
-        "timedRuns": args.runs,
         "cooldownSeconds": args.cooldown,
         "initialCooldownSeconds": args.initial_cooldown,
         "gate": thresholds.as_dict(),
+        "notes": list(args.protocol_note),
     }
 
     current_state = git_state()
@@ -376,11 +409,10 @@ def run(args) -> int:
             fail(f"{output} is not valid JSON: {error}")
         except SchemaError as error:
             fail(f"{output} cannot be updated: {error}")
-        if existing["protocol"] != protocol:
-            fail(
-                "the existing measurements used a different protocol; "
-                "write a new file"
-            )
+        try:
+            check_protocol_compatible(existing["protocol"], protocol)
+        except MeasureError as error:
+            fail(str(error))
         for key, value in current_measurement.items():
             if existing["measurement"][key] != value:
                 fail(
@@ -516,6 +548,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "the commit whose compiled tree produced the measured binary; "
             "defaults to HEAD and is refused when the compiled tree differs"
         ),
+    )
+    parser.add_argument(
+        "--protocol-note",
+        action="append",
+        default=[],
+        help="a note about this row stored in the protocol block",
     )
     parser.add_argument("--max-load", type=float, default=5.0)
     parser.add_argument("--max-gpu", type=int, default=10)
