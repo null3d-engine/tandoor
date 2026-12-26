@@ -1,0 +1,223 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and check the archives without creating a release or publishing crates"
+        type: boolean
+        required: false
+        default: true
+
+# A tag push builds and publishes the release. A manual dispatch is a dry run
+# by default: it builds the archives and checksums on all three runners and
+# keeps them as workflow artifacts. A dispatch from a tag with dry_run set to
+# false publishes that tag.
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            binary: tandoor
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            binary: tandoor
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: tandoor.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Resolve the release version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(cargo metadata --no-deps --format-version 1 |
+              jq -r '.packages[] | select(.name == "tandoor-cli") | .version')"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Release version ${version}"
+      - name: Build the release command
+        run: cargo build --release --locked -p tandoor-cli --target ${{ matrix.target }}
+      - name: Check the binary version
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BINARY: ${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          reported="$(./target/${{ matrix.target }}/release/${BINARY} --version)"
+          if [ "${reported}" != "tandoor ${VERSION}" ]; then
+            echo "version mismatch: reported '${reported}', expected 'tandoor ${VERSION}'" >&2
+            exit 1
+          fi
+          echo "${reported}"
+      - name: Package the archive
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          stage="tandoor-${VERSION}-${TARGET}"
+          archive="${stage}.tar.gz"
+          mkdir -p "dist/${stage}"
+          cp "target/${TARGET}/release/tandoor" "dist/${stage}/tandoor"
+          cp LICENSE-APACHE LICENSE-MIT README.md CHANGELOG.md "dist/${stage}/"
+          tar -czf "dist/${archive}" -C dist "${stage}"
+          rm -rf "dist/${stage}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${archive}" > "${TARGET}.sha256")
+          else
+            (cd dist && shasum -a 256 "${archive}" > "${TARGET}.sha256")
+          fi
+          cat "dist/${TARGET}.sha256"
+      - name: Package the archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "tandoor-$env:VERSION-$env:TARGET"
+          $archive = "$stage.zip"
+          $stagePath = Join-Path "dist" $stage
+          New-Item -ItemType Directory -Force -Path $stagePath | Out-Null
+          Copy-Item "target/$env:TARGET/release/tandoor.exe" (Join-Path $stagePath "tandoor.exe")
+          Copy-Item LICENSE-APACHE, LICENSE-MIT, README.md, CHANGELOG.md $stagePath
+          Compress-Archive -Path $stagePath -DestinationPath (Join-Path "dist" $archive)
+          Remove-Item -Recurse -Force $stagePath
+          $hash = (Get-FileHash -Algorithm SHA256 (Join-Path "dist" $archive)).Hash.ToLower()
+          Set-Content -Path (Join-Path "dist" "$env:TARGET.sha256") -Value "$hash  $archive" -Encoding ascii
+          Get-Content (Join-Path "dist" "$env:TARGET.sha256")
+      - name: Upload the archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: tandoor-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: GitHub release
+    needs: build
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify the checksums and publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          count="$(find dist -name '*.sha256' -print | wc -l | tr -d ' ')"
+          if [ "${count}" -ne 3 ]; then
+            echo "expected 3 checksum files, found ${count}" >&2
+            exit 1
+          fi
+          find dist -name '*.sha256' -print | LC_ALL=C sort |
+            while IFS= read -r file; do cat "${file}"; done > dist/SHA256SUMS
+          find dist -name '*.sha256' -delete
+          (cd dist && sha256sum -c SHA256SUMS)
+          ls -1 dist
+          cat > release-notes.md <<EOF
+          Release archives for tandoor v${version}.
+
+          Changes are listed in [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/v${version}/CHANGELOG.md).
+
+          Verify a download with \`sha256sum -c SHA256SUMS\` on Linux, \`shasum -a 256 -c SHA256SUMS\` on macOS, or by comparing \`Get-FileHash -Algorithm SHA256\` on Windows.
+          EOF
+          if gh release view "v${version}" >/dev/null 2>&1; then
+            gh release upload "v${version}" dist/tandoor-* dist/SHA256SUMS --clobber
+            gh release edit "v${version}" --title "tandoor v${version}" --notes-file release-notes.md
+          else
+            gh release create "v${version}" dist/tandoor-* dist/SHA256SUMS \
+              --title "tandoor v${version}" --notes-file release-notes.md --verify-tag
+          fi
+
+  publish-crates:
+    name: Publish crates
+    needs: build
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # Trusted publishing exchanges the GitHub OIDC token for a short-lived
+      # crates.io token, so no long-lived registry secret is needed after the
+      # first publish. A new crate cannot use trusted publishing for its first
+      # publish, so an optional CARGO_REGISTRY_TOKEN repository secret carries
+      # the owner's first-publish token; remove the secret once each crate's
+      # trusted publisher is configured for this repository and workflow.
+      - name: Check for a first-publish token
+        id: token
+        env:
+          OWNER_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -n "${OWNER_TOKEN}" ]; then
+            echo "use_owner=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_owner=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Authenticate with crates.io
+        id: auth
+        if: steps.token.outputs.use_owner != 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.token.outputs.use_owner == 'true' && secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "tandoor-cli") | .version')"
+          for crate in tandoor-core tandoor-gpu tandoor tandoor-cli; do
+            if curl -fsS -o /dev/null \
+              -A "tandoor-release-workflow (https://github.com/null3d-engine/tandoor)" \
+              "https://crates.io/api/v1/crates/${crate}/${version}"; then
+              echo "${crate} ${version} is already published; skipping"
+              continue
+            fi
+            echo "Publishing ${crate} ${version}"
+            cargo publish --locked -p "${crate}"
+          done

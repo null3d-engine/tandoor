@@ -2,9 +2,13 @@
 name = "tandoor-cli"
 version.workspace = true
 edition.workspace = true
+description = "Command-line interface for the tandoor light-map baker: validate, probe and bake glTF scenes to linear EXRs and a manifest."
+readme = "../../README.md"
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+keywords = ["lightmap", "baker", "gltf", "raytracing", "cli"]
+categories = ["command-line-utilities", "rendering", "graphics"]
 
 [[bin]]
 name = "tandoor"

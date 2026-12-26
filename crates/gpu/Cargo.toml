@@ -2,9 +2,13 @@
 name = "tandoor-gpu"
 version.workspace = true
 edition.workspace = true
+description = "The wgpu device, acceleration structures and tracers for the tandoor light-map baker."
+readme = "../../README.md"
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+keywords = ["lightmap", "raytracing", "wgpu", "gpu", "baker"]
+categories = ["rendering", "graphics"]
 
 [dependencies]
 anyhow.workspace = true
