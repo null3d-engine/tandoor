@@ -1108,6 +1108,8 @@ def description(scene_file, size, targets, blockers, lights):
             "samples": 256,
             "bounces": 10,
             "diffuseBounces": 8,
+            "specularTransport": True,
+            "glossyBounces": 8,
             "indirectClamp": 1.0,
             "seed": 1,
             "gain": 1.0,
