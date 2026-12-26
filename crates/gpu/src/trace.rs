@@ -705,8 +705,6 @@ struct GpuTriangle {
 
 /// No texture layer is bound to a material slot.
 const NO_TEXTURE: u32 = u32::MAX;
-/// The number of material texture slots the shader's slot loop samples.
-const TEXTURE_SLOT_COUNT: u32 = 10;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -888,8 +886,6 @@ struct Uniforms {
     texture_mip_filtering: u32,
     /// One when any scene material has a nonzero emissive colour and strength.
     has_emissive: u32,
-    /// The number of per-material texture slots the material loop samples.
-    texture_slot_count: u32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -1765,7 +1761,6 @@ fn trace_page_batched(
                     finite_light_count: trace.finite_light_count,
                     texture_mip_filtering: u32::from(trace.texture_mip_filtering),
                     has_emissive: u32::from(trace.has_emissive),
-                    texture_slot_count: TEXTURE_SLOT_COUNT,
                 };
 
                 gpu_scope(device, "a trace dispatch", || {
@@ -2198,7 +2193,6 @@ fn trace_direction(
                 finite_light_count: 0,
                 texture_mip_filtering: 0,
                 has_emissive: 0,
-                texture_slot_count: TEXTURE_SLOT_COUNT,
             };
             expected += (chunk_end - chunk_start) as u64;
 
@@ -2418,7 +2412,6 @@ pub fn probe_ray_hits(
 
     let uniform = Uniforms {
         cull_mask,
-        texture_slot_count: TEXTURE_SLOT_COUNT,
         ..Uniforms::zeroed()
     };
     gpu_scope(device, "the probe dispatch", || {

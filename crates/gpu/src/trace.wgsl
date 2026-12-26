@@ -188,9 +188,6 @@ struct Uniforms {
     texture_mip_filtering: u32,
     // One when any scene material has a nonzero emissive colour and strength.
     has_emissive: u32,
-    // The number of per-material texture slots the material loop samples.
-    texture_slot_count: u32,
-    // The number of path dimensions the Sobol sampler may read.
 };
 
 /// The per-texel sample-batch accumulators, one set for each of four kinds.
@@ -3555,7 +3552,7 @@ fn material_surface(
     let rects = array<vec4f, 2>(material.base_rect, material.metallic_rect);
     let roles = array<u32, 2>(0u, 1u);
     var slots: array<vec4f, 2>;
-    let slot_count = min(2u, uniforms.texture_slot_count);
+    let slot_count = 2u;
     for (var slot = 0u; slot < slot_count; slot = slot + 1u) {
         let slot_meta = metas[slot];
         if slot_meta.x != NO_TEXTURE {
@@ -3691,7 +3688,7 @@ fn material_principled(material: Material, uv: vec2f, derivatives: UvDerivatives
     );
     let roles = array<u32, 10>(0u, 1u, 1u, 0u, 0u, 1u, 1u, 1u, 1u, 0u);
     var slots: array<vec4f, 10>;
-    let slot_count = uniforms.texture_slot_count;
+    let slot_count = 10u;
     for (var slot = 0u; slot < slot_count; slot = slot + 1u) {
         let slot_meta = metas[slot];
         if slot_meta.x != NO_TEXTURE {
