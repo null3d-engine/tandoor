@@ -5,6 +5,8 @@
 /docs/.vitepress/dist
 /docs/.vitepress/cache
 .DS_Store
+__pycache__/
+*.pyc
 /mutants.out
 /site/node_modules/
 /site/public/demo/home-room.glb
