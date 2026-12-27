@@ -68,9 +68,10 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           BINARY: ${{ matrix.binary }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          reported="$(./target/${{ matrix.target }}/release/${BINARY} --version)"
+          reported="$("./target/${TARGET}/release/${BINARY}" --version)"
           if [ "${reported}" != "tandoor ${VERSION}" ]; then
             echo "version mismatch: reported '${reported}', expected 'tandoor ${VERSION}'" >&2
             exit 1
