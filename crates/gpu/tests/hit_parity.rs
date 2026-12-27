@@ -815,6 +815,97 @@ fn the_hardware_and_software_paths_agree_on_a_shared_edge() {
     assert_eq!(software[2].triangle, u32::MAX, "the software miss");
 }
 
+/// A long dispatch of one ray from the copper kettle to the floor near a
+/// shared triangle edge must return that floor hit on every lane. A hardware
+/// miss confirms through the deterministic hierarchy, so no lane drops it.
+#[test]
+fn a_long_hardware_dispatch_keeps_every_near_edge_hit() {
+    let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
+    let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake.pages[0]).expect("scene");
+    let mut page = bake.pages[0].clone();
+    page.width = 256;
+    page.height = 256;
+    let raster = rasterise(&scene, &page).expect("raster");
+    let Ok((_adapter, device, queue)) = tandoor_gpu::open_device(true) else {
+        tandoor_gpu::skip_without_ray_query_device(
+            "the long-dispatch hit check: no adapter with experimental ray queries is available",
+        );
+        return;
+    };
+    let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("structures");
+    let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
+    let hardware_inputs = TraceInputs {
+        uploaded: Some(&uploaded),
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        page_name: page.name.as_str(),
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+        rows: None,
+    };
+    let software_inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        page_name: page.name.as_str(),
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+        rows: None,
+    };
+    // The ray leaves the copper kettle and meets the floor about a millimetre
+    // from a shared triangle edge.
+    let ray = ProbeRay {
+        origin: [1.9687872, 0.33348238, -0.5016208, 1e30],
+        direction: [-0.83523786, -0.5416084, 0.09506888, 0.0],
+    };
+    let rays = vec![ray; 262_144];
+    let hardware = probe_ray_hits(&device, &queue, &hardware_inputs, false, GATHER_CULL, &rays)
+        .expect("hardware hits");
+    let software = probe_ray_hits(
+        &device,
+        &queue,
+        &software_inputs,
+        true,
+        GATHER_CULL,
+        &rays[..1],
+    )
+    .expect("software hit");
+    let expected = software[0].triangle;
+    assert_ne!(expected, u32::MAX, "the software ray must meet the floor");
+    let missed = hardware
+        .iter()
+        .filter(|hit| hit.triangle == u32::MAX)
+        .count();
+    let wrong = hardware
+        .iter()
+        .filter(|hit| hit.triangle != u32::MAX && hit.triangle != expected)
+        .count();
+    assert_eq!(
+        missed,
+        0,
+        "the long hardware dispatch missed {missed} of {} near-edge rays",
+        rays.len()
+    );
+    assert_eq!(
+        wrong, 0,
+        "{wrong} near-edge rays took a triangle other than {expected}"
+    );
+    let reference = hardware[0];
+    assert!(
+        hardware.iter().all(|hit| {
+            hit.triangle == reference.triangle
+                && hit.front_face == reference.front_face
+                && hit.bary[0].to_bits() == reference.bary[0].to_bits()
+                && hit.bary[1].to_bits() == reference.bary[1].to_bits()
+        }),
+        "the identical rays must return identical hits"
+    );
+}
+
 /// A ray passing about a micrometre from a sharp shared edge of two adjacent
 /// triangles must take the deterministic path, even when the barycentric
 /// margin is above the old edge threshold. Thin triangles put the same edge

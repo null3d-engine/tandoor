@@ -189,7 +189,7 @@ fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
     while rayQueryProceed(&query) {}
     let intersection = rayQueryGetCommittedIntersection(&query);
     if intersection.kind == RAY_QUERY_INTERSECTION_NONE {
-        return miss();
+        return software_trace_ray(origin, direction, t_max, mask);
     }
     let triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
     // A surface that can tie with another is resolved through the
@@ -254,7 +254,7 @@ fn trace_shadow_ray(
     }
     let intersection = rayQueryGetCommittedIntersection(&query);
     if intersection.kind == RAY_QUERY_INTERSECTION_NONE {
-        return miss();
+        return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
     }
     let triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
     if triangle == excluded_triangle
@@ -311,7 +311,7 @@ fn trace_path_ray(
     while rayQueryProceed(&query) {}
     var intersection = rayQueryGetCommittedIntersection(&query);
     if intersection.kind == RAY_QUERY_INTERSECTION_NONE {
-        return miss();
+        return software_trace_path(origin, direction, t_max, mask, excluded_triangle);
     }
     var triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
     if triangle == excluded_triangle {
@@ -332,7 +332,7 @@ fn trace_path_ray(
         }
         intersection = rayQueryGetCommittedIntersection(&walk);
         if intersection.kind == RAY_QUERY_INTERSECTION_NONE {
-            return miss();
+            return software_trace_path(origin, direction, t_max, mask, excluded_triangle);
         }
         triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
     }
