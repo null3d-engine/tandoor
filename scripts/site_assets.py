@@ -65,9 +65,10 @@ PERCENTILE = 99.9
 TARGET = 0.9
 # The explicit radiance span of each map. The day scale clears the sun pool's
 # 99.9 percentile, so the pool is not saturated and the interior keeps a usable
-# range; the night map holds the sunset's lower range.
+# range; the night scale clears the sunset map's top percentile and peak with
+# headroom, while staying below the day scale so its precision is no coarser.
 DAY_SCALE = 128.0
-NIGHT_SCALE = 10.0
+NIGHT_SCALE = 96.0
 UV_SET = 1
 # The demo's radiance holds irradiance divided by pi, as D-0015 states. The
 # engine multiplies by 1/pi, so the material carries the missing pi.
