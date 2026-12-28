@@ -579,6 +579,41 @@ fn the_specular_transport_switch_round_trips() {
 }
 
 #[test]
+fn an_unknown_setting_is_refused() {
+    let document = serde_json::json!({
+        "schemaVersion": 0,
+        "scene": { "file": "demo.glb" },
+        "pages": [{
+            "name": "demo",
+            "width": 8,
+            "height": 8,
+            "targets": ["floor"]
+        }],
+        "settings": { "footprintRingTexel": 8 }
+    });
+    let error = serde_json::from_value::<BakeDescription>(document)
+        .expect_err("a misspelled setting must not pass");
+    assert!(error.to_string().contains("unknown field"), "{error}");
+}
+
+#[test]
+fn an_unknown_scene_field_is_refused() {
+    let document = serde_json::json!({
+        "schemaVersion": 0,
+        "scene": { "file": "demo.glb", "unitScaled": 2.0 },
+        "pages": [{
+            "name": "demo",
+            "width": 8,
+            "height": 8,
+            "targets": ["floor"]
+        }]
+    });
+    let error = serde_json::from_value::<BakeDescription>(document)
+        .expect_err("a misspelled scene field must not pass");
+    assert!(error.to_string().contains("unknown field"), "{error}");
+}
+
+#[test]
 fn the_scene_unit_scale_reads_its_camel_case_key() {
     let document = serde_json::json!({
         "schemaVersion": 0,
@@ -613,31 +648,68 @@ fn an_unknown_member_is_listed_and_does_not_stop_a_read() {
     let (value, unknown) = read_edited("unknown", |document| {
         document["$schema"] = serde_json::json!("bake-description.schema.json");
         document["note"] = serde_json::json!("kept by a pipeline");
-        document["settings"]["footprintRingTexel"] = serde_json::json!(8);
+        document["lights"][0]["spotSize"] = serde_json::json!(8);
     })
     .expect("an unknown member is no error");
     assert_eq!(value.schema_version, 0);
     let named: Vec<String> = unknown.iter().map(ToString::to_string).collect();
     assert_eq!(
         named,
-        [
-            "unknown field note",
-            "unknown field settings.footprintRingTexel"
-        ]
+        ["unknown field lights[0].spotSize", "unknown field note"]
     );
 }
 
 #[test]
 fn a_rejected_description_names_its_unknown_members() {
     let error = read_edited("invalid", |document| {
-        let page = document["pages"][0].as_object_mut().expect("the page");
-        let targets = page.remove("targets").expect("the targets");
-        page.insert("target".to_owned(), targets);
+        let members = document.as_object_mut().expect("the document");
+        let pages = members.remove("pages").expect("the pages");
+        members.insert("page".to_owned(), pages);
     })
-    .expect_err("the page has no targets");
-    assert_eq!(
-        error.to_string(),
-        "invalid bake description: page demo has no targets; it also holds unknown field pages[0].target (did you mean targets?)"
+    .expect_err("the description has no pages");
+    let text = error.to_string();
+    assert!(
+        text.ends_with("; it also holds unknown field page (did you mean pages?)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_closed_object_names_its_misspelt_field_and_the_nearest_one() {
+    type Pick = fn(&mut serde_json::Value) -> &mut serde_json::Value;
+    let cases: [(Pick, &str, &str); 4] = [
+        (|document| &mut document["scene"], "unitScale", "unitScal"),
+        (|document| &mut document["pages"][0], "targets", "target"),
+        (|document| &mut document["settings"], "samples", "sample"),
+        (
+            |document| &mut document["materials"]["oak"],
+            "roughness",
+            "roughnes",
+        ),
+    ];
+    for (pick, name, typo) in cases {
+        let error = read_edited(typo, |document| {
+            document["materials"] = serde_json::json!({ "oak": { "roughness": 0.5 } });
+            let members = pick(document).as_object_mut().expect("an object");
+            let value = members.remove(name).expect("the member");
+            members.insert(typo.to_owned(), value);
+        })
+        .expect_err("a misspelt member must not pass");
+        assert!(matches!(error, BakeError::Parse { .. }), "{error:?}");
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!("unknown field `{typo}`"))
+                && text.ends_with(&format!("(did you mean {name}?)")),
+            "{typo}: {text}"
+        );
+    }
+    let error = read_edited("variant", |document| {
+        document["lights"][0]["kind"] = serde_json::json!("spott");
+    })
+    .expect_err("an unknown kind");
+    assert!(
+        error.to_string().ends_with("(did you mean spot?)"),
+        "{error}"
     );
 }
 
@@ -672,18 +744,34 @@ fn the_sites_descriptions_still_parse() {
 }
 
 #[test]
-fn the_schema_allows_unknown_members_in_every_object() {
+fn the_schema_closes_the_scene_object() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../schemas/bake-description.schema.json");
     let text = std::fs::read_to_string(path).expect("the schema file");
     let schema: serde_json::Value = serde_json::from_str(&text).expect("the schema JSON");
-    let open = serde_json::json!(true);
-    assert_eq!(schema["additionalProperties"], open);
+    assert_eq!(
+        schema["properties"]["scene"]["additionalProperties"],
+        serde_json::json!(false),
+        "the scene object must deny unknown fields like the page and settings"
+    );
+}
+
+#[test]
+fn the_schema_closes_the_objects_that_the_reader_closes() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/bake-description.schema.json");
+    let text = std::fs::read_to_string(path).expect("the schema file");
+    let schema: serde_json::Value = serde_json::from_str(&text).expect("the schema JSON");
+    assert_eq!(schema["additionalProperties"], serde_json::json!(true));
     assert_eq!(schema["properties"]["$schema"]["type"], "string");
-    assert_eq!(schema["properties"]["scene"]["additionalProperties"], open);
     for (name, object) in schema["$defs"].as_object().expect("the definitions") {
         if object.get("properties").is_some() {
-            assert_eq!(object["additionalProperties"], open, "{name}");
+            let closed = ["page", "materialOverride", "settings"].contains(&name.as_str());
+            assert_eq!(
+                object["additionalProperties"],
+                serde_json::json!(!closed),
+                "{name}"
+            );
         }
     }
 }

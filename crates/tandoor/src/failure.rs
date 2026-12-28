@@ -545,12 +545,22 @@ mod tests {
         };
         let page = r#""name": "hall", "width": 8, "height": 8"#;
         let invalid = format!(
-            r#"{{"schemaVersion": 0, "scene": {{"file": "a"}}, "pages": [{{{page}, "target": ["a"]}}]}}"#
+            r#"{{"schemaVersion": 0, "scene": {{"file": "a"}}, "page": [{{{page}, "targets": ["a"]}}]}}"#
         );
         assert_eq!(
             fix(&invalid),
             (
                 "description_invalid",
+                Some(text("use pages in place of page"))
+            )
+        );
+        let refused = format!(
+            r#"{{"schemaVersion": 0, "scene": {{"file": "a"}}, "pages": [{{{page}, "target": ["a"]}}]}}"#
+        );
+        assert_eq!(
+            fix(&refused),
+            (
+                "description_syntax",
                 Some(text("use targets in place of target"))
             )
         );

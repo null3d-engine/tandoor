@@ -33,8 +33,9 @@ pub const MAX_FOOTPRINT_HITS_PER_TEXEL: u64 = u32::MAX as u64;
 
 /// A bake description, as JSON beside the scene.
 ///
-/// [`BakeDescription::read`] lists the members that no object here knows, so a
-/// misspelt name is never a silent default.
+/// The scene, the pages, the material overrides and the settings refuse an
+/// unknown member. [`BakeDescription::read`] lists the unknown members of the
+/// other objects, so a misspelt name is never a silent default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BakeDescription {
@@ -67,7 +68,7 @@ pub struct BakeDescription {
 
 /// The scene file and the working unit scale.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SceneRef {
     /// The glTF file, relative to the bake description.
     pub file: String,
@@ -79,7 +80,7 @@ pub struct SceneRef {
 
 /// One light-map page.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Page {
     /// The page's name, such as `atlas` or `detail`.
     pub name: String,
@@ -96,8 +97,8 @@ pub struct Page {
     pub sampled_sizes: Vec<u32>,
     /// The chart margin required at each sampled page size, in that size's
     /// texel steps. A size not listed uses the audit's default margin; an empty
-    /// map uses the default at every size. A repeated size is refused when the
-    /// description is read.
+    /// map uses the default at every size. A repeated size and an unknown page
+    /// field are refused when the description is read.
     #[serde(default, deserialize_with = "deserialize_chart_margin_texels")]
     pub chart_margin_texels: BTreeMap<u32, f32>,
     /// The glTF node names that take light.
@@ -386,7 +387,7 @@ impl DirectionSpec {
 /// coating IOR/tint and normal overrides travel in this block. Every member is
 /// optional; omitted members keep the value loaded from the glTF.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MaterialOverride {
     #[serde(default)]
     pub base_color: Option<[f32; 3]>,
@@ -605,8 +606,11 @@ impl MaterialOverride {
 }
 
 /// The sampling and tracing settings, with Cycles-compatible values as defaults.
+///
+/// The object refuses an unknown member: a misspelled or snake_case setting is
+/// a named parse error, never a silent default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
     /// Samples for each texel.
     #[serde(default = "default_samples")]
@@ -723,7 +727,7 @@ pub enum BakeError {
         path: String,
         source: std::io::Error,
     },
-    #[error("could not parse {path}: {source}{}", spelling_hint(misspelling.as_ref()))]
+    #[error("could not parse {path}: {source}{}", spelling_hint(source, misspelling.as_ref()))]
     Parse {
         path: String,
         source: serde_json::Error,
@@ -743,15 +747,17 @@ pub enum BakeError {
     EmptyPageSelection { page: String },
 }
 
-fn spelling_hint(misspelling: Option<&Misspelling>) -> String {
-    misspelling
-        .map(|word| {
-            format!(
-                " (did you mean {} in place of {}?)",
-                word.nearest, word.name
-            )
-        })
-        .unwrap_or_default()
+/// The end of a parse error's message. It names the misspelt word when the
+/// error itself does not.
+fn spelling_hint(source: &serde_json::Error, misspelling: Option<&Misspelling>) -> String {
+    let Some(Misspelling { name, nearest }) = misspelling else {
+        return String::new();
+    };
+    if source.to_string().contains(&format!("`{name}`")) {
+        format!(" (did you mean {nearest}?)")
+    } else {
+        format!(" (did you mean {nearest} in place of {name}?)")
+    }
 }
 
 fn join(unknown: &[UnknownField]) -> String {
@@ -1659,6 +1665,21 @@ mod tests {
         .expect("page");
         assert_eq!(page.chart_margin_at(4096), 7.5);
         assert_eq!(page.chart_margin_at(2048), crate::raster::MARGIN_TEXELS);
+    }
+
+    #[test]
+    fn a_margin_map_rejects_a_typo_or_a_snake_case_name() {
+        let typo = serde_json::from_str::<Page>(
+            r#"{"name":"room","width":8,"height":8,"chartMarginsTexels":{"4096":7.5}}"#,
+        )
+        .expect_err("a misspelled field");
+        assert!(typo.to_string().contains("unknown field"), "{typo}");
+
+        let snake = serde_json::from_str::<Page>(
+            r#"{"name":"room","width":8,"height":8,"chart_margin_texels":{"4096":7.5}}"#,
+        )
+        .expect_err("a snake_case field");
+        assert!(snake.to_string().contains("unknown field"), "{snake}");
     }
 
     #[test]

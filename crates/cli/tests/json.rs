@@ -142,9 +142,13 @@ fn a_text_error_is_printed_once_with_its_fix() {
     });
     let field = run(&["validate", &bake]);
     assert_eq!(field.code, Some(1));
-    assert_eq!(
-        field.stderr,
-        "error: invalid bake description: page analytic has no targets; it also holds unknown field pages[0].target (did you mean targets?)\nfix: use targets in place of target\n"
+    assert!(
+        field.stderr.contains("unknown field `target`")
+            && field
+                .stderr
+                .ends_with("(did you mean targets?)\nfix: use targets in place of target\n"),
+        "{}",
+        field.stderr
     );
     let _ = std::fs::remove_dir_all(&folder);
 }
@@ -155,13 +159,13 @@ fn an_unknown_field_is_a_warning() {
     let bake = edited(&folder, |value| {
         value["$schema"] = json!("bake-description.schema.json");
         value["note"] = json!("kept by a pipeline");
-        value["settings"]["specularTranport"] = json!(true);
+        value["lights"][0]["spotSizDeg"] = json!(40.0);
     });
     let text = run(&["validate", &bake]);
     assert_eq!(text.code, Some(0), "{}", text.stderr);
     assert_eq!(
         text.stderr,
-        "warning: unknown field note; the bake does not read it\nwarning: unknown field settings.specularTranport (did you mean specularTransport?); the bake does not read it\n"
+        "warning: unknown field lights[0].spotSizDeg (did you mean spotSizeDeg?); the bake does not read it\nwarning: unknown field note; the bake does not read it\n"
     );
     for option in [None, Some("--description-only")] {
         let mut arguments = vec!["validate", &bake];
@@ -175,6 +179,32 @@ fn an_unknown_field_is_a_warning() {
             .map(|warning| &warning["code"])
             .collect();
         assert_eq!(codes, ["unknown_field", "unknown_field"], "{option:?}");
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The scene, the pages, the material overrides and the settings are closed.
+#[test]
+fn an_unknown_setting_is_an_error_with_a_fix_when_it_is_sure() {
+    let folder = temp_folder("closed");
+    for (name, fix) in [
+        ("sampels", json!("use samples in place of sampels")),
+        ("note", Value::Null),
+    ] {
+        let bake = edited(&folder, |value| {
+            let settings = value["settings"].as_object_mut().expect("the settings");
+            settings.remove("samples");
+            settings.insert(name.to_owned(), json!(4));
+        });
+        let (code, value) = run_json(&["validate", &bake]);
+        assert_eq!(code, Some(1), "{value}");
+        assert_eq!(value["error"]["code"], "description_syntax");
+        let message = value["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.contains(&format!("unknown field `{name}`")),
+            "{message}"
+        );
+        assert_eq!(value["error"]["fix"], fix);
     }
     let _ = std::fs::remove_dir_all(&folder);
 }

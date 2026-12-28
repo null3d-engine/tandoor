@@ -116,16 +116,17 @@ Validation rejects:
   group's mode;
 - a direction set with an undeclared or repeated light, an unknown weighting,
   or a size outside 1 to 4096;
-- a material override with an out-of-range value;
+- a material override with an unknown field or out-of-range value;
 - a sample count of zero, `diffuseBounces` or `glossyBounces` above `bounces`,
   an invalid clamp, gain or footprint setting;
 - a sample and diffuse-bounce combination whose footprint counter would
   overflow one 32-bit word (`samples * (diffuseBounces + 1) * 17` above
   `u32::MAX`).
 
-An unknown member of any object, including a misspelled or snake_case name, is a
-warning that names it and the nearest known one, never a silent default. The
-warning is on standard error, in the JSON output and in the manifest.
+The scene, the pages, the material overrides and the settings refuse unknown
+members, including misspelled or snake_case names. An unknown member elsewhere is
+a warning, on standard error, in the JSON output and in the manifest. Both name
+the nearest known member. A misspelled setting is never a silent default.
 
 ### Source hashes
 
@@ -492,8 +493,8 @@ The eight-bit store keeps each level-zero texture texel at four bytes.
 
 ### Settings
 
-All settings are optional and live under `settings`. An unknown field is a
-warning.
+All settings are optional and live under `settings`. The settings object
+refuses unknown fields.
 
 | Setting | Default | Range or rule | Effect |
 | --- | --- | --- | --- |

@@ -2,7 +2,7 @@
 	"$schema": "https://json-schema.org/draft/2020-12/schema",
 	"$id": "https://github.com/null3d-engine/tandoor/schemas/bake-description.schema.json",
 	"title": "Tandoor bake description",
-	"description": "What glTF cannot carry about a bake: the pages, the targets and blockers, the bake-only lights, the light groups, the direction set and the Cycles-equivalent settings. Schema version 0 is a draft. Any object may hold further members: the baker does not read them and reports each one.",
+	"description": "What glTF cannot carry about a bake: the pages, the targets and blockers, the bake-only lights, the light groups, the direction set and the Cycles-equivalent settings. Schema version 0 is a draft. The scene, the pages, the material overrides and the settings refuse further members. The other objects may hold them: the baker does not read them and reports each one.",
 	"type": "object",
 	"required": [
 		"schemaVersion",
@@ -35,7 +35,7 @@
 					"description": "Metres in one scene unit."
 				}
 			},
-			"additionalProperties": true
+			"additionalProperties": false
 		},
 		"pages": {
 			"type": "array",
@@ -188,7 +188,7 @@
 					"description": "One row-major 4x4 matrix that maps the page's GLB frame to the consumer's world. It applies to the direction map only."
 				}
 			},
-			"additionalProperties": true
+			"additionalProperties": false
 		},
 		"light": {
 			"type": "object",
@@ -350,7 +350,7 @@
 		},
 		"materialOverride": {
 			"type": "object",
-			"additionalProperties": true,
+			"additionalProperties": false,
 			"properties": {
 				"baseColor": {
 					"type": "array",
@@ -626,7 +626,7 @@
 					"description": "The share of one target's own checked secondary hits allowed beyond the padding ring, above the minimum-hits floor. A page-level residual can concentrate on one small target, so this share is larger than the page epsilon."
 				}
 			},
-			"additionalProperties": true
+			"additionalProperties": false
 		}
 	}
 }

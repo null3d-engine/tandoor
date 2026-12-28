@@ -1041,7 +1041,7 @@ fn an_unknown_field_is_in_the_report_and_the_manifest() {
     let mut value: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).expect("the description"))
             .expect("json");
-    value["pages"][0]["blokers"] = serde_json::json!(["a"]);
+    value["blokers"] = serde_json::json!(["a"]);
     std::fs::write(&path, value.to_string()).expect("write the description");
     let mut shown = Vec::new();
     let report = bake(
@@ -1057,7 +1057,6 @@ fn an_unknown_field_is_in_the_report_and_the_manifest() {
     assert_eq!(shown, report.warnings);
     assert_eq!(report.warnings.len(), 1, "{shown:?}");
     assert_eq!(report.warnings[0].code, "unknown_field");
-    assert_eq!(report.warnings[0].page.as_deref(), Some("hall"));
     let manifest = manifest_json(&output.join("hall.manifest.json"));
     assert_eq!(manifest["warnings"][1], report.warnings[0].message);
 

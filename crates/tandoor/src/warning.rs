@@ -32,9 +32,9 @@ pub(crate) fn unknown_fields(fields: &[UnknownField]) -> Vec<Warning> {
         .map(|field| Warning {
             code: "unknown_field",
             message: format!("{field}; the bake does not read it"),
-            page: field.page.clone(),
+            page: None,
             nodes: Vec::new(),
-            materials: field.material.iter().cloned().collect(),
+            materials: Vec::new(),
         })
         .collect()
 }
@@ -276,24 +276,21 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_field_names_its_page_and_its_likely_name() {
+    fn an_unknown_field_names_its_likely_name() {
         let field = |name: &str, nearest: Option<&str>| UnknownField {
-            path: format!("pages[0].{name}"),
+            path: format!("lights[0].{name}"),
             name: name.to_owned(),
             nearest: nearest.map(str::to_owned),
-            page: Some("hall".to_owned()),
-            material: None,
         };
-        let found = unknown_fields(&[field("blokers", Some("blockers")), field("note", None)]);
+        let found = unknown_fields(&[field("radus", Some("radius")), field("note", None)]);
         assert_eq!(found[0].code, "unknown_field");
-        assert_eq!(found[0].page.as_deref(), Some("hall"));
         assert_eq!(
             found[0].message,
-            "unknown field pages[0].blokers (did you mean blockers?); the bake does not read it"
+            "unknown field lights[0].radus (did you mean radius?); the bake does not read it"
         );
         assert_eq!(
             found[1].message,
-            "unknown field pages[0].note; the bake does not read it"
+            "unknown field lights[0].note; the bake does not read it"
         );
     }
 

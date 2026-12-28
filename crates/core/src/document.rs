@@ -1,10 +1,10 @@
 //! A bake description's text, and the members of it that this crate does not
 //! know.
 //!
-//! An unknown member does not stop a bake: a pipeline may keep its own notes
-//! in the document, and a newer description may hold more than this crate
-//! reads. It is reported with the nearest known name, because it may also be a
-//! misspelt setting.
+//! The scene, the pages, the material overrides and the settings refuse an
+//! unknown member. Elsewhere it does not stop a bake: a pipeline may keep its own
+//! notes in the document. It is reported with the nearest known name, because it
+//! may also be a misspelt one.
 
 use serde_ignored::Path;
 use serde_json::Value;
@@ -25,10 +25,6 @@ pub struct UnknownField {
     /// The known member that it is most likely a misspelling of. None when the
     /// object already holds that one.
     pub nearest: Option<String>,
-    /// The page that holds the member.
-    pub page: Option<String>,
-    /// The material whose override holds the member.
-    pub material: Option<String>,
 }
 
 impl std::fmt::Display for UnknownField {
@@ -60,7 +56,8 @@ pub(crate) fn parse(
     let description = match parsed {
         Ok(description) => description,
         Err(error) => {
-            let misspelling = misspelling(&error.to_string(), &ignored);
+            let given = serde_json::from_str(text).unwrap_or_default();
+            let misspelling = misspelling(&error.to_string(), &ignored, &given);
             return Err((error, misspelling));
         }
     };
@@ -129,23 +126,10 @@ fn unknown_field(path: &[Step], known: &Value, given: &Value) -> Option<UnknownF
                 .filter(|member| held.is_none_or(|held| !held.contains_key(*member)));
             names::nearest(name, free)
         });
-    let page = match parent {
-        [Step::Member(list), item @ Step::Item(_), ..] if list == "pages" => {
-            follow(known, &[Step::Member(list.clone()), item.clone()])
-                .and_then(|page| page["name"].as_str())
-        }
-        _ => None,
-    };
-    let material = match parent {
-        [Step::Member(list), Step::Member(material)] if list == "materials" => Some(material),
-        _ => None,
-    };
     Some(UnknownField {
         path: written(path),
         name: name.clone(),
         nearest: nearest.map(str::to_owned),
-        page: page.map(str::to_owned),
-        material: material.cloned(),
     })
 }
 
@@ -168,10 +152,10 @@ fn written(path: &[Step]) -> String {
 
 /// The misspelt word behind a parse error, when there is one.
 ///
-/// serde quotes a missing member's name, and an unknown variant's name before
-/// the accepted ones. A missing member is misspelt when an ignored one is
-/// close to it.
-fn misspelling(message: &str, ignored: &[Vec<Step>]) -> Option<Misspelling> {
+/// serde quotes a missing member's name, and an unknown name before the
+/// accepted ones. A missing member is misspelt when an ignored one is close to
+/// it. An unknown member is not a misspelling of one that stands beside it.
+fn misspelling(message: &str, ignored: &[Vec<Step>], given: &Value) -> Option<Misspelling> {
     let mut quoted = message.split('`').skip(1).step_by(2);
     let named = quoted.next()?;
     if message.starts_with("missing field") {
@@ -184,13 +168,28 @@ fn misspelling(message: &str, ignored: &[Vec<Step>]) -> Option<Misspelling> {
             nearest: named.to_owned(),
         });
     }
-    if message.starts_with("unknown variant") {
-        return names::nearest(named, quoted).map(|nearest| Misspelling {
+    if message.starts_with("unknown field") || message.starts_with("unknown variant") {
+        let free = quoted.filter(|known| !stand_together(given, named, known));
+        return names::nearest(named, free).map(|nearest| Misspelling {
             name: named.to_owned(),
             nearest: nearest.to_owned(),
         });
     }
     None
+}
+
+/// True when an object of the value holds both members.
+fn stand_together(value: &Value, first: &str, second: &str) -> bool {
+    match value {
+        Value::Object(members) => {
+            (members.contains_key(first) && members.contains_key(second))
+                || members
+                    .values()
+                    .any(|member| stand_together(member, first, second))
+        }
+        Value::Array(items) => items.iter().any(|item| stand_together(item, first, second)),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -236,23 +235,12 @@ mod tests {
         );
     }
 
+    type Pick = fn(&mut Value) -> &mut Value;
+
     #[test]
-    fn an_unknown_member_is_found_in_every_object() {
-        type Pick = fn(&mut Value) -> &mut Value;
-        let cases: [(Pick, &str, &str, &str); 8] = [
+    fn an_unknown_member_of_an_open_object_is_listed() {
+        let cases: [(Pick, &str, &str, &str); 4] = [
             (|value| value, "source", "source", "sources"),
-            (
-                |value| &mut value["scene"],
-                "unitScal",
-                "scene.unitScal",
-                "unitScale",
-            ),
-            (
-                |value| &mut value["pages"][1],
-                "blokers",
-                "pages[1].blokers",
-                "blockers",
-            ),
             (
                 |value| &mut value["lights"][0],
                 "radus",
@@ -271,18 +259,6 @@ mod tests {
                 "direction.range_cut",
                 "rangeCut",
             ),
-            (
-                |value| &mut value["materials"]["oak"],
-                "roughnes",
-                "materials.oak.roughnes",
-                "roughness",
-            ),
-            (
-                |value| &mut value["settings"],
-                "sample",
-                "settings.sample",
-                "samples",
-            ),
         ];
         for (pick, name, path, nearest) in cases {
             let found = unknown(|value| pick(value)[name] = json!(1));
@@ -290,47 +266,61 @@ mod tests {
             assert_eq!(found[0].path, path);
             assert_eq!(found[0].name, name);
             assert_eq!(found[0].nearest.as_deref().unwrap_or_default(), nearest);
-            assert_eq!(
-                found[0].page.as_deref(),
-                path.starts_with("pages").then_some("room")
-            );
-            assert_eq!(
-                found[0].material.as_deref(),
-                path.starts_with("materials").then_some("oak")
-            );
         }
     }
 
+    /// The parse error after an edit of the document, and its misspelt word.
+    fn fault(edit: impl FnOnce(&mut Value)) -> (String, Option<(String, String)>) {
+        let mut document = document();
+        edit(&mut document);
+        let (error, misspelling) = parse(&document.to_string()).expect_err("a fault");
+        (
+            error.to_string(),
+            misspelling.map(|word| (word.name, word.nearest)),
+        )
+    }
+
     #[test]
-    fn a_chart_margin_typo_is_found() {
-        for name in ["chartMarginsTexels", "chart_margin_texels"] {
-            let found = unknown(|value| value["pages"][0][name] = json!({ "4096": 7.5 }));
-            assert_eq!(found.len(), 1, "{name}: {found:?}");
-            assert_eq!(found[0].path, format!("pages[0].{name}"));
+    fn an_unknown_member_of_a_closed_object_is_an_error() {
+        let cases: [(Pick, &str, Option<&str>); 6] = [
+            (|value| &mut value["scene"], "unitScal", Some("unitScale")),
+            (|value| &mut value["pages"][1], "blokers", Some("blockers")),
+            (
+                |value| &mut value["materials"]["oak"],
+                "roughnes",
+                Some("roughness"),
+            ),
+            (|value| &mut value["settings"], "sample", Some("samples")),
+            (|value| &mut value["settings"], "note", None),
+            (|value| &mut value["settings"], SCHEMA_MEMBER, None),
+        ];
+        for (pick, name, nearest) in cases {
+            let (message, word) = fault(|value| pick(value)[name] = json!(1));
+            assert!(
+                message.starts_with(&format!("unknown field `{name}`")),
+                "{message}"
+            );
+            assert_eq!(
+                word,
+                nearest.map(|nearest| (name.to_owned(), nearest.to_owned()))
+            );
         }
+        let (_, word) = fault(|value| value["settings"] = json!({ "samples": 4, "sample": 8 }));
+        assert_eq!(word, None, "the object already holds samples");
     }
 
     #[test]
     fn a_member_that_is_already_there_is_not_suggested() {
         let found = unknown(|value| {
-            value["settings"] = json!({ "samples": 4, "sample": 8 });
+            value["direction"] = json!({ "rangeCut": true, "rangecut": false });
         });
         assert_eq!(found[0].nearest, None);
-        assert_eq!(found[0].to_string(), "unknown field settings.sample");
+        assert_eq!(found[0].to_string(), "unknown field direction.rangecut");
     }
 
     #[test]
     fn an_error_names_the_misspelt_word() {
-        let misspelt = |edit: &dyn Fn(&mut Value)| {
-            let mut document = document();
-            edit(&mut document);
-            let (error, misspelling) = parse(&document.to_string()).expect_err("a fault");
-            (
-                error.to_string(),
-                misspelling.map(|word| (word.name, word.nearest)),
-            )
-        };
-        let (message, word) = misspelt(&|value| {
+        let (message, word) = fault(|value| {
             let light = value["lights"][0].as_object_mut().expect("the light");
             let watts = light.remove("watts").expect("the power");
             light.insert("wats".to_owned(), watts);
@@ -338,9 +328,9 @@ mod tests {
         assert!(message.starts_with("missing field `watts`"), "{message}");
         assert_eq!(word, Some(("wats".to_owned(), "watts".to_owned())));
 
-        let (_, word) = misspelt(&|value| value["lights"][0]["kind"] = json!("spott"));
+        let (_, word) = fault(|value| value["lights"][0]["kind"] = json!("spott"));
         assert_eq!(word, Some(("spott".to_owned(), "spot".to_owned())));
-        let (_, word) = misspelt(&|value| value["lights"][0]["watts"] = json!("bright"));
+        let (_, word) = fault(|value| value["lights"][0]["watts"] = json!("bright"));
         assert_eq!(word, None);
         let mut trailing = document().to_string();
         trailing.push('}');
