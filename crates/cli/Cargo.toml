@@ -19,3 +19,4 @@ tandoor.workspace = true
 [dev-dependencies]
 exr.workspace = true
 serde_json.workspace = true
+tandoor-gpu.workspace = true

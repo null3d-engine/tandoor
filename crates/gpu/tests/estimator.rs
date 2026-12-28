@@ -17,7 +17,8 @@ use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_gpu::trace::{DEBUG_STRIDE, DebugInputs, trace_page_debug};
 use tandoor_gpu::{
-    TraceInputs, open_device, trace_page, trace_page_with_batch, trace_page_with_limits,
+    TraceInputs, open_device, open_ray_query_device, trace_page, trace_page_with_batch,
+    trace_page_with_limits,
 };
 
 const SHADOW_MASK: u32 = 0xFF;
@@ -1329,7 +1330,9 @@ fn the_direct_pass_averages_the_accepted_footprint_samples() {
         report.radiance, batched.radiance,
         "a batch boundary changed the footprint average"
     );
-    if let Ok((_adapter, hardware_device, hardware_queue)) = open_device(true) {
+    if let Some((_adapter, hardware_device, hardware_queue)) =
+        open_ray_query_device("the footprint average")
+    {
         let uploaded = tandoor_gpu::upload_scene(&hardware_device, &hardware_queue, &scene)
             .expect("structures");
         let hardware = trace(
@@ -2926,7 +2929,7 @@ fn assert_direct_matches_cpu(
 ) -> usize {
     let samples = bake.settings.samples.max(1);
     let software = trace(device, queue, bake, scene, raster, samples, true, None);
-    let hardware = open_device(true).ok().map(|(_adapter, device, queue)| {
+    let hardware = open_ray_query_device(label).map(|(_adapter, device, queue)| {
         let uploaded = tandoor_gpu::upload_scene(&device, &queue, scene).expect("structures");
         trace(
             &device,
@@ -3510,7 +3513,7 @@ fn the_sized_emitters_soften_their_shadows() {
     let samples = 65_536_u32;
     let row = 16_usize;
     let probes: Vec<usize> = (4..=12).chain(20..=28).collect();
-    let hardware = open_device(true).ok();
+    let hardware = open_ray_query_device("the emitter runs");
     let lights = [sized_point_light(0.1), area_light([0.8, 0.4], 200.0, true)];
 
     for light in lights {
@@ -4241,7 +4244,9 @@ fn multi_bounce_chunks_and_batches_reproduce_the_direct_trace() {
         "the distance histogram changed"
     );
     assert_eq!(chunked.traced_rows, direct.traced_rows);
-    if let Ok((_adapter, hardware_device, hardware_queue)) = open_device(true) {
+    if let Some((_adapter, hardware_device, hardware_queue)) =
+        open_ray_query_device("the chunked dispatch")
+    {
         let uploaded = tandoor_gpu::upload_scene(&hardware_device, &hardware_queue, &scene)
             .expect("the hardware structures");
         let hardware_inputs = TraceInputs {
