@@ -578,8 +578,32 @@ fn normalize(value: [f32; 3]) -> [f32; 3] {
     [value[0] / length, value[1] / length, value[2] / length]
 }
 
+/// The blocker's corners: its two triangles share the edge from A to B.
+const EDGE_A: [f32; 3] = [-1.0, -1.0, 0.0];
+const EDGE_B: [f32; 3] = [-1.75, -1.0, -1.75];
+const EDGE_C: [f32; 3] = [1.25, 1.5, -1.5];
+/// A fourth corner across the shared edge from C, so the two triangles form a
+/// continuous sheet. A watertight ray query hits a sheet at its inner edge.
+const SHEET_D: [f32; 3] = [-4.0, -4.5, -0.25];
+/// A fourth corner on C's side of the edge, so the edge is a fold's silhouette.
+/// A ray within float rounding of it may meet both triangles or neither, and a
+/// watertight ray query may report either.
+const FOLD_D: [f32; 3] = [0.75, 1.5, -1.25];
+
+/// A ray that meets the shared edge at t = 1 and a quarter of its length. In
+/// exact arithmetic it passes inside both triangles of the fold, by 1e-9.
+fn shared_edge_ray() -> ProbeRay {
+    let direction = [0.423_044_5_f32, 0.093_039_52, -0.901_319_56];
+    let point = add(EDGE_A, scale(sub(EDGE_B, EDGE_A), 0.25));
+    let origin = sub(point, direction);
+    ProbeRay {
+        origin: [origin[0], origin[1], origin[2], 1e30],
+        direction: [direction[0], direction[1], direction[2], 0.0],
+    }
+}
+
 /// A floor and two triangles that share an edge.
-fn shared_edge_scene() -> (Scene, Page) {
+fn shared_edge_scene(d: [f32; 3]) -> (Scene, Page) {
     let floor = Mesh {
         name: "floor".to_owned(),
         positions: vec![
@@ -598,13 +622,9 @@ fn shared_edge_scene() -> (Scene, Page) {
         casts_shadow: true,
         group: 0,
     };
-    let a = [-1.0_f32, -1.0, 0.0];
-    let b = [-1.75, -1.0, -1.75];
-    let c = [1.25, 1.5, -1.5];
-    let d = [0.75, 1.5, -1.25];
     let blocker = Mesh {
         name: "blocker".to_owned(),
-        positions: vec![a, b, c, d],
+        positions: vec![EDGE_A, EDGE_B, EDGE_C, d],
         normals: vec![[0.0, 0.0, 1.0]; 4],
         light_uvs: Vec::new(),
         material_uvs: Vec::new(),
@@ -677,6 +697,7 @@ fn shared_edge_bake(page: Page) -> BakeDescription {
             range: None,
             cast_shadows: true,
             area: None,
+            width_direction: None,
         }],
         groups: vec![LightGroup {
             name: "bake".to_owned(),
@@ -692,7 +713,7 @@ fn shared_edge_bake(page: Page) -> BakeDescription {
 
 #[test]
 fn the_hardware_and_software_paths_agree_on_a_shared_edge() {
-    let (scene, page) = shared_edge_scene();
+    let (scene, page) = shared_edge_scene(SHEET_D);
     let bake = shared_edge_bake(page.clone());
     let raster = rasterise(&scene, &page).expect("raster");
     assert_eq!(raster.texels.len(), 64);
@@ -717,21 +738,7 @@ fn the_hardware_and_software_paths_agree_on_a_shared_edge() {
         rows: None,
     };
 
-    // The ray from the core counterexample meets the shared edge at t = 1.
-    let a = [-1.0_f32, -1.0, 0.0];
-    let b = [-1.75, -1.0, -1.75];
-    let c = [1.25, 1.5, -1.5];
-    let point = [
-        a[0] + (b[0] - a[0]) * 0.25,
-        a[1] + (b[1] - a[1]) * 0.25,
-        a[2] + (b[2] - a[2]) * 0.25,
-    ];
-    let direction = [0.423_044_5_f32, 0.093_039_52, -0.901_319_56];
-    let shared_origin = [
-        point[0] - direction[0],
-        point[1] - direction[1],
-        point[2] - direction[2],
-    ];
+    let (a, b, c) = (EDGE_A, EDGE_B, EDGE_C);
 
     // A ray into the first blocker triangle's interior, where the hit is unique.
     let centroid = [
@@ -744,10 +751,7 @@ fn the_hardware_and_software_paths_agree_on_a_shared_edge() {
     let interior_direction = scale(normal, -1.0);
 
     let rays = vec![
-        ProbeRay {
-            origin: [shared_origin[0], shared_origin[1], shared_origin[2], 1e30],
-            direction: [direction[0], direction[1], direction[2], 0.0],
-        },
+        shared_edge_ray(),
         ProbeRay {
             origin: [
                 interior_origin[0],
@@ -815,13 +819,52 @@ fn the_hardware_and_software_paths_agree_on_a_shared_edge() {
     assert_eq!(software[2].triangle, u32::MAX, "the software miss");
 }
 
+/// The software path accepts a ray within its barycentric tolerance of an
+/// edge, so a ray on a fold's silhouette is blocked there.
+#[test]
+fn the_software_path_blocks_a_ray_on_a_fold() {
+    let (scene, page) = shared_edge_scene(FOLD_D);
+    let bake = shared_edge_bake(page.clone());
+    let raster = rasterise(&scene, &page).expect("raster");
+    let lights = bake.lights_for_page(&page).expect("page lights");
+    let Ok((_adapter, device, queue)) = tandoor_gpu::open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the fold: no GPU adapter is available");
+        return;
+    };
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        page_name: page.name.as_str(),
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+        rows: None,
+    };
+    let hits = probe_ray_hits(
+        &device,
+        &queue,
+        &inputs,
+        true,
+        SHADOW_CULL,
+        &[shared_edge_ray()],
+    )
+    .expect("software hits");
+    assert!(
+        (2..=3).contains(&hits[0].triangle),
+        "the software hit triangle is {}",
+        hits[0].triangle
+    );
+}
+
 /// A ray passing about a micrometre from a sharp shared edge of two adjacent
 /// triangles must take the deterministic path, even when the barycentric
 /// margin is above the old edge threshold. Thin triangles put the same edge
 /// distance on a larger barycentric weight, so the guard is world-space.
 #[test]
 fn a_ray_near_a_sharp_shared_edge_takes_the_deterministic_path() {
-    let (mut scene, page) = shared_edge_scene();
+    let (mut scene, page) = shared_edge_scene(SHEET_D);
     for position in &mut scene.meshes[0].positions {
         position[1] = -100.0;
     }
@@ -891,7 +934,7 @@ fn a_ray_near_a_sharp_shared_edge_takes_the_deterministic_path() {
 /// distance-scaled guard. Both guards must route it to the software hierarchy.
 #[test]
 fn a_short_hit_near_a_large_triangle_edge_takes_the_deterministic_path() {
-    let (mut scene, page) = shared_edge_scene();
+    let (mut scene, page) = shared_edge_scene(SHEET_D);
     for position in &mut scene.meshes[0].positions {
         position[1] = -100.0;
     }

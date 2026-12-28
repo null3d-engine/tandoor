@@ -81,6 +81,9 @@ pub struct LightRecord {
     pub cast_shadows: bool,
     /// An area light's width and height in metres.
     pub area: [f32; 2],
+    /// The unit direction of an area light's width side, in the lamp's plane.
+    /// Every other kind leaves it zero.
+    pub width_axis: [f32; 3],
     /// The emitter's shape.
     pub extent: Extent,
 }
@@ -110,20 +113,34 @@ pub fn spot_smooth_factor(spot_size_deg: f32, spot_blend: f32) -> f32 {
     }
 }
 
-/// Two unit axes that span an area light's rectangle.
+/// The horizontal length of a unit direction below which an area light counts
+/// as pointing straight up or down.
+const VERTICAL_LIMIT: f32 = 1e-4;
+
+/// The unit direction of an area light's width side, in the lamp's plane.
 ///
-/// The direction is the emitting normal. The basis is deterministic, so the CPU
-/// and the GPU pick the same rectangle for the same normal.
-pub fn area_axes(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-    let normal = normalize_or(normal, [0.0, -1.0, 0.0]);
-    let helper = if normal[0].abs() > 0.9 {
-        [0.0, 1.0, 0.0]
-    } else {
-        [1.0, 0.0, 0.0]
+/// `direction` is the emitting normal. `width` is the direction that the
+/// description gives the side; its part along the normal does not count. With
+/// no such direction the side is horizontal, and along x for a lamp that points
+/// straight up or down. Blender turns a lamp that has no roll the same way.
+///
+/// This is the one definition of a rectangle's sides: the light tree, both ways
+/// to sample the lamp and the direction map read its result.
+pub fn area_width_axis(direction: [f32; 3], width: Option<[f32; 3]>) -> [f32; 3] {
+    let normal = normalize_or(direction, [0.0, -1.0, 0.0]);
+    let along = |side: [f32; 3]| {
+        let side = subtract(side, scale(normal, dot(side, normal)));
+        normalize_or(side, [0.0; 3])
     };
-    let u = normalize_or(cross(helper, normal), [1.0, 0.0, 0.0]);
-    let v = cross(normal, u);
-    (u, v)
+    if let Some(width) = width {
+        return along(normalize_or(width, [0.0; 3]));
+    }
+    let horizontal = [-normal[2], 0.0, normal[0]];
+    if length(horizontal) < VERTICAL_LIMIT {
+        along([1.0, 0.0, 0.0])
+    } else {
+        along(horizontal)
+    }
 }
 
 /// The kind's index in the fixed four-way order.
@@ -182,6 +199,36 @@ impl LightRecord {
         }
     }
 
+    /// The width and height sides of an area light's rectangle, as vectors of
+    /// their full length.
+    pub fn area_sides(&self) -> ([f32; 3], [f32; 3]) {
+        let normal = normalize_or(self.direction, [0.0, -1.0, 0.0]);
+        (
+            scale(self.width_axis, self.area[0]),
+            scale(cross(normal, self.width_axis), self.area[1]),
+        )
+    }
+
+    /// True when a point lies inside the light's emitting sphere.
+    fn encloses(&self, point: [f32; 3]) -> bool {
+        self.extent == Extent::Sphere
+            && length_squared(subtract(point, self.position)) <= self.radius * self.radius
+    }
+
+    /// The share of the light that leaves it toward a point, along a direction
+    /// from the point to the light.
+    ///
+    /// Only a spot has a cone, and the cone limits what its sphere sends
+    /// outward: a point inside the sphere sees the whole emission in every
+    /// direction.
+    fn attenuation(&self, point: [f32; 3], direction: [f32; 3]) -> f32 {
+        if self.kind != LightKind::Spot || self.encloses(point) {
+            return 1.0;
+        }
+        let cone_cosine = dot(scale(direction, -1.0), self.direction);
+        spot_attenuation(cone_cosine, self.cos_outer, self.spot_smooth)
+    }
+
     /// Sample a fixed point emitter with no radius.
     fn sample_delta(&self, point: [f32; 3], _has_transmission: bool) -> Option<EmitterSample> {
         let delta = subtract(self.position, point);
@@ -191,13 +238,9 @@ impl LightRecord {
         }
         let distance = distance_squared.sqrt();
         let direction = scale(delta, 1.0 / distance);
-        let mut attenuation = 1.0;
-        if self.kind == LightKind::Spot {
-            let cone_cosine = dot(scale(direction, -1.0), self.direction);
-            attenuation = spot_attenuation(cone_cosine, self.cos_outer, self.spot_smooth);
-            if attenuation <= 0.0 {
-                return None;
-            }
+        let attenuation = self.attenuation(point, direction);
+        if attenuation <= 0.0 {
+            return None;
         }
         Some(EmitterSample {
             position: self.position,
@@ -244,13 +287,9 @@ impl LightRecord {
             let hit = add(point, scale(direction, t));
             let emitter_normal = normalize_or(subtract(hit, self.position), direction);
             let position = add(self.position, scale(emitter_normal, radius));
-            let mut attenuation = 1.0;
-            if self.kind == LightKind::Spot {
-                let cone_cosine = dot(scale(direction, -1.0), self.direction);
-                attenuation = spot_attenuation(cone_cosine, self.cos_outer, self.spot_smooth);
-                if attenuation <= 0.0 {
-                    return None;
-                }
+            let attenuation = self.attenuation(point, direction);
+            if attenuation <= 0.0 {
+                return None;
             }
             Some(EmitterSample {
                 position,
@@ -276,8 +315,6 @@ impl LightRecord {
             let hit = add(point, scale(direction, t));
             let emitter_normal = normalize_or(subtract(hit, self.position), direction);
             let position = add(self.position, scale(emitter_normal, radius));
-            // A receiver inside the sphere is fully enclosed; no cone
-            // attenuation applies.
             Some(EmitterSample {
                 position,
                 direction,
@@ -285,7 +322,7 @@ impl LightRecord {
                 emitter_normal,
                 pdf,
                 eval_fac,
-                attenuation: 1.0,
+                attenuation: self.attenuation(point, direction),
             })
         }
     }
@@ -297,13 +334,10 @@ impl LightRecord {
         if area <= 0.0 {
             return None;
         }
-        let (axis_u, axis_v) = area_axes(self.direction);
+        let (width, height) = self.area_sides();
         let position = add(
             self.position,
-            add(
-                scale(axis_u, (u1 - 0.5) * self.area[0]),
-                scale(axis_v, (u2 - 0.5) * self.area[1]),
-            ),
+            add(scale(width, u1 - 0.5), scale(height, u2 - 0.5)),
         );
         let delta = subtract(position, point);
         let distance_squared = length_squared(delta);
@@ -449,19 +483,19 @@ impl LightRecord {
             return [0.0; 3];
         }
 
-        let mut spot = 1.0;
-        if self.kind == LightKind::Spot {
-            let cone_cosine = dot(scale(to_light, -1.0), self.direction);
-            spot = spot_attenuation(cone_cosine, self.cos_outer, self.spot_smooth);
-            if spot <= 0.0 {
-                return [0.0; 3];
-            }
+        let spot = self.attenuation(point, to_light);
+        if spot <= 0.0 {
+            return [0.0; 3];
         }
 
         let value = match self.extent {
             Extent::Delta => self.watts / (4.0 * PI * PI * distance_squared) * cosine * spot,
             Extent::Sphere | Extent::Rectangle => {
-                let emitter_normal = if self.extent == Extent::Sphere {
+                // A sphere sends its light outward, and inward to a point that
+                // it encloses.
+                let emitter_normal = if self.encloses(point) {
+                    normalize_or(subtract(self.position, emitter), self.direction)
+                } else if self.extent == Extent::Sphere {
                     normalize_or(subtract(emitter, self.position), self.direction)
                 } else {
                     self.direction
@@ -543,8 +577,8 @@ pub fn has_emitter_mis(light: &LightRecord) -> bool {
 
 pub use crate::light_tree::{LightTree, LightTreeEmitter, LightTreeNode, LightTreeSample};
 
-/// The Cycles indirect clamp: scale the whole colour when its summed magnitude
-/// passes the limit, so the hue stays.
+/// The indirect clamp: scale the whole colour when its summed magnitude passes
+/// the limit, so the hue stays.
 pub fn clamp_indirect(value: [f32; 3], limit: f32) -> [f32; 3] {
     if limit <= 0.0 {
         return value;
@@ -559,10 +593,12 @@ pub fn clamp_indirect(value: [f32; 3], limit: f32) -> [f32; 3] {
 
 /// The effective indirect-clamp limit for a bake description's value.
 ///
-/// A description carries the Blender scene's clamp value. Cycles applies one
-/// times-three conversion to it before it clamps, so the effective L1 limit is
-/// three times the description's value. Zero stays zero and disables the
-/// clamp.
+/// A description carries the value on the scale of a Blender scene's setting:
+/// the average of the three channels. The limit on their sum is three times
+/// that. The kernel applies it to the incident light over pi, without the
+/// receiver's colour, while Blender applies it after that colour, so the same
+/// value cuts more here the darker the receiver is. Zero stays zero and
+/// disables the clamp.
 pub fn effective_clamp(clamp: f32) -> f32 {
     clamp * 3.0
 }
@@ -626,6 +662,10 @@ fn record(light: &Light, gain: f32, mode: LightMode) -> LightRecord {
         LightKind::Point => [0.0, 0.0, 0.0],
     };
     let area = light.area.unwrap_or([0.0, 0.0]);
+    let width_axis = match light.kind {
+        LightKind::Area => area_width_axis(direction, light.width_direction),
+        LightKind::Point | LightKind::Spot | LightKind::Sun => [0.0; 3],
+    };
     let extent = match light.kind {
         LightKind::Sun => Extent::Delta,
         LightKind::Area => {
@@ -657,6 +697,7 @@ fn record(light: &Light, gain: f32, mode: LightMode) -> LightRecord {
         range: light.range.unwrap_or(0.0).max(0.0),
         cast_shadows: light.cast_shadows,
         area,
+        width_axis,
         extent,
     }
 }
@@ -691,7 +732,7 @@ pub fn sample_uniform_cone(
         let scale_factor = (one_minus_cos_angle * (2.0 - one_minus_cos_angle * r2))
             .max(0.0)
             .sqrt();
-        let (tangent, bitangent) = orthonormals_for(axis);
+        let (tangent, bitangent) = orthonormals(axis);
         let direction = normalize_or(
             add(
                 add(
@@ -709,7 +750,8 @@ pub fn sample_uniform_cone(
     }
 }
 
-fn orthonormals_for(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+/// Two unit vectors across a unit axis, for the directions around it.
+pub fn orthonormals(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let helper = if normal[0].abs() > 0.9 {
         [0.0, 1.0, 0.0]
     } else {
@@ -735,7 +777,7 @@ pub fn sample_cosine_hemisphere(normal: [f32; 3], u1: f32, u2: f32) -> ([f32; 3]
     let x = radius * phi.cos();
     let y = radius * phi.sin();
     let z = (1.0 - u1.clamp(0.0, 1.0)).max(0.0).sqrt();
-    let (tangent, bitangent) = orthonormals_for(normal);
+    let (tangent, bitangent) = orthonormals(normal);
     let direction = normalize_or(
         add(
             add(scale(tangent, x), scale(bitangent, y)),
@@ -808,6 +850,7 @@ mod tests {
             range: 0.0,
             cast_shadows: true,
             area: [0.0, 0.0],
+            width_axis: [0.0; 3],
             extent: Extent::Delta,
         }
     }
@@ -817,6 +860,7 @@ mod tests {
             kind: LightKind::Area,
             direction: [0.0, -1.0, 0.0],
             area: [size, size],
+            width_axis: [1.0, 0.0, 0.0],
             extent: Extent::Rectangle,
             ..record(LightKind::Area, [0.0, 1.0, 0.0], watts)
         }
@@ -866,6 +910,7 @@ mod tests {
             range: None,
             cast_shadows: true,
             area: None,
+            width_direction: None,
         }
     }
 
@@ -977,6 +1022,46 @@ mod tests {
             spot_attenuation((20.0_f32).to_radians().cos(), outer, hard),
             0.0
         );
+    }
+
+    /// A sphere's light on a point is the same from its solid-angle samples and
+    /// from its area, and a point inside sees the whole emission: a spot's cone
+    /// limits only what leaves the sphere.
+    #[test]
+    fn a_sphere_lights_a_point_inside_it_with_its_whole_emission() {
+        const RADIUS: f32 = 0.5;
+        const WATTS: f32 = 10.0;
+        const SAMPLES: u32 = 400_000;
+        let normal = [0.0, 1.0, 0.0];
+        let (cos_outer, _) = spot_cosines(90.0, 0.3);
+        let radiance = WATTS / (4.0 * PI * PI * RADIUS * RADIUS);
+        for kind in [LightKind::Point, LightKind::Spot] {
+            for direction in [[0.0, 1.0, 0.0], [0.0, -1.0, 0.0]] {
+                let light = LightRecord {
+                    direction,
+                    radius: RADIUS,
+                    cos_outer,
+                    spot_smooth: spot_smooth_factor(90.0, 0.3),
+                    extent: Extent::Sphere,
+                    ..record(kind, [0.1, 0.2, 0.0], WATTS)
+                };
+                let mut rng = Random::new(5);
+                let mut by_angle = 0.0_f64;
+                let mut by_area = 0.0_f64;
+                for _ in 0..SAMPLES {
+                    let (u1, u2) = (rng.uniform(), rng.uniform());
+                    let sample = light
+                        .sample([0.0; 3], normal, u1, u2, false)
+                        .expect("a sample from inside the sphere");
+                    let value = light.sampled_contribution_over_pi([0.0; 3], normal, &sample);
+                    by_angle += f64::from(value[0]);
+                    let emitter = add(light.position, scale(sample_uniform_sphere(u1, u2), RADIUS));
+                    by_area += f64::from(light.contribution_over_pi([0.0; 3], normal, emitter)[0]);
+                }
+                assert_close((by_angle / f64::from(SAMPLES)) as f32, radiance, 1e-3);
+                assert_close((by_area / f64::from(SAMPLES)) as f32, radiance, 1e-2);
+            }
+        }
     }
 
     #[test]
@@ -1160,15 +1245,46 @@ mod tests {
         assert!(inner > outer);
     }
 
+    /// The same line, whichever way it points.
+    fn assert_same_line(side: [f32; 3], expected: [f32; 3], label: &str) {
+        assert_close(length(side), 1.0, 1e-6);
+        assert!(
+            (dot(side, expected).abs() - 1.0).abs() < 1e-6,
+            "{label}: {side:?} against {expected:?}"
+        );
+    }
+
     #[test]
-    fn an_area_basis_is_deterministic() {
-        let normal = [0.0, -1.0, 0.0];
-        let (u, v) = area_axes(normal);
-        assert_close(dot(u, v), 0.0, 1e-6);
-        assert_close(dot(u, normal), 0.0, 1e-6);
-        assert_close(dot(v, normal), 0.0, 1e-6);
-        assert_close(length(u), 1.0, 1e-6);
-        assert_close(length(v), 1.0, 1e-6);
-        assert_eq!(area_axes(normal), (u, v));
+    fn a_lamp_without_a_roll_keeps_its_width_horizontal() {
+        let slant = 0.5_f32.sqrt();
+        for (direction, expected) in [
+            ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+            ([1e-7, -1.0, 1e-7], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
+            ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, -2.0, 2.0], [1.0, 0.0, 0.0]),
+            ([1.0, 5.0, 1.0], [slant, 0.0, -slant]),
+        ] {
+            let side = area_width_axis(direction, None);
+            assert_same_line(side, expected, &format!("{direction:?}"));
+        }
+    }
+
+    #[test]
+    fn a_given_width_direction_falls_onto_the_lamps_plane() {
+        let down = [0.0, -1.0, 0.0];
+        assert_same_line(
+            area_width_axis(down, Some([0.0, 0.0, 3.0])),
+            [0.0, 0.0, 1.0],
+            "across",
+        );
+        assert_same_line(
+            area_width_axis(down, Some([1.0, 7.0, 1.0])),
+            [0.5_f32.sqrt(), 0.0, 0.5_f32.sqrt()],
+            "tilted out of the plane",
+        );
     }
 }

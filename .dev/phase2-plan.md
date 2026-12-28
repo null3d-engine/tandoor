@@ -1,6 +1,6 @@
 # Phase 2 program
 
-Living document, updated 25 December 2026. It defines the work after the Phase 1
+Living document, updated 28 December 2026. It defines the work after the Phase 1
 parity gate: carry-over verification, denoise, speed and the public deliverables.
 The Phase 1 program, acceptance bars and settled map content are in the
 [implementation plan](implementation-plan.md). Decision D-0011 governs the
@@ -113,11 +113,10 @@ stays in that plan and is cited where it gates a Phase 2 item below.
    override and re-freezing the validation set, or record an owner decision
    that keeps it out of Phase 2. Cost: high when closed. It invalidates the
    frozen descriptions, manifests and determinism proof.
-8. **Two deferred code nits.** The engine review deferred a stale shader comment
-   and an unused shader uniform, because a WGSL edit could change Metal codegen
-   rounding. Fix both. Either combine them with the next accepted shader change
-   or make one change with a paired output check and fresh validation evidence.
-   Cost: low, plus the cost of the evidence refresh.
+8. **Two code nits. Done.** The stale shader comment and the unused shader
+   uniform that the engine review found are removed. A WGSL edit can change Metal
+   codegen rounding, so the change carried a paired bitwise output check and
+   fresh validation evidence.
 
 ## Denoise workstream
 
@@ -144,10 +143,10 @@ Any future evaluation compares these candidates against the decision criteria:
 - An edge-aware filter, such as À-Trous, wavelet or cross-bilateral filtering,
   guided by the page's texel geometry: chart or island identity, world
   position and local footprint, geometric and shading normals, the material
-  and the map's own primary modulation, alpha times full-metal presence. The
-  map stores incident E/pi with no primary surface albedo, so albedo
-  demodulation does not apply: divide by alpha times presence before filtering
-  and reapply it after. Material and roughness guides are not primary
+  and the map's own primary modulation, full-metal presence, times alpha when
+  `premultiplyAlpha` is true. The map stores incident E/pi with no primary
+  surface albedo, so albedo demodulation does not apply: divide by that
+  modulation before filtering and reapply it after. Material and roughness guides are not primary
   modulations of E/pi.
 - Any other spatial filter that meets the constraints below.
 
@@ -287,11 +286,10 @@ Suggested order:
 1. Carry-over items 1 and 2: done. The determinism group and the merged-head
    diagnostics refresh closed the Phase 1 evidence gap and gave the baseline
    that Phase 2 changes are measured against.
-2. The remaining carry-over items 4, 6, 7 and 8 and the residual profile in
+2. The remaining carry-over items 4, 6 and 7 and the residual profile in
    item 3 run before or alongside the public deliverables. The site and fixture
-   page refresh in item 3 goes with the public deliverables. The code nits
-   combine with the next accepted shader change. The fixture emissive gap is
-   scheduled only if the owner chooses to close it.
+   page refresh in item 3 goes with the public deliverables. The fixture
+   emissive gap is scheduled only if the owner chooses to close it.
 3. Speed profiling starts against that baseline. Denoise work is closed by
    D-0021; a lower-sample tier starts only if the owner later reopens it with
    the direct/indirect split guide.

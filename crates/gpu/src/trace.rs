@@ -65,9 +65,6 @@ const COPLANAR_OVERLAP_FLAG: u32 = 0x4000_0000;
 /// Marks a repeated triangle that the hardware structure collapses. The
 /// software hierarchy must ignore it too, so the two paths see one surface.
 const DUPLICATE_FLAG: u32 = 0x2000_0000;
-/// The most ray-accounting work one direction dispatch may hold, so its 32-bit
-/// counter cannot wrap.
-const DIRECTION_MAX_TEXELS: usize = 1 << 20;
 
 /// The hardware variant enables ray queries and maps an instance hit to the
 /// flat triangle index.
@@ -622,6 +619,7 @@ impl ShaderFeatures {
             "THIN_WALL" => self.thin_wall,
             "EXTRA_SLOTS" => self.extra_slots,
             "ALPHA" => self.alpha,
+            "TRANSPARENT_SHADOWS" => self.alpha || self.thin_wall,
             "BUCKET_0" => self.buckets & 1 != 0,
             "BUCKET_1" => self.buckets & 2 != 0,
             "BUCKET_2" => self.buckets & 4 != 0,
@@ -806,6 +804,8 @@ struct GpuLight {
     /// The indirect tree emitter index, a spare word, the emitter extent and
     /// a spare word.
     params3: [f32; 4],
+    /// The unit direction of an area light's width side, in xyz.
+    width_axis: [f32; 4],
 }
 
 /// The packed Cycles light tree node, matching the shader's `LightTreeNode`.
@@ -886,6 +886,8 @@ struct Uniforms {
     texture_mip_filtering: u32,
     /// One when any scene material has a nonzero emissive colour and strength.
     has_emissive: u32,
+    /// One when a texel stores its light times its own alpha.
+    premultiply_alpha: u32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -903,6 +905,8 @@ struct GpuDirectionLight {
     params: [f32; 4],
     /// The outer cone cosine, the area width and height, and the samples a side.
     params2: [f32; 4],
+    /// The unit direction of an area light's width side, in xyz.
+    width_axis: [f32; 4],
 }
 
 /// One ray for the hardware and software hit comparison.
@@ -1040,6 +1044,15 @@ pub struct TraceReport {
     pub software: bool,
     pub radiance: Vec<[f32; 4]>,
     pub rays: u64,
+    /// The radiance pass's paths and shadow rays that the limit of sixteen
+    /// transparent crossings ended while they still carried light.
+    ///
+    /// The light beyond the limit is missing from the page. A ray whose light
+    /// has already fallen below the transmission floor is not counted.
+    pub capped_rays: u64,
+    /// The most rays one radiance dispatch cast. A slow adapter drops a long
+    /// command, so this is the size that the dispatch budgets hold down.
+    pub peak_dispatch_rays: u64,
     pub seconds: f64,
     pub bands: Vec<BandTiming>,
     /// The page rows the trace covered: the full page normally, or the whole
@@ -1077,6 +1090,9 @@ pub struct DirectionTrace {
     pub zero_vectors: u64,
     /// The shadow rays the pass cast.
     pub rays: u64,
+    /// The shadow rays that the limit of sixteen transparent crossings ended
+    /// while they still carried light.
+    pub capped_rays: u64,
     /// The pass's measured time, in seconds.
     pub seconds: f64,
 }
@@ -1184,12 +1200,45 @@ const MAX_DISPATCH_TEXELS_HARDWARE: usize = 65_536;
 /// The most sample paths one dispatch may trace, counted as texels times the
 /// samples in the dispatch.
 ///
-/// A direct dispatch carries all of a page's samples. When keeping that width
+/// One sample traces its direct light and its path, and both follow the
+/// dispatch's sample range, so the count bounds the two passes alike. A
+/// direct dispatch carries all of a page's samples. When keeping that width
 /// would put more paths than this in one dispatch, a page with samples at or
 /// below the sample batch takes the chunk-local batch path so the dispatch
-/// stays wide while its sample batch shrinks. This is an uncalibrated proxy
-/// and does not model the cost of a path or the light count.
+/// stays wide while its sample batch shrinks. A direction dispatch counts one
+/// shadow ray for each emitter sample against the same limit. This is an
+/// uncalibrated proxy and does not model the cost of a path or the light count.
 const MAX_DISPATCH_PATHS: u64 = 4_000_000;
+
+/// The bytes of a dispatch's ray counts: the rays traced and the capped ones.
+const RAY_COUNTS_BYTES: u64 = 8;
+/// The bytes of a dispatch's ray counts and its shaded-texel count.
+const DISPATCH_COUNTS_BYTES: u64 = RAY_COUNTS_BYTES + 4;
+
+/// What one dispatch counted.
+struct DispatchCounts {
+    traced: u64,
+    capped: u64,
+    shaded: u64,
+}
+
+/// Read the counts that [`GpuTrace::copy_dispatch_counts`] left in a buffer.
+fn read_dispatch_counts(device: &Device, readback: &Buffer) -> Result<DispatchCounts> {
+    let counts = read_values::<u32>(device, readback, DISPATCH_COUNTS_BYTES)?;
+    Ok(DispatchCounts {
+        traced: u64::from(counts[0]),
+        capped: u64::from(counts[1]),
+        shaded: u64::from(counts[2]),
+    })
+}
+
+/// The most rays that one sample can lose to the crossing limit in one bounce:
+/// the shadow rays of a surface and of its subsurface exit. A sample's own path
+/// and its direct shadow ray count as one bounce more.
+const CAPPED_RAYS_PER_BOUNCE: u64 = 2;
+// [`dispatch_plan`] keeps the footprint hits of a chunk's samples inside a
+// 32-bit counter, counted over the same bounces, so the capped rays fit too.
+const _: () = assert!(CAPPED_RAYS_PER_BOUNCE <= FOOTPRINT_HITS_PER_BOUNCE);
 
 /// The dispatch budgets for one intersection path.
 fn dispatch_limits(software: bool) -> (usize, u64) {
@@ -1452,16 +1501,8 @@ fn trace_page_batched(
     if sample_batch == 0 {
         anyhow::bail!("the sample batch must be above 0");
     }
-    if inputs.bake.lights.is_empty() {
-        anyhow::bail!("the bake description has no lights");
-    }
-    if inputs.lights.is_empty() {
-        anyhow::bail!("the page selects no lights");
-    }
-    if let Some(direction) = &inputs.direction
-        && direction.lights.is_empty()
-    {
-        anyhow::bail!("the direction request selects no lights");
+    if inputs.lights.is_empty() && !inputs.bake.emission_lights(inputs.scene) {
+        anyhow::bail!("the page selects no lights, and no emissive surface lights it");
     }
 
     // The loop runs the total depth; each lobe stops at its own limit. Zero
@@ -1543,7 +1584,7 @@ fn trace_page_batched(
     let trace = GpuTrace::new_with_debug(device, queue, inputs, software, batched, debug)?;
     let page_bytes = width as u64 * height as u64 * 16;
     let batch_texels = chunk.min(max_band_texels.max(1)) as u64;
-    let batch_bytes = batched.then(|| batch_buffer_sizes(batch_texels));
+    let batch_bytes = batched.then(|| batch_sum_bytes(batch_texels));
     let (
         output,
         readback,
@@ -1553,8 +1594,6 @@ fn trace_page_batched(
         direction_page_bytes,
         direction_output,
         batch_sums,
-        batch_counts,
-        batch_head,
     ) = gpu_scope(device, "the page buffers", || {
         let output = device.create_buffer(&BufferDescriptor {
             label: Some("page radiance"),
@@ -1568,12 +1607,12 @@ fn trace_page_batched(
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // The ray count comes first, then one checked and one outside
-        // counter for each target in the current dispatch, then the
-        // shaded-texel count.
+        // Each dispatch reads its ray counts and then its shaded-texel count
+        // here. Each chunk reads one checked and one outside counter for each
+        // target.
         let counters_readback = device.create_buffer(&BufferDescriptor {
             label: Some("dispatch counters readback"),
-            size: 4 + trace.counter_bytes + 4,
+            size: trace.counter_bytes.max(DISPATCH_COUNTS_BYTES),
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1602,20 +1641,11 @@ fn trace_page_batched(
         // chunk, so their memory follows the chunk width rather than the
         // page's valid texel count. The adapter limit check refuses a chunk
         // whose buffers cannot bind before allocation.
-        let (batch_sums, batch_counts, batch_head) = if let Some(sizes) = batch_bytes {
-            check_batch_limits(batch_texels, &device.limits())?;
-            let [(_, sums_bytes), (_, counts_bytes), (_, head_bytes)] = sizes;
-            (
-                create_writable_storage(device, "batch sums", &vec![0_u8; sums_bytes as usize]),
-                create_writable_storage(device, "batch counts", &vec![0_u8; counts_bytes as usize]),
-                create_writable_storage(device, "batch head", &vec![0_u8; head_bytes as usize]),
-            )
+        let batch_sums = if let Some(bytes) = batch_bytes {
+            check_storage_limit("the batch sums", bytes, &device.limits())?;
+            create_writable_storage(device, "batch sums", &vec![0_u8; bytes as usize])
         } else {
-            (
-                empty_storage(device, "batch sums"),
-                empty_storage(device, "batch counts"),
-                empty_storage(device, "batch head"),
-            )
+            empty_storage(device, "batch sums")
         };
         Ok((
             output,
@@ -1626,18 +1656,10 @@ fn trace_page_batched(
             direction_page_bytes,
             direction_output,
             batch_sums,
-            batch_counts,
-            batch_head,
         ))
     })?;
     let zero_counters = vec![0_u8; trace.counter_bytes as usize];
-    let batch_zeros = batch_bytes.map(|[(_, sums), (_, counts), (_, head)]| {
-        (
-            vec![0_u8; sums as usize],
-            vec![0_u8; counts as usize],
-            vec![0_u8; head as usize],
-        )
-    });
+    let batch_zeros = batch_bytes.map(|bytes| vec![0_u8; bytes as usize]);
     let mut target_checked = vec![0_u64; trace.target_meshes.len()];
     let mut target_outside = vec![0_u64; trace.target_meshes.len()];
     let bind_group = trace.bind_group(
@@ -1647,16 +1669,14 @@ fn trace_page_batched(
         &probe_rays,
         &probe_hits,
         &direction_output,
-        BatchBuffers {
-            sums: &batch_sums,
-            counts: &batch_counts,
-            head: &batch_head,
-        },
+        &batch_sums,
     )?;
 
     let started = Instant::now();
     let mut bands = Vec::new();
     let mut ray_total = 0_u64;
+    let mut capped_rays = 0_u64;
+    let mut peak_dispatch_rays = 0_u64;
     let mut shaded_total = 0_u64;
     let mut expected_texels = 0_u64;
     if trace.footprint_distance {
@@ -1712,10 +1732,8 @@ fn trace_page_batched(
             // this chunk's local texels, so they are cleared for each chunk.
             queue.write_buffer(&trace.footprint_counts, 0, &zero_counters);
             queue.write_buffer(&trace.progress, 0, &0_u32.to_le_bytes());
-            if let Some((sums, counts, head)) = &batch_zeros {
-                queue.write_buffer(&batch_sums, 0, sums);
-                queue.write_buffer(&batch_counts, 0, counts);
-                queue.write_buffer(&batch_head, 0, head);
+            if let Some(zeros) = &batch_zeros {
+                queue.write_buffer(&batch_sums, 0, zeros);
             }
             let mut batch_start = 0u32;
             let mut batch_index = 0u64;
@@ -1761,11 +1779,12 @@ fn trace_page_batched(
                     finite_light_count: trace.finite_light_count,
                     texture_mip_filtering: u32::from(trace.texture_mip_filtering),
                     has_emissive: u32::from(trace.has_emissive),
+                    premultiply_alpha: u32::from(inputs.bake.settings.premultiply_alpha),
                 };
 
                 gpu_scope(device, "a trace dispatch", || {
                     queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
-                    queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
+                    queue.write_buffer(&trace.ray_counter, 0, &[0; RAY_COUNTS_BYTES as usize]);
                     let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
                         label: Some("trace chunk"),
                     });
@@ -1789,15 +1808,13 @@ fn trace_page_batched(
                     let mut readback = device.create_command_encoder(&CommandEncoderDescriptor {
                         label: Some("dispatch counters readback"),
                     });
-                    readback.copy_buffer_to_buffer(&trace.ray_counter, 0, &counters_readback, 0, 4);
-                    readback.copy_buffer_to_buffer(&trace.progress, 0, &counters_readback, 4, 4);
+                    trace.copy_dispatch_counts(&mut readback, &counters_readback);
                     queue.submit(Some(readback.finish()));
                     device
                         .poll(PollType::wait_indefinitely())
                         .context("a dispatch counters readback did not finish")?;
-                    read_values::<u32>(device, &counters_readback, 8)
+                    read_dispatch_counts(device, &counters_readback)
                 })?;
-                let batch_shaded = u64::from(counters[1]);
                 let label = format!(
                     "the radiance pass, page {page_name} ({width}x{height}), rows {row_start}..{row_end}, chunk {chunk_start}..{chunk_end}, samples {batch_start}..{}",
                     batch_start + batch_count
@@ -1805,11 +1822,13 @@ fn trace_page_batched(
                 batch_index += 1;
                 check_shaded(
                     &label,
-                    batch_shaded,
+                    counters.shaded,
                     batch_index * u64::from(chunk_texels),
                     &trace.textures_memory,
                 )?;
-                ray_total += u64::from(counters[0]);
+                ray_total += counters.traced;
+                capped_rays += counters.capped;
+                peak_dispatch_rays = peak_dispatch_rays.max(counters.traced);
                 if first_batch {
                     shaded_total += u64::from(chunk_texels);
                     first_batch = false;
@@ -1926,6 +1945,7 @@ fn trace_page_batched(
                 inputs: *direction,
                 page_name: inputs.page_name,
                 page_bytes: bytes,
+                specular_transport: inputs.bake.settings.specular_transport,
             },
         )?),
         _ => None,
@@ -2002,6 +2022,8 @@ fn trace_page_batched(
             software,
             radiance,
             rays: ray_total,
+            capped_rays,
+            peak_dispatch_rays,
             seconds,
             bands,
             traced_rows: (first_band_row, last_band_row),
@@ -2110,6 +2132,9 @@ struct DirectionPage<'a> {
     inputs: DirectionInputs<'a>,
     page_name: &'a str,
     page_bytes: u64,
+    /// The bake's specular transport switch, which decides whether a smooth
+    /// thin wall has a transparent weight.
+    specular_transport: bool,
 }
 
 fn trace_direction(
@@ -2124,6 +2149,7 @@ fn trace_direction(
         inputs,
         page_name,
         page_bytes,
+        specular_transport,
     } = page;
     let width = inputs.raster.width;
     let height = inputs.raster.height;
@@ -2132,11 +2158,11 @@ fn trace_direction(
     } else {
         HARDWARE_BAND_ROWS
     };
-    let chunk = direction_chunk(trace.direction_count);
+    let chunk = direction_chunk(inputs.lights, trace.software);
     let ray_readback = gpu_scope(device, "the direction buffers", || {
         Ok(device.create_buffer(&BufferDescriptor {
             label: Some("direction ray readback"),
-            size: 8,
+            size: DISPATCH_COUNTS_BYTES,
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }))
@@ -2144,6 +2170,7 @@ fn trace_direction(
 
     let started = Instant::now();
     let mut rays = 0_u64;
+    let mut capped_rays = 0_u64;
     let mut shaded = 0_u64;
     let mut expected = 0_u64;
     for row_start in (0..height).step_by(band_rows as usize) {
@@ -2187,18 +2214,19 @@ fn trace_direction(
                 debug_texel_count: 0,
                 debug_path_limit: 0,
                 debug_record_limit: 0,
-                specular_transport: 0,
+                specular_transport: u32::from(specular_transport),
                 light_tree_root: NO_TREE_ROOT,
                 direct_tree_root: NO_TREE_ROOT,
                 finite_light_count: 0,
                 texture_mip_filtering: 0,
                 has_emissive: 0,
+                premultiply_alpha: 0,
             };
             expected += (chunk_end - chunk_start) as u64;
 
             gpu_scope(device, "a direction dispatch", || {
                 queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
-                queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
+                queue.write_buffer(&trace.ray_counter, 0, &[0; RAY_COUNTS_BYTES as usize]);
                 queue.write_buffer(&trace.progress, 0, &0_u32.to_le_bytes());
                 let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
                     label: Some("direction chunk"),
@@ -2216,8 +2244,7 @@ fn trace_direction(
                         1,
                     );
                 }
-                encoder.copy_buffer_to_buffer(&trace.ray_counter, 0, &ray_readback, 0, 4);
-                encoder.copy_buffer_to_buffer(&trace.progress, 0, &ray_readback, 4, 4);
+                trace.copy_dispatch_counts(&mut encoder, &ray_readback);
                 queue.submit(Some(encoder.finish()));
                 device
                     .poll(PollType::wait_indefinitely())
@@ -2225,20 +2252,20 @@ fn trace_direction(
                 Ok(())
             })?;
             let counts = gpu_scope(device, "the direction counters readback", || {
-                read_values::<u32>(device, &ray_readback, 8)
+                read_dispatch_counts(device, &ray_readback)
             })?;
-            let chunk_shaded = u64::from(counts[1]);
             let label = format!(
                 "the direction pass, page {page_name} ({width}x{height}), rows {row_start}..{row_end}, chunk {chunk_start}..{chunk_end}"
             );
             check_shaded(
                 &label,
-                chunk_shaded,
+                counts.shaded,
                 (chunk_end - chunk_start) as u64,
                 &trace.textures_memory,
             )?;
-            rays += u64::from(counts[0]);
-            shaded += chunk_shaded;
+            rays += counts.traced;
+            capped_rays += counts.capped;
+            shaded += counts.shaded;
             chunk_start = chunk_end;
         }
     }
@@ -2288,18 +2315,23 @@ fn trace_direction(
         covered_texels: inputs.raster.valid_texels(),
         zero_vectors,
         rays,
+        capped_rays,
         seconds,
     })
 }
 
 /// The most texels one direction dispatch may trace.
 ///
-/// Every emitter sample casts one shadow ray, and an area light reads four
-/// samples, so the bound keeps the 32-bit counter clear of its limit.
-fn direction_chunk(light_count: u32) -> usize {
-    let per_texel = u64::from(light_count.max(1)) * 4;
-    let bound = (u64::from(u32::MAX) / per_texel).max(1);
-    (bound.min(DIRECTION_MAX_TEXELS as u64)) as usize
+/// Every emitter sample casts one shadow ray for each texel. The chunk keeps
+/// those rays inside the ray path's dispatch budgets, down to a floor of one
+/// texel, and so far below the 32-bit counter's limit.
+fn direction_chunk(lights: &[DirectionLight], software: bool) -> usize {
+    let (max_texels, max_rays) = dispatch_limits(software);
+    let per_texel: u64 = lights
+        .iter()
+        .map(|light| u64::from(light.sample_side()).pow(2))
+        .sum();
+    ((max_rays / per_texel.max(1)).max(1) as usize).min(max_texels)
 }
 
 /// The diagonal of the scene's world bounding box.
@@ -2354,6 +2386,12 @@ fn direction_light_records(lights: &[DirectionLight]) -> Vec<GpuDirectionLight> 
                 light.area[1],
                 light.samples as f32,
             ],
+            width_axis: [
+                light.width_axis[0],
+                light.width_axis[1],
+                light.width_axis[2],
+                0.0,
+            ],
         })
         .collect()
 }
@@ -2403,11 +2441,7 @@ pub fn probe_ray_hits(
         &ray_buffer,
         &hit_buffer,
         &direction_output,
-        BatchBuffers {
-            sums: &empty_batch,
-            counts: &empty_batch,
-            head: &empty_batch,
-        },
+        &empty_batch,
     )?;
 
     let uniform = Uniforms {
@@ -2416,7 +2450,7 @@ pub fn probe_ray_hits(
     };
     gpu_scope(device, "the probe dispatch", || {
         queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
-        queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
+        queue.write_buffer(&trace.ray_counter, 0, &[0; RAY_COUNTS_BYTES as usize]);
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("probe rays"),
         });
@@ -2440,13 +2474,6 @@ pub fn probe_ray_hits(
     gpu_scope(device, "the probe readback", || {
         read_values::<ProbeHit>(device, &readback, hit_bytes)
     })
-}
-
-/// The sample-batch accumulators a bind group carries.
-struct BatchBuffers<'a> {
-    sums: &'a Buffer,
-    counts: &'a Buffer,
-    head: &'a Buffer,
 }
 
 /// The GPU resources that both entry points share.
@@ -2530,6 +2557,13 @@ struct GpuTrace {
 }
 
 impl GpuTrace {
+    /// Copy the last dispatch's ray counts and shaded-texel count for
+    /// [`read_dispatch_counts`].
+    fn copy_dispatch_counts(&self, encoder: &mut wgpu::CommandEncoder, readback: &Buffer) {
+        encoder.copy_buffer_to_buffer(&self.ray_counter, 0, readback, 0, RAY_COUNTS_BYTES);
+        encoder.copy_buffer_to_buffer(&self.progress, 0, readback, RAY_COUNTS_BYTES, 4);
+    }
+
     fn new(
         device: &Device,
         queue: &Queue,
@@ -2581,7 +2615,7 @@ impl GpuTrace {
         let textures = upload_textures(device, queue, inputs.scene)?;
         let textures_memory = texture_memory(inputs.scene)?;
         let texture_mip_filtering = scene_uses_mip_filtering(inputs.scene);
-        let has_emissive = scene_has_emission(inputs.scene);
+        let has_emissive = inputs.scene.emits_light();
         let materials = material_records(inputs.scene, &textures);
         let tables = light_records(
             inputs.lights,
@@ -2616,33 +2650,9 @@ impl GpuTrace {
             "closure tables",
             bytemuck::cast_slice(&tandoor_core::closure::closure_table_values()),
         );
-        let light_buffer = create_storage(device, "lights", bytemuck::cast_slice(&tables.records));
-        let tree_nodes_buffer = if tables.nodes.is_empty() {
-            create_storage(
-                device,
-                "light tree nodes placeholder",
-                &vec![0_u8; std::mem::size_of::<GpuLightTreeNode>()],
-            )
-        } else {
-            create_storage(
-                device,
-                "light tree nodes",
-                bytemuck::cast_slice(&tables.nodes),
-            )
-        };
-        let tree_emitters_buffer = if tables.emitters.is_empty() {
-            create_storage(
-                device,
-                "light tree emitters placeholder",
-                &vec![0_u8; std::mem::size_of::<GpuLightTreeEmitter>()],
-            )
-        } else {
-            create_storage(
-                device,
-                "light tree emitters",
-                bytemuck::cast_slice(&tables.emitters),
-            )
-        };
+        let light_buffer = create_records(device, "lights", &tables.records);
+        let tree_nodes_buffer = create_records(device, "light tree nodes", &tables.nodes);
+        let tree_emitters_buffer = create_records(device, "light tree emitters", &tables.emitters);
         let direction_records = inputs
             .direction
             .map(|direction| direction_light_records(direction.lights))
@@ -2655,15 +2665,7 @@ impl GpuTrace {
             ),
             _ => empty_storage(device, "direction texels"),
         };
-        let direction_lights = if direction_records.is_empty() {
-            empty_storage(device, "direction lights")
-        } else {
-            create_storage(
-                device,
-                "direction lights",
-                bytemuck::cast_slice(&direction_records),
-            )
-        };
+        let direction_lights = create_records(device, "direction lights", &direction_records);
         let direction_offset = scene_extent(inputs.scene).max(1.0) * 1e-4;
         let starts_buffer = if triangle_starts.is_empty() {
             empty_storage(device, "triangle starts")
@@ -2681,8 +2683,8 @@ impl GpuTrace {
             mapped_at_creation: false,
         });
         let ray_counter = device.create_buffer(&BufferDescriptor {
-            label: Some("ray count"),
-            size: 4,
+            label: Some("ray counts"),
+            size: RAY_COUNTS_BYTES,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2937,7 +2939,7 @@ impl GpuTrace {
         probe_rays: &Buffer,
         probe_hits: &Buffer,
         direction_output: &Buffer,
-        batch: BatchBuffers<'_>,
+        batch_sums: &Buffer,
     ) -> Result<wgpu::BindGroup> {
         gpu_scope(device, "the trace bind group", || {
             let mut entries = vec![
@@ -3054,15 +3056,7 @@ impl GpuTrace {
             });
             entries.push(BindGroupEntry {
                 binding: 45,
-                resource: batch.sums.as_entire_binding(),
-            });
-            entries.push(BindGroupEntry {
-                binding: 46,
-                resource: batch.counts.as_entire_binding(),
-            });
-            entries.push(BindGroupEntry {
-                binding: 47,
-                resource: batch.head.as_entire_binding(),
+                resource: batch_sums.as_entire_binding(),
             });
             entries.push(BindGroupEntry {
                 binding: 48,
@@ -3214,21 +3208,10 @@ fn target_order(scene: &Scene) -> (Vec<u32>, Vec<u32>) {
     (per_mesh, meshes)
 }
 
-/// The labels and byte sizes of the per-texel batch accumulators.
-fn batch_buffer_sizes(texels: u64) -> [(&'static str, u64); 3] {
-    [
-        ("the batch sums", texels.saturating_mul(64)),
-        ("the batch counts", texels.saturating_mul(16)),
-        ("the batch head", texels.saturating_mul(16)),
-    ]
-}
-
-/// Refuse a batched trace whose accumulators the adapter cannot bind.
-fn check_batch_limits(texels: u64, limits: &wgpu::Limits) -> Result<()> {
-    for (label, bytes) in batch_buffer_sizes(texels) {
-        check_storage_limit(label, bytes, limits)?;
-    }
-    Ok(())
+/// The bytes of the per-texel batch accumulators: a sum and a sample count for
+/// the direct light and for the indirect light.
+fn batch_sum_bytes(texels: u64) -> u64 {
+    texels.saturating_mul(32)
 }
 
 /// Refuse a storage buffer that the adapter cannot bind, naming the field and
@@ -4524,6 +4507,12 @@ fn light_records(selection: &PageLights<'_>, gain: f32, reference: [f32; 3]) -> 
                 },
                 0.0,
             ],
+            width_axis: [
+                light.width_axis[0],
+                light.width_axis[1],
+                light.width_axis[2],
+                0.0,
+            ],
         })
         .collect();
     let mut nodes = Vec::new();
@@ -4742,15 +4731,6 @@ fn mip_chain_bytes(side: u32, mip_levels: u32, layers: u32) -> u64 {
         texels += level_side * level_side;
     }
     texels * 4 * u64::from(layers)
-}
-
-/// True when any scene material can emit light: its emissive colour factor
-/// and its strength are both nonzero. An emissive texture multiplies the
-/// factor, so a zero factor stays dark.
-fn scene_has_emission(scene: &Scene) -> bool {
-    scene.materials.iter().any(|material| {
-        material.emission_strength != 0.0 && material.emissive.iter().any(|channel| *channel != 0.0)
-    })
 }
 
 /// True when any material slot selects a mip-filtering mode.
@@ -5419,8 +5399,6 @@ fn bind_group_entries(software: bool) -> Vec<BindGroupLayoutEntry> {
     entries.push(storage_entry(43, true));
     entries.push(storage_entry(44, false));
     entries.push(storage_entry(45, false));
-    entries.push(storage_entry(46, false));
-    entries.push(storage_entry(47, false));
     entries.push(storage_entry(48, true));
     entries.push(storage_entry(49, false));
     entries.push(storage_entry(50, false));
@@ -5490,6 +5468,16 @@ fn create_writable_storage(device: &Device, label: &str, contents: &[u8]) -> Buf
         contents,
         usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
     })
+}
+
+/// A storage buffer of records. The shader's array holds at least one element,
+/// so an empty list uploads one zeroed record that no count reaches.
+fn create_records<T: Pod>(device: &Device, label: &str, records: &[T]) -> Buffer {
+    if records.is_empty() {
+        create_storage(device, label, bytemuck::bytes_of(&T::zeroed()))
+    } else {
+        create_storage(device, label, bytemuck::cast_slice(records))
+    }
 }
 
 fn empty_storage(device: &Device, label: &str) -> Buffer {
@@ -5602,7 +5590,7 @@ mod tests {
     }
 
     #[test]
-    fn every_feature_selection_validates() {
+    fn every_feature_selection_validates_and_translates_to_metal() {
         let mut profiles = vec![ShaderFeatures::default(), ShaderFeatures::all()];
         for field in [
             "general",
@@ -5746,9 +5734,28 @@ mod tests {
                     naga::valid::ValidationFlags::all(),
                     naga::valid::Capabilities::all(),
                 );
-                validator.validate(&module).unwrap_or_else(|error| {
+                let info = validator.validate(&module).unwrap_or_else(|error| {
                     panic!(
                         "a {} shader feature selection does not validate: {error:?}",
+                        if software { "software" } else { "hardware" }
+                    )
+                });
+                // A Mac's device writes the kernel as Metal source. The writer
+                // stops on some code that the validator takes.
+                let options = naga::back::msl::Options {
+                    lang_version: (3, 1),
+                    fake_missing_bindings: true,
+                    ..Default::default()
+                };
+                naga::back::msl::write_string(
+                    &module,
+                    &info,
+                    &options,
+                    &naga::back::msl::PipelineOptions::default(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "a {} shader feature selection has no Metal source: {error}",
                         if software { "software" } else { "hardware" }
                     )
                 });
@@ -6390,8 +6397,8 @@ mod tests {
             3_992_362
         );
         assert!(large.chunk_texels as u64 * u64::from(large.sample_batch) <= hardware_paths);
-        let chunk_batch_bytes = large.chunk_texels as u64 * 96;
-        assert_eq!(chunk_batch_bytes, 2_153_184);
+        let chunk_batch_bytes = batch_sum_bytes(large.chunk_texels as u64);
+        assert_eq!(chunk_batch_bytes, 717_728);
         assert!(chunk_batch_bytes <= 4 * 1024 * 1024);
         let batches = 1024_u32.div_ceil(large.sample_batch);
         assert_eq!(batches, 6);
@@ -6432,6 +6439,43 @@ mod tests {
         assert!(paths.chunk_texels as u64 * 244 <= hardware_paths);
     }
 
+    /// A direction chunk counts every emitter sample's shadow ray against the
+    /// ray path's budgets.
+    #[test]
+    fn a_direction_chunk_stays_in_the_dispatch_budget() {
+        use tandoor_core::direction::DirectionKind;
+
+        let light = |kind, samples| DirectionLight {
+            name: "light".to_owned(),
+            kind,
+            position: [0.0; 3],
+            direction: [0.0, -1.0, 0.0],
+            color: [1.0; 3],
+            intensity: 1.0,
+            range: 0.0,
+            cast_shadows: true,
+            inner_cos: 0.0,
+            outer_cos: 0.0,
+            area: [1.0; 2],
+            width_axis: [1.0, 0.0, 0.0],
+            samples,
+        };
+        for software in [false, true] {
+            let (max_texels, max_rays) = dispatch_limits(software);
+            assert_eq!(direction_chunk(&[], software), max_texels);
+            assert_eq!(
+                direction_chunk(&[light(DirectionKind::Point, 3)], software),
+                max_texels
+            );
+            let mut lights = vec![light(DirectionKind::Area, 3); 1_000];
+            lights.push(light(DirectionKind::Spot, 3));
+            let chunk = direction_chunk(&lights, software);
+            assert_eq!(chunk as u64, max_rays / 9_001);
+            let dense = light(DirectionKind::Area, 3_000);
+            assert_eq!(direction_chunk(&[dense], software), 1);
+        }
+    }
+
     #[test]
     fn a_batch_accumulator_over_a_limit_names_the_field() {
         let limits = wgpu::Limits {
@@ -6439,15 +6483,17 @@ mod tests {
             max_buffer_size: 4096,
             ..wgpu::Limits::default()
         };
-        check_batch_limits(8, &limits).expect("small batch accumulators fit");
-        let error = check_batch_limits(32, &limits).expect_err("the sums exceed the limit");
+        let check =
+            |texels, limits| check_storage_limit("the batch sums", batch_sum_bytes(texels), limits);
+        check(8, &limits).expect("small batch accumulators fit");
+        let error = check(64, &limits).expect_err("the sums exceed the limit");
         assert!(error.to_string().contains("the batch sums"), "{error}");
         let buffer_limits = wgpu::Limits {
             max_storage_buffer_binding_size: 1 << 20,
             max_buffer_size: 1024,
             ..wgpu::Limits::default()
         };
-        let error = check_batch_limits(32, &buffer_limits).expect_err("the sums exceed the buffer");
+        let error = check(64, &buffer_limits).expect_err("the sums exceed the buffer");
         assert!(error.to_string().contains("the batch sums"), "{error}");
     }
 

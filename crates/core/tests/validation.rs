@@ -7,6 +7,7 @@ use tandoor_core::bake::{
     BakeDescription, BakeError, DirectionSpec, Light, LightGroup, LightKind, LightMode, Page,
     SCHEMA_VERSION, SceneRef, Settings,
 };
+use tandoor_core::document::UnknownField;
 
 fn point_light(name: &str) -> Light {
     Light {
@@ -25,6 +26,7 @@ fn point_light(name: &str) -> Light {
         range: None,
         cast_shadows: true,
         area: None,
+        width_direction: None,
     }
 }
 
@@ -525,7 +527,10 @@ fn omitted_fields_take_their_defaults() {
     assert_eq!(value.settings.diffuse_bounces, 8);
     assert_eq!(value.settings.glossy_bounces, 0, "the one-specular mode");
     assert!(value.settings.specular_transport, "the caustics-on default");
-    assert_eq!(value.settings.indirect_clamp, 1.0);
+    assert_eq!(
+        value.settings.indirect_clamp, 0.0,
+        "the clamp is off by default"
+    );
     assert_eq!(value.settings.seed, 0);
     assert_eq!(value.settings.gain, 1.0);
     assert_eq!(value.settings.max_outside_chart_share, 0.01);
@@ -572,6 +577,21 @@ fn the_specular_transport_switch_round_trips() {
     assert!(text.contains("\"specularTransport\":false"), "{text}");
     let back: Settings = serde_json::from_str(&text).expect("the settings parse again");
     assert!(!back.specular_transport);
+}
+
+#[test]
+fn a_target_stores_its_light_without_its_alpha_by_default() {
+    let settings: Settings =
+        serde_json::from_value(serde_json::json!({})).expect("the omitted setting defaults");
+    assert!(!settings.premultiply_alpha);
+    assert!(!Settings::default().premultiply_alpha);
+
+    let settings: Settings =
+        serde_json::from_value(serde_json::json!({ "premultiplyAlpha": true }))
+            .expect("the camel-case setting");
+    assert!(settings.premultiply_alpha);
+    let written = serde_json::to_value(&settings).expect("the settings serialize");
+    assert_eq!(written["premultiplyAlpha"], true);
 }
 
 #[test]
@@ -625,6 +645,120 @@ fn the_scene_unit_scale_reads_its_camel_case_key() {
     assert_eq!(value.scene.unit_scale, 2.5);
 }
 
+/// What reading the minimal description gives after an edit of its JSON.
+fn read_edited(
+    tag: &str,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> Result<(BakeDescription, Vec<UnknownField>), BakeError> {
+    let mut document = serde_json::to_value(minimal()).expect("the description as JSON");
+    edit(&mut document);
+    let path = temp_path(tag);
+    std::fs::write(&path, document.to_string()).expect("write the description");
+    let result = BakeDescription::read(&path);
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+#[test]
+fn an_unknown_member_is_listed_and_does_not_stop_a_read() {
+    let (value, unknown) = read_edited("unknown", |document| {
+        document["$schema"] = serde_json::json!("bake-description.schema.json");
+        document["note"] = serde_json::json!("kept by a pipeline");
+        document["lights"][0]["spotSize"] = serde_json::json!(8);
+    })
+    .expect("an unknown member is no error");
+    assert_eq!(value.schema_version, 0);
+    let named: Vec<String> = unknown.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        named,
+        ["unknown field lights[0].spotSize", "unknown field note"]
+    );
+}
+
+#[test]
+fn a_rejected_description_names_its_unknown_members() {
+    let error = read_edited("invalid", |document| {
+        let members = document.as_object_mut().expect("the document");
+        let pages = members.remove("pages").expect("the pages");
+        members.insert("page".to_owned(), pages);
+    })
+    .expect_err("the description has no pages");
+    let text = error.to_string();
+    assert!(
+        text.ends_with("; it also holds unknown field page (did you mean pages?)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_closed_object_names_its_misspelt_field_and_the_nearest_one() {
+    type Pick = fn(&mut serde_json::Value) -> &mut serde_json::Value;
+    let cases: [(Pick, &str, &str); 4] = [
+        (|document| &mut document["scene"], "unitScale", "unitScal"),
+        (|document| &mut document["pages"][0], "targets", "target"),
+        (|document| &mut document["settings"], "samples", "sample"),
+        (
+            |document| &mut document["materials"]["oak"],
+            "roughness",
+            "roughnes",
+        ),
+    ];
+    for (pick, name, typo) in cases {
+        let error = read_edited(typo, |document| {
+            document["materials"] = serde_json::json!({ "oak": { "roughness": 0.5 } });
+            let members = pick(document).as_object_mut().expect("an object");
+            let value = members.remove(name).expect("the member");
+            members.insert(typo.to_owned(), value);
+        })
+        .expect_err("a misspelt member must not pass");
+        assert!(matches!(error, BakeError::Parse { .. }), "{error:?}");
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!("unknown field `{typo}`"))
+                && text.ends_with(&format!("(did you mean {name}?)")),
+            "{typo}: {text}"
+        );
+    }
+    let error = read_edited("variant", |document| {
+        document["lights"][0]["kind"] = serde_json::json!("spott");
+    })
+    .expect_err("an unknown kind");
+    assert!(
+        error.to_string().ends_with("(did you mean spot?)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_missing_required_member_names_the_misspelt_one() {
+    let error = read_edited("missing", |document| {
+        let light = document["lights"][0].as_object_mut().expect("the light");
+        let watts = light.remove("watts").expect("the power");
+        light.insert("wats".to_owned(), watts);
+    })
+    .expect_err("the light has no power");
+    assert!(matches!(error, BakeError::Parse { .. }), "{error:?}");
+    let text = error.to_string();
+    assert!(text.contains("missing field `watts`"), "{text}");
+    assert!(
+        text.ends_with("(did you mean watts in place of wats?)"),
+        "{text}"
+    );
+}
+
+/// A committed description of the public demo, which its own script writes.
+#[test]
+fn the_sites_descriptions_still_parse() {
+    let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../site/public/demo");
+    let (_, unknown) =
+        BakeDescription::read(demo.join("site-night.bake.json")).expect("the night description");
+    let paths: Vec<&str> = unknown.iter().map(|field| field.path.as_str()).collect();
+    assert_eq!(paths, ["nightPageNote"]);
+    let (_, unknown) =
+        BakeDescription::read(demo.join("site.bake.json")).expect("the day description");
+    assert_eq!(unknown, []);
+}
+
 #[test]
 fn the_schema_closes_the_scene_object() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -636,6 +770,57 @@ fn the_schema_closes_the_scene_object() {
         serde_json::json!(false),
         "the scene object must deny unknown fields like the page and settings"
     );
+}
+
+#[test]
+fn the_schema_closes_the_objects_that_the_reader_closes() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/bake-description.schema.json");
+    let text = std::fs::read_to_string(path).expect("the schema file");
+    let schema: serde_json::Value = serde_json::from_str(&text).expect("the schema JSON");
+    assert_eq!(schema["additionalProperties"], serde_json::json!(true));
+    assert_eq!(schema["properties"]["$schema"]["type"], "string");
+    for (name, object) in schema["$defs"].as_object().expect("the definitions") {
+        if object.get("properties").is_some() {
+            let closed = ["page", "materialOverride", "settings"].contains(&name.as_str());
+            assert_eq!(
+                object["additionalProperties"],
+                serde_json::json!(!closed),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_undeclared_name_suggests_the_declared_one() {
+    let mut value = minimal();
+    value.groups = vec![LightGroup {
+        name: "room".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    value.pages[0].light_groups = vec!["rooom".to_owned()];
+    value.lights[0].group = Some("rooms".to_owned());
+    value.direction = Some(DirectionSpec {
+        lights: vec!["Key".to_owned()],
+        weighting: "luminance".to_owned(),
+        size: None,
+        range_cut: true,
+    });
+    for needle in [
+        "page demo names group rooom, which is not declared (did you mean room?)",
+        "light key names group rooms, which is not declared (did you mean room?)",
+        "direction names light Key, which is not declared (did you mean key?)",
+    ] {
+        assert_problem(&value, needle);
+    }
+}
+
+#[test]
+fn page_names_are_unique() {
+    let mut value = minimal();
+    value.pages.push(value.pages[0].clone());
+    assert_problem(&value, "page name demo is repeated");
 }
 
 #[test]
@@ -809,4 +994,51 @@ fn a_page_placement_must_be_a_uniformly_scaled_rotation() {
         &value,
         "page demo placement has a scale so large that its squared column length overflows a 32-bit float",
     );
+}
+
+fn panel(width_direction: [f32; 3]) -> BakeDescription {
+    let mut value = minimal();
+    value.lights = vec![Light {
+        kind: LightKind::Area,
+        area: Some([1.2, 0.4]),
+        width_direction: Some(width_direction),
+        ..point_light("panel")
+    }];
+    value
+}
+
+#[test]
+fn an_area_light_states_which_way_its_width_runs() {
+    for width in [[1.0, 0.0, 0.0], [0.0, 0.0, -30.0], [0.1, -1.0, 0.0]] {
+        panel(width).validate().expect("a width across the lamp");
+    }
+    assert_problem(&panel([f32::NAN, 0.0, 0.0]), "a non-finite widthDirection");
+    assert_problem(&panel([0.0; 3]), "a widthDirection of no length");
+    // A lamp without a direction points down.
+    for width in [[0.0, -1.0, 0.0], [0.0, 2.0, 0.0], [1e-3, -1.0, 0.0]] {
+        assert_problem(&panel(width), "a widthDirection along its direction");
+    }
+    let mut value = panel([1.0, 0.0, 0.0]);
+    value.lights[0].direction = Some([-3.0, 0.0, 0.0]);
+    assert_problem(&value, "a widthDirection along its direction");
+}
+
+#[test]
+fn only_an_area_light_takes_a_width_direction() {
+    let mut value = minimal();
+    value.lights[0].width_direction = Some([1.0, 0.0, 0.0]);
+    assert_problem(&value, "which only an area light takes");
+}
+
+#[test]
+fn the_width_direction_keeps_its_name_in_the_file() {
+    let written = serde_json::to_value(panel([0.0, 0.0, 1.0])).expect("write");
+    assert_eq!(
+        written["lights"][0]["widthDirection"],
+        serde_json::json!([0.0, 0.0, 1.0])
+    );
+    let read: BakeDescription = serde_json::from_value(written).expect("read");
+    assert_eq!(read.lights[0].width_direction, Some([0.0, 0.0, 1.0]));
+    let plain = serde_json::to_value(minimal()).expect("write");
+    assert!(plain["lights"][0].get("widthDirection").is_none());
 }

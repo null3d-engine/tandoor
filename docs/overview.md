@@ -30,14 +30,16 @@ Metals are lit by the engine's live reflection probe, not the baked map.
 
 ## Why tandoor
 
-- **Measured speed on the public demo fixture.** The [performance
-  page](reference/performance.md#compare-with-blender) records the measured
-  wall times for tandoor and Blender Cycles on the same public scene and
-  settings, with the device, build, warm-up, median, range, rays per second and
-  observed load.
+- **33.7 times faster than Blender.** On the earlier demo scene (fixture
+  4083f1ff), before the daylight change, the same bake took 17 min 27 s in
+  Blender on the CPU and 31.1 s in tandoor on the GPU of a shared Apple M3 Max,
+  on 12 December 2026. The [performance
+  page](reference/performance.md#compare-with-blender) records the settings,
+  runs and load readings.
 - **Parity with a defined meaning.** tandoor follows Cycles' light-mapping
   model and is measured against it; [parity status](concepts/parity.md) states
-  the gate result and the bars that remain reference-limited or unassessed.
+  the gate result, its open items and the bars that remain reference-limited or
+  unassessed.
 - **One run per lighting state, not one bake per light.** The direct light, the
   diffuse bounces and the direction map are built in one run for each lighting
   state; there is no bake per light.

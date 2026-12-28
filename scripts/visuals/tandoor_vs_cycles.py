@@ -35,7 +35,8 @@ tooling commit.
 The script records every command, the machine, the inputs, the settings, the
 device and build, each run's gate readings and times, and the ratio in
 ``scripts/visuals/tandoor-vs-cycles.measurements.json``. A dirty working tree
-is recorded clearly. A timed tandoor run whose ambient load rises above the
+is recorded clearly. The Cycles settings come from ``bake_cycles.py``, so both
+programs get the same indirect clamp. A timed tandoor run whose ambient load rises above the
 quiet gate is kept in the record, marked excluded, and replaced; if the quiet
 window cannot produce every timed run, the script writes the attempted runs'
 gate readings to ``tandoor-runs/gate-failure-*.json`` under the output folder,
@@ -54,6 +55,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import benchmark_common as common
+from bake_cycles import cycles_settings
 from benchmark_common import (
     COMPARE_FORMAT,
     COMPARE_SCHEMA_VERSION,
@@ -92,6 +94,9 @@ OUTPUT = ROOT / "out" / "visuals"
 MEASUREMENTS = ROOT / "scripts" / "visuals" / "tandoor-vs-cycles.measurements.json"
 GENERATED_BY = "scripts/visuals/tandoor_vs_cycles.py"
 
+# Tandoor and Cycles both multiply the clamp by this to get the channel-sum limit.
+CLAMP_L1_PER_SCENE_VALUE = 3.0
+
 
 def fail(message: str) -> None:
     print(f"tandoor_vs_cycles: {message}", file=sys.stderr)
@@ -125,6 +130,33 @@ def clean_cycles_report(report: dict, out_root: Path) -> dict:
     return cleaned
 
 
+def clamp_record(scene_value: float, cycles_value: Optional[float]) -> dict:
+    """The clamp of each program, as a scene value and as a channel-sum limit.
+
+    The Cycles value is None until the Cycles stage has run.
+    """
+    if cycles_value is not None and not common._close(cycles_value, scene_value):
+        raise MeasureError(
+            f"Cycles used an indirect clamp of {cycles_value}, "
+            f"not the description's {scene_value}"
+        )
+    return {
+        "tandoorL1": round(scene_value * CLAMP_L1_PER_SCENE_VALUE, 6),
+        "cyclesUi": cycles_value,
+        "cyclesStoredL1": (
+            None
+            if cycles_value is None
+            else round(cycles_value * CLAMP_L1_PER_SCENE_VALUE, 6)
+        ),
+        "note": (
+            "Both programs limit a contribution's channel sum to three times the "
+            "scene value, and zero turns the limit off. Cycles limits the "
+            "contribution with the baked surface's colour in it and tandoor "
+            "without it, so a value above zero removes different light."
+        ),
+    }
+
+
 def build_compare_settings(
     *,
     base_settings: dict,
@@ -136,44 +168,19 @@ def build_compare_settings(
     """Build the comparison settings block from the stamped and Cycles data."""
     settings = dict(base_settings)
     settings["sampleOverride"] = None
-    if cycles_report is not None:
-        cycles_ui = cycles_report.get("indirectClampCycles")
-        if isinstance(cycles_ui, (int, float)) and not isinstance(
-            cycles_ui, bool
-        ):
-            cycles_ui_value = float(cycles_ui)
-            cycles_stored = round(cycles_ui_value * 3.0, 6)
-        else:
-            cycles_ui_value = None
-            cycles_stored = None
-        clamp = {
-            "tandoorL1": description_clamp,
-            "cyclesUi": cycles_ui_value,
-            "cyclesStoredL1": cycles_stored,
-            "note": (
-                "The description's clamp is the L1 sum; Cycles shows one "
-                "third of it, because Cycles stores three times the UI value."
-            ),
-        }
-    else:
-        clamp = {
-            "tandoorL1": description_clamp,
-            "cyclesUi": None,
-            "cyclesStoredL1": None,
-            "note": (
-                "The Cycles clamp is filled from the Cycles report when that "
-                "stage runs."
-            ),
-        }
-    settings["clamp"] = clamp
+    planned = cycles_settings(base_settings)
+    settings["clamp"] = clamp_record(
+        description_clamp,
+        None if cycles_report is None else cycles_report["indirectClampCycles"],
+    )
     settings["cycles"] = {
-        "device": "CPU",
-        "maxBounces": base_settings["bounces"],
-        "diffuseBounces": base_settings["diffuseBounces"],
-        "glossyBounces": base_settings["glossyBounces"],
-        "transmissionBounces": 0,
-        "adaptiveSampling": False,
-        "clampIndirect": description_clamp / 3.0,
+        "device": planned["device"],
+        "maxBounces": planned["max_bounces"],
+        "diffuseBounces": planned["diffuse_bounces"],
+        "glossyBounces": planned["glossy_bounces"],
+        "transmissionBounces": planned["transmission_bounces"],
+        "adaptiveSampling": planned["use_adaptive_sampling"],
+        "clampIndirect": planned["sample_clamp_indirect"],
         "passes": [
             "indirect: every light, no direct",
             "direct: the direct-indirect group only",
@@ -233,7 +240,7 @@ def compare_notes(dirty: bool) -> List[str]:
         "The machine is shared; the load gate readings are recorded per run, and a failed gate refuses the record.",
         "The working tree state is recorded in inputs.tree; the demo scene and bake description hashes are the measured inputs.",
         "Cycles has no area light in glTF, so the bake script rebuilds every light from the description.",
-        "The clamp pair is recorded in settings.clamp; Cycles stores three times the UI value.",
+        "The clamp pair is recorded in settings.clamp; both programs limit the channel sum to three times the scene value.",
         "<out> in a command stands for the output folder chosen when the record was made.",
     ]
     if dirty:
@@ -573,7 +580,7 @@ def self_test() -> None:
         "glossyBounces": 8,
         "seed": 1,
         "indirectClamp": 1.0,
-        "indirectClampCycles": 0.3333333432674408,
+        "indirectClampCycles": 1.0,
         "uvSets": ["UVMap.001"],
         "targets": 36,
         "materials": 11,
@@ -631,8 +638,21 @@ def self_test() -> None:
         trace_mode="hardware",
         description_clamp=1.0,
     )
-    assert settings_final["clamp"]["cyclesStoredL1"] == 1.0
-    assert abs(settings_final["clamp"]["cyclesUi"] - 0.3333333432674408) < 1e-9
+    record = settings_final["clamp"]
+    assert record["cyclesUi"] == 1.0
+    assert record["tandoorL1"] == record["cyclesStoredL1"] == 3.0
+    assert settings_final["cycles"]["clampIndirect"] == 1.0
+    assert settings_final["cycles"]["transmissionBounces"] == 8
+    off = clamp_record(0.0, 0.0)
+    assert off["tandoorL1"] == off["cyclesStoredL1"] == 0.0
+    # Blender stores the value as a float32.
+    assert clamp_record(0.1, 0.10000000149011612)["cyclesStoredL1"] == 0.3
+    try:
+        clamp_record(1.0, 1.0 / 3.0)
+    except MeasureError as error:
+        assert "indirect clamp" in str(error), error
+    else:
+        raise AssertionError("a Cycles run at another clamp was accepted")
 
     tandoor_block = build_tandoor_block(runs, "tandoor-runs/run-1/demo.exr")
     ratio = build_ratio(tandoor_block, cleaned)

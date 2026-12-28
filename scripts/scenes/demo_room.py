@@ -7,6 +7,9 @@ Run it with Blender 5.3 or newer, headless:
 It writes `demo-room.glb`, `demo-room.bake.json`, a 4096-page variant of the
 same description, the textures the materials use, and a short README.
 
+`--self-test` checks, without Blender, that the committed descriptions carry the
+pages, groups and settings that this script writes.
+
 The scene is a material and lighting testbed:
 
 - matte plaster and cloth, textured oak with a normal map;
@@ -27,13 +30,20 @@ import struct
 import sys
 import zlib
 
-import bpy
-import numpy as np
-from mathutils import Vector
+try:
+    import bpy
+    import numpy as np
+    from mathutils import Vector
+except ModuleNotFoundError:
+    # The self-test runs without Blender; a build needs all three.
+    bpy = None
 
 ROOM_CUTS = 96
 FURNITURE_CUTS = 8
 PAGE_SIZE = 2048
+SCENE_FILE = "demo-room.glb"
+# Each description and its page side.
+DESCRIPTIONS = {"demo-room.bake.json": PAGE_SIZE, "demo-room-4096.bake.json": 4096}
 TEXTURE_SIZE = 256
 TEXTURE_DIR = "textures"
 
@@ -1071,8 +1081,10 @@ def light_record(obj):
         record["position"] = yup(obj.location)
     if kind == "area":
         record["area"] = [round(float(data.size), 6), round(float(data.size_y), 6)]
-        forward = obj.matrix_world.to_quaternion() @ Vector((0.0, 0.0, -1.0))
-        record["direction"] = yup(forward)
+        rotation = obj.matrix_world.to_quaternion()
+        record["direction"] = yup(rotation @ Vector((0.0, 0.0, -1.0)))
+        # The width runs along the lamp's own x axis.
+        record["widthDirection"] = yup(rotation @ Vector((1.0, 0.0, 0.0)))
     if kind == "spot":
         forward = obj.matrix_world.to_quaternion() @ Vector((0.0, 0.0, -1.0))
         record["target"] = yup(obj.location + forward)
@@ -1109,8 +1121,9 @@ def description(scene_file, size, targets, blockers, lights):
             "bounces": 10,
             "diffuseBounces": 8,
             "specularTransport": True,
+            "premultiplyAlpha": False,
             "glossyBounces": 8,
-            "indirectClamp": 1.0,
+            "indirectClamp": 0.0,
             "seed": 1,
             "gain": 1.0,
             "denoise": False,
@@ -1124,7 +1137,35 @@ def description(scene_file, size, targets, blockers, lights):
     }
 
 
+def self_test():
+    fixtures = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "../../fixtures/demo"
+    )
+    for name, size in DESCRIPTIONS.items():
+        with open(os.path.join(fixtures, name), encoding="utf-8") as handle:
+            committed = json.load(handle)
+        page = committed["pages"][0]
+        written = description(SCENE_FILE, size, page["targets"], page["blockers"], [])
+        # Only Blender can build the lights, so their records are not compared.
+        written["lights"] = committed["lights"]
+        for light in committed["lights"]:
+            if light["kind"] == "area" and "widthDirection" not in light:
+                raise SystemExit(f"{name}: {light['name']} does not state its roll")
+        for key in written.keys() | committed.keys():
+            if written.get(key) != committed.get(key):
+                raise SystemExit(
+                    f"{name}: {key} differs from what this script writes: "
+                    f"{committed.get(key)} against {written.get(key)}"
+                )
+    print("self-test passed")
+
+
 def main():
+    if "--self-test" in sys.argv:
+        self_test()
+        return
+    if bpy is None:
+        raise SystemExit("run this script with Blender, or with --self-test")
     output = parse_args()
     os.makedirs(output, exist_ok=True)
     clear_scene()
@@ -1133,9 +1174,8 @@ def main():
     pack_atlas(targets)
     lights = build_lights()
 
-    scene_file = "demo-room.glb"
     bpy.ops.export_scene.gltf(
-        filepath=os.path.join(output, scene_file),
+        filepath=os.path.join(output, SCENE_FILE),
         export_format="GLB",
         use_selection=False,
         export_apply=True,
@@ -1149,8 +1189,8 @@ def main():
 
     target_names = sorted(obj.name for obj in targets)
     blocker_names = sorted(obj.name for obj in blockers)
-    for size, name in ((PAGE_SIZE, "demo-room.bake.json"), (4096, "demo-room-4096.bake.json")):
-        document = description(scene_file, size, target_names, blocker_names, lights)
+    for name, size in DESCRIPTIONS.items():
+        document = description(SCENE_FILE, size, target_names, blocker_names, lights)
         with open(os.path.join(output, name), "w", encoding="utf-8") as handle:
             json.dump(document, handle, indent="\t")
             handle.write("\n")

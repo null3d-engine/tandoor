@@ -612,15 +612,22 @@ impl MicrofacetBsdf {
         let inv_len_h = safe_divide(1.0, length(h));
         h = scale(h, inv_len_h);
         let cos_hi = dot(h, wi);
+        let cos_ho = dot(h, wo);
+        let cos_nh = dot(n, h);
+        // A microfacet refracts light only from its front to its back, and only
+        // one whose front looks out of the surface is seen. Snell's law gives a
+        // half vector for any other pair too, but no sample ever takes it.
+        if is_transmission && (cos_hi * cos_ho >= 0.0 || cos_hi * cos_nh <= 0.0) {
+            return ([0.0; 3], 0.0);
+        }
         let (coeff, _) = self.microfacet_fresnel(cos_hi);
         if coeff.is_zero() {
             return ([0.0; 3], 0.0);
         }
-        let cos_nh = dot(n, h);
         let (distribution, lambda_i, lambda_o) = if self.alpha_x == self.alpha_y {
             let alpha2 = self.alpha_x * self.alpha_y;
             (
-                ggx_distribution(alpha2, cos_nh),
+                ggx_distribution(n, h, alpha2),
                 ggx_lambda(alpha2, cos_ni),
                 ggx_lambda(alpha2, cos_no),
             )
@@ -641,7 +648,7 @@ impl MicrofacetBsdf {
         let common = distribution / cos_ni
             * if is_transmission {
                 safe_divide(
-                    (self.ior * inv_len_h).powi(2) * (cos_hi * dot(h, wo)).abs(),
+                    (self.ior * inv_len_h).powi(2) * (cos_hi * cos_ho).abs(),
                     1.0,
                 )
             } else {
@@ -739,14 +746,12 @@ impl MicrofacetBsdf {
             eval = scale(eval, 1e6);
             pdf *= 1e6;
         } else {
-            let (distribution, lambda_i, lambda_o, cos_nh) = if alpha_x == alpha_y {
+            let (distribution, lambda_i, lambda_o) = if alpha_x == alpha_y {
                 let alpha2 = alpha_x * alpha_y;
-                let cos_nh = local_h[2];
                 (
-                    ggx_distribution(alpha2, cos_nh),
+                    ggx_distribution([0.0, 0.0, 1.0], local_h, alpha2),
                     ggx_lambda(alpha2, cos_ni),
                     ggx_lambda(alpha2, cos_no),
-                    cos_nh,
                 )
             } else {
                 let local_o = [dot(x_axis, wo), dot(y_axis, wo), cos_no];
@@ -754,10 +759,8 @@ impl MicrofacetBsdf {
                     ggx_aniso_distribution(alpha_x, alpha_y, local_h),
                     ggx_aniso_lambda(alpha_x, alpha_y, local_i),
                     ggx_aniso_lambda(alpha_x, alpha_y, local_o),
-                    local_h[2],
                 )
             };
-            let _ = cos_nh;
             let common = if do_refract {
                 let cos_ho = cos_ho_opt.unwrap_or(0.0);
                 distribution / cos_ni * (cos_hi * cos_ho).abs()
@@ -882,24 +885,27 @@ fn ggx_metal_or_dielectric_interpolation(rough: f32, cos_ni: f32, ior: f32, meta
     }
 }
 
-pub fn ggx_distribution(alpha2: f32, cos_nh: f32) -> f32 {
-    let cos2 = (cos_nh * cos_nh).min(1.0);
-    let denominator = (1.0 - cos2) + alpha2 * cos2;
+/// The GGX normal distribution at one half vector.
+///
+/// The squared sine comes from the cross product. `1 - cosine^2` is the same
+/// number, but on a smooth surface it is all rounding.
+pub fn ggx_distribution(normal: [f32; 3], half: [f32; 3], alpha2: f32) -> f32 {
+    let cosine = dot(normal, half);
+    let across = cross(normal, half);
+    let denominator = cosine * cosine * alpha2 + dot(across, across);
     alpha2 / (PI * denominator * denominator)
 }
 
+/// The Smith term of one direction, on either side of the surface: a refracted
+/// ray leaves below it, and the squared cosine gives both sides one value.
 fn ggx_lambda(alpha2: f32, cos_n: f32) -> f32 {
-    if cos_n <= 0.0 {
-        return f32::INFINITY;
-    }
     let tan2 = (1.0 / (cos_n * cos_n) - 1.0).max(0.0);
     0.5 * ((1.0 + alpha2 * tan2).sqrt() - 1.0)
 }
 
+/// The Smith term of one direction for two roughnesses, on either side of the
+/// surface.
 fn ggx_aniso_lambda(alpha_x: f32, alpha_y: f32, view: [f32; 3]) -> f32 {
-    if view[2] <= 0.0 {
-        return f32::INFINITY;
-    }
     let sqr_alpha_tan_n =
         ((alpha_x * view[0]).powi(2) + (alpha_y * view[1]).powi(2)) / (view[2] * view[2]);
     0.5 * ((1.0 + sqr_alpha_tan_n).sqrt() - 1.0)
@@ -907,9 +913,7 @@ fn ggx_aniso_lambda(alpha_x: f32, alpha_y: f32, view: [f32; 3]) -> f32 {
 
 fn ggx_aniso_distribution(alpha_x: f32, alpha_y: f32, local_h: [f32; 3]) -> f32 {
     let h = [local_h[0] / alpha_x, local_h[1] / alpha_y, local_h[2]];
-    let cos2 = h[2] * h[2];
     let len_sq = h[0] * h[0] + h[1] * h[1] + h[2] * h[2];
-    let _ = cos2;
     M_1_PI / (alpha_x * alpha_y * len_sq * len_sq)
 }
 

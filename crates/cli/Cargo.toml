@@ -15,11 +15,12 @@ name = "tandoor"
 path = "src/main.rs"
 
 [dependencies]
-anyhow.workspace = true
 clap.workspace = true
 ctrlc = "3"
+serde.workspace = true
+serde_json.workspace = true
 tandoor.workspace = true
 
 [dev-dependencies]
 exr.workspace = true
-serde_json.workspace = true
+tandoor-gpu.workspace = true

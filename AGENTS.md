@@ -41,7 +41,7 @@ maintainer guides under [`.dev/`](.dev/README.md).
    CLI may be a pinned dev dependency for the encode round-trip test only.
 9. **Exactness has a definition.** Not byte equality with Cycles: no systematic
    bias, the same encoded file through the pinned encoder, and the reference
-   frames. See the parity guide in `docs/`.
+   frames. See [D-0011](docs/decisions/0011-parity-first.md).
 10. **Keep the bake deterministic.** The same inputs, seed and GPU give the same
     EXR. Never split one texel's samples across threads.
 11. **Close fundamental gaps.** When an error comes from a fundamental gap in

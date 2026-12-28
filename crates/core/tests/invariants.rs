@@ -556,6 +556,7 @@ fn point_light(name: &str, position: [f32; 3], watts: f32) -> Light {
         range: None,
         cast_shadows: true,
         area: None,
+        width_direction: None,
     }
 }
 

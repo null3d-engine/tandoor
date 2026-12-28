@@ -18,13 +18,17 @@ A bake reads two inputs:
   which lights are bake-only, the light groups, the direction set and the
   settings.
 
-The repository's demo scene is a complete pair:
+The repository's demo scene is a complete pair. [Build the
+command](install.md), then check the pair from the repository's root:
 
 ```sh
 tandoor validate fixtures/demo/demo-room.bake.json
 ```
 
-It prints the page, light and group counts.
+It reads the scene, checks each page as the bake will, and prints the page, light
+and group counts. It needs no GPU. A `warning:` line names something that the
+light map lacks. The demo gives six: three for normal maps, which the bake does
+not read, and three for full metals, whose texels store zero.
 
 ## The commands
 
@@ -32,10 +36,18 @@ It prints the page, light and group counts.
 tandoor bake fixtures/demo/demo-room.glb fixtures/demo/demo-room.bake.json --out out/
 ```
 
-The bake writes one linear EXR for the page, a direction EXR when the page asks
-for one, and a manifest. Validity masks are not written. The EXR and the
-manifest are the interface; a consumer reads them directly or through its
-encoder.
+The bake uses hardware ray queries. Add `--software` on a GPU without them, and
+`--samples 16` for a quick, noisy first map.
+
+It writes two files, both named after the page `demo`:
+
+- `out/demo.exr`, the linear light map;
+- `out/demo.manifest.json`, the [manifest](../reference/manifest.md): what was
+  baked, with which settings, and what the checks found.
+
+A description that asks for a direction map adds `out/demo-direction.exr`.
+Validity masks are not written. The EXR and the manifest are the interface; a
+consumer reads them directly or through its encoder.
 
 One consumer's encoder, Null3D's, turns them into its light-map file:
 
@@ -43,6 +55,10 @@ One consumer's encoder, Null3D's, turns them into its light-map file:
 bunx @null3d/cli@0.2.11 assets lightmap encode out/demo.exr out/demo.json \
   --gltf fixtures/demo/demo-room.glb
 ```
+
+`out/demo.exr` is the encoder's input. `out/demo.json` is the file that the
+encoder writes for its own loader, with `out/demo-radiance.bin` beside it; it is
+not the bake's manifest.
 
 That encoder fills the space outside the charts with zero and normalises the
 atlas; its loader pads the chart at load. Another consumer may read the EXR and

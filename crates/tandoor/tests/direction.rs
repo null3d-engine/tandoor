@@ -10,7 +10,8 @@ use tandoor::{
     TraceMode, bake as run_bake, devices,
 };
 use tandoor_core::bake::{
-    BakeDescription, DirectionSpec, Light, LightKind, Page, SCHEMA_VERSION, SceneRef, Settings,
+    BakeDescription, DirectionSpec, Light, LightKind, MaterialOverride, Page, SCHEMA_VERSION,
+    SceneRef, Settings,
 };
 use tandoor_core::direction::{DirectionLight, direction_sum, lights_for, unit_or_zero};
 
@@ -461,7 +462,8 @@ fn the_default_size_is_half_the_shipped_page() {
     let direction = report.direction.as_ref().expect("a direction map");
     assert_eq!((direction.width, direction.height), (16, 16));
 
-    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let manifest =
+        std::fs::read_to_string(output.join("analytic.manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(value["direction"]["size"], 16);
     assert_eq!(value["direction"]["rangeCut"], true);
@@ -498,7 +500,8 @@ fn a_direction_file_path_is_kept() {
         Some(named.clone())
     );
     assert!(named.is_file());
-    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let manifest =
+        std::fs::read_to_string(output.join("analytic.manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(value["direction"]["file"], "custom-vectors.exr");
     assert_eq!(value["outputs"][1]["file"], "custom-vectors.exr");
@@ -561,6 +564,7 @@ fn blocked_light(name: &str, position: [f32; 3], cast_shadows: bool) -> Light {
         range: None,
         cast_shadows,
         area: None,
+        width_direction: None,
     }
 }
 
@@ -828,6 +832,81 @@ fn bake_blocked_with(scene: &BlockedScene, tag: &str, software: bool) -> Vec<[f3
     read_direction(&path, 32, 32)
 }
 
+/// A page that emissive surfaces alone light needs no lamp. The direction map
+/// holds lamp directions, so it is zero there.
+#[test]
+fn an_emissive_surface_lights_a_page_without_a_lamp() {
+    if skip() {
+        return;
+    }
+    let mut scene = blocked_scene(1.0, Vec::new(), "emission-only");
+    let write = |description: &BakeDescription| {
+        let text = serde_json::to_string(description).expect("json");
+        std::fs::write(&scene.bake, text).expect("write");
+    };
+    let description = &mut scene.description;
+    description.settings.samples = 64;
+    description.settings.bounces = 1;
+    description.settings.diffuse_bounces = 1;
+    write(description);
+    let output = temp_dir("emission-only-out");
+    let mut options = options(&scene.bake, &output, true);
+    options.scene = scene.gltf.clone();
+    options.samples = None;
+    let refused = |options: &BakeOptions| {
+        let error = run_bake(options, &CancellationToken::new(), |_| {}).expect_err("a dark page");
+        assert!(
+            matches!(&error, BakeError::NoLights { page } if page == "blocked"),
+            "{error}"
+        );
+    };
+    refused(&options);
+
+    description.materials.insert(
+        "barrier".to_owned(),
+        MaterialOverride {
+            emissive: Some([1.0, 0.5, 0.25]),
+            emission_strength: Some(4.0),
+            ..MaterialOverride::default()
+        },
+    );
+    // Without a diffuse bounce no texel sees the emission.
+    description.settings.diffuse_bounces = 0;
+    write(description);
+    refused(&options);
+
+    description.settings.diffuse_bounces = 1;
+    write(description);
+    let hardware = devices().iter().any(|device| device.ray_query);
+    if !hardware {
+        tandoor_gpu::skip_without_ray_queries("the emission-only bake on the hardware path");
+    }
+    for software in std::iter::once(true).chain(hardware.then_some(false)) {
+        options.software = software;
+        let report =
+            run_bake(&options, &CancellationToken::new(), |_| {}).expect("the emission-only bake");
+        let files = report.output.as_ref().expect("the files");
+        let radiance = read_direction(&files.radiance, 32, 32);
+        for channel in 0..3 {
+            let mean: f32 = radiance.iter().map(|texel| texel[channel]).sum::<f32>() / 1024.0;
+            let emission = 4.0 / (1 << channel) as f32;
+            assert!(
+                mean > 0.05 * emission && mean < emission,
+                "channel {channel}: {mean}"
+            );
+        }
+        let direction = report.direction.as_ref().expect("a direction map");
+        assert!(direction.lights.is_empty());
+        assert_eq!(direction.zero_vectors, 32 * 32);
+        let map = files.direction.as_ref().expect("the direction file");
+        assert!(
+            read_direction(map, 32, 32)
+                .iter()
+                .all(|texel| *texel == [0.0; 3])
+        );
+    }
+}
+
 /// The CPU model's map for a description, given the direction visibility.
 fn expected_blocked(
     description: &BakeDescription,
@@ -890,6 +969,36 @@ fn a_shadowless_light_behind_a_blocker_still_contributes() {
                 "texel {texel} axis {axis}: {actual:?} against {expected:?}"
             );
         }
+    }
+}
+
+/// The direction map holds where a target's light comes from, so the target's
+/// own alpha and the setting that stores it leave the map alone.
+#[test]
+fn a_targets_own_alpha_leaves_its_directions_alone() {
+    if skip() {
+        return;
+    }
+    let lights = vec![
+        blocked_light("behind", [0.0, 3.0, 0.0], true),
+        blocked_light("clear", [3.0, 2.0, 0.0], true),
+    ];
+    let mut scene = blocked_scene(0.5, lights, "own-alpha");
+    let expected = bake_blocked(&scene, "own-alpha-opaque-out");
+    assert!(expected.iter().any(|value| *value != [0.0; 3]));
+
+    let text = std::fs::read_to_string(&scene.gltf).expect("the glTF");
+    let mut document: serde_json::Value = serde_json::from_str(&text).expect("glTF JSON");
+    let floor = &mut document["materials"][0];
+    floor["alphaMode"] = "BLEND".into();
+    floor["pbrMetallicRoughness"]["baseColorFactor"][3] = 0.4.into();
+    std::fs::write(&scene.gltf, document.to_string()).expect("write the glTF");
+    for premultiply in [false, true] {
+        scene.description.settings.premultiply_alpha = premultiply;
+        let text = serde_json::to_string(&scene.description).expect("json");
+        std::fs::write(&scene.bake, text).expect("write");
+        let stored = bake_blocked(&scene, &format!("own-alpha-{premultiply}-out"));
+        assert_eq!(stored, expected, "premultiplyAlpha {premultiply}");
     }
 }
 
@@ -1071,7 +1180,8 @@ fn an_empty_direction_set_uses_the_pages_rig() {
         vec!["lamp"],
         "the page's rig, not the whole description"
     );
-    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let manifest =
+        std::fs::read_to_string(output.join("analytic.manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(value["direction"]["lights"], serde_json::json!(["lamp"]));
 
@@ -1520,7 +1630,8 @@ fn the_zero_share_counts_chart_texels() {
     assert_eq!(direction.zero_share, 1.0);
     assert!(direction.zero_share <= 1.0);
 
-    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let paths = report.output.expect("the written files");
+    let manifest = std::fs::read_to_string(paths.manifest).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(
         value["direction"]["zeroVectors"],

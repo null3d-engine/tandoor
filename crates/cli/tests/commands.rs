@@ -80,11 +80,6 @@ fn devices_lists_the_adapters_or_says_there_are_none() {
     );
 }
 
-/// True when the run requires a GPU adapter.
-fn gpu_required() -> bool {
-    std::env::var("TANDOOR_GPU_REQUIRED").is_ok_and(|value| value == "1")
-}
-
 /// True when the error names an environment that has no usable device.
 fn no_device(stderr: &str) -> bool {
     [
@@ -117,16 +112,10 @@ fn probe() -> (ExitStatus, String, String) {
 fn probe_traces_the_analytic_fixture() {
     let (status, stdout, stderr) = probe();
     if !status.success() {
-        // CI without a device skips the GPU tests; name that rather than fail.
         assert!(
-            no_device(&stderr),
+            skipped_for_no_device(&stderr, "the probe"),
             "the probe failed for another reason: {stderr}"
         );
-        assert!(
-            !gpu_required(),
-            "TANDOOR_GPU_REQUIRED=1 but the probe has no adapter: {stderr}"
-        );
-        eprintln!("skipping the probe: no usable GPU adapter is available");
         return;
     }
     assert_eq!(status.code(), Some(0));
@@ -159,22 +148,18 @@ fn probe_writes_the_radiance_and_the_manifest() {
     );
     if !status.success() {
         assert!(
-            no_device(&stderr),
+            skipped_for_no_device(&stderr, "the written output"),
             "the probe failed for another reason: {stderr}"
         );
-        assert!(
-            !gpu_required(),
-            "TANDOOR_GPU_REQUIRED=1 but the probe has no adapter: {stderr}"
-        );
-        eprintln!("skipping the written output: no usable GPU adapter is available");
         return;
     }
 
     assert_eq!(status.code(), Some(0));
     assert!(stdout.contains("wrote "), "{stdout}");
     assert!(folder.join("analytic.exr").is_file());
-    assert!(folder.join("manifest.json").is_file());
-    let manifest = std::fs::read_to_string(folder.join("manifest.json")).expect("manifest");
+    assert!(folder.join("analytic.manifest.json").is_file());
+    let manifest =
+        std::fs::read_to_string(folder.join("analytic.manifest.json")).expect("manifest");
     assert!(manifest.contains("\"mode\": \"software\""), "{manifest}");
     assert!(manifest.contains("\"name\": \"analytic\""), "{manifest}");
 
@@ -189,14 +174,9 @@ fn probe_writes_the_footprint_distance_table() {
         output(probe_command().arg("--footprint-distance").arg(&distance));
     if !status.success() {
         assert!(
-            no_device(&stderr),
+            skipped_for_no_device(&stderr, "the footprint distance"),
             "the probe failed for another reason: {stderr}"
         );
-        assert!(
-            !gpu_required(),
-            "TANDOOR_GPU_REQUIRED=1 but the probe has no adapter: {stderr}"
-        );
-        eprintln!("skipping the footprint distance: no usable GPU adapter is available");
         return;
     }
 
@@ -217,6 +197,24 @@ fn probe_writes_the_footprint_distance_table() {
 }
 
 #[test]
+fn probe_keeps_another_pages_file_from_its_table() {
+    let folder = temp_folder("probe-table-owner");
+    std::fs::create_dir_all(&folder).expect("create the folder");
+    let kept = folder.join("kitchen.exr");
+    std::fs::write(&kept, b"kept").expect("the kitchen's file");
+    std::fs::write(
+        folder.join("kitchen.manifest.json"),
+        r#"{"format":"tandoor.manifest","page":{"name":"kitchen"},"outputs":[{"file":"kitchen.exr"}]}"#,
+    )
+    .expect("the kitchen's manifest");
+    let (status, _stdout, stderr) = output(probe_command().arg("--footprint-distance").arg(&kept));
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("belongs to page kitchen"), "{stderr}");
+    assert_eq!(std::fs::read(&kept).expect("the file"), b"kept");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
 fn smoke_reports_a_hit_or_skips_without_ray_queries() {
     let (status, stdout, stderr) = output(tandoor().arg("smoke"));
     if status.success() {
@@ -224,18 +222,9 @@ fn smoke_reports_a_hit_or_skips_without_ray_queries() {
         assert!(stdout.contains("hit="), "the report is {stdout:?}");
     } else {
         assert!(
-            no_device(&stderr) || stderr.contains("ray queries"),
+            skipped_for_no_device(&stderr, "the smoke test"),
             "the smoke test failed for another reason: {stderr}"
         );
-        // A runner may have an adapter without ray tracing. That skip stands
-        // even when a GPU is required; the software path is enforced above.
-        let ray_query_missing =
-            stderr.contains("EXPERIMENTAL_RAY_QUERY") || stderr.contains("ray queries");
-        assert!(
-            ray_query_missing || !gpu_required(),
-            "TANDOOR_GPU_REQUIRED=1 but the smoke test has no device: {stderr}"
-        );
-        eprintln!("skipping the smoke test: no adapter with ray queries");
     }
 }
 
@@ -320,17 +309,23 @@ fn analytic() -> PathBuf {
     fixtures().join("analytic")
 }
 
-/// True when the run failed only because the machine has no usable GPU.
+/// True when the run failed only because the machine lacks the device it needs.
+///
+/// An adapter without ray queries and a machine without an adapter are separate
+/// skips, so each fails under its own requirement.
 fn skipped_for_no_device(stderr: &str, test: &str) -> bool {
-    if !no_device(stderr) {
-        return false;
+    if ["ray queries", "EXPERIMENTAL_RAY_QUERY"]
+        .iter()
+        .any(|needle| stderr.contains(needle))
+    {
+        tandoor_gpu::skip_without_ray_query_device(format!("{test}: {stderr}"));
+        return true;
     }
-    assert!(
-        !gpu_required(),
-        "TANDOOR_GPU_REQUIRED=1 but {test} has no adapter: {stderr}"
-    );
-    eprintln!("skipping {test}: no usable GPU adapter is available");
-    true
+    if no_device(stderr) {
+        tandoor_gpu::skip_without_adapter(format!("{test}: {stderr}"));
+        return true;
+    }
+    false
 }
 
 /// A bake command for the analytic fixture.
@@ -381,8 +376,9 @@ fn bake_runs_the_analytic_fixture_and_writes_both_files() {
     }
     assert!(stdout.contains("100.0%) after"), "{stdout}");
     assert!(folder.join("analytic.exr").is_file(), "{stdout}");
-    assert!(folder.join("manifest.json").is_file(), "{stdout}");
-    let manifest = std::fs::read_to_string(folder.join("manifest.json")).expect("manifest");
+    assert!(folder.join("analytic.manifest.json").is_file(), "{stdout}");
+    let manifest =
+        std::fs::read_to_string(folder.join("analytic.manifest.json")).expect("manifest");
     assert!(manifest.contains("\"mode\": \"software\""), "{manifest}");
 
     let _ = std::fs::remove_dir_all(&folder);
@@ -418,7 +414,7 @@ fn bake_writes_an_exr_named_by_the_output() {
     assert_eq!(status.code(), Some(0), "{stderr}");
     assert!(file.is_file(), "the requested file is missing:\n{stdout}");
     assert!(
-        folder.join("manifest.json").is_file(),
+        folder.join("room.manifest.json").is_file(),
         "the manifest is missing:\n{stdout}"
     );
     assert!(
@@ -429,7 +425,8 @@ fn bake_writes_an_exr_named_by_the_output() {
         stdout.contains(&file.display().to_string()),
         "the summary does not name the requested file:\n{stdout}"
     );
-    let manifest = std::fs::read_to_string(folder.join("manifest.json")).expect("the manifest");
+    let manifest =
+        std::fs::read_to_string(folder.join("room.manifest.json")).expect("the manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(value["outputs"][0]["file"], "room.exr", "{manifest}");
 
@@ -463,7 +460,7 @@ fn bake_refuses_an_existing_file_target_without_force() {
 fn bake_refuses_an_existing_folder_target_without_force() {
     let folder = temp_folder("existing-folder");
     std::fs::create_dir_all(&folder).expect("the temp folder");
-    let manifest = folder.join("manifest.json");
+    let manifest = folder.join("analytic.manifest.json");
     std::fs::write(&manifest, b"keep").expect("write the manifest");
 
     let (status, _stdout, stderr) = output(bake_command().arg("--out").arg(&folder));
@@ -486,7 +483,7 @@ fn bake_refuses_when_both_targets_exist() {
     let folder = temp_folder("both-targets");
     std::fs::create_dir_all(&folder).expect("the temp folder");
     let radiance = folder.join("analytic.exr");
-    let manifest = folder.join("manifest.json");
+    let manifest = folder.join("analytic.manifest.json");
     std::fs::write(&radiance, b"keep the radiance").expect("write the radiance");
     std::fs::write(&manifest, b"keep the manifest").expect("write the manifest");
 
@@ -497,7 +494,10 @@ fn bake_refuses_when_both_targets_exist() {
         "the error is {stderr:?}"
     );
     assert!(stderr.contains("analytic.exr"), "the error is {stderr:?}");
-    assert!(stderr.contains("manifest.json"), "the error is {stderr:?}");
+    assert!(
+        stderr.contains("analytic.manifest.json"),
+        "the error is {stderr:?}"
+    );
     assert_eq!(
         std::fs::read(&radiance).expect("read the radiance"),
         b"keep the radiance",
@@ -583,17 +583,12 @@ fn probe_stops_on_sigint_without_output() {
     reader.join().expect("the stdout reader");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    if no_device(&stderr) {
-        assert!(
-            !gpu_required(),
-            "TANDOOR_GPU_REQUIRED=1 but the SIGINT probe has no adapter: {stderr}"
-        );
-        eprintln!("skipping the SIGINT probe: no usable GPU adapter is available");
+    if skipped_for_no_device(&stderr, "the SIGINT probe") {
         return;
     }
     assert_eq!(output.status.code(), Some(1), "the error is {stderr:?}");
     assert!(
-        stderr.contains("the bake was cancelled"),
+        stderr.contains("the run was cancelled"),
         "the error is {stderr:?}"
     );
     assert!(
@@ -601,7 +596,7 @@ fn probe_stops_on_sigint_without_output() {
         "a cancelled probe writes no radiance"
     );
     assert!(
-        !folder.join("manifest.json").exists(),
+        !folder.join("demo.manifest.json").exists(),
         "a cancelled probe writes no manifest"
     );
 }
@@ -629,17 +624,12 @@ fn bake_stops_on_sigint_without_output() {
     reader.join().expect("the stdout reader");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    if no_device(&stderr) {
-        assert!(
-            !gpu_required(),
-            "TANDOOR_GPU_REQUIRED=1 but the SIGINT bake has no adapter: {stderr}"
-        );
-        eprintln!("skipping the SIGINT bake: no usable GPU adapter is available");
+    if skipped_for_no_device(&stderr, "the SIGINT bake") {
         return;
     }
     assert_eq!(output.status.code(), Some(1), "the error is {stderr:?}");
     assert!(
-        stderr.contains("the bake was cancelled"),
+        stderr.contains("the run was cancelled"),
         "the error is {stderr:?}"
     );
     assert!(
@@ -647,7 +637,7 @@ fn bake_stops_on_sigint_without_output() {
         "a cancelled bake writes no radiance"
     );
     assert!(
-        !folder.join("manifest.json").exists(),
+        !folder.join("demo.manifest.json").exists(),
         "a cancelled bake writes no manifest"
     );
 }
@@ -713,7 +703,10 @@ fn bake_sanitises_the_page_name_for_the_folder_output() {
         folder.join("wall-east-1.exr").is_file(),
         "the sanitised stem is missing:\n{stdout}"
     );
-    assert!(folder.join("manifest.json").is_file(), "{stdout}");
+    assert!(
+        folder.join("wall-east-1.manifest.json").is_file(),
+        "{stdout}"
+    );
 
     let _ = std::fs::remove_dir_all(&folder);
 }
@@ -814,7 +807,7 @@ fn direction_description(tag: &str) -> (PathBuf, PathBuf) {
 
 /// The manifest that a direction run wrote.
 fn direction_manifest(output_folder: &Path) -> serde_json::Value {
-    let manifest = std::fs::read_to_string(output_folder.join("manifest.json"))
+    let manifest = std::fs::read_to_string(output_folder.join("analytic.manifest.json"))
         .expect("the manifest is written");
     serde_json::from_str(&manifest).expect("the manifest is JSON")
 }
@@ -986,15 +979,9 @@ fn probe_reports_the_hardware_structures_when_available() {
     );
     if !status.success() {
         assert!(
-            no_device(&stderr) || stderr.contains("ray queries"),
+            skipped_for_no_device(&stderr, "the hardware probe"),
             "the hardware probe failed for another reason: {stderr}"
         );
-        let ray_query_missing = stderr.contains("ray queries");
-        assert!(
-            ray_query_missing || !gpu_required(),
-            "TANDOOR_GPU_REQUIRED=1 but the hardware probe has no device: {stderr}"
-        );
-        eprintln!("skipping the hardware probe: no adapter with ray queries");
         return;
     }
 
@@ -1097,7 +1084,10 @@ fn bake_refuses_an_audit_fault() {
         "the error is {stderr:?}"
     );
     if stderr.contains("failed the input audit") {
-        assert!(stderr.contains("claim"), "the error is {stderr:?}");
+        assert!(
+            stderr.contains("floor_copy (material white) overlap;"),
+            "the error is {stderr:?}"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&folder);
@@ -1186,7 +1176,8 @@ fn bake_row_band_writes_a_full_page_diagnostic_exr_despite_audit_faults() {
     );
     assert!(stdout.contains("audit: diagnostic"), "{stdout}");
 
-    let manifest = std::fs::read_to_string(output_folder.join("manifest.json")).expect("manifest");
+    let manifest =
+        std::fs::read_to_string(output_folder.join("analytic.manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(
         value["rows"],
@@ -1358,7 +1349,8 @@ fn bake_row_band_skips_the_target_chart_coverage_check() {
         panic!("the row-band coverage bake failed: {stderr}");
     }
     assert_eq!(status.code(), Some(0), "{stderr}");
-    let manifest = std::fs::read_to_string(output_folder.join("manifest.json")).expect("manifest");
+    let manifest =
+        std::fs::read_to_string(output_folder.join("analytic.manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(value["rows"]["diagnostic"], true);
     assert_eq!(value["rows"]["tracedStart"], 0);

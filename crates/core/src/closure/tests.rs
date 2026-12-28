@@ -3308,7 +3308,17 @@ fn closure_layers_evaluate_and_sample_every_lobe_kind() {
     assert!(!bssrdf.is_bsdf());
     assert_eq!(bssrdf.eval(wi, wo, ng), ([0.0; 3], 0.0));
     assert!(bssrdf.sample(wi, ng, [0.2, 0.4, 0.6]).is_none());
-    assert!(ggx_distribution(0.25, 1.0) > 0.0);
+    let up = [0.0, 0.0, 1.0];
+    let peak = |length: f32| ggx_distribution(up, [0.0, 0.0, length], 1e-12) * PI * 1e-12;
+    for steps in 0..=4 {
+        let length = 1.0 - steps as f32 * f32::EPSILON / 2.0;
+        close(
+            peak(length),
+            1.0,
+            1e-5,
+            "the peak of a half vector near unit length",
+        );
+    }
     assert!(alpha_is_almost_specular(1e-6, 1e-6));
 }
 
