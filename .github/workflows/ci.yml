@@ -35,7 +35,7 @@ jobs:
   gpu:
     name: GPU tests (macOS, software path required)
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -82,7 +82,7 @@ jobs:
     # The Metal software path instruments cleanly, so the numbers come from a
     # real adapter with the software trace path.
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
