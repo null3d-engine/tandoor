@@ -42,6 +42,9 @@ Each light's range cut is on by default;
 direction tool implements this definition; the parity section below treats it
 as one independent validator.
 
+Emissive surfaces do not build the direction. A page without a lamp, which they
+light alone, stores a zero vector in every texel.
+
 The direction light set is the description's named set when it names one;
 otherwise it is the page's selected rig, in page order after the group filter. A
 named subset is deliberate and independent of the page's light groups: a page

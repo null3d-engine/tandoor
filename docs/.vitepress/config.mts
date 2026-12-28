@@ -23,6 +23,8 @@ const decisions = [
   ["0020-principled-closure-tables", "D-0020: Read the Cycles Principled closure tables from one buffer"],
   ["0021-denoise-direction", "D-0021: Denoise direction after the Phase 2 evaluation"],
   ["0022-public-release", "D-0022: First public release and versioning"],
+  ["0023-indirect-clamp-default", "D-0023: Bake without an indirect clamp by default"],
+  ["0024-target-alpha", "D-0024: Store a target's light without its alpha by default"],
 ].map(([id, text]) => ({ text, link: `/decisions/${id}` }));
 
 export default defineConfig({

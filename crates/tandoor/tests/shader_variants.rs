@@ -97,3 +97,61 @@ fn the_hardware_variant_enables_ray_queries() {
     assert_one_copy(&source);
     validate(&source);
 }
+
+/// The names that a `let` of a loop's body gives and its `continuing` block
+/// reads.
+fn body_lets_in_continuing(source: &str) -> Vec<String> {
+    let lines: Vec<&str> = source
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default().trim_end())
+        .collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut found = Vec::new();
+    for (start, line) in lines.iter().enumerate() {
+        if line.trim() != "continuing {" {
+            continue;
+        }
+        let head = lines[..start]
+            .iter()
+            .rposition(|above| above.trim() == "loop {" && indent(above) < indent(line))
+            .expect("a continuing block belongs to a loop");
+        let end = start
+            + lines[start..]
+                .iter()
+                .position(|below| below.trim() == "}" && indent(below) == indent(line))
+                .expect("the continuing block ends");
+        let block = lines[start + 1..end].join("\n");
+        let read = |name: &str| {
+            block
+                .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+                .any(|word| word.split('.').next() == Some(name))
+        };
+        for body in &lines[head + 1..start] {
+            let Some(rest) = body.trim_start().strip_prefix("let ") else {
+                continue;
+            };
+            let name = rest.split([' ', ':', '=']).next().unwrap_or_default();
+            if read(name) {
+                found.push(name.to_owned());
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn a_continuing_block_reads_no_let_of_its_loop() {
+    // The Metal writer puts the block ahead of the body. A call's result then
+    // stops the writer, and any other `let` is worked out again from variables
+    // that have changed, with no error.
+    let faulty = "loop {\n    let step = a + b;\n    continuing {\n        a = step.x;\n    }\n}";
+    assert_eq!(body_lets_in_continuing(faulty), ["step"]);
+    let sound = "loop {\n    var step = a + b;\n    let x = 1;\n    continuing {\n        a = step.x;\n    }\n}";
+    assert!(body_lets_in_continuing(sound).is_empty());
+    for software in [true, false] {
+        let source = tandoor_gpu::shader_source(software);
+        assert!(source.contains("continuing {"), "software {software}");
+        let found = body_lets_in_continuing(&source);
+        assert!(found.is_empty(), "software {software}: {found:?}");
+    }
+}

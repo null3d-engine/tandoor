@@ -22,6 +22,8 @@
 //!   random-walk BSSRDF setup;
 //! - emission is attenuated by alpha, sheen and coat.
 
+#[cfg(test)]
+mod energy_tests;
 mod fresnel;
 mod lobes;
 mod math;

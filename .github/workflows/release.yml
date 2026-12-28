@@ -12,9 +12,11 @@ on:
         required: false
         default: true
 
-# A tag push builds and publishes the release. A manual dispatch is a dry run
-# by default: it builds the archives and checksums on all three runners and
-# keeps them as workflow artifacts. A dispatch from a tag with dry_run set to
+# A tag push builds and publishes the release. Nothing is published before every
+# CI job and the check of the release text pass on the tagged commit, which must
+# be on main, and the GitHub release waits for the crates. A manual dispatch is a
+# dry run by default: it builds the archives and checksums on all three runners
+# and keeps them as workflow artifacts. A dispatch from a tag with dry_run set to
 # false publishes that tag.
 
 permissions:
@@ -25,6 +27,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  checks:
+    name: CI on the released commit
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  release-text:
+    name: Release text
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The check compares the released commit with the history of main.
+          fetch-depth: 0
+      - name: List what is open
+        run: python3 scripts/check_release.py --report
+      - name: Refuse an unfinished release
+        if: >-
+          startsWith(github.ref, 'refs/tags/v') &&
+          (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+        run: python3 scripts/check_release.py --tag "${GITHUB_REF_NAME}"
+
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
@@ -89,7 +113,7 @@ jobs:
           archive="${stage}.tar.gz"
           mkdir -p "dist/${stage}"
           cp "target/${TARGET}/release/tandoor" "dist/${stage}/tandoor"
-          cp LICENSE-APACHE LICENSE-MIT README.md CHANGELOG.md "dist/${stage}/"
+          cp LICENSE-APACHE LICENSE-MIT THIRD-PARTY-NOTICES.md README.md CHANGELOG.md "dist/${stage}/"
           tar -czf "dist/${archive}" -C dist "${stage}"
           rm -rf "dist/${stage}"
           if command -v sha256sum >/dev/null 2>&1; then
@@ -111,7 +135,7 @@ jobs:
           $stagePath = Join-Path "dist" $stage
           New-Item -ItemType Directory -Force -Path $stagePath | Out-Null
           Copy-Item "target/$env:TARGET/release/tandoor.exe" (Join-Path $stagePath "tandoor.exe")
-          Copy-Item LICENSE-APACHE, LICENSE-MIT, README.md, CHANGELOG.md $stagePath
+          Copy-Item LICENSE-APACHE, LICENSE-MIT, THIRD-PARTY-NOTICES.md, README.md, CHANGELOG.md $stagePath
           Compress-Archive -Path $stagePath -DestinationPath (Join-Path "dist" $archive)
           Remove-Item -Recurse -Force $stagePath
           $hash = (Get-FileHash -Algorithm SHA256 (Join-Path "dist" $archive)).Hash.ToLower()
@@ -127,7 +151,7 @@ jobs:
 
   release:
     name: GitHub release
-    needs: build
+    needs: [build, checks, release-text, publish-crates]
     if: >-
       startsWith(github.ref, 'refs/tags/v') &&
       (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
@@ -174,7 +198,7 @@ jobs:
 
   publish-crates:
     name: Publish crates
-    needs: build
+    needs: [build, checks, release-text]
     if: >-
       startsWith(github.ref, 'refs/tags/v') &&
       (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)

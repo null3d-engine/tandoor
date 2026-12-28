@@ -1,13 +1,12 @@
-//! Adapter discovery, the ray-query smoke test and description validation.
+//! Adapter discovery and the ray-query smoke test.
 
-use std::path::Path;
-
-use tandoor_core::bake::BakeDescription;
+use serde::Serialize;
 
 use crate::BakeError;
 
 /// The limits that decide whether a page fits on an adapter.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeviceLimits {
     pub max_buffer_size: u64,
     pub max_storage_buffer_binding_size: u64,
@@ -16,7 +15,8 @@ pub struct DeviceLimits {
 }
 
 /// One adapter that wgpu can see.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeviceInfo {
     pub name: String,
     pub backend: String,
@@ -51,7 +51,8 @@ pub fn devices() -> Vec<DeviceInfo> {
 }
 
 /// The smallest hardware ray-query result.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SmokeReport {
     pub adapter: String,
     pub backend: String,
@@ -67,23 +68,5 @@ pub fn smoke() -> Result<SmokeReport, BakeError> {
         backend: report.backend,
         hit: report.hit,
         barycentrics: report.barycentrics,
-    })
-}
-
-/// The counts that a valid bake description declares.
-#[derive(Debug, Clone)]
-pub struct ValidationReport {
-    pub pages: usize,
-    pub lights: usize,
-    pub groups: usize,
-}
-
-/// Read and validate a bake description.
-pub fn validate(path: impl AsRef<Path>) -> Result<ValidationReport, BakeError> {
-    let description = BakeDescription::load(path).map_err(BakeError::description)?;
-    Ok(ValidationReport {
-        pages: description.pages.len(),
-        lights: description.lights.len(),
-        groups: description.groups.len(),
     })
 }

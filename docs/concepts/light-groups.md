@@ -16,9 +16,9 @@ A page names the groups it bakes in `lightGroups`. An absent or empty list bakes
 every light, grouped or not. When a page names groups, a light joins the page
 only when it names one of them. An ungrouped light is outside every group, so a
 named page leaves it out; the manifest records the omitted lights in
-`excludedUngrouped` and the bake warns. A page that selects no light stops the
-bake with a named error. The resolved groups follow declaration order, not the
-order the page lists them.
+`excludedUngrouped` and the bake warns. A page that selects no light bakes from
+its emissive surfaces alone; without any it stops the bake with a named error.
+The resolved groups follow declaration order, not the order the page lists them.
 
 The selected rig drives two passes. The direct pass uses only the
 `direct-indirect` lights with positive power. The bounces use every selected

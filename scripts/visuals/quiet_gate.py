@@ -597,8 +597,8 @@ def self_test() -> None:
 
     ps_text = "\n".join(
         [
-            "501 10 1 12.5 /opt/homebrew/bin/node worker.js",
-            "501 11 1 3.0 /opt/homebrew/bin/node idle.js",
+            "501 10 1 12.5 /opt/node/bin/node worker.js",
+            "501 11 1 3.0 /opt/node/bin/node idle.js",
             "501 12 1 25.0 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             "501 13 1 55.0 /bin/bash -c build",
             "501 14 1 0.0 /opt/tandoor/target/release/tandoor bake room.glb",

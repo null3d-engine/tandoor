@@ -8,7 +8,7 @@
 
 use crate::bake::LightKind;
 use crate::light::{
-    LightRecord, PI, add, area_axes, dot, length, length_squared, normalize_or, scale,
+    LightRecord, PI, add, dot, length, length_squared, normalize_or, orthonormals, scale,
     spot_attenuation, subtract,
 };
 
@@ -149,12 +149,6 @@ pub fn merge_orientation(a: OrientationBounds, b: OrientationBounds) -> Orientat
         theta_o,
         theta_e,
     }
-}
-
-/// An orthonormal basis around a unit normal, with the same axis choice as the
-/// shader's hemisphere sampler.
-pub fn orthonormals(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-    area_axes(normal)
 }
 
 /// The cluster measure used by the split heuristic.
@@ -907,9 +901,7 @@ impl LightTree {
                 )
             }
             LightKind::Area => {
-                let (axis_u, axis_v) = area_axes(light.direction);
-                let extent_u = scale(axis_u, light.area[0]);
-                let extent_v = scale(axis_v, light.area[1]);
+                let (extent_u, extent_v) = light.area_sides();
                 let mut bound_cos = f32::MAX;
                 for corner_index in 0..4_u32 {
                     let su = if corner_index & 1 != 0 { 0.5 } else { -0.5 };
@@ -1107,11 +1099,9 @@ fn build_emitter(light_index: usize, light: &LightRecord) -> Option<BuildEmitter
             bbox.grow_point(add(centroid, [radius; 3]));
         }
         LightKind::Area => {
-            let (axis_u, axis_v) = area_axes(light.direction);
-            let half_u = scale(axis_u, 0.5 * light.area[0]);
-            let half_v = scale(axis_v, 0.5 * light.area[1]);
-            for (su, sv) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let corner = add(centroid, add(scale(half_u, su), scale(half_v, sv)));
+            let (width, height) = light.area_sides();
+            for (su, sv) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
+                let corner = add(centroid, add(scale(width, su), scale(height, sv)));
                 bbox.grow_point(corner);
             }
         }
@@ -1551,8 +1541,8 @@ mod tests {
     use super::*;
     use crate::bake::{LightMode, spot_cosines};
     use crate::light::{
-        Extent, LightRecord, Random, clamp_indirect, has_emitter_mis, power_heuristic,
-        spot_smooth_factor,
+        Extent, LightRecord, Random, area_width_axis, clamp_indirect, has_emitter_mis,
+        power_heuristic, spot_smooth_factor,
     };
 
     fn base_record(kind: LightKind, position: [f32; 3], watts: f32) -> LightRecord {
@@ -1570,6 +1560,7 @@ mod tests {
             range: 0.0,
             cast_shadows: true,
             area: [0.0, 0.0],
+            width_axis: [0.0; 3],
             extent: Extent::Delta,
         }
     }
@@ -1603,6 +1594,7 @@ mod tests {
             kind: LightKind::Area,
             direction: normalize_or(normal, [0.0, -1.0, 0.0]),
             area: size,
+            width_axis: area_width_axis(normal, None),
             extent: Extent::Rectangle,
             ..base_record(LightKind::Area, position, watts)
         }
@@ -1739,6 +1731,20 @@ mod tests {
             false,
         );
         assert_eq!(outside_max, 0.0);
+    }
+
+    #[test]
+    fn an_area_emitter_bounds_the_rectangle_on_its_own_sides() {
+        let mut lamp = area_light([1.0, 2.0, 3.0], [0.0, -1.0, 0.0], [3.0, 1.0], 100.0);
+        for (width_axis, half) in [
+            ([1.0, 0.0, 0.0], [1.5, 0.0, 0.5]),
+            ([0.0, 0.0, 1.0], [0.5, 0.0, 1.5]),
+        ] {
+            lamp.width_axis = width_axis;
+            let bounds = build_emitter(0, &lamp).expect("an emitter").measure.bbox;
+            assert_eq!(bounds.min, subtract(lamp.position, half));
+            assert_eq!(bounds.max, add(lamp.position, half));
+        }
     }
 
     #[test]

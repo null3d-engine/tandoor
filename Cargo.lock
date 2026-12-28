@@ -1382,6 +1382,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_json"
 version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1481,7 +1491,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "exr",
+ "libc",
  "naga",
+ "serde",
  "serde_json",
  "tandoor-core",
  "tandoor-gpu",
@@ -1492,12 +1504,13 @@ dependencies = [
 name = "tandoor-cli"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "clap",
  "ctrlc",
  "exr",
+ "serde",
  "serde_json",
  "tandoor",
+ "tandoor-gpu",
 ]
 
 [[package]]
@@ -1510,8 +1523,10 @@ dependencies = [
  "gltf",
  "proptest",
  "serde",
+ "serde_ignored",
  "serde_json",
  "sha2",
+ "strsim",
  "thiserror",
 ]
 

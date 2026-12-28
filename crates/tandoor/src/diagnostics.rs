@@ -6,24 +6,30 @@
 
 use std::path::{Path, PathBuf};
 
-use tandoor_core::bake::BakeDescription;
+use serde::Serialize;
 use tandoor_core::hash::{sha256_bytes, sha256_chunks};
 use tandoor_core::manifest::{DiagnosticFileRecord, DiagnosticsRecord};
 use tandoor_core::raster::{Rasterised, Texel};
-use tandoor_core::scene::Scene;
 
-use crate::bake::{check_sizes, direction_size, rasterise_page, resolve_scene, select_page};
+use crate::bake::{check_sizes, direction_size, page_summary, rasterise_page, select_page};
+use crate::outputs::{Owner, Stage, ensure_writable, publish};
+use crate::paths::{folder_of, relative_name, same_path};
+use crate::prepare::{load_description, open_scene, page_scene, resolve_scene};
+use crate::warning::folder_not_locked;
 use crate::{
-    BakeError, DiagnosticOptions, DirectionOutput, PageSelection, PageSummary, TexelCounts,
-    write_file,
+    BakeError, CancellationToken, DiagnosticOptions, DirectionOutput, PageSelection, PageSummary,
+    Progress, TexelCounts, Warning, ensure_running, path_text,
 };
 
 /// One diagnostic file that a run wrote.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiagnosticSummary {
     /// The path the caller asked for.
+    #[serde(serialize_with = "path_text")]
     pub path: PathBuf,
-    /// The file's name, as the manifest records it.
+    /// The file's name, as the manifest records it: from the manifest's folder,
+    /// or the bare name when the run writes no manifest.
     pub name: String,
     /// The file's length in bytes.
     pub bytes: u64,
@@ -32,7 +38,8 @@ pub struct DiagnosticSummary {
 }
 
 /// The chart mask, the raster record and the record's digest.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiagnosticsSummary {
     /// The chart-mask file, when the caller asked for one.
     pub mask: Option<DiagnosticSummary>,
@@ -81,98 +88,6 @@ fn record_digest(raster: &Rasterised) -> String {
     sha256_chunks(raster.texels.iter().map(record_entry))
 }
 
-/// Refuse to replace an existing diagnostic file unless the caller asked.
-pub(crate) fn ensure_diagnostics_free(
-    paths: [Option<&Path>; 2],
-    force: bool,
-) -> Result<(), BakeError> {
-    if force {
-        return Ok(());
-    }
-    let existing: Vec<String> = paths
-        .into_iter()
-        .flatten()
-        .filter(|path| path.exists())
-        .map(|path| path.display().to_string())
-        .collect();
-    if existing.is_empty() {
-        return Ok(());
-    }
-    Err(BakeError::OutputExists {
-        paths: existing.join(", "),
-    })
-}
-
-/// The path with its identity resolved as far as it exists.
-///
-/// A file that exists is canonicalised in full, so a symlink compares equal to
-/// its target. A dangling symlink still names its target, so its link is
-/// followed against the link's parent. Otherwise the parent is canonicalised
-/// and the file name kept, so a symlinked directory or a `..` component still
-/// compares equal. A parent that does not exist stays as written; the write
-/// reports it.
-fn comparable_path(path: &Path) -> Result<PathBuf, BakeError> {
-    comparable_path_within(path, 0)
-}
-
-/// Follow at most eight links. A longer or cyclic chain is refused, because its
-/// final target cannot be known and the write must not follow it.
-fn comparable_path_within(path: &Path, follows: usize) -> Result<PathBuf, BakeError> {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return Ok(canonical);
-    }
-    if let Ok(target) = std::fs::read_link(path) {
-        if follows >= 8 {
-            return Err(BakeError::OutputSymlinkChain {
-                path: path.display().to_string(),
-                max: 8,
-            });
-        }
-        let resolved = if target.is_absolute() {
-            target
-        } else {
-            match path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-            {
-                Some(parent) => parent.join(target),
-                None => target,
-            }
-        };
-        return comparable_path_within(&resolved, follows + 1);
-    }
-    let Some(name) = path.file_name() else {
-        return Ok(path.to_path_buf());
-    };
-    Ok(
-        match path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            Some(parent) => match std::fs::canonicalize(parent) {
-                Ok(canonical) => canonical.join(name),
-                Err(_) => path.to_path_buf(),
-            },
-            None => std::env::current_dir()
-                .map(|current| current.join(name))
-                .unwrap_or_else(|_| PathBuf::from(name)),
-        },
-    )
-}
-
-/// True when two paths name the same file, including through a file or parent
-/// symlink, a `..` component, or a case difference on a filesystem that
-/// ignores case.
-fn same_path(first: &Path, second: &Path) -> Result<bool, BakeError> {
-    let first = comparable_path(first)?;
-    let second = comparable_path(second)?;
-    if first == second {
-        return Ok(true);
-    }
-    Ok(cfg!(any(target_os = "macos", target_os = "windows"))
-        && first.to_string_lossy().to_lowercase() == second.to_string_lossy().to_lowercase())
-}
-
 /// Refuse two outputs that name the same file.
 ///
 /// A later write would replace the file while an earlier record kept its own
@@ -203,21 +118,31 @@ pub(crate) fn check_diagnostic_paths(
     Ok(())
 }
 
-/// Write the mask and the record when asked, and hash the record's bytes.
-pub(crate) fn write_page_diagnostics(
+/// Write the mask and the record to a run's files when asked, and hash the
+/// record's bytes.
+///
+/// `folder` is the manifest's folder, which the recorded names start from.
+pub(crate) fn stage_diagnostics(
+    stage: &mut Stage,
     raster: &Rasterised,
     options: Option<&DiagnosticOptions>,
+    folder: Option<&Path>,
 ) -> Result<Option<DiagnosticsSummary>, BakeError> {
-    let Some(options) = options else {
+    let Some(options) = options.filter(|options| !options.is_empty()) else {
         return Ok(None);
     };
-    if options.is_empty() {
-        return Ok(None);
-    }
+    let mut write = |role, path: &Path, bytes: &[u8]| {
+        Ok(DiagnosticSummary {
+            path: path.to_path_buf(),
+            name: relative_name(folder.unwrap_or_else(|| folder_of(path)), path)?,
+            bytes: bytes.len() as u64,
+            sha256: stage.bytes(role, path, bytes)?,
+        })
+    };
     let mask = options
         .mask
         .as_deref()
-        .map(|path| write_bytes(path, &chart_mask_bytes(raster)))
+        .map(|path| write("the chart mask", path, &chart_mask_bytes(raster)))
         .transpose()?;
     // The record bytes are built only when the file is written. A mask-only
     // run streams the same bytes through the digest instead.
@@ -225,7 +150,7 @@ pub(crate) fn write_page_diagnostics(
         Some(path) => {
             let record = raster_record_bytes(raster);
             let digest = sha256_bytes(&record);
-            (Some(write_bytes(path, &record)?), digest)
+            (Some(write("the raster record", path, &record)?), digest)
         }
         None => (None, record_digest(raster)),
     };
@@ -234,23 +159,6 @@ pub(crate) fn write_page_diagnostics(
         raster_record,
         raster_record_digest,
     }))
-}
-
-fn write_bytes(path: &Path, bytes: &[u8]) -> Result<DiagnosticSummary, BakeError> {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| BakeError::OutputName {
-            path: path.display().to_string(),
-        })?
-        .to_owned();
-    write_file(path, bytes)?;
-    Ok(DiagnosticSummary {
-        path: path.to_path_buf(),
-        name,
-        bytes: bytes.len() as u64,
-        sha256: sha256_bytes(bytes),
-    })
 }
 
 /// The manifest record for the files a run wrote.
@@ -295,7 +203,8 @@ pub struct MaskOptions {
 }
 
 /// What a raster-only run measured and wrote.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MaskReport {
     /// The page that was rasterised.
     pub page: PageSummary,
@@ -303,12 +212,28 @@ pub struct MaskReport {
     pub texels: TexelCounts,
     /// The files the run wrote.
     pub diagnostics: DiagnosticsSummary,
+    /// What the run found that the caller may not expect. The serialised
+    /// report leaves them out, as [`BakeReport`](crate::BakeReport) does.
+    #[serde(skip)]
+    pub warnings: Vec<Warning>,
 }
 
 /// Rasterise one page and write its chart mask without tracing.
-pub fn mask(options: &MaskOptions) -> Result<MaskReport, BakeError> {
-    let description = BakeDescription::load(&options.bake).map_err(BakeError::description)?;
-    let page = select_page(&description, &options.page)?;
+///
+/// `progress` gets each warning as the run finds it.
+pub fn mask(
+    options: &MaskOptions,
+    cancel: &CancellationToken,
+    mut progress: impl FnMut(Progress),
+) -> Result<MaskReport, BakeError> {
+    ensure_running(cancel)?;
+    let (description, mut warnings) = load_description(&options.bake)?;
+    for warning in &warnings {
+        progress(Progress::Warning(warning.clone()));
+    }
+    ensure_running(cancel)?;
+    let index = select_page(&description, &options.page)?;
+    let page = &description.pages[index];
     check_sizes(options.shipped_size, &options.sampled_sizes)?;
     let shipped_size = options.shipped_size.unwrap_or(page.width.max(page.height));
     let direction_size = direction_size(
@@ -321,41 +246,36 @@ pub fn mask(options: &MaskOptions) -> Result<MaskReport, BakeError> {
         raster_record: options.raster_record.clone(),
     };
     check_diagnostic_paths(Some(&requested), &[])?;
-    ensure_diagnostics_free(
-        [
-            Some(options.mask.as_path()),
-            options.raster_record.as_deref(),
-        ],
-        options.force,
-    )?;
+    let owner = Owner {
+        page: &page.name,
+        force: options.force,
+    };
+    let unlocked = ensure_writable(&requested.paths(), owner, cancel)?;
+    if let Some(warning) = folder_not_locked(&unlocked) {
+        progress(Progress::Warning(warning.clone()));
+        warnings.push(warning);
+    }
     let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
-    let mut scene = Scene::load(&scene_path, &page).map_err(BakeError::scene)?;
-    scene.scale(description.scene.unit_scale);
+    let source = open_scene(&scene_path, &description, std::slice::from_ref(page))?;
+    let scene = page_scene(&source, &description, page)?;
     let prepared = rasterise_page(
         &scene,
-        &page,
+        page,
         &options.sampled_sizes,
         shipped_size,
         direction_size,
         false,
+        cancel,
     )?;
-    let diagnostics = write_page_diagnostics(&prepared.raster, Some(&requested))?
-        .expect("the run asked for a mask");
-    let page_texels = u64::from(page.width) * u64::from(page.height);
+    let diagnostics = publish(owner, cancel, |stage| {
+        stage_diagnostics(stage, &prepared.raster, Some(&requested), None)
+    })?
+    .expect("the run asked for a mask");
     Ok(MaskReport {
-        page: PageSummary {
-            name: page.name,
-            width: page.width,
-            height: page.height,
-        },
-        texels: TexelCounts {
-            page_texels,
-            valid_texels: prepared.raster.valid_texels(),
-            mirrored_triangles: prepared.raster.mirrored_triangles,
-            degenerate_triangles: prepared.raster.degenerate_triangles,
-            charts: prepared.audit.charts(shipped_size),
-        },
+        page: page_summary(&description, index),
+        texels: prepared.texel_counts(shipped_size),
         diagnostics,
+        warnings,
     })
 }
 
@@ -368,6 +288,21 @@ mod tests {
     use tandoor_core::scene::{Mesh, Scene};
 
     use super::*;
+    use crate::outputs::ensure_free;
+
+    /// Write the diagnostics of a run that writes nothing else.
+    fn write_page_diagnostics(
+        raster: &Rasterised,
+        options: Option<&DiagnosticOptions>,
+    ) -> Result<Option<DiagnosticsSummary>, BakeError> {
+        let owner = Owner {
+            page: "mask",
+            force: false,
+        };
+        publish(owner, &CancellationToken::new(), |stage| {
+            stage_diagnostics(stage, raster, options, None)
+        })
+    }
 
     fn fixture_raster() -> Rasterised {
         let page = Page {
@@ -788,13 +723,12 @@ mod tests {
         let folder = temp_folder("existing");
         let path = folder.join("page-mask.bin");
         std::fs::write(&path, b"keep").expect("write the file");
-        let error = ensure_diagnostics_free([Some(path.as_path()), None], false)
-            .expect_err("the file exists");
+        let error = ensure_free(&[path.as_path()], false).expect_err("the file exists");
         assert!(
             error.to_string().contains("refusing to overwrite"),
             "{error}"
         );
-        ensure_diagnostics_free([Some(path.as_path()), None], true).expect("force replaces");
+        ensure_free(&[path.as_path()], true).expect("force replaces");
         assert_eq!(std::fs::read(&path).expect("read"), b"keep");
         let _ = std::fs::remove_dir_all(&folder);
     }

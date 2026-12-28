@@ -12,6 +12,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::document::{self, Misspelling, UnknownField};
+use crate::light::{cross, length, normalize_or};
+use crate::names::did_you_mean;
+use crate::scene::Scene;
+
 /// The schema version this crate reads and writes.
 pub const SCHEMA_VERSION: u32 = 0;
 
@@ -29,6 +34,10 @@ pub const FOOTPRINT_HITS_PER_BOUNCE: u64 = 17;
 pub const MAX_FOOTPRINT_HITS_PER_TEXEL: u64 = u32::MAX as u64;
 
 /// A bake description, as JSON beside the scene.
+///
+/// The scene, the pages, the material overrides and the settings refuse an
+/// unknown member. [`BakeDescription::read`] lists the unknown members of the
+/// other objects, so a misspelt name is never a silent default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BakeDescription {
@@ -226,6 +235,44 @@ pub struct Light {
     /// An area light's width and height in metres.
     #[serde(default)]
     pub area: Option<[f32; 2]>,
+    /// The direction of an area light's width side, in the scene's frame. Only
+    /// its part in the lamp's plane counts. Without it the width is horizontal,
+    /// and along x for a lamp that points straight up or down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_direction: Option<[f32; 3]>,
+}
+
+/// The smallest sine of the angle between an area light's direction and its
+/// width direction, about a tenth of a degree. Below it the width's part in the
+/// lamp's plane is rounding, not a direction.
+const MIN_WIDTH_SINE: f32 = 2e-3;
+
+impl Light {
+    /// What is wrong with the light's width direction, if anything.
+    ///
+    /// A value that is not finite is reported with the light's other vectors.
+    fn width_direction_problem(&self) -> Option<String> {
+        let width = self.width_direction?;
+        let name = &self.name;
+        if self.kind != LightKind::Area {
+            return Some(format!(
+                "light {name} has a widthDirection, which only an area light takes"
+            ));
+        }
+        if width.iter().any(|value| !value.is_finite()) {
+            return None;
+        }
+        let width = normalize_or(width, [0.0; 3]);
+        if width == [0.0; 3] {
+            return Some(format!("light {name} has a widthDirection of no length"));
+        }
+        let normal = normalize_or(self.direction.unwrap_or([0.0, -1.0, 0.0]), [0.0, -1.0, 0.0]);
+        (length(cross(width, normal)) < MIN_WIDTH_SINE).then(|| {
+            format!(
+                "light {name} has a widthDirection along its direction; the width lies across it"
+            )
+        })
+    }
 }
 
 /// How a light emits.
@@ -632,8 +679,21 @@ pub struct Settings {
     /// depth above zero is the full-look mode. The default is true.
     #[serde(default = "truth")]
     pub specular_transport: bool,
-    /// The indirect clamp. Zero means no clamp.
-    #[serde(default = "default_clamp")]
+    /// True to store a target's light times its own alpha.
+    ///
+    /// False, the default, stores the light that arrives at the target, whatever
+    /// its alpha is, so a consumer applies the alpha once. The setting changes
+    /// only what a texel stores. Every path keeps alpha as coverage.
+    #[serde(default)]
+    pub premultiply_alpha: bool,
+    /// The indirect clamp, a third of the largest channel sum that one
+    /// contribution to a texel's incident light over pi keeps.
+    ///
+    /// It limits the light samples, lamp hits and emission that a path collects
+    /// after its first leg, and the light samples at the first surface it
+    /// meets. A clamp darkens the page, so the default is zero, which turns it
+    /// off.
+    #[serde(default)]
     pub indirect_clamp: f32,
     /// The sampling seed.
     #[serde(default = "default_seed")]
@@ -693,7 +753,8 @@ impl Default for Settings {
             diffuse_bounces: default_diffuse_bounces(),
             glossy_bounces: default_glossy_bounces(),
             specular_transport: truth(),
-            indirect_clamp: default_clamp(),
+            premultiply_alpha: false,
+            indirect_clamp: 0.0,
             seed: default_seed(),
             gain: one(),
             denoise: false,
@@ -714,31 +775,75 @@ pub enum BakeError {
         path: String,
         source: std::io::Error,
     },
-    #[error("could not parse {path}: {source}")]
+    #[error("could not parse {path}: {source}{}", spelling_hint(source, misspelling.as_ref()))]
     Parse {
         path: String,
         source: serde_json::Error,
+        /// The misspelt word that caused the fault, when there is one.
+        misspelling: Option<Misspelling>,
     },
     #[error("invalid bake description: {0}")]
     Invalid(String),
-    #[error("page {page} selects no lights; check its lightGroups")]
-    EmptyPageSelection { page: String },
+    /// A description that breaks a rule and holds members that nothing reads.
+    /// One of them may be the reason.
+    #[error("{fault}; it also holds {}", join(unknown))]
+    InvalidWithUnknown {
+        fault: Box<BakeError>,
+        unknown: Vec<UnknownField>,
+    },
+}
+
+/// The end of a parse error's message. It names the misspelt word when the
+/// error itself does not.
+fn spelling_hint(source: &serde_json::Error, misspelling: Option<&Misspelling>) -> String {
+    let Some(Misspelling { name, nearest }) = misspelling else {
+        return String::new();
+    };
+    if source.to_string().contains(&format!("`{name}`")) {
+        format!(" (did you mean {nearest}?)")
+    } else {
+        format!(" (did you mean {nearest} in place of {name}?)")
+    }
+}
+
+fn join(unknown: &[UnknownField]) -> String {
+    unknown
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 impl BakeDescription {
     /// Read and validate a bake description from a JSON file.
+    ///
+    /// A caller that reports to a person uses [`read`](Self::read), which also
+    /// lists the members that nothing reads.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, BakeError> {
+        Self::read(path).map(|(description, _)| description)
+    }
+
+    /// Read and validate a bake description, and list its unknown members.
+    pub fn read(path: impl AsRef<Path>) -> Result<(Self, Vec<UnknownField>), BakeError> {
         let path = path.as_ref();
         let text = fs::read_to_string(path).map_err(|source| BakeError::Read {
             path: path.display().to_string(),
             source,
         })?;
-        let value: Self = serde_json::from_str(&text).map_err(|source| BakeError::Parse {
-            path: path.display().to_string(),
-            source,
-        })?;
-        value.validate()?;
-        Ok(value)
+        let (value, unknown) =
+            document::parse(&text).map_err(|(source, misspelling)| BakeError::Parse {
+                path: path.display().to_string(),
+                source,
+                misspelling,
+            })?;
+        match value.validate() {
+            Ok(()) => Ok((value, unknown)),
+            Err(fault) if unknown.is_empty() => Err(fault),
+            Err(fault) => Err(BakeError::InvalidWithUnknown {
+                fault: Box::new(fault),
+                unknown,
+            }),
+        }
     }
 
     /// The declared mode of a named group, if the group exists.
@@ -763,15 +868,23 @@ impl BakeDescription {
         light.mode.unwrap_or(LightMode::Indirect)
     }
 
+    /// True when a scene's emissive surfaces bring light to a page.
+    ///
+    /// A page takes emission from the surfaces that a bounce hits, so it needs
+    /// a diffuse bounce as well as an emissive surface.
+    pub fn emission_lights(&self, scene: &Scene) -> bool {
+        self.settings.diffuse_bounces > 0 && scene.emits_light()
+    }
+
     /// Resolve the lights one page bakes.
     ///
     /// The page's group list filters the rig, and each selected light's mode
     /// says which passes it reaches. An absent or empty list selects every
     /// light, grouped or not. Every group name the page or a light names must
     /// be declared: a light whose group is missing is an error, never a silent
-    /// drop. A named page records the ungrouped lights it leaves out. A page
-    /// that selects no light is an error, so no caller can trace a silent
-    /// zero-radiance page.
+    /// drop. A named page records the ungrouped lights it leaves out. The
+    /// selection may be empty: emissive surfaces can light a page alone, and
+    /// only its scene shows them ([`Self::emission_lights`]).
     pub fn lights_for_page<'a>(&'a self, page: &Page) -> Result<PageLights<'a>, BakeError> {
         let mut problems = Vec::new();
         let named = self.page_group_selection(page, &mut problems);
@@ -802,12 +915,6 @@ impl BakeDescription {
                 // its name so the bake can report the loss.
                 excluded_ungrouped.push(light.name.clone());
             }
-        }
-
-        if lights.is_empty() {
-            return Err(BakeError::EmptyPageSelection {
-                page: page.name.clone(),
-            });
         }
 
         let selected_groups: Vec<&LightGroup> = self
@@ -851,14 +958,27 @@ impl BakeDescription {
                 problems.push(format!("page {} has an empty light group name", page.name));
             } else if self.group_mode(name).is_none() {
                 problems.push(format!(
-                    "page {} names group {name}, which is not declared",
-                    page.name
+                    "page {} names group {name}, which is not declared{}",
+                    page.name,
+                    self.group_hint(name, &page.light_groups)
                 ));
             } else if !named.insert(name.as_str()) {
                 problems.push(format!("page {} names group {name} twice", page.name));
             }
         }
         Some(named)
+    }
+
+    /// The declared group nearest to an undeclared name, as a message's end.
+    /// `listed` holds the names beside the undeclared one.
+    fn group_hint(&self, name: &str, listed: &[String]) -> String {
+        did_you_mean(
+            name,
+            self.groups
+                .iter()
+                .map(|group| group.name.as_str())
+                .filter(|group| !listed.iter().any(|name| name == group)),
+        )
     }
 
     /// Collect the problems in a light's group reference and mode.
@@ -872,8 +992,9 @@ impl BakeDescription {
         }
         let Some(group_mode) = self.group_mode(group) else {
             problems.push(format!(
-                "light {} names group {group}, which is not declared",
-                light.name
+                "light {} names group {group}, which is not declared{}",
+                light.name,
+                self.group_hint(group, &[])
             ));
             return;
         };
@@ -927,9 +1048,12 @@ impl BakeDescription {
             }
         }
 
+        let mut page_names = BTreeSet::new();
         for page in &self.pages {
             if page.name.trim().is_empty() {
                 problems.push("a page has no name".to_owned());
+            } else if !page_names.insert(page.name.as_str()) {
+                problems.push(format!("page name {} is repeated", page.name));
             }
             if page.width == 0 || page.height == 0 {
                 problems.push(format!("page {} has a zero side", page.name));
@@ -1016,6 +1140,7 @@ impl BakeDescription {
                 ("position", light.position),
                 ("target", light.target),
                 ("direction", light.direction),
+                ("widthDirection", light.width_direction),
             ] {
                 if let Some(point) = point
                     && point.iter().any(|value| !value.is_finite())
@@ -1076,6 +1201,9 @@ impl BakeDescription {
                     problems.push(format!("spot light {} has no target", light.name));
                 }
             }
+            if let Some(problem) = light.width_direction_problem() {
+                problems.push(problem);
+            }
             if light.kind == LightKind::Area && light.area.is_none() {
                 problems.push(format!("area light {} has no area", light.name));
             }
@@ -1088,7 +1216,14 @@ impl BakeDescription {
                     problems.push("direction has an empty light name".to_owned());
                 } else if !names.contains(name.as_str()) {
                     problems.push(format!(
-                        "direction names light {name}, which is not declared"
+                        "direction names light {name}, which is not declared{}",
+                        did_you_mean(
+                            name,
+                            names
+                                .iter()
+                                .copied()
+                                .filter(|known| !direction.lights.iter().any(|name| name == known))
+                        )
                     ));
                 } else if !direction_names.insert(name.as_str()) {
                     problems.push(format!("direction names light {name} twice"));
@@ -1206,10 +1341,6 @@ fn default_glossy_bounces() -> u32 {
     0
 }
 
-fn default_clamp() -> f32 {
-    1.0
-}
-
 fn default_seed() -> u32 {
     0
 }
@@ -1291,6 +1422,7 @@ mod tests {
                 range: None,
                 cast_shadows: true,
                 area: None,
+                width_direction: None,
             }],
             groups: vec![LightGroup {
                 name: "room".to_owned(),
@@ -1331,6 +1463,7 @@ mod tests {
             range: None,
             cast_shadows: true,
             area: None,
+            width_direction: None,
         }
     }
 
@@ -1447,21 +1580,16 @@ mod tests {
     }
 
     #[test]
-    fn a_page_that_selects_no_lights_is_a_named_error() {
+    fn a_page_may_select_no_lights() {
         let mut value = two_group_bake();
         value.groups.push(LightGroup {
             name: "empty".to_owned(),
             mode: LightMode::Indirect,
         });
         value.pages[0].light_groups = vec!["empty".to_owned()];
-        let error = value
-            .lights_for_page(&value.pages[0])
-            .expect_err("the page selects no light");
-        assert!(
-            matches!(&error, BakeError::EmptyPageSelection { page } if page == "demo"),
-            "{error}"
-        );
-        assert!(error.to_string().contains("selects no lights"), "{error}");
+        let selection = value.lights_for_page(&value.pages[0]).expect("selection");
+        assert!(selection.is_empty());
+        assert_eq!(selection.groups, vec!["empty"]);
     }
 
     #[test]

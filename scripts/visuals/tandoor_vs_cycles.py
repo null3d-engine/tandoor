@@ -35,7 +35,8 @@ tooling commit.
 The script records every command, the machine, the inputs, the settings, the
 device and build, each run's gate readings and times, and the ratio in
 ``scripts/visuals/tandoor-vs-cycles.measurements.json``. A dirty working tree
-is recorded clearly. A timed tandoor run whose ambient load rises above the
+is recorded clearly. The Cycles settings come from ``bake_cycles.py``, so both
+programs get the same indirect clamp. A timed tandoor run whose ambient load rises above the
 quiet gate is kept in the record, marked excluded, and replaced; if the quiet
 window cannot produce every timed run, the script writes the attempted runs'
 gate readings to ``tandoor-runs/gate-failure-*.json`` under the output folder,
@@ -89,7 +90,7 @@ DESCRIPTION = ROOT / "fixtures" / "demo" / "demo-room.bake.json"
 TANDOOR = ROOT / "target" / "release" / "tandoor"
 CYCLES_SCRIPT = ROOT / "scripts" / "visuals" / "bake_cycles.py"
 OUTPUT = ROOT / "out" / "visuals"
-MEASUREMENTS = ROOT / "scripts" / "visuals" / "tandoor-vs-cycles.measurements.json"
+MEASUREMENTS = ROOT / common.COMPARE_RECORD
 GENERATED_BY = "scripts/visuals/tandoor_vs_cycles.py"
 
 
@@ -125,6 +126,33 @@ def clean_cycles_report(report: dict, out_root: Path) -> dict:
     return cleaned
 
 
+def clamp_record(scene_value: float, cycles_value: Optional[float]) -> dict:
+    """The clamp of each program, as a scene value and as a channel-sum limit.
+
+    The Cycles value is None until the Cycles stage has run.
+    """
+    if cycles_value is not None and not common._close(cycles_value, scene_value):
+        raise MeasureError(
+            f"Cycles used an indirect clamp of {cycles_value}, "
+            f"not the description's {scene_value}"
+        )
+    return {
+        "tandoorL1": round(scene_value * common.CLAMP_L1_PER_SCENE_VALUE, 6),
+        "cyclesUi": cycles_value,
+        "cyclesStoredL1": (
+            None
+            if cycles_value is None
+            else round(cycles_value * common.CLAMP_L1_PER_SCENE_VALUE, 6)
+        ),
+        "note": (
+            "Both programs limit a contribution's channel sum to three times the "
+            "scene value, and zero turns the limit off. Cycles limits the "
+            "contribution with the baked surface's colour in it and tandoor "
+            "without it, so a value above zero removes different light."
+        ),
+    }
+
+
 def build_compare_settings(
     *,
     base_settings: dict,
@@ -136,44 +164,12 @@ def build_compare_settings(
     """Build the comparison settings block from the stamped and Cycles data."""
     settings = dict(base_settings)
     settings["sampleOverride"] = None
-    if cycles_report is not None:
-        cycles_ui = cycles_report.get("indirectClampCycles")
-        if isinstance(cycles_ui, (int, float)) and not isinstance(
-            cycles_ui, bool
-        ):
-            cycles_ui_value = float(cycles_ui)
-            cycles_stored = round(cycles_ui_value * 3.0, 6)
-        else:
-            cycles_ui_value = None
-            cycles_stored = None
-        clamp = {
-            "tandoorL1": description_clamp,
-            "cyclesUi": cycles_ui_value,
-            "cyclesStoredL1": cycles_stored,
-            "note": (
-                "The description's clamp is the L1 sum; Cycles shows one "
-                "third of it, because Cycles stores three times the UI value."
-            ),
-        }
-    else:
-        clamp = {
-            "tandoorL1": description_clamp,
-            "cyclesUi": None,
-            "cyclesStoredL1": None,
-            "note": (
-                "The Cycles clamp is filled from the Cycles report when that "
-                "stage runs."
-            ),
-        }
-    settings["clamp"] = clamp
+    settings["clamp"] = clamp_record(
+        description_clamp,
+        None if cycles_report is None else cycles_report["indirectClampCycles"],
+    )
     settings["cycles"] = {
-        "device": "CPU",
-        "maxBounces": base_settings["bounces"],
-        "diffuseBounces": base_settings["diffuseBounces"],
-        "glossyBounces": base_settings["glossyBounces"],
-        "transmissionBounces": 0,
-        "adaptiveSampling": False,
-        "clampIndirect": description_clamp / 3.0,
+        **common.cycles_config(base_settings),
         "passes": [
             "indirect: every light, no direct",
             "direct: the direct-indirect group only",
@@ -233,7 +229,7 @@ def compare_notes(dirty: bool) -> List[str]:
         "The machine is shared; the load gate readings are recorded per run, and a failed gate refuses the record.",
         "The working tree state is recorded in inputs.tree; the demo scene and bake description hashes are the measured inputs.",
         "Cycles has no area light in glTF, so the bake script rebuilds every light from the description.",
-        "The clamp pair is recorded in settings.clamp; Cycles stores three times the UI value.",
+        "The clamp pair is recorded in settings.clamp; both programs limit the channel sum to three times the scene value.",
         "<out> in a command stands for the output folder chosen when the record was made.",
     ]
     if dirty:
@@ -360,6 +356,11 @@ def verify_cycles_against_inputs(
         raise MeasureError("Cycles used a different seed")
     if not common._close(cycles.get("indirectClamp"), expected["indirectClamp"]):
         raise MeasureError("Cycles used a different indirect clamp")
+    if cycles.get("premultiplyAlpha") is not expected["premultiplyAlpha"]:
+        raise MeasureError("Cycles used a different premultiplyAlpha")
+    fault = common.cycles_settings_fault(cycles.get("cyclesSettings"), expected)
+    if fault is not None:
+        raise MeasureError(fault)
     if cycles.get("pageSize") != page[0]:
         raise MeasureError(
             f"Cycles used page side {cycles.get('pageSize')}, not {page[0]}"
@@ -496,20 +497,7 @@ def finalize_compare(
 ) -> dict:
     """Merge the Cycles stage into a partial tandoor record."""
     expected = {
-        key: partial["settings"][key]
-        for key in (
-            "page",
-            "samples",
-            "bounces",
-            "diffuseBounces",
-            "glossyBounces",
-            "specularTransport",
-            "indirectClamp",
-            "seed",
-            "gain",
-            "denoise",
-            "sampleOverride",
-        )
+        key: partial["settings"][key] for key in common.SETTINGS_BLOCK_KEYS
     }
     verify_cycles_against_inputs(
         cycles,
@@ -550,9 +538,11 @@ def self_test() -> None:
     """Prove the comparison builders, path cleaning and validators."""
     import tempfile
 
+    from bake_cycles import cycles_settings
+
     sample = common.sample_benchmark_measurements()
     runs = sample["rows"][0]["runs"]
-    base_settings = dict(sample["rows"][0]["settings"])
+    base_settings = dict(sample["rows"][0]["settings"], indirectClamp=1.0)
     device = sample["measurement"]["device"]
     reading = runs[0]["gate"]["before"]
     cycles_report = {
@@ -573,8 +563,14 @@ def self_test() -> None:
         "glossyBounces": 8,
         "seed": 1,
         "indirectClamp": 1.0,
-        "indirectClampCycles": 0.3333333432674408,
+        "indirectClampCycles": 1.0,
+        "premultiplyAlpha": False,
+        "cyclesSettings": cycles_settings(base_settings),
         "uvSets": ["UVMap.001"],
+        "textureUvSets": ["UVMap"],
+        "normalMapsDetached": ["oak"],
+        "volumesDetached": [],
+        "notes": ["Normal maps are detached."],
         "targets": 36,
         "materials": 11,
         "lights": 14,
@@ -582,6 +578,7 @@ def self_test() -> None:
         "passes": {
             "indirectSeconds": 20.0,
             "directSeconds": 10.0,
+            "alphaSeconds": 0.0,
             "bakeSeconds": 30.0,
             "indirectMean": 0.4,
             "directMean": 0.02,
@@ -631,8 +628,21 @@ def self_test() -> None:
         trace_mode="hardware",
         description_clamp=1.0,
     )
-    assert settings_final["clamp"]["cyclesStoredL1"] == 1.0
-    assert abs(settings_final["clamp"]["cyclesUi"] - 0.3333333432674408) < 1e-9
+    record = settings_final["clamp"]
+    assert record["cyclesUi"] == 1.0
+    assert record["tandoorL1"] == record["cyclesStoredL1"] == 3.0
+    assert settings_final["cycles"]["clampIndirect"] == 1.0
+    assert settings_final["cycles"]["transmissionBounces"] == 8
+    off = clamp_record(0.0, 0.0)
+    assert off["tandoorL1"] == off["cyclesStoredL1"] == 0.0
+    # Blender stores the value as a float32.
+    assert clamp_record(0.1, 0.10000000149011612)["cyclesStoredL1"] == 0.3
+    try:
+        clamp_record(1.0, 1.0 / 3.0)
+    except MeasureError as error:
+        assert "indirect clamp" in str(error), error
+    else:
+        raise AssertionError("a Cycles run at another clamp was accepted")
 
     tandoor_block = build_tandoor_block(runs, "tandoor-runs/run-1/demo.exr")
     ratio = build_ratio(tandoor_block, cleaned)
@@ -713,6 +723,24 @@ def self_test() -> None:
     else:
         raise AssertionError("mismatched Cycles samples were accepted")
 
+    for key, value, text in (
+        ("cyclesSettings", {**cleaned["cyclesSettings"], "blur_glossy": 1.0}, "blur_glossy"),
+        ("cyclesSettings", None, "settings are missing"),
+        ("premultiplyAlpha", True, "premultiplyAlpha"),
+    ):
+        try:
+            verify_cycles_against_inputs(
+                {**cleaned, key: value},
+                scene_sha=inputs["sceneSha256"],
+                description_sha=inputs["descriptionSha256"],
+                expected=base_settings,
+                page=base_settings["page"],
+            )
+        except MeasureError as error:
+            assert text in str(error), error
+        else:
+            raise AssertionError(f"a Cycles run with another {key} was accepted")
+
     broken_cycles = json.loads(json.dumps(cleaned))
     broken_cycles["sceneSha256"] = "0" * 64
     try:
@@ -737,7 +765,61 @@ def self_test() -> None:
         raise AssertionError("a failed accepted gate was accepted")
 
     assert "dirty" in compare_notes(True)[0].lower()
+    self_test_binary()
     print("tandoor_vs_cycles self-test passed")
+
+
+def self_test_binary() -> None:
+    """`--build` makes the binary, and only a release binary reaches the runs."""
+    import tempfile
+    from unittest import mock
+
+    class RunsStarted(Exception):
+        pass
+
+    real_run = subprocess.run
+
+    def measure(binary: Path, *options: str) -> int:
+        def write_binary() -> None:
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text("#!/bin/sh\necho tandoor 0.1.0\n", encoding="utf-8")
+            binary.chmod(0o755)
+
+        def fake_run(command, **kwargs):
+            if command[0] != "cargo":
+                return real_run(command, **kwargs)
+            write_binary()
+            return subprocess.CompletedProcess(command, 0)
+
+        if "--build" not in options:
+            write_binary()
+        with mock.patch.object(
+            common, "GatedBakeRunner", side_effect=RunsStarted
+        ), mock.patch.object(subprocess, "run", fake_run), mock.patch.object(
+            sys, "stderr"
+        ):
+            return main(["--tandoor", str(binary), *options])
+
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        for folder, options in (
+            ("first/target/release", ["--build"]),
+            ("second/target/release", []),
+        ):
+            try:
+                measure(root / folder / "tandoor", *options)
+            except RunsStarted:
+                pass
+            except SystemExit:
+                raise AssertionError(f"{folder} {options} was refused") from None
+            else:
+                raise AssertionError(f"{folder} {options} did not reach the runs")
+        for folder in ("elsewhere/release", "target/debug"):
+            try:
+                status = measure(root / folder / "tandoor")
+            except RunsStarted:
+                raise AssertionError(f"runs started with a {folder} binary") from None
+            assert status == 1, status
 
 
 def run(args) -> int:
@@ -825,15 +907,15 @@ def run(args) -> int:
         )
         return 0
 
-    binary = args.tandoor.resolve()
-    if not binary.is_file():
-        fail(f"no tandoor binary at {binary}; build it with --build")
-
     commands: List[List[str]] = []
     if args.build:
         build_command = ["cargo", "build", "--release", "-p", "tandoor-cli"]
         subprocess.run(build_command, cwd=str(ROOT), check=True)
         commands.append(build_command)
+    binary = args.tandoor.resolve()
+    if not binary.is_file():
+        fail(f"no tandoor binary at {binary}; build it with --build")
+    build = build_info(binary)
 
     thresholds = GateThresholds(
         max_load1=args.max_load, max_gpu_util=args.max_gpu
@@ -937,7 +1019,7 @@ def run(args) -> int:
             generated_at=generated_at,
             machine=machine_info(),
             inputs=inputs,
-            build=build_info(binary),
+            build=build,
             tooling=tooling,
             device=runner.device,
             trace_mode=runner.trace_mode,
@@ -1014,7 +1096,7 @@ def run(args) -> int:
         generated_at=generated_at,
         machine=machine_info(),
         inputs=inputs,
-        build=build_info(binary),
+        build=build,
         tooling=tooling,
         device=runner.device,
         trace_mode=runner.trace_mode,

@@ -210,10 +210,8 @@ reduced by its glTF alpha mode:
   where alpha reaches the cutoff and absent below it.
 - `BLEND` keeps alpha as a coverage weight.
 
-The transport uses that weight as follows:
+Rays use that weight as follows:
 
-- The primary diffuse light is multiplied by the surface alpha, so a translucent
-  surface reflects the light in proportion to its coverage.
 - An indirect ray takes the surface with probability alpha and passes through
   with probability one minus alpha. No inverse weight is applied, so the mean is
   alpha times the surface contribution plus one minus alpha times the
@@ -230,9 +228,29 @@ The transport uses that weight as follows:
   [fidelity limits](fidelity-limits.md#sixteen-transparent-crossings-on-a-shadow-ray)
   page gives the failure mode and how to detect it.
 
-The blend branch matches a consumer's `DIFFUSE` pass, which stores alpha times
-the opaque result. A consumer that compares against such a pass compares the
-same quantity.
+### The alpha of a bake target
+
+The rules above cover the surfaces that a ray meets. A target's own alpha does
+not change its map: a texel stores the light that arrives there, at any alpha and
+on both sides of a mask's cutoff. A renderer that multiplies the shaded colour by
+alpha when it blends therefore applies the alpha once, and texture filtering at a
+mask's edge reads light on both sides.
+
+Set `settings.premultiplyAlpha` to true to store the light times the target's
+alpha instead. Use it for a renderer that expects premultiplied values. A texel
+that a mask cuts then holds zero.
+
+```json
+{
+	"settings": { "premultiplyAlpha": true }
+}
+```
+
+A full metal stores zero with either value, and the direction map does not depend
+on the setting. The setting costs nothing at bake time.
+[D-0024](../decisions/0024-target-alpha.md) records the default. [Fidelity
+limits](fidelity-limits.md#a-bake-target-that-lets-light-through) compares both
+values with Cycles.
 
 ## Comparing a bake
 
@@ -256,4 +274,5 @@ shares before flooring, so the gate sees what the floor hid.
 - [Fidelity limits](fidelity-limits.md)
 - [Manifest](../reference/manifest.md)
 - [D-0016: Alpha transport and texture limits](../decisions/0016-alpha-transport.md)
+- [D-0024: Store a target's light without its alpha](../decisions/0024-target-alpha.md)
 - [D-0020: Read the Cycles Principled closure tables from one buffer](../decisions/0020-principled-closure-tables.md)

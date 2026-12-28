@@ -9,16 +9,15 @@
 
 **Blender Cycles is the reference. tandoor is the replacement.**
 
-tandoor is the light-map baker that replaces Blender. It has one-to-one parity
-with Blender Cycles' light-mapping model: the same Principled closures,
-light-tree sampling with MIS, multi-scatter GGX and bounce depth, measured
-against converged Cycles references at the reference's settings, without a
-denoiser in the comparison. The [parity status](docs/concepts/parity.md) page
-records the gate result and its limits. It runs the same bake headless on the
-GPU, engine-agnostic, and the [performance page](docs/reference/performance.md)
-records measured runs against Blender. The output is linear OpenEXR radiance
-plus a JSON manifest for your engine's encoder. It uses GPU ray queries where
-the adapter supports them.
+tandoor is a light-map baker that takes over the bake from Blender. It follows
+Blender Cycles' light-mapping model: the same Principled closures, light-tree
+sampling with MIS, multi-scatter GGX and bounce depth. Its result is
+measured against Cycles without a denoiser; the [parity
+status](docs/concepts/parity.md) page records the gate result and its limits. It
+bakes the same scene in a fraction of the time, headless and engine-agnostic, and
+the [performance page](docs/reference/performance.md) records the runs against
+Blender. The output is linear OpenEXR radiance plus a JSON manifest for your
+engine's encoder. It uses GPU ray queries where the adapter supports them.
 
 <div align="center">
 
@@ -33,41 +32,51 @@ the adapter supports them.
   <a href="https://null3d-engine.github.io/tandoor/">Website</a> · <a href="https://null3d-engine.github.io/tandoor/">Live demo</a> · <a href="https://null3d-engine.github.io/tandoor/overview.html">Docs</a> · <a href="#quickstart">Quickstart</a>
 </p>
 
-<!-- TBD(assets): replace TBD-README-MEDIA-COMMIT with the commit published to the
-     readme-media branch and fill the measured wall times and ratio below. Copy
-     this alt and caption into docs/images/shots.json unchanged. -->
+<!-- TBD(assets): this clip shows the 12 December 2026 run on the earlier demo
+     scene. When the current scene is timed, publish the new clip, replace the
+     commit in the three URLs, and copy the new alt and caption from
+     docs/images/shots.json. -->
 <p align="center">
   <a href="https://null3d-engine.github.io/tandoor/">
     <picture>
-      <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/TBD-README-MEDIA-COMMIT/readme-demo-still.webp" />
-      <source type="image/avif" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/TBD-README-MEDIA-COMMIT/readme-demo-720.avif" />
-      <img src="https://raw.githubusercontent.com/null3d-engine/tandoor/TBD-README-MEDIA-COMMIT/readme-demo-960.webp" alt="A clip of the demo room filling with light during a bake, with two progress bars that share one clock. The bars compare the measured wall time of tandoor and Blender Cycles on the public demo scene at 2048 x 2048, 256 samples and 10 bounces (8 diffuse)." width="880" />
+      <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-still.webp" />
+      <source type="image/avif" srcset="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-720.avif" />
+      <img src="https://raw.githubusercontent.com/null3d-engine/tandoor/a250c0139034d8dcab9567dd9496ac58ed4ff7e7/readme-demo-960.webp" alt="A clip of the demo room filling with light during a bake, with two progress bars. The bars compare measured wall time: tandoor took 31.1 seconds and Blender took 17 minutes 27 seconds on the earlier demo scene (fixture 4083f1ff), before the daylight change, at 2048 x 2048, 256 samples and 10 bounces on a shared machine, so Blender took 33.7 times as long. The clip is compressed in time, shows only part of the Blender bake, and both bars share one clock." width="880" />
     </picture>
   </a>
   <br />
-  <sub>The demo bake at 2048 x 2048, 256 samples and 10 bounces (8 diffuse) on an Apple M3 Max, measured on the public demo fixture. TBD (assets): measured wall times and speed ratio; the <a href="docs/reference/performance.md#compare-with-blender">performance page</a> records the runs, settings and load readings.</sub>
+  <sub>The demo bake at 2048 x 2048, 256 samples and 10 bounces (8 diffuse) on a shared Apple M3 Max, Tandoor on its GPU and Blender on its CPU, measured on 12 December 2026 on the earlier demo scene (fixture 4083f1ff): <strong>Tandoor is 33.7 times faster than Blender.</strong></sub>
 </p>
 
 ## Why
 
-- **One-to-one parity with Blender Cycles.** The same closures, light sampling,
-  multi-scatter energy and bounce depth as the Cycles 5.3 reference. No
-  denoiser in the comparison, no calibration and no compensation. Cycles is
-  the reference; tandoor is measured against it. The [parity
-  status](docs/concepts/parity.md) page records the gate result and the bars
-  that remain reference-limited or unassessed, and the [fidelity
+- **Measured against Blender Cycles.** The parity gate passed on 23 December
+  2026: on one private scene the aggregate result was within the measured error
+  of the Cycles 5.3 reference, with no denoiser, calibration or compensation.
+  That was not a pass of every accuracy bar. The run recorded two limits: a
+  small difference in diffuse light that remained, and glowing materials that
+  the bake lit and the reference had switched off. The code that carries light
+  past lamps and through glass, and the default clamp, changed on 28 December,
+  and the gate has not been repeated since. The scene and its measurements are not
+  public. [Parity with Cycles](docs/concepts/parity.md) lists every open item.
+- **The public demo room is about 0.1 per cent brighter than Cycles.** That is
+  the page mean against Cycles 5.3.1 with the indirect clamp off, at 512 x 512 and 32
+  samples, for two seeds on the software path. Three Cycles seeds spread by 0.4
+  per cent. The mean leaves out metals and chart edges.
+- **Checks you can repeat.** The public tests hold the closures, lookup tables,
+  light tree and random sequence against Cycles 5.3 values, and a closed room
+  against a separate CPU calculation of its bounces.
+  `scripts/visuals/bake_cycles.py` bakes the demo room in Cycles and writes its
+  linear pixels. The [fidelity
   page](docs/concepts/fidelity-limits.md) lists the scene features the bake
   carries today.
-- **The only alternative with that parity.** Engine lightmappers, preview
-  renderers and agent tools target an in-engine frame, a preview or one
-  platform. tandoor is the only alternative to Blender's own lightmapper with
-  Cycles one-to-one parity, and it writes the map for any engine.
-- **Measured speed on the public demo fixture.** The [performance
-  page](docs/reference/performance.md#compare-with-blender) records the measured
-  wall times for tandoor and Blender Cycles on the same public scene and
-  settings, with the device, build, warm-up, median, range, rays per second and
-  observed load. TBD (benchmark): quote the measured wall times and the speed
-  ratio once the benchmark JSON lands.
+- **33.7 times faster than Blender.** On the earlier demo scene (fixture
+  4083f1ff), before the daylight change, the same bake took 17 min 27 s in
+  Blender on the CPU and 31.1 s in tandoor on the GPU of a shared Apple M3 Max,
+  on 12 December 2026. The [performance
+  page](docs/reference/performance.md#the-run-of-12-december-2026) records the settings,
+  runs and load readings. The current scene is not timed yet: TBD (benchmark):
+  quote the new wall times and ratio once the benchmark JSON lands.
 - **One run per lighting state, not one bake per light.** The direct light, the
   diffuse bounces and the direction map are built in one run for each lighting
   state; there is no bake per light.
@@ -78,8 +87,8 @@ the adapter supports them.
 
 ## Install
 
-tandoor 0.1.0 is published as release archives for three platforms, four crates
-on crates.io, and the source in this repository. The release is recorded in
+tandoor 0.1.0 comes as release archives for three platforms, four crates on
+crates.io, and the source in this repository. The release is recorded in
 [D-0022](docs/decisions/0022-public-release.md).
 
 Download the archive for your platform from the
@@ -92,8 +101,8 @@ Download the archive for your platform from the
 | Windows (x86_64) | [tandoor-0.1.0-x86_64-pc-windows-msvc.zip](https://github.com/null3d-engine/tandoor/releases/download/v0.1.0/tandoor-0.1.0-x86_64-pc-windows-msvc.zip) | A DirectX 12 GPU. Hardware ray queries need DirectX 12 ray tracing support. |
 
 Each archive holds a folder named after the archive with the `tandoor` binary,
-`LICENSE-APACHE`, `LICENSE-MIT`, `README.md` and `CHANGELOG.md`. Verify the
-download with the release's
+`LICENSE-APACHE`, `LICENSE-MIT`, `THIRD-PARTY-NOTICES.md`, `README.md` and
+`CHANGELOG.md`. Verify the download with the release's
 [SHA256SUMS](https://github.com/null3d-engine/tandoor/releases/download/v0.1.0/SHA256SUMS)
 file (`sha256sum -c SHA256SUMS` on Linux, `shasum -a 256 -c SHA256SUMS` on
 macOS, or `Get-FileHash -Algorithm SHA256` on Windows).
@@ -140,7 +149,7 @@ tandoor bake fixtures/demo/demo-room.glb \
   fixtures/demo/demo-room.bake.json --out out/demo
 ```
 
-The bake writes a linear EXR and `manifest.json`. [Your first
+The bake writes `demo.exr` and `demo.manifest.json`. [Your first
 bake](docs/getting-started/first-bake.md) shows the encode step for one
 consumer.
 
@@ -170,7 +179,7 @@ with limits and links to the detailed pages.
 | [Light groups and passes](docs/concepts/light-groups.md) | A page selects groups; `direct-indirect` lights reach the primary direct pass, while every selected light reaches the bounces. Ungrouped lights are reported when a named page excludes them. |
 | [Light tree and MIS](docs/concepts/features.md#light-tree-and-multiple-importance-sampling) | A Cycles-equivalent light tree with the 12-bucket split heuristic and eight-emitter leaves, plus power-heuristic MIS for finite emitters. |
 | [Direct and indirect passes](docs/concepts/features.md#direct-pass) | Cycles-equivalent diffuse bounces, glossy continuation depth, one specular reflection at each indirect hit by default, and the `specularTransport` caustics-off switch. |
-| [Clamping, gain and seed](docs/reference/bake-description.md) | Samples, total and per-lobe bounce depths, the Blender-scale indirect clamp with its three-times L1 conversion, light gain and deterministic seed. |
+| [Clamping, gain and seed](docs/reference/bake-description.md) | Samples, total and per-lobe bounce depths, an indirect clamp that is off by default, light gain and deterministic seed. |
 | [Shadow rule](docs/concepts/features.md#shadow-rays-and-transparent-stacks) | Cycles shadow origins, transparent stack marching up to 16 crossings, exact-zero distance handling and shadowless lights and meshes. |
 | [Deterministic hit ties](docs/concepts/features.md#deterministic-hit-resolution) | Exact duplicate collapse, ambiguous-triangle detection and a deterministic hierarchy for tied, edge and coplanar hits on both GPU paths. |
 | [GPU paths](docs/getting-started/install.md) | Hardware ray queries, with a software hierarchy option for any Vulkan, DirectX 12 or Metal GPU. |
@@ -253,4 +262,6 @@ cent of their day watts.
 
 ## Licence
 
-MIT OR Apache-2.0. The licence files are at the repository root.
+MIT OR Apache-2.0. The licence files are at the repository root. The [third-party
+notices](THIRD-PARTY-NOTICES.md) name the files that derive from Blender Cycles
+and other sources.

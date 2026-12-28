@@ -38,6 +38,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from bake_cycles import cycles_settings, effective_settings
 from quiet_gate import (
     AmbientMonitor,
     DEFAULT_COOLDOWN_SECONDS,
@@ -64,17 +65,27 @@ TRACE_LINE = re.compile(
     r"trace:\s+(\d+)\s+rays in\s+([0-9.]+)\s+s,\s+wall\s+([0-9.]+)\s+s"
 )
 
-BAKE_DEFAULTS = {
-    "samples": 1024,
-    "bounces": 10,
-    "diffuseBounces": 8,
-    "glossyBounces": 0,
-    "specularTransport": True,
-    "indirectClamp": 1.0,
-    "seed": 0,
-    "gain": 1.0,
-    "denoise": False,
-}
+# The files that the benchmark tools write, relative to the repository root.
+BENCHMARK_RECORD = "scripts/visuals/benchmark_measurements.json"
+COMPARE_RECORD = "scripts/visuals/tandoor-vs-cycles.measurements.json"
+RECORD_FILES = (BENCHMARK_RECORD, COMPARE_RECORD)
+
+# The bake settings that a record states beside the page.
+SETTING_KEYS = (
+    "samples",
+    "bounces",
+    "diffuseBounces",
+    "glossyBounces",
+    "specularTransport",
+    "premultiplyAlpha",
+    "indirectClamp",
+    "seed",
+    "gain",
+    "denoise",
+)
+SETTINGS_BLOCK_KEYS = ("page", *SETTING_KEYS, "sampleOverride")
+# Tandoor and Cycles both multiply the clamp by this to get the channel-sum limit.
+CLAMP_L1_PER_SCENE_VALUE = 3.0
 
 MEASURE_FIELDS = (
     ("traceSeconds", 3),
@@ -161,11 +172,26 @@ def machine_info() -> Dict[str, object]:
 
 
 def git_state(root: Path = ROOT) -> Dict[str, object]:
-    """Read the commit and working-tree state."""
+    """Read the commit and working-tree state.
+
+    The two record files are left out. The tools write them and measure nothing
+    from them, so a written row must not make the next run's tree look changed.
+    """
     commit = command_output(["git", "-C", str(root), "rev-parse", "HEAD"])
     if not commit:
         raise MeasureError(f"cannot read the git commit at {root}")
-    status = command_output(["git", "-C", str(root), "status", "--porcelain"])
+    status = command_output(
+        [
+            "git",
+            "-C",
+            str(root),
+            "status",
+            "--porcelain",
+            "--",
+            ":/",
+            *(f":(top,exclude){name}" for name in RECORD_FILES),
+        ]
+    )
     dirty = bool(status)
     return {
         "commit": {
@@ -231,22 +257,22 @@ def resolve_commits(
 
 
 def build_info(binary: Path) -> Dict[str, object]:
-    """Read the binary identity and build profile."""
+    """Read the identity of a release binary, and refuse any other build.
+
+    A record describes the release build only, so the refusal comes before a run.
+    """
     resolved = binary.resolve()
     if not resolved.is_file():
         raise MeasureError(f"no tandoor binary at {binary}")
+    if f"{os.sep}target{os.sep}release{os.sep}" not in str(resolved):
+        raise MeasureError(
+            f"{binary} is not a release build; name one under target/release"
+        )
     version = command_output([str(resolved), "--version"])
     if not version:
         raise MeasureError(f"cannot read the version of {binary}")
-    text = str(resolved)
-    if f"{os.sep}target{os.sep}release{os.sep}" in text:
-        profile = "release"
-    elif f"{os.sep}target{os.sep}debug{os.sep}" in text:
-        profile = "debug"
-    else:
-        profile = "custom"
     return {
-        "profile": profile,
+        "profile": "release",
         "version": version,
         "binary": display_path(resolved),
         "binarySha256": sha256_file(resolved),
@@ -277,30 +303,10 @@ def expected_bake_settings(
     for key in ("width", "height"):
         if not isinstance(page.get(key), int) or page[key] <= 0:
             raise MeasureError(f"the bake description page has no valid {key}")
-    settings = description.get("settings") or {}
+    settings = effective_settings(description, {"samples": sample_override})
     resolved = {
         "page": [page["width"], page["height"]],
-        "samples": (
-            sample_override
-            if sample_override is not None
-            else settings.get("samples", BAKE_DEFAULTS["samples"])
-        ),
-        "bounces": settings.get("bounces", BAKE_DEFAULTS["bounces"]),
-        "diffuseBounces": settings.get(
-            "diffuseBounces", BAKE_DEFAULTS["diffuseBounces"]
-        ),
-        "glossyBounces": settings.get(
-            "glossyBounces", BAKE_DEFAULTS["glossyBounces"]
-        ),
-        "specularTransport": settings.get(
-            "specularTransport", BAKE_DEFAULTS["specularTransport"]
-        ),
-        "indirectClamp": settings.get(
-            "indirectClamp", BAKE_DEFAULTS["indirectClamp"]
-        ),
-        "seed": settings.get("seed", BAKE_DEFAULTS["seed"]),
-        "gain": settings.get("gain", BAKE_DEFAULTS["gain"]),
-        "denoise": settings.get("denoise", BAKE_DEFAULTS["denoise"]),
+        **{key: settings[key] for key in SETTING_KEYS},
         "sampleOverride": sample_override,
     }
     if not isinstance(resolved["samples"], int) or resolved["samples"] <= 0:
@@ -325,6 +331,16 @@ def _audit_charts(audit: dict, shipped_size: int) -> int:
     if not isinstance(first, dict) or "charts" not in first:
         raise MeasureError("the manifest audit has no chart count")
     return int(first["charts"])
+
+
+def bake_manifest(run_dir: Path) -> Path:
+    """The one manifest that a bake of one page wrote, named after the page."""
+    found = sorted(run_dir.glob("*.manifest.json"))
+    if len(found) != 1:
+        raise MeasureError(
+            f"{run_dir.name} holds {len(found)} manifests, not one"
+        )
+    return found[0]
 
 
 def manifest_summary(
@@ -399,6 +415,8 @@ def manifest_summary(
             )
     if stamped.get("specularTransport") is not expected["specularTransport"]:
         raise MeasureError("the manifest stamped a different specularTransport")
+    if stamped.get("premultiplyAlpha") is not expected["premultiplyAlpha"]:
+        raise MeasureError("the manifest stamped a different premultiplyAlpha")
     if stamped.get("denoise") is not expected["denoise"]:
         raise MeasureError("the manifest stamped a different denoise")
     for key in ("indirectClamp", "gain"):
@@ -465,6 +483,7 @@ def manifest_summary(
         "diffuseBounces": stamped["diffuseBounces"],
         "glossyBounces": stamped["glossyBounces"],
         "specularTransport": stamped["specularTransport"],
+        "premultiplyAlpha": stamped["premultiplyAlpha"],
         "indirectClamp": float(stamped["indirectClamp"]),
         "seed": stamped["seed"],
         "gain": float(stamped["gain"]),
@@ -762,9 +781,7 @@ class GatedBakeRunner:
 
         stdout = bake_log.read_text(encoding="utf-8", errors="replace")
         trace = parse_trace(stdout)
-        manifest_path = run_dir / "manifest.json"
-        if not manifest_path.is_file():
-            raise MeasureError(f"run {index} wrote no manifest")
+        manifest_path = bake_manifest(run_dir)
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         summary = manifest_summary(
             manifest,
@@ -833,7 +850,7 @@ class GatedBakeRunner:
         raw = dict(record)
         raw["artifacts"] = {
             "bakeLog": "bake.log",
-            "manifest": "manifest.json",
+            "manifest": manifest_path.name,
             "radiance": summary["radianceFile"],
         }
         raw["device"] = summary["device"]
@@ -1108,19 +1125,7 @@ def _validate_settings(settings, where: str) -> dict:
     obj = _expect_keys(
         settings,
         where,
-        (
-            "page",
-            "samples",
-            "bounces",
-            "diffuseBounces",
-            "glossyBounces",
-            "specularTransport",
-            "indirectClamp",
-            "seed",
-            "gain",
-            "denoise",
-            "sampleOverride",
-        ),
+        SETTINGS_BLOCK_KEYS,
     )
     _validate_page(obj["page"], f"{where}.page")
     for key in (
@@ -1140,8 +1145,9 @@ def _validate_settings(settings, where: str) -> dict:
         _schema_fail(f"{where}.diffuseBounces is above bounces")
     if obj["glossyBounces"] > obj["bounces"]:
         _schema_fail(f"{where}.glossyBounces is above bounces")
-    if not isinstance(obj["specularTransport"], bool):
-        _schema_fail(f"{where}.specularTransport must be a boolean")
+    for key in ("specularTransport", "premultiplyAlpha"):
+        if not isinstance(obj[key], bool):
+            _schema_fail(f"{where}.{key} must be a boolean")
     _expect_nonnegative_number(obj["indirectClamp"], f"{where}.indirectClamp")
     _expect_nonnegative_number(obj["gain"], f"{where}.gain")
     if not isinstance(obj["denoise"], bool):
@@ -1599,15 +1605,21 @@ def validate_cycles(cycles, settings: dict, where: str = "cycles") -> dict:
             "diffuseBounces",
             "glossyBounces",
             "seed",
+            "premultiplyAlpha",
             "indirectClamp",
             "indirectClampCycles",
+            "cyclesSettings",
             "uvSets",
+            "textureUvSets",
+            "normalMapsDetached",
+            "volumesDetached",
             "targets",
             "materials",
             "lights",
             "directLights",
             "passes",
             "outputs",
+            "notes",
             "processWallSeconds",
             "wallSource",
             "load",
@@ -1630,7 +1642,14 @@ def validate_cycles(cycles, settings: dict, where: str = "cycles") -> dict:
     _expect_nonnegative_number(
         obj["indirectClampCycles"], f"{where}.indirectClampCycles"
     )
-    for key in ("uvSets", "directLights"):
+    for key in (
+        "uvSets",
+        "textureUvSets",
+        "normalMapsDetached",
+        "volumesDetached",
+        "directLights",
+        "notes",
+    ):
         values = obj[key]
         if not isinstance(values, list) or not all(
             isinstance(value, str) for value in values
@@ -1639,26 +1658,17 @@ def validate_cycles(cycles, settings: dict, where: str = "cycles") -> dict:
     for key in ("targets", "materials", "lights"):
         if not _is_int(obj[key]) or obj[key] < 0:
             _schema_fail(f"{where}.{key} must be a non-negative integer")
-    passes = _expect_keys(
-        obj["passes"],
-        f"{where}.passes",
-        (
-            "indirectSeconds",
-            "directSeconds",
-            "bakeSeconds",
-            "indirectMean",
-            "directMean",
-            "combinedMean",
-        ),
-    )
-    for key in (
+    pass_keys = (
         "indirectSeconds",
         "directSeconds",
+        "alphaSeconds",
         "bakeSeconds",
         "indirectMean",
         "directMean",
         "combinedMean",
-    ):
+    )
+    passes = _expect_keys(obj["passes"], f"{where}.passes", pass_keys)
+    for key in pass_keys:
         _expect_nonnegative_number(passes[key], f"{where}.passes.{key}")
     if abs(
         float(passes["bakeSeconds"])
@@ -1673,8 +1683,8 @@ def validate_cycles(cycles, settings: dict, where: str = "cycles") -> dict:
     wall = obj["processWallSeconds"]
     if not _is_number(wall) or wall <= 0:
         _schema_fail(f"{where}.processWallSeconds must be a positive number")
-    if float(wall) < float(passes["bakeSeconds"]) - 0.01:
-        _schema_fail(f"{where}.processWallSeconds is below bakeSeconds")
+    if float(wall) < passes["bakeSeconds"] + passes["alphaSeconds"] - 0.01:
+        _schema_fail(f"{where}.processWallSeconds is below its passes")
     load = _expect_keys(obj["load"], f"{where}.load", ("before", "after", "note"))
     _expect_nonempty_string(load["note"], f"{where}.load.note")
     for key in ("before", "after"):
@@ -1692,50 +1702,59 @@ def validate_cycles(cycles, settings: dict, where: str = "cycles") -> dict:
         _schema_fail(f"{where}.glossyBounces does not match the settings")
     if obj["seed"] != settings["seed"]:
         _schema_fail(f"{where}.seed does not match the settings")
+    if obj["premultiplyAlpha"] is not settings["premultiplyAlpha"]:
+        _schema_fail(f"{where}.premultiplyAlpha does not match the settings")
     if not _close(obj["indirectClamp"], settings["indirectClamp"]):
         _schema_fail(f"{where}.indirectClamp does not match the settings")
+    if not _close(obj["indirectClampCycles"], settings["indirectClamp"]):
+        _schema_fail(f"{where}.indirectClampCycles does not match the settings")
+    fault = cycles_settings_fault(obj["cyclesSettings"], settings)
+    if fault is not None:
+        _schema_fail(f"{where}.cyclesSettings: {fault}")
     if obj["pageSize"] != settings["page"][0]:
         _schema_fail(f"{where}.pageSize does not match the page")
     return obj
+
+
+def cycles_config(settings: dict) -> dict:
+    """The recorded Cycles settings of a comparison, from the bake settings."""
+    planned = cycles_settings(settings)
+    return {
+        "device": planned["device"],
+        "maxBounces": planned["max_bounces"],
+        "diffuseBounces": planned["diffuse_bounces"],
+        "glossyBounces": planned["glossy_bounces"],
+        "transmissionBounces": planned["transmission_bounces"],
+        "transparentMaxBounces": planned["transparent_max_bounces"],
+        "adaptiveSampling": planned["use_adaptive_sampling"],
+        "clampIndirect": planned["sample_clamp_indirect"],
+        "blurGlossy": planned["blur_glossy"],
+    }
+
+
+def cycles_settings_fault(reported, settings: dict) -> Optional[str]:
+    """Name the first Cycles setting that differs from what tandoor traces."""
+    if not isinstance(reported, dict):
+        return "the Cycles settings are missing"
+    planned = cycles_settings(settings)
+    if reported.keys() != planned.keys():
+        return "the Cycles settings hold other names"
+    for key, want in planned.items():
+        value = reported[key]
+        # Blender keeps a number as a float32.
+        same = _close(value, want) if isinstance(want, float) else value == want
+        if not same:
+            return f"Cycles used {key} {value!r}, not {want!r}"
+    return None
 
 
 def _validate_compare_settings(settings, where: str) -> dict:
     obj = _expect_keys(
         settings,
         where,
-        (
-            "page",
-            "samples",
-            "bounces",
-            "diffuseBounces",
-            "glossyBounces",
-            "specularTransport",
-            "indirectClamp",
-            "seed",
-            "gain",
-            "denoise",
-            "sampleOverride",
-            "clamp",
-            "cycles",
-            "tandoor",
-        ),
+        (*SETTINGS_BLOCK_KEYS, "clamp", "cycles", "tandoor"),
     )
-    base = {
-        key: obj[key]
-        for key in (
-            "page",
-            "samples",
-            "bounces",
-            "diffuseBounces",
-            "glossyBounces",
-            "specularTransport",
-            "indirectClamp",
-            "seed",
-            "gain",
-            "denoise",
-            "sampleOverride",
-        )
-    }
+    base = {key: obj[key] for key in SETTINGS_BLOCK_KEYS}
     _validate_settings(base, f"{where} (settings)")
     clamp = _expect_keys(
         obj["clamp"],
@@ -1747,6 +1766,16 @@ def _validate_compare_settings(settings, where: str) -> dict:
         if clamp[key] is not None:
             _expect_nonnegative_number(clamp[key], f"{where}.clamp.{key}")
     _expect_nonempty_string(clamp["note"], f"{where}.clamp.note")
+    limit = obj["indirectClamp"] * CLAMP_L1_PER_SCENE_VALUE
+    for key, want in (
+        ("tandoorL1", limit),
+        ("cyclesUi", obj["indirectClamp"]),
+        ("cyclesStoredL1", limit),
+    ):
+        if clamp[key] is not None and not _close(clamp[key], want):
+            _schema_fail(
+                f"{where}.clamp.{key} is {clamp[key]}, but the clamp gives {want}"
+            )
     cycles_cfg = _expect_keys(
         obj["cycles"],
         f"{where}.cycles",
@@ -1756,21 +1785,19 @@ def _validate_compare_settings(settings, where: str) -> dict:
             "diffuseBounces",
             "glossyBounces",
             "transmissionBounces",
+            "transparentMaxBounces",
             "adaptiveSampling",
             "clampIndirect",
+            "blurGlossy",
             "passes",
         ),
     )
-    if cycles_cfg["device"] != "CPU":
-        _schema_fail(f"{where}.cycles.device must be CPU")
-    for key in ("maxBounces", "diffuseBounces", "glossyBounces", "transmissionBounces"):
-        if not _is_int(cycles_cfg[key]) or cycles_cfg[key] < 0:
-            _schema_fail(f"{where}.cycles.{key} must be a non-negative integer")
-    if not isinstance(cycles_cfg["adaptiveSampling"], bool):
-        _schema_fail(f"{where}.cycles.adaptiveSampling must be a boolean")
-    _expect_nonnegative_number(
-        cycles_cfg["clampIndirect"], f"{where}.cycles.clampIndirect"
-    )
+    for key, want in cycles_config(obj).items():
+        if cycles_cfg[key] != want:
+            _schema_fail(
+                f"{where}.cycles.{key} is {cycles_cfg[key]!r}, "
+                f"but the settings give {want!r}"
+            )
     passes = cycles_cfg["passes"]
     if (
         not isinstance(passes, list)
@@ -2114,7 +2141,8 @@ def sample_benchmark_measurements() -> dict:
                 "diffuseBounces": 8,
                 "glossyBounces": 8,
                 "specularTransport": True,
-                "indirectClamp": 1.0,
+                "premultiplyAlpha": False,
+                "indirectClamp": 0.0,
                 "seed": 1,
                 "gain": 1.0,
                 "denoise": False,
@@ -2177,7 +2205,7 @@ def sample_benchmark_measurements() -> dict:
                 "demo-2048-s64",
                 2048,
                 "fixtures/demo/demo-room.bake.json",
-                "4139c147aac0969b99c53c21593d40def576c4865a74c0f13a3a1ecc8ab8faa8",
+                "559ffbda4b1d01fe9ac2224eee208cb2cd63c94b1dbbf0236b8952887cc6b13f",
                 (12.0, 12.3, 12.6),
                 178270331,
                 2640900,
@@ -2187,7 +2215,7 @@ def sample_benchmark_measurements() -> dict:
                 "demo-4096-s64",
                 4096,
                 "fixtures/demo/demo-room-4096.bake.json",
-                "b466ae3ced2da91a50d6116f05d616a0df2461c0f84e9ccad44c5f584f91eef7",
+                "fb1baca3231888bc700d1c924c6b50335eb6f2ec429edc0cb6568fbd3f327f35",
                 (48.0, 48.4, 48.9),
                 713081324,
                 10574050,
@@ -2358,14 +2386,15 @@ def self_test() -> None:
         "diffuseBounces": 8,
         "glossyBounces": 8,
         "specularTransport": True,
-        "indirectClamp": 1.0,
+        "premultiplyAlpha": False,
+        "indirectClamp": 0.0,
         "seed": 1,
         "gain": 1.0,
         "denoise": False,
         "sampleOverride": 64,
     }
     scene_sha = "d056f0604e874d7275e2f4d46c8ae3bc171ff99161a9c5818f03d20ac55be5ad"
-    description_sha = "4139c147aac0969b99c53c21593d40def576c4865a74c0f13a3a1ecc8ab8faa8"
+    description_sha = "559ffbda4b1d01fe9ac2224eee208cb2cd63c94b1dbbf0236b8952887cc6b13f"
     manifest = {
         "format": "tandoor.manifest",
         "schemaVersion": 0,
@@ -2383,7 +2412,8 @@ def self_test() -> None:
             "diffuseBounces": 8,
             "glossyBounces": 8,
             "specularTransport": True,
-            "indirectClamp": 1.0,
+            "premultiplyAlpha": False,
+            "indirectClamp": 0.0,
             "seed": 1,
             "gain": 1.0,
             "denoise": False,
@@ -2450,6 +2480,12 @@ def self_test() -> None:
     reject_manifest(
         lambda m: m["settings"].update(diffuseBounces=2), "diffuseBounces"
     )
+    reject_manifest(
+        lambda m: m["settings"].update(premultiplyAlpha=True), "premultiplyAlpha"
+    )
+    reject_manifest(
+        lambda m: m["settings"].update(indirectClamp=1.0), "indirectClamp"
+    )
     reject_manifest(lambda m: m["audit"].update(chartOverlaps=1), "audit")
     reject_manifest(lambda m: m["footprint"].update(status="failed"), "footprint")
     reject_manifest(lambda m: m["adapter"].pop("driverInfo"), "driverInfo")
@@ -2497,19 +2533,13 @@ def self_test() -> None:
     settings.update(
         {
             "clamp": {
-                "tandoorL1": 1.0,
-                "cyclesUi": 0.3333333432674408,
-                "cyclesStoredL1": 1.0,
-                "note": "Cycles stores three times the UI value.",
+                "tandoorL1": 0.0,
+                "cyclesUi": 0.0,
+                "cyclesStoredL1": 0.0,
+                "note": "Both limits are three times the scene value.",
             },
             "cycles": {
-                "device": "CPU",
-                "maxBounces": 10,
-                "diffuseBounces": 8,
-                "glossyBounces": 8,
-                "transmissionBounces": 0,
-                "adaptiveSampling": False,
-                "clampIndirect": 0.3333333333333333,
+                **cycles_config(settings),
                 "passes": ["indirect", "direct"],
             },
             "tandoor": {
@@ -2571,9 +2601,14 @@ def self_test() -> None:
             "diffuseBounces": 8,
             "glossyBounces": 8,
             "seed": 1,
-            "indirectClamp": 1.0,
-            "indirectClampCycles": 0.3333333432674408,
+            "indirectClamp": 0.0,
+            "indirectClampCycles": 0.0,
+            "premultiplyAlpha": False,
+            "cyclesSettings": cycles_settings(settings),
             "uvSets": ["UVMap.001"],
+            "textureUvSets": ["UVMap"],
+            "normalMapsDetached": ["oak"],
+            "volumesDetached": [],
             "targets": 36,
             "materials": 11,
             "lights": 14,
@@ -2581,6 +2616,7 @@ def self_test() -> None:
             "passes": {
                 "indirectSeconds": 20.0,
                 "directSeconds": 10.0,
+                "alphaSeconds": 0.0,
                 "bakeSeconds": 30.0,
                 "indirectMean": 0.4,
                 "directMean": 0.02,
@@ -2590,6 +2626,7 @@ def self_test() -> None:
                 "linear": "cycles-full/bake-linear.bin",
                 "exr": "cycles-full/bake.exr",
             },
+            "notes": ["Normal maps are detached."],
             "processWallSeconds": 31.5,
             "wallSource": "measured around the Blender process",
             "load": {
@@ -2644,9 +2681,58 @@ def self_test() -> None:
         "relative path",
     )
     reject_compare(
+        lambda d: d["cycles"]["cyclesSettings"].update(blur_glossy=1.0),
+        "blur_glossy",
+    )
+    reject_compare(
+        lambda d: d["settings"]["cycles"].update(transmissionBounces=0),
+        "transmissionBounces",
+    )
+    reject_compare(
+        lambda d: d["cycles"].update(premultiplyAlpha=True), "premultiplyAlpha"
+    )
+
+    def clamped(scale: float) -> dict:
+        document = json.loads(json.dumps(compare))
+        document["settings"]["indirectClamp"] = 1.0
+        document["settings"]["cycles"]["clampIndirect"] = 1.0
+        document["settings"]["clamp"].update(
+            tandoorL1=scale, cyclesUi=1.0, cyclesStoredL1=3.0
+        )
+        document["cycles"].update(indirectClamp=1.0, indirectClampCycles=1.0)
+        document["cycles"]["cyclesSettings"]["sample_clamp_indirect"] = 1.0
+        return document
+
+    validate_compare(clamped(3.0))
+    try:
+        validate_compare(clamped(1.0))
+    except SchemaError as error:
+        assert "tandoorL1" in str(error), error
+    else:
+        raise AssertionError("a clamp record without the factor was accepted")
+
+    reject_compare(
         lambda d: d["tandoor"].update(medianWallSeconds=1.0),
         "disagrees with medians",
     )
+
+    with tempfile.TemporaryDirectory() as temporary:
+        folder = Path(temporary)
+        for count, name in enumerate(("demo.manifest.json", "hall.manifest.json")):
+            try:
+                bake_manifest(folder)
+            except MeasureError as error:
+                assert "0 manifests" in str(error), error
+            else:
+                assert count == 1, "a folder without a manifest was accepted"
+                assert bake_manifest(folder).name == "demo.manifest.json"
+            (folder / name).write_text("{}", encoding="utf-8")
+        try:
+            bake_manifest(folder)
+        except MeasureError as error:
+            assert "2 manifests" in str(error), error
+        else:
+            raise AssertionError("two manifests were accepted")
 
     thresholds = GateThresholds()
     with tempfile.TemporaryDirectory() as temporary:
@@ -2734,8 +2820,67 @@ def self_test() -> None:
     affected_during = dict(during, load1Max=5.5, loadAffected=True)
     record = build_gate_record(before, decision, affected_during, before)
     assert record["passed"] is False and record["loadAffected"] is True
+    self_test_git_state()
     self_test_runner()
     print("benchmark_common self-test passed")
+
+
+def self_test_git_state() -> None:
+    """A tool's own record leaves the tree clean, and any other change does not."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+
+        def git(*args: str) -> None:
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    *args,
+                ],
+                cwd=root,
+                check=True,
+                capture_output=True,
+            )
+
+        source = "crates/gpu/src/trace.wgsl"
+        for name in (*RECORD_FILES, source, "scripts/visuals/tool.py"):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("one\n", encoding="utf-8")
+        git("init", "-q")
+        git("add", "-A")
+        git("commit", "-q", "-m", "start")
+        clean = git_state(root)
+        assert clean["tree"] == {"state": "clean", "dirty": False}, clean
+
+        for name in RECORD_FILES:
+            (root / name).write_text("two\n", encoding="utf-8")
+        assert git_state(root) == clean, "a written record changed the tree"
+        git("add", "-A")
+        assert git_state(root) == clean, "a staged record changed the tree"
+
+        for name in (
+            source,
+            "scripts/visuals/tool.py",
+            "scripts/visuals/new.measurements.json",
+        ):
+            path = root / name
+            before = path.read_text(encoding="utf-8") if path.is_file() else None
+            path.write_text("changed\n", encoding="utf-8")
+            assert git_state(root)["tree"]["dirty"], f"{name} was not noticed"
+            if before is None:
+                path.unlink()
+            else:
+                path.write_text(before, encoding="utf-8")
+        git("mv", source, "crates/gpu/src/moved.wgsl")
+        assert git_state(root)["tree"]["dirty"], "a moved source was not noticed"
 
 
 def self_test_runner() -> None:
@@ -2789,7 +2934,8 @@ manifest = {
         "diffuseBounces": settings.get("diffuseBounces", 8),
         "glossyBounces": settings.get("glossyBounces", 0),
         "specularTransport": settings.get("specularTransport", True),
-        "indirectClamp": settings.get("indirectClamp", 1.0),
+        "premultiplyAlpha": settings.get("premultiplyAlpha", False),
+        "indirectClamp": settings.get("indirectClamp", 0.0),
         "seed": settings.get("seed", 0),
         "gain": settings.get("gain", 1.0),
         "denoise": settings.get("denoise", False),
@@ -2829,7 +2975,7 @@ manifest = {
     "outputs": [{"file": page["name"] + ".exr", "kind": "radiance"}],
 }
 time.sleep(0.55)
-(out / "manifest.json").write_text(json.dumps(manifest))
+(out / (page["name"] + ".manifest.json")).write_text(json.dumps(manifest))
 (out / (page["name"] + ".exr")).write_text("fake")
 print("trace: 1000000 rays in 0.500 s, wall 0.600 s")
 """
@@ -2902,7 +3048,7 @@ print("trace: 1000000 rays in 0.500 s, wall 0.600 s")
                             "bounces": 10,
                             "diffuseBounces": 8,
                             "glossyBounces": 8,
-                            "indirectClamp": 1.0,
+                            "indirectClamp": 0.0,
                             "seed": 1,
                         },
                     }
