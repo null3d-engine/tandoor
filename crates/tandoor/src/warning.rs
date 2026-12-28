@@ -1,8 +1,11 @@
 //! What a bake does with its inputs that the caller may not expect.
 
+use std::path::PathBuf;
+
 use serde::Serialize;
 use tandoor_core::RowRange;
 use tandoor_core::bake::{BakeDescription, Page, PageLights, Settings};
+use tandoor_core::document::UnknownField;
 use tandoor_core::ignored::ignored_inputs;
 use tandoor_core::scene::{Scene, SceneSource};
 
@@ -20,6 +23,20 @@ pub struct Warning {
     pub nodes: Vec<String>,
     /// The materials it concerns.
     pub materials: Vec<String>,
+}
+
+/// The members of a description that nothing reads.
+pub(crate) fn unknown_fields(fields: &[UnknownField]) -> Vec<Warning> {
+    fields
+        .iter()
+        .map(|field| Warning {
+            code: "unknown_field",
+            message: format!("{field}; the bake does not read it"),
+            page: field.page.clone(),
+            nodes: Vec::new(),
+            materials: field.material.iter().cloned().collect(),
+        })
+        .collect()
 }
 
 /// The findings about one page that need no device.
@@ -47,7 +64,7 @@ pub(crate) fn page_warnings(
 }
 
 /// The bake has no denoiser, so a request for one changes nothing.
-fn no_denoiser(settings: &Settings) -> Option<Warning> {
+pub(crate) fn no_denoiser(settings: &Settings) -> Option<Warning> {
     settings.denoise.then(|| Warning {
         code: "ignored_denoise",
         message: "settings.denoise is true, but there is no denoiser; the map keeps its sampling noise, which more samples reduce".to_owned(),
@@ -79,7 +96,7 @@ pub(crate) fn full_metals(scene: &Scene, page: &Page) -> Vec<Warning> {
                         mesh.name
                     ),
                     page: Some(page.name.clone()),
-                    nodes: vec![mesh.name.clone()],
+                    nodes: vec![scene.node_name(mesh).to_owned()],
                     materials: vec![material.name.clone()],
                 }
             })
@@ -138,6 +155,27 @@ pub(crate) fn crossing_limit(page: &Page, radiance: u64, direction: u64) -> Opti
         page: Some(page.name.clone()),
         nodes: Vec::new(),
         materials: Vec::new(),
+    })
+}
+
+/// The files of an earlier bake of a page that its new files do not replace.
+pub(crate) fn stale_output(page: &Page, files: &[PathBuf]) -> Option<Warning> {
+    (!files.is_empty()).then(|| {
+        let names: Vec<String> = files
+            .iter()
+            .map(|file| file.display().to_string())
+            .collect();
+        Warning {
+            code: "stale_output",
+            message: format!(
+                "page {}: an earlier bake wrote {}, and this bake neither replaces nor names what it left; delete what you no longer use",
+                page.name,
+                names.join(", ")
+            ),
+            page: Some(page.name.clone()),
+            nodes: Vec::new(),
+            materials: Vec::new(),
+        }
     })
 }
 
@@ -214,6 +252,49 @@ mod tests {
         let scene = Scene::from_source(&source, page, &description.materials).expect("the page");
         let lights = description.lights_for_page(page).expect("the lights");
         page_warnings(&source, &scene, &description, page, &lights)
+    }
+
+    #[test]
+    fn a_full_metal_on_a_nodes_second_surface_names_the_node() {
+        let mut scene = test_scene(&["floor", "floor-1"]);
+        scene.meshes[1].group = 0;
+        scene.meshes[1].material = 1;
+        scene.materials = vec![
+            tandoor_core::scene::Material {
+                metallic: 0.0,
+                ..Default::default()
+            },
+            tandoor_core::scene::Material {
+                metallic: 1.0,
+                ..Default::default()
+            },
+        ];
+        let found = full_metals(&scene, &description().pages[0]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].message.starts_with("target floor-1 "));
+        assert_eq!(found[0].nodes, ["floor"]);
+    }
+
+    #[test]
+    fn an_unknown_field_names_its_page_and_its_likely_name() {
+        let field = |name: &str, nearest: Option<&str>| UnknownField {
+            path: format!("pages[0].{name}"),
+            name: name.to_owned(),
+            nearest: nearest.map(str::to_owned),
+            page: Some("hall".to_owned()),
+            material: None,
+        };
+        let found = unknown_fields(&[field("blokers", Some("blockers")), field("note", None)]);
+        assert_eq!(found[0].code, "unknown_field");
+        assert_eq!(found[0].page.as_deref(), Some("hall"));
+        assert_eq!(
+            found[0].message,
+            "unknown field pages[0].blokers (did you mean blockers?); the bake does not read it"
+        );
+        assert_eq!(
+            found[1].message,
+            "unknown field pages[0].note; the bake does not read it"
+        );
     }
 
     #[test]

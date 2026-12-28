@@ -3,7 +3,12 @@
 //! Text for people goes to standard output, with warnings and errors on
 //! standard error. With `--json` the run writes one JSON object to standard
 //! output when it ends, and nothing to standard error.
+//!
+//! A reader that closes its end of a pipe has seen enough: the rest of the text
+//! is dropped and the run goes on. Any other failure to write is reported at
+//! the end, because the caller then lacks a result it asked for.
 
+use std::io::{ErrorKind, Write};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -30,7 +35,7 @@ pub enum Outcome {
         footprint_distance: Option<String>,
     },
     Bake(Box<BakeReport>),
-    Mask(MaskReport),
+    Mask(Box<MaskReport>),
 }
 
 /// The JSON object that a run prints.
@@ -54,6 +59,15 @@ pub struct Presenter {
     command: Option<&'static str>,
     warnings: Vec<Warning>,
     started: Instant,
+    /// The first failure to write to a stream that is still open.
+    lost: Option<std::io::Error>,
+}
+
+/// The text streams of a run.
+#[derive(Debug, Clone, Copy)]
+enum Stream {
+    Output,
+    Error,
 }
 
 impl Presenter {
@@ -63,6 +77,7 @@ impl Presenter {
             command,
             warnings: Vec::new(),
             started: Instant::now(),
+            lost: None,
         }
     }
 
@@ -71,7 +86,7 @@ impl Presenter {
         if !self.json
             && let Some(line) = text::progress(&progress, self.started.elapsed().as_secs_f64())
         {
-            println!("{line}");
+            self.print(Stream::Output, &line);
         }
         if let Progress::Warning(warning) = progress {
             self.warn(warning);
@@ -81,29 +96,44 @@ impl Presenter {
     /// Show one warning.
     pub fn warn(&mut self, warning: Warning) {
         if !self.json {
-            eprintln!("warning: {}", warning.message);
+            self.print(Stream::Error, &format!("warning: {}", warning.message));
         }
         self.warnings.push(warning);
     }
 
     /// End the run with its result or its error.
-    pub fn finish(&self, outcome: &Result<Outcome, Box<ErrorReport>>) {
+    ///
+    /// The error is the first line that could not be written to a stream that
+    /// is still open.
+    pub fn finish(mut self, outcome: &Result<Outcome, Box<ErrorReport>>) -> std::io::Result<()> {
         if self.json {
-            println!("{}", self.object(outcome));
-            return;
+            let object = self.object(outcome);
+            self.print(Stream::Output, &object);
+        } else {
+            match outcome {
+                Ok(outcome) => {
+                    for line in text::result(outcome) {
+                        self.print(Stream::Output, &line);
+                    }
+                }
+                Err(error) => {
+                    self.print(Stream::Error, &format!("error: {}", error.message));
+                    if let Some(fix) = &error.fix {
+                        self.print(Stream::Error, &format!("fix: {fix}"));
+                    }
+                }
+            }
         }
-        match outcome {
-            Ok(outcome) => {
-                for line in text::result(outcome) {
-                    println!("{line}");
-                }
-            }
-            Err(error) => {
-                eprintln!("error: {}", error.message);
-                if let Some(fix) = &error.fix {
-                    eprintln!("fix: {fix}");
-                }
-            }
+        self.lost.map_or(Ok(()), Err)
+    }
+
+    fn print(&mut self, stream: Stream, line: &str) {
+        let written = match stream {
+            Stream::Output => write_line(std::io::stdout().lock(), line),
+            Stream::Error => write_line(std::io::stderr().lock(), line),
+        };
+        if let Err(error) = written {
+            self.lost.get_or_insert(error);
         }
     }
 
@@ -120,6 +150,14 @@ impl Presenter {
     }
 }
 
+/// Write one line. A closed pipe takes no more text, which is not a failure.
+fn write_line(mut stream: impl Write, line: &str) -> std::io::Result<()> {
+    match writeln!(stream, "{line}").and_then(|()| stream.flush()) {
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+        written => written,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -128,6 +166,29 @@ mod tests {
 
     fn object(presenter: &Presenter, outcome: &Result<Outcome, Box<ErrorReport>>) -> Value {
         serde_json::from_str(&presenter.object(outcome)).expect("one JSON object")
+    }
+
+    /// A stream whose every write fails in one way.
+    struct Broken(ErrorKind);
+
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_closed_pipe_is_no_failure_and_a_full_disk_is() {
+        let mut text = Vec::new();
+        write_line(&mut text, "a line").expect("an open stream");
+        assert_eq!(text, b"a line\n");
+        write_line(Broken(ErrorKind::BrokenPipe), "a line").expect("a closed pipe");
+        let error = write_line(Broken(ErrorKind::StorageFull), "a line").expect_err("a full disk");
+        assert_eq!(error.kind(), ErrorKind::StorageFull);
     }
 
     fn warning() -> Warning {

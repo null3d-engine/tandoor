@@ -26,7 +26,9 @@ mod claims;
 mod device;
 mod diagnostics;
 mod failure;
+mod outputs;
 mod page;
+mod paths;
 mod prepare;
 mod validate;
 mod warning;
@@ -35,6 +37,7 @@ pub use bake::bake;
 pub use device::{DeviceInfo, DeviceLimits, SmokeReport, devices, smoke};
 pub use diagnostics::{DiagnosticSummary, DiagnosticsSummary, MaskOptions, MaskReport, mask};
 pub use failure::ErrorReport;
+pub use outputs::write_page_file;
 pub use page::{PageSelection, page_index};
 pub use tandoor_gpu::{FootprintDistance, TargetFootprintDistance};
 pub use validate::{PageValidation, ValidationReport, validate, validate_description};
@@ -119,6 +122,10 @@ pub enum BakeError {
     OutputSymlinkChain { path: String, max: usize },
     #[error("the output file {path} has no UTF-8 file name")]
     OutputName { path: String },
+    #[error("{path} is the file that tandoor locks; an output needs another name")]
+    ReservedOutputName { path: String },
+    #[error("another run has held the outputs of {folder} for a minute")]
+    OutputLocked { folder: String },
     #[error("the outputs were only partly written: {message}")]
     OutputPartial { message: String },
     #[error("{original}; also failed to clean up: {cleanup}")]
@@ -160,7 +167,13 @@ pub enum BakeError {
     #[error(
         "page {page} target {target} has light-map area but no covered texel; its chart is missing from the atlas"
     )]
-    MissingTargetChart { page: String, target: String },
+    MissingTargetChart {
+        page: String,
+        /// The mesh without a chart.
+        target: String,
+        /// The node that holds the mesh.
+        node: String,
+    },
     #[error("page {page} failed the input audit:\n{}", list_faults(faults))]
     Audit {
         page: String,
@@ -184,7 +197,10 @@ pub enum BakeError {
     )]
     FootprintTargetBand {
         page: String,
+        /// The mesh with the largest share.
         target: String,
+        /// The node that holds the mesh.
+        node: String,
         checked: u64,
         beyond: u64,
         share_percent: f64,
@@ -211,7 +227,7 @@ pub enum BakeError {
     NoRayQuery { detail: String },
     #[error("the hardware path needs acceleration structures: {detail}")]
     NoStructures { detail: String },
-    #[error("the bake was cancelled")]
+    #[error("the run was cancelled")]
     Cancelled,
     #[error("the GPU bake failed: {message}")]
     Gpu {
@@ -420,7 +436,7 @@ impl BakeOptions {
     }
 }
 
-/// A shared flag that stops a trace between bands.
+/// A shared flag that stops an operation at its next check.
 ///
 /// Clones share one flag, so the caller can keep one and hand another to the
 /// operation.
@@ -826,12 +842,37 @@ fn optional_path_text<S: Serializer>(
     }
 }
 
+/// An error once the caller has asked to stop.
+pub(crate) fn ensure_running(cancel: &CancellationToken) -> Result<(), BakeError> {
+    if cancel.is_cancelled() {
+        Err(BakeError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
 /// Store a file, naming the path on failure.
 pub(crate) fn write_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), BakeError> {
     std::fs::write(path, contents).map_err(|source| BakeError::Write {
         path: path.display().to_string(),
         source,
     })
+}
+
+/// A new, empty folder for one test.
+#[cfg(test)]
+pub(crate) fn test_folder(tag: &str) -> PathBuf {
+    use std::sync::atomic::AtomicU32;
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let folder = std::env::temp_dir().join(format!(
+        "tandoor-{tag}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).expect("the folder");
+    folder
 }
 
 #[cfg(test)]

@@ -1,8 +1,9 @@
 //! The command line's grammar and its mapping onto the library's options.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand};
 use tandoor::{DiagnosticOptions, DirectionOutput, OutputTarget, RowRange};
 
 #[derive(Debug, Parser)]
@@ -14,10 +15,32 @@ use tandoor::{DiagnosticOptions, DirectionOutput, OutputTarget, RowRange};
 pub struct Cli {
     /// Print one JSON object on standard output in place of the text, with
     /// the result, the warnings and any error.
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        action = ArgAction::Set,
+        default_value_t = false,
+        default_missing_value = "true",
+        hide_default_value = true,
+        hide_possible_values = true
+    )]
     pub json: bool,
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// True when the words of a command line ask for JSON.
+///
+/// It answers for a command line that does not parse, so it reads the words
+/// themselves, up to the `--` that ends the options.
+pub fn asks_for_json(words: impl IntoIterator<Item = OsString>) -> bool {
+    words
+        .into_iter()
+        .take_while(|word| word != "--")
+        .any(|word| word == "--json" || word == "--json=true")
 }
 
 impl Command {

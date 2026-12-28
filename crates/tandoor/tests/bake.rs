@@ -1,13 +1,13 @@
 //! The public bake operation: option checks, cancellation, progress and traces.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tandoor::{
-    BakeError, BakeOptions, CancellationToken, FootprintStatus, OutputTarget, PageCheck,
-    PageSelection, Progress, RowRange, TraceMode, bake, devices,
+    BakeError, BakeOptions, CancellationToken, DiagnosticOptions, DirectionOutput, FootprintStatus,
+    OutputTarget, PageCheck, PageSelection, Progress, RowRange, TraceMode, bake, devices,
 };
-use tandoor_core::bake::{BakeDescription, LightGroup, LightMode};
+use tandoor_core::bake::{BakeDescription, DirectionSpec, LightGroup, LightMode};
 use tandoor_core::scene::Scene;
 
 fn demo_dir() -> PathBuf {
@@ -903,6 +903,168 @@ fn each_page_in_a_folder_keeps_its_own_manifest() {
     let _ = std::fs::remove_file(&description);
 }
 
+/// Options for a quick software bake of one page of [`analytic_pages`].
+fn quick_page(description: &Path, index: usize, output: &Path) -> BakeOptions {
+    let mut options = BakeOptions::new(analytic_dir().join("analytic.gltf"), description);
+    options.software = true;
+    options.samples = Some(1);
+    options.page = PageSelection::Index(index);
+    options.output = Some(OutputTarget::Folder(output.to_path_buf()));
+    options
+}
+
+fn direction_from(light: &str) -> DirectionSpec {
+    DirectionSpec {
+        lights: vec![light.to_owned()],
+        weighting: "luminance".to_owned(),
+        size: None,
+        range_cut: true,
+    }
+}
+
+fn manifest_json(path: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(path).expect("the manifest");
+    serde_json::from_str(&text).expect("manifest json")
+}
+
+#[test]
+fn a_file_outside_the_pages_folder_belongs_to_its_page() {
+    if devices().is_empty() {
+        tandoor_gpu::skip_without_adapter("the outside files: no GPU adapter is available");
+        return;
+    }
+
+    let root = temp_dir("outside-files");
+    let (pages, outside) = (root.join("pages"), root.join("diag"));
+    std::fs::create_dir_all(&outside).expect("the folder");
+    let mask = outside.join("m.bin");
+    let direction = outside.join("d.exr");
+    let names = analytic_pages(&["hall", "kitchen"]);
+    let mut description = BakeDescription::load(&names).expect("the pages");
+    description.direction = Some(direction_from(&description.lights[0].name));
+    let path = write_description(&description, "outside");
+    let diagnostics = |file: &Path| {
+        Some(DiagnosticOptions {
+            mask: Some(file.to_path_buf()),
+            raster_record: None,
+        })
+    };
+    let cancel = CancellationToken::new();
+
+    let mut kitchen = quick_page(&path, 1, &pages);
+    kitchen.diagnostics = diagnostics(&mask);
+    kitchen.direction = DirectionOutput::File(direction.clone());
+    bake(&kitchen, &cancel, |_| {}).expect("the kitchen");
+    let manifest = manifest_json(&pages.join("kitchen.manifest.json"));
+    assert_eq!(manifest["diagnostics"]["mask"]["file"], "../diag/m.bin");
+    assert_eq!(manifest["direction"]["file"], "../diag/d.exr");
+    for output in manifest["outputs"].as_array().expect("the outputs") {
+        let file = pages.join(output["file"].as_str().expect("a file"));
+        let hash = tandoor_core::hash::sha256_file(&file).expect("the output");
+        assert_eq!(output["sha256"], hash, "{}", file.display());
+    }
+
+    // Neither file has a manifest beside it, and both are still refused.
+    let mut hall = quick_page(&path, 0, &pages);
+    hall.force = true;
+    let mut with_mask = hall.clone();
+    with_mask.diagnostics = diagnostics(&mask);
+    let mut with_direction = hall.clone();
+    with_direction.direction = DirectionOutput::File(direction.clone());
+    let mut with_table = hall.clone();
+    with_table.footprint_distance = Some(mask.clone());
+    for options in [with_mask, with_direction, with_table] {
+        let error = bake(&options, &cancel, |_| {}).expect_err("the kitchen's file");
+        assert!(
+            matches!(&error, BakeError::OutputOfAnotherPage { owner, .. } if owner == "kitchen"),
+            "{error}"
+        );
+    }
+
+    // The kitchen's file in the other folder does not claim its name here.
+    hall.diagnostics = diagnostics(&pages.join("m.bin"));
+    for _ in 0..2 {
+        bake(&hall, &cancel, |_| {}).expect("the hall's own mask");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&names);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_file_that_a_new_bake_leaves_behind_is_named() {
+    if devices().is_empty() {
+        tandoor_gpu::skip_without_adapter("the stale files: no GPU adapter is available");
+        return;
+    }
+
+    let output = temp_dir("stale-files");
+    let description = analytic_pages(&["hall"]);
+    let mask = output.join("hall-mask.bin");
+    let cancel = CancellationToken::new();
+    let mut options = quick_page(&description, 0, &output);
+    options.force = true;
+    options.diagnostics = Some(DiagnosticOptions {
+        mask: Some(mask.clone()),
+        raster_record: None,
+    });
+    let first = bake(&options, &cancel, |_| {}).expect("the first bake");
+    assert_eq!(first.warnings, []);
+
+    options.diagnostics = None;
+    let second = bake(&options, &cancel, |_| {}).expect("the second bake");
+    let codes: Vec<&str> = second.warnings.iter().map(|warning| warning.code).collect();
+    assert_eq!(codes, ["stale_output"]);
+    let message = &second.warnings[0].message;
+    assert!(message.contains("hall-mask.bin"), "{message}");
+    assert!(mask.is_file(), "the bake deletes nothing");
+    let manifest = manifest_json(&output.join("hall.manifest.json"));
+    assert_eq!(manifest["warnings"][1], *message);
+
+    let third = bake(&options, &cancel, |_| {}).expect("the third bake");
+    assert_eq!(third.warnings, [], "no manifest names the file any more");
+
+    let _ = std::fs::remove_dir_all(&output);
+    let _ = std::fs::remove_file(&description);
+}
+
+#[test]
+fn an_unknown_field_is_in_the_report_and_the_manifest() {
+    if devices().is_empty() {
+        tandoor_gpu::skip_without_adapter("the unknown field: no GPU adapter is available");
+        return;
+    }
+
+    let output = temp_dir("unknown-field");
+    let path = analytic_pages(&["hall"]);
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("the description"))
+            .expect("json");
+    value["pages"][0]["blokers"] = serde_json::json!(["a"]);
+    std::fs::write(&path, value.to_string()).expect("write the description");
+    let mut shown = Vec::new();
+    let report = bake(
+        &quick_page(&path, 0, &output),
+        &CancellationToken::new(),
+        |progress| {
+            if let Progress::Warning(warning) = progress {
+                shown.push(warning);
+            }
+        },
+    )
+    .expect("the bake");
+    assert_eq!(shown, report.warnings);
+    assert_eq!(report.warnings.len(), 1, "{shown:?}");
+    assert_eq!(report.warnings[0].code, "unknown_field");
+    assert_eq!(report.warnings[0].page.as_deref(), Some("hall"));
+    let manifest = manifest_json(&output.join("hall.manifest.json"));
+    assert_eq!(manifest["warnings"][1], report.warnings[0].message);
+
+    let _ = std::fs::remove_dir_all(&output);
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn the_manifest_records_the_reported_warnings() {
     if devices().is_empty() {
@@ -1007,6 +1169,47 @@ fn a_bake_warns_when_the_crossing_limit_ends_its_rays() {
         let _ = std::fs::remove_dir_all(&folder);
         let _ = std::fs::remove_file(&path);
     }
+}
+
+/// The direction pass has a shadow ray for each texel where the radiance pass,
+/// without a bounce, has none.
+#[test]
+fn a_bake_warns_when_only_the_direction_pass_reaches_the_crossing_limit() {
+    if devices().is_empty() {
+        tandoor_gpu::skip_without_adapter("the direction's limit: no GPU adapter is available");
+        return;
+    }
+
+    let scene = floor_under_panes(17, "direction-panes");
+    let folder = scene.parent().expect("a folder").to_path_buf();
+    let mut description =
+        BakeDescription::load(analytic_dir().join("analytic.bake.json")).expect("bake");
+    description.scene.file = scene.display().to_string();
+    description.pages[0].blockers = (1..=17).map(|node| format!("pane-{node}")).collect();
+    description.settings.diffuse_bounces = 0;
+    description.settings.glossy_bounces = 0;
+    description.lights[0].group = None;
+    description.lights[0].mode = Some(LightMode::Indirect);
+    description.direction = Some(direction_from(&description.lights[0].name));
+    let path = write_description(&description, "direction-panes");
+    let output = folder.join("out");
+    let mut options = BakeOptions::new(&scene, &path);
+    options.software = true;
+    options.samples = Some(1);
+    options.output = Some(OutputTarget::Folder(output.clone()));
+    let report = bake(&options, &CancellationToken::new(), |_| {}).expect("bake");
+    let codes: Vec<&str> = report.warnings.iter().map(|warning| warning.code).collect();
+    assert_eq!(codes, ["crossing_limit"], "{:?}", report.warnings);
+    let message = &report.warnings[0].message;
+    assert!(
+        message.contains("direction ray(s)") && !message.contains("radiance ray(s)"),
+        "{message}"
+    );
+    let manifest = manifest_json(&output.join("analytic.manifest.json"));
+    assert_eq!(manifest["warnings"][1], *message);
+
+    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

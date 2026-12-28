@@ -9,7 +9,14 @@ use std::path::{Path, PathBuf};
 use tandoor_core::bake::{BakeDescription, BakeError as DescriptionError, Page, PageLights};
 use tandoor_core::scene::{Scene, SceneSource};
 
-use crate::BakeError;
+use crate::warning::unknown_fields;
+use crate::{BakeError, Warning};
+
+/// Read a description, with a warning for each member that nothing reads.
+pub(crate) fn load_description(path: &Path) -> Result<(BakeDescription, Vec<Warning>), BakeError> {
+    let (description, unknown) = BakeDescription::read(path).map_err(BakeError::description)?;
+    Ok((description, unknown_fields(&unknown)))
+}
 
 /// The scene file that a description names, beside the description.
 pub(crate) fn described_scene(description_path: &Path, named: &str) -> Result<PathBuf, BakeError> {
