@@ -2778,19 +2778,69 @@ mod tests {
         let missing = broken_scene(|value| {
             let accessor = value["accessors"][0].as_object_mut().expect("the accessor");
             accessor.remove("bufferView");
-            accessor.insert(
-                "sparse".to_owned(),
-                serde_json::json!({
-                    "count": 1,
-                    "indices": { "bufferView": 4, "componentType": 5123 },
-                    "values": { "bufferView": 0 }
-                }),
-            );
         });
         assert!(
-            missing.ends_with("POSITION has no buffer view to read"),
+            missing.contains("accessors[0].bufferView: Missing data"),
             "{missing}"
         );
+        let past = broken_scene(|value| {
+            sparse_positions(value);
+            value["bufferViews"][6]["byteLength"] = 12.into();
+        });
+        assert!(
+            past.contains("the sparse values of POSITION reaches past the end of its buffer view"),
+            "{past}"
+        );
+    }
+
+    /// Replace vertices 1 and 3 of the floor with a sparse list.
+    fn sparse_positions(value: &mut serde_json::Value) {
+        // Two 16-bit indices, 1 and 3, then the values (1, 2, 3) and (4, 5, 6).
+        let list = "AQADAAAAgD8AAABAAABAQAAAgEAAAKBAAADAQA==";
+        let mut append = |list: &str, item: serde_json::Value| {
+            value[list].as_array_mut().expect("the list").push(item);
+        };
+        append(
+            "buffers",
+            serde_json::json!({
+                "uri": format!("data:application/octet-stream;base64,{list}"),
+                "byteLength": 28
+            }),
+        );
+        append(
+            "bufferViews",
+            serde_json::json!({ "buffer": 1, "byteLength": 4 }),
+        );
+        append(
+            "bufferViews",
+            serde_json::json!({ "buffer": 1, "byteOffset": 4, "byteLength": 24 }),
+        );
+        value["accessors"][0]["sparse"] = serde_json::json!({
+            "count": 2,
+            "indices": { "bufferView": 5, "componentType": 5123 },
+            "values": { "bufferView": 6 }
+        });
+    }
+
+    #[test]
+    fn a_sparse_list_replaces_values_of_its_base_or_of_zeros() {
+        let positions = |edit: fn(&mut serde_json::Value)| {
+            let (dir, result) = texture_scene(1, edit);
+            let _ = std::fs::remove_dir_all(&dir);
+            result.expect("the scene").meshes[0].positions.clone()
+        };
+        let base = positions(|_| {});
+        let (second, fourth) = ([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]);
+        assert_eq!(
+            positions(sparse_positions),
+            [base[0], second, base[2], fourth]
+        );
+        let zeros = positions(|value| {
+            sparse_positions(value);
+            let accessor = value["accessors"][0].as_object_mut().expect("the accessor");
+            accessor.remove("bufferView");
+        });
+        assert_eq!(zeros, [[0.0; 3], second, [0.0; 3], fourth]);
     }
 
     #[test]

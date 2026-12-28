@@ -223,17 +223,20 @@ fn check_accessor(
         ));
     }
     let size = accessor.size();
-    let Some(view) = accessor.view() else {
-        return Err(format!("{name} has no buffer view to read"));
-    };
-    check_range(
-        name,
-        &view,
-        accessor.offset(),
-        accessor.count(),
-        size,
-        buffers,
-    )?;
+    match accessor.view() {
+        Some(view) => check_range(
+            name,
+            &view,
+            accessor.offset(),
+            accessor.count(),
+            size,
+            buffers,
+        )?,
+        None if accessor.count() == 0 => return Err(format!("{name} is empty")),
+        // The document's own validation asks for a sparse list here. The
+        // values that it does not name are zero.
+        None => {}
+    }
     let Some(sparse) = accessor.sparse() else {
         return Ok(());
     };
