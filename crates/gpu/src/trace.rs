@@ -1499,16 +1499,8 @@ fn trace_page_batched(
     if sample_batch == 0 {
         anyhow::bail!("the sample batch must be above 0");
     }
-    if inputs.bake.lights.is_empty() {
-        anyhow::bail!("the bake description has no lights");
-    }
-    if inputs.lights.is_empty() {
-        anyhow::bail!("the page selects no lights");
-    }
-    if let Some(direction) = &inputs.direction
-        && direction.lights.is_empty()
-    {
-        anyhow::bail!("the direction request selects no lights");
+    if inputs.lights.is_empty() && !inputs.bake.emission_lights(inputs.scene) {
+        anyhow::bail!("the page selects no lights, and no emissive surface lights it");
     }
 
     // The loop runs the total depth; each lobe stops at its own limit. Zero
@@ -2619,7 +2611,7 @@ impl GpuTrace {
         let textures = upload_textures(device, queue, inputs.scene)?;
         let textures_memory = texture_memory(inputs.scene)?;
         let texture_mip_filtering = scene_uses_mip_filtering(inputs.scene);
-        let has_emissive = scene_has_emission(inputs.scene);
+        let has_emissive = inputs.scene.emits_light();
         let materials = material_records(inputs.scene, &textures);
         let tables = light_records(
             inputs.lights,
@@ -2654,33 +2646,9 @@ impl GpuTrace {
             "closure tables",
             bytemuck::cast_slice(&tandoor_core::closure::closure_table_values()),
         );
-        let light_buffer = create_storage(device, "lights", bytemuck::cast_slice(&tables.records));
-        let tree_nodes_buffer = if tables.nodes.is_empty() {
-            create_storage(
-                device,
-                "light tree nodes placeholder",
-                &vec![0_u8; std::mem::size_of::<GpuLightTreeNode>()],
-            )
-        } else {
-            create_storage(
-                device,
-                "light tree nodes",
-                bytemuck::cast_slice(&tables.nodes),
-            )
-        };
-        let tree_emitters_buffer = if tables.emitters.is_empty() {
-            create_storage(
-                device,
-                "light tree emitters placeholder",
-                &vec![0_u8; std::mem::size_of::<GpuLightTreeEmitter>()],
-            )
-        } else {
-            create_storage(
-                device,
-                "light tree emitters",
-                bytemuck::cast_slice(&tables.emitters),
-            )
-        };
+        let light_buffer = create_records(device, "lights", &tables.records);
+        let tree_nodes_buffer = create_records(device, "light tree nodes", &tables.nodes);
+        let tree_emitters_buffer = create_records(device, "light tree emitters", &tables.emitters);
         let direction_records = inputs
             .direction
             .map(|direction| direction_light_records(direction.lights))
@@ -2693,15 +2661,7 @@ impl GpuTrace {
             ),
             _ => empty_storage(device, "direction texels"),
         };
-        let direction_lights = if direction_records.is_empty() {
-            empty_storage(device, "direction lights")
-        } else {
-            create_storage(
-                device,
-                "direction lights",
-                bytemuck::cast_slice(&direction_records),
-            )
-        };
+        let direction_lights = create_records(device, "direction lights", &direction_records);
         let direction_offset = scene_extent(inputs.scene).max(1.0) * 1e-4;
         let starts_buffer = if triangle_starts.is_empty() {
             empty_storage(device, "triangle starts")
@@ -4769,15 +4729,6 @@ fn mip_chain_bytes(side: u32, mip_levels: u32, layers: u32) -> u64 {
     texels * 4 * u64::from(layers)
 }
 
-/// True when any scene material can emit light: its emissive colour factor
-/// and its strength are both nonzero. An emissive texture multiplies the
-/// factor, so a zero factor stays dark.
-fn scene_has_emission(scene: &Scene) -> bool {
-    scene.materials.iter().any(|material| {
-        material.emission_strength != 0.0 && material.emissive.iter().any(|channel| *channel != 0.0)
-    })
-}
-
 /// True when any material slot selects a mip-filtering mode.
 fn scene_uses_mip_filtering(scene: &Scene) -> bool {
     scene.materials.iter().any(|material| {
@@ -5513,6 +5464,16 @@ fn create_writable_storage(device: &Device, label: &str, contents: &[u8]) -> Buf
         contents,
         usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
     })
+}
+
+/// A storage buffer of records. The shader's array holds at least one element,
+/// so an empty list uploads one zeroed record that no count reaches.
+fn create_records<T: Pod>(device: &Device, label: &str, records: &[T]) -> Buffer {
+    if records.is_empty() {
+        create_storage(device, label, bytemuck::bytes_of(&T::zeroed()))
+    } else {
+        create_storage(device, label, bytemuck::cast_slice(records))
+    }
 }
 
 fn empty_storage(device: &Device, label: &str) -> Buffer {

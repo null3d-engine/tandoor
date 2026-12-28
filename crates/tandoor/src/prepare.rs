@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use tandoor_core::bake::{BakeDescription, BakeError as DescriptionError, Page, PageLights};
+use tandoor_core::bake::{BakeDescription, Page, PageLights};
 use tandoor_core::scene::{Scene, SceneSource};
 
 use crate::warning::unknown_fields;
@@ -76,18 +76,31 @@ pub(crate) fn page_scene(
     Ok(scene)
 }
 
-/// The lights that a page selects from its description.
+/// The lights that a page selects from its description. There may be none, when
+/// the page's scene lights it ([`ensure_lit`]).
 pub(crate) fn page_lights<'a>(
     description: &'a BakeDescription,
     page: &Page,
 ) -> Result<PageLights<'a>, BakeError> {
-    if description.lights.is_empty() {
-        return Err(BakeError::NoLights);
-    }
     description
         .lights_for_page(page)
-        .map_err(|error| match error {
-            DescriptionError::EmptyPageSelection { page } => BakeError::PageHasNoLights { page },
-            other => BakeError::description(other),
-        })
+        .map_err(BakeError::description)
+}
+
+/// Refuse a page that neither a selected light nor an emissive surface lights.
+pub(crate) fn ensure_lit(
+    description: &BakeDescription,
+    page: &Page,
+    lights: &PageLights<'_>,
+    scene: &Scene,
+) -> Result<(), BakeError> {
+    if !lights.is_empty() || description.emission_lights(scene) {
+        return Ok(());
+    }
+    let page = page.name.clone();
+    Err(if description.lights.is_empty() {
+        BakeError::NoLights { page }
+    } else {
+        BakeError::PageHasNoLights { page }
+    })
 }

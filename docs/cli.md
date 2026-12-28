@@ -71,7 +71,7 @@ The error codes are:
 | `unknown_page` | The description has no such page. |
 | `missing_light_uv`, `missing_material_uv`, `material_uv_set` | A node has no light-map or material coordinates, or a material reads the wrong set. |
 | `scene_invalid`, `raster_failed` | The scene has another fault that stops a bake, such as an index past its vertices or a node inside itself. |
-| `no_lights`, `empty_page`, `missing_chart`, `audit_failed` | The page has no light, no texel, a target without texels, or a chart fault. |
+| `no_lights`, `empty_page`, `missing_chart`, `audit_failed` | The page has no light and no emissive surface that reaches it, no texel, a target without texels, or a chart fault. |
 | `footprint_failed`, `non_finite_radiance` | The traced page failed its own check. |
 | `invalid_option`, `no_direction` | An option is out of range, or asks for a direction map that the description does not define. |
 | `output_exists`, `output_of_another_page`, `invalid_output`, `output_locked`, `output_partial`, `write_failed` | An output exists, belongs to another page, has an unusable path, is in a folder that another run holds, was partly written, or could not be written. |

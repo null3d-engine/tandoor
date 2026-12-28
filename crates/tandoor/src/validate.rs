@@ -6,7 +6,9 @@ use serde::Serialize;
 use tandoor_core::bake::BakeDescription;
 
 use crate::bake::{direction_size, page_summary, rasterise_page};
-use crate::prepare::{described_scene, load_description, open_scene, page_lights, page_scene};
+use crate::prepare::{
+    described_scene, ensure_lit, load_description, open_scene, page_lights, page_scene,
+};
 use crate::warning::{no_denoiser, page_warnings};
 use crate::{
     BakeError, CancellationToken, DirectionOutput, PageSummary, Progress, SceneSummary,
@@ -99,6 +101,7 @@ pub fn validate(
             shipped_size,
         )?;
         let scene = page_scene(&source, &description, page)?;
+        ensure_lit(&description, page, &lights, &scene)?;
         warn(
             page_warnings(&source, &scene, &description, page, &lights),
             &mut report.warnings,

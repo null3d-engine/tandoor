@@ -10,7 +10,8 @@ use tandoor::{
     TraceMode, bake as run_bake, devices,
 };
 use tandoor_core::bake::{
-    BakeDescription, DirectionSpec, Light, LightKind, Page, SCHEMA_VERSION, SceneRef, Settings,
+    BakeDescription, DirectionSpec, Light, LightKind, MaterialOverride, Page, SCHEMA_VERSION,
+    SceneRef, Settings,
 };
 use tandoor_core::direction::{DirectionLight, direction_sum, lights_for, unit_or_zero};
 
@@ -829,6 +830,77 @@ fn bake_blocked_with(scene: &BlockedScene, tag: &str, software: bool) -> Vec<[f3
         .clone()
         .expect("a direction file");
     read_direction(&path, 32, 32)
+}
+
+/// A page that emissive surfaces alone light needs no lamp. The direction map
+/// holds lamp directions, so it is zero there.
+#[test]
+fn an_emissive_surface_lights_a_page_without_a_lamp() {
+    if skip() {
+        return;
+    }
+    let mut scene = blocked_scene(1.0, Vec::new(), "emission-only");
+    let write = |description: &BakeDescription| {
+        let text = serde_json::to_string(description).expect("json");
+        std::fs::write(&scene.bake, text).expect("write");
+    };
+    let description = &mut scene.description;
+    description.settings.samples = 64;
+    description.settings.bounces = 1;
+    description.settings.diffuse_bounces = 1;
+    write(description);
+    let output = temp_dir("emission-only-out");
+    let mut options = options(&scene.bake, &output, true);
+    options.scene = scene.gltf.clone();
+    options.samples = None;
+    let refused = |options: &BakeOptions| {
+        let error = run_bake(options, &CancellationToken::new(), |_| {}).expect_err("a dark page");
+        assert!(
+            matches!(&error, BakeError::NoLights { page } if page == "blocked"),
+            "{error}"
+        );
+    };
+    refused(&options);
+
+    description.materials.insert(
+        "barrier".to_owned(),
+        MaterialOverride {
+            emissive: Some([1.0, 0.5, 0.25]),
+            emission_strength: Some(4.0),
+            ..MaterialOverride::default()
+        },
+    );
+    // Without a diffuse bounce no texel sees the emission.
+    description.settings.diffuse_bounces = 0;
+    write(description);
+    refused(&options);
+
+    description.settings.diffuse_bounces = 1;
+    write(description);
+    for software in [true, false] {
+        options.software = software;
+        let report =
+            run_bake(&options, &CancellationToken::new(), |_| {}).expect("the emission-only bake");
+        let files = report.output.as_ref().expect("the files");
+        let radiance = read_direction(&files.radiance, 32, 32);
+        for channel in 0..3 {
+            let mean: f32 = radiance.iter().map(|texel| texel[channel]).sum::<f32>() / 1024.0;
+            let emission = 4.0 / (1 << channel) as f32;
+            assert!(
+                mean > 0.05 * emission && mean < emission,
+                "channel {channel}: {mean}"
+            );
+        }
+        let direction = report.direction.as_ref().expect("a direction map");
+        assert!(direction.lights.is_empty());
+        assert_eq!(direction.zero_vectors, 32 * 32);
+        let map = files.direction.as_ref().expect("the direction file");
+        assert!(
+            read_direction(map, 32, 32)
+                .iter()
+                .all(|texel| *texel == [0.0; 3])
+        );
+    }
 }
 
 /// The CPU model's map for a description, given the direction visibility.

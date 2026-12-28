@@ -804,6 +804,18 @@ fn material_name<'a>(material: &gltf::Material<'a>) -> &'a str {
 }
 
 impl Scene {
+    /// True when a surface of the scene emits light: its material's emissive
+    /// colour factor and strength are both nonzero. An emissive texture
+    /// multiplies the factor, so a zero factor stays dark.
+    pub fn emits_light(&self) -> bool {
+        self.meshes.iter().any(|mesh| {
+            self.materials.get(mesh.material).is_some_and(|material| {
+                material.emission_strength != 0.0
+                    && material.emissive.iter().any(|channel| *channel != 0.0)
+            })
+        })
+    }
+
     /// Read a glTF, flatten its nodes, and check it against one page.
     ///
     /// Only the selected page's targets, blockers and no-shadow names mark the

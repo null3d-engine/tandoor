@@ -297,7 +297,7 @@ fn direction_lamp(name: &str, position: [f32; 3]) -> DirectionLight {
     }
 }
 
-/// A lamp whose light is too weak to read, for a scene lit by emission alone.
+/// A lamp whose light is too weak to read, for a scene that nothing else lights.
 fn spent_lamp() -> Light {
     lamp("spent", LightKind::Point, [0.0, 0.5, 0.0], 1e-12)
 }
@@ -906,7 +906,7 @@ fn the_clamp_leaves_emission_seen_directly() {
     const LIMIT: f32 = 1.0;
     // A black wall leaves only the light that the texel sees directly.
     let black = cavity(matte("wall", 0.0, EMISSION), None);
-    let mut description = bake(&black.scene, vec![spent_lamp()], LightMode::Indirect, 1);
+    let mut description = bake(&black.scene, Vec::new(), LightMode::Indirect, 1);
     description.settings.indirect_clamp = LIMIT;
     for (path, mean) in page_means(&black.scene, &description, 1_024) {
         assert_near(mean, [EMISSION; 3], 1e-5, &format!("first leg {path}"));
@@ -916,7 +916,7 @@ fn the_clamp_leaves_emission_seen_directly() {
     // channel, which the clamp holds to the limit.
     const ALBEDO: f32 = 0.5;
     let grey = cavity(matte("wall", ALBEDO, EMISSION), None);
-    let mut description = bake(&grey.scene, vec![spent_lamp()], LightMode::Indirect, 1);
+    let mut description = bake(&grey.scene, Vec::new(), LightMode::Indirect, 1);
     for (limit, second) in [(0.0, ALBEDO * EMISSION), (LIMIT, LIMIT)] {
         description.settings.indirect_clamp = limit;
         for (path, mean) in page_means(&grey.scene, &description, 1_024) {
@@ -981,7 +981,7 @@ fn bounced_light_passes_a_stack_of_panes() {
     const STEPS: u32 = 20_000;
     for count in 0..=PANE_HEIGHTS.len() {
         let scene = floor_under_panes(1.0, pane_material(IOR, TINT), &PANE_HEIGHTS[..count]);
-        let bake = bake(&scene, vec![spent_lamp()], LightMode::Indirect, 1);
+        let bake = bake(&scene, Vec::new(), LightMode::Indirect, 1);
         let mut expected = [0.0_f64; 3];
         for step in 0..STEPS {
             // Equal steps of the squared sine carry equal cosine weights.
@@ -1051,7 +1051,7 @@ fn a_coated_pane_passes_both_kinds_of_ray_alike() {
         let around = sphere_lamp("lamp", [0.0; 3], RADIUS, watts);
         let direct = bake(&lit, vec![around], LightMode::DirectIndirect, 0);
         let emissive = floor_under_panes(EMISSION, pane, &PANE_HEIGHTS[..1]);
-        let bounced = bake(&emissive, vec![spent_lamp()], LightMode::Indirect, 1);
+        let bounced = bake(&emissive, Vec::new(), LightMode::Indirect, 1);
         let direct = page_means(&lit, &direct, SAMPLES);
         let bounced = page_means(&emissive, &bounced, SAMPLES);
         for ((path, direct), (_, bounced)) in direct.iter().zip(&bounced) {
@@ -1440,7 +1440,7 @@ fn a_white_body_vanishes_in_an_even_room() {
         let mut materials = cavity.materials;
         materials.push(material);
         let scene = scene(meshes, materials);
-        let bake = bake(&scene, vec![spent_lamp()], LightMode::Indirect, BOUNCES);
+        let bake = bake(&scene, Vec::new(), LightMode::Indirect, BOUNCES);
         for (path, mean) in page_means(&scene, &bake, SAMPLES) {
             assert_near(mean, [1.0; 3], 0.01, &format!("{label} {path}"));
         }

@@ -28,7 +28,9 @@ use crate::diagnostics::{check_diagnostic_paths, manifest_diagnostics, stage_dia
 use crate::outputs::{
     Owner, PlannedOutput, ensure_writable, plan_output, planned_output_paths, publish,
 };
-use crate::prepare::{load_description, open_scene, page_lights, page_scene, resolve_scene};
+use crate::prepare::{
+    ensure_lit, load_description, open_scene, page_lights, page_scene, resolve_scene,
+};
 use crate::warning::{crossing_limit, folder_not_locked, page_warnings, row_band, stale_output};
 use crate::{
     AdapterInfo, BakeError, BakeOptions, BakeReport, BandProgress, CancellationToken,
@@ -148,6 +150,7 @@ pub fn bake(
 
     let source = open_scene(&scene_path, &description, std::slice::from_ref(&page))?;
     let scene = page_scene(&source, &description, &page)?;
+    ensure_lit(&description, &page, &page_lights, &scene)?;
     let load_seconds = load_started.elapsed().as_secs_f64();
     let scene_summary = SceneSummary::of(&scene);
     progress(Progress::Scene(scene_summary.clone()));

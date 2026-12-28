@@ -251,10 +251,12 @@ impl From<&BakeError> for ErrorReport {
             BakeError::NoDirectionSpec => {
                 report("no_direction").fix("add a direction request that names its lights")
             }
-            BakeError::NoLights => report("no_lights").fix("add a light to the description"),
+            BakeError::NoLights { page } => report("no_lights").page(page).fix(
+                "add a light to the description, or an emissive surface with diffuseBounces above 0",
+            ),
             BakeError::PageHasNoLights { page } => report("no_lights")
                 .page(page)
-                .fix("name a group that holds a light in the page's lightGroups"),
+                .fix("name a group that holds a light in the page's lightGroups, or add an emissive surface with diffuseBounces above 0"),
             BakeError::EmptyPage { page } => report("empty_page")
                 .page(page)
                 .fix("check the page's targets and its uvSet"),
@@ -431,7 +433,7 @@ mod tests {
             ),
             (BakeError::InvalidSize { field: "a size" }, "invalid_option"),
             (BakeError::NoDirectionSpec, "no_direction"),
-            (BakeError::NoLights, "no_lights"),
+            (BakeError::NoLights { page: text("hall") }, "no_lights"),
             (BakeError::MissingFootprintDistance, "gpu_failed"),
             (BakeError::NoAdapter, "no_adapter"),
             (

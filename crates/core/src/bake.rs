@@ -15,6 +15,7 @@ use thiserror::Error;
 use crate::document::{self, Misspelling, UnknownField};
 use crate::light::{cross, length, normalize_or};
 use crate::names::did_you_mean;
+use crate::scene::Scene;
 
 /// The schema version this crate reads and writes.
 pub const SCHEMA_VERSION: u32 = 0;
@@ -782,8 +783,6 @@ pub enum BakeError {
         fault: Box<BakeError>,
         unknown: Vec<UnknownField>,
     },
-    #[error("page {page} selects no lights; check its lightGroups")]
-    EmptyPageSelection { page: String },
 }
 
 /// The end of a parse error's message. It names the misspelt word when the
@@ -861,15 +860,23 @@ impl BakeDescription {
         light.mode.unwrap_or(LightMode::Indirect)
     }
 
+    /// True when a scene's emissive surfaces bring light to a page.
+    ///
+    /// A page takes emission from the surfaces that a bounce hits, so it needs
+    /// a diffuse bounce as well as an emissive surface.
+    pub fn emission_lights(&self, scene: &Scene) -> bool {
+        self.settings.diffuse_bounces > 0 && scene.emits_light()
+    }
+
     /// Resolve the lights one page bakes.
     ///
     /// The page's group list filters the rig, and each selected light's mode
     /// says which passes it reaches. An absent or empty list selects every
     /// light, grouped or not. Every group name the page or a light names must
     /// be declared: a light whose group is missing is an error, never a silent
-    /// drop. A named page records the ungrouped lights it leaves out. A page
-    /// that selects no light is an error, so no caller can trace a silent
-    /// zero-radiance page.
+    /// drop. A named page records the ungrouped lights it leaves out. The
+    /// selection may be empty: emissive surfaces can light a page alone, and
+    /// only its scene shows them ([`Self::emission_lights`]).
     pub fn lights_for_page<'a>(&'a self, page: &Page) -> Result<PageLights<'a>, BakeError> {
         let mut problems = Vec::new();
         let named = self.page_group_selection(page, &mut problems);
@@ -900,12 +907,6 @@ impl BakeDescription {
                 // its name so the bake can report the loss.
                 excluded_ungrouped.push(light.name.clone());
             }
-        }
-
-        if lights.is_empty() {
-            return Err(BakeError::EmptyPageSelection {
-                page: page.name.clone(),
-            });
         }
 
         let selected_groups: Vec<&LightGroup> = self
@@ -1571,21 +1572,16 @@ mod tests {
     }
 
     #[test]
-    fn a_page_that_selects_no_lights_is_a_named_error() {
+    fn a_page_may_select_no_lights() {
         let mut value = two_group_bake();
         value.groups.push(LightGroup {
             name: "empty".to_owned(),
             mode: LightMode::Indirect,
         });
         value.pages[0].light_groups = vec!["empty".to_owned()];
-        let error = value
-            .lights_for_page(&value.pages[0])
-            .expect_err("the page selects no light");
-        assert!(
-            matches!(&error, BakeError::EmptyPageSelection { page } if page == "demo"),
-            "{error}"
-        );
-        assert!(error.to_string().contains("selects no lights"), "{error}");
+        let selection = value.lights_for_page(&value.pages[0]).expect("selection");
+        assert!(selection.is_empty());
+        assert_eq!(selection.groups, vec!["empty"]);
     }
 
     #[test]

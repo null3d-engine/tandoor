@@ -25,7 +25,7 @@ Schema version 0 is a draft.
 | `lights` | Every light, with its kind, group, watts, colour, position or direction, radius, spot cone and blend, range and shadow flag. An area light may also state which way its width runs, with `widthDirection`. |
 | `groups` | The light groups. A group is `indirect` or `direct-indirect`. |
 | `pages[].filter` | The page's texture filtering mode: `level0_encoded_bilinear` (default, reference-matching level-zero encoded bilinear), `trilinear`, `anisotropic` or `nearest`. The resolved mode per material slot is recorded in the manifest. A glTF sampler whose magnification or minification filter is nearest overrides its slot to nearest; linear samplers keep the page default. |
-| `pages[].lightGroups` | The light groups this page bakes. Omit it, or give an empty list, to bake every light, grouped or not. When the page names groups, a light joins the page only when it names one of them. Every named group must be declared. An ungrouped light is outside every group, so a named page leaves it out; the manifest records the omitted lights and the bake warns. A page that selects no light is an error. |
+| `pages[].lightGroups` | The light groups this page bakes. Omit it, or give an empty list, to bake every light, grouped or not. When the page names groups, a light joins the page only when it names one of them. Every named group must be declared. An ungrouped light is outside every group, so a named page leaves it out; the manifest records the omitted lights and the bake warns. A page that selects no light needs an emissive surface in its scene. |
 | `pages[].chartMarginTexels` | The chart margin required at each sampled page size, keyed by size and given in that size's texels. A size the map omits uses the default of 8 texels. Keys are page sizes from 1 to 4096; values are finite and above 0. A repeated size is a named error, and the page refuses an unknown field. |
 | `pages[].placement` | Optional row-major 4x4 matrix that maps the page's GLB frame to the consumer's world. The translation is the last column and the bottom row is `[0, 0, 0, 1]`. It rotates the direction map only; radiance is independent of the frame. Omitted means the identity. |
 | `direction` | The lights that build the direction map (`lights`), the weighting (`luminance`), the map's side (`size`, from 1 to 4096, default half the shipped page side) and `rangeCut` (default true). An omitted or empty `lights` list uses the page's selected rig; a named list is deliberate and independent of the page's light groups. The bake writes the map when asked; see [direction maps](../concepts/direction-maps.md). |
@@ -182,8 +182,9 @@ world. A page placement is validated before the device is opened.
 - A light that names a group must not also name a different `mode`. The group's
   mode decides. A light outside every group uses its own mode, defaulting to
   `indirect`.
-- A page that selects no light stops the bake with a named error. A light of 0 W
-  counts as selected, so a page lit by emissive surfaces alone names one.
+- A page needs a light or an emissive surface. A page that selects no light bakes
+  when a surface of its scene emits light and `diffuseBounces` is above 0;
+  otherwise it stops the bake with a named error.
 - Each page needs its own name: a repeated page name is a named error.
 - Names must not be empty or whitespace: page names, targets, blockers,
   no-shadow-cast names, page group names, group names, light names, light group

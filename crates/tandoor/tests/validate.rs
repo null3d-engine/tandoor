@@ -211,8 +211,28 @@ fn a_page_without_lights_is_named() {
     let dark = Case::new(unchanged, |bake| bake["lights"] = json!([]));
     assert!(matches!(
         checked(dark.bake()).expect_err("no lights"),
-        BakeError::NoLights
+        BakeError::NoLights { .. }
     ));
+}
+
+#[test]
+fn an_emissive_surface_stands_in_for_a_light() {
+    let glowing = |bounces: u32| {
+        Case::new(
+            |scene| scene["materials"][0]["emissiveFactor"] = json!([1.0, 0.5, 0.0]),
+            |bake| {
+                bake["lights"] = json!([]);
+                bake["direction"] = json!({});
+                bake["settings"]["bounces"] = json!(bounces);
+                bake["settings"]["diffuseBounces"] = json!(bounces);
+            },
+        )
+    };
+    let report = checked(glowing(1).bake()).expect("a page that its surfaces light");
+    assert_eq!(report.lights, 0);
+    assert_eq!(report.audits.expect("the audits").len(), 1);
+    // No texel sees the emission without a bounce.
+    assert_eq!(glowing(0).error().code, "no_lights");
 }
 
 #[test]

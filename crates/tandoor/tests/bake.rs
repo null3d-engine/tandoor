@@ -7,7 +7,7 @@ use tandoor::{
     BakeError, BakeOptions, CancellationToken, DiagnosticOptions, DirectionOutput, FootprintStatus,
     OutputTarget, PageCheck, PageSelection, Progress, RowRange, TraceMode, bake, devices,
 };
-use tandoor_core::bake::{BakeDescription, DirectionSpec, LightGroup, LightMode};
+use tandoor_core::bake::{BakeDescription, DirectionSpec, LightGroup, LightMode, MaterialOverride};
 use tandoor_core::scene::Scene;
 
 fn demo_dir() -> PathBuf {
@@ -390,9 +390,23 @@ fn a_cancelled_token_stops_before_the_gpu() {
     assert!(matches!(result, Err(BakeError::Cancelled)));
 }
 
+/// The demo description with its one emissive surface switched off.
+fn description_without_emission() -> BakeDescription {
+    let mut description = BakeDescription::load(description_path()).expect("bake");
+    description.materials.insert(
+        "emissive".to_owned(),
+        MaterialOverride {
+            emission_strength: Some(0.0),
+            ..MaterialOverride::default()
+        },
+    );
+    description.scene.file = demo_dir().join("demo-room.glb").display().to_string();
+    description
+}
+
 #[test]
 fn a_description_without_lights_is_refused() {
-    let mut description = BakeDescription::load(description_path()).expect("bake");
+    let mut description = description_without_emission();
     description.lights.clear();
     description.direction = None;
     let path = write_description(&description, "nolights");
@@ -400,14 +414,18 @@ fn a_description_without_lights_is_refused() {
     options.bake = path.clone();
 
     let result = bake(&options, &CancellationToken::new(), |_| {});
-    assert!(matches!(result, Err(BakeError::NoLights)));
+    assert!(
+        matches!(result, Err(BakeError::NoLights { .. })),
+        "{:?}",
+        result.err()
+    );
 
     let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn a_page_that_selects_no_lights_is_refused() {
-    let mut description = BakeDescription::load(description_path()).expect("bake");
+    let mut description = description_without_emission();
     description.groups.push(LightGroup {
         name: "empty".to_owned(),
         mode: LightMode::Indirect,
@@ -418,7 +436,11 @@ fn a_page_that_selects_no_lights_is_refused() {
     options.bake = path.clone();
 
     let result = bake(&options, &CancellationToken::new(), |_| {});
-    assert!(matches!(result, Err(BakeError::PageHasNoLights { .. })));
+    assert!(
+        matches!(result, Err(BakeError::PageHasNoLights { .. })),
+        "{:?}",
+        result.err()
+    );
 
     let _ = std::fs::remove_file(&path);
 }

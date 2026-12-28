@@ -293,7 +293,8 @@ Each group in `groups` has a `name` and a `mode`: `indirect` or
   every named group must be declared and must not be listed twice;
 - ungrouped lights are outside every group, so a named page leaves them out;
   the bake warns and the manifest records them in `excludedUngrouped`;
-- a page that selects no light stops the bake with a named error;
+- a page that selects no light bakes from its emissive surfaces alone, and
+  stops the bake with a named error when no emission reaches it;
 - resolved groups follow declaration order, not the order the page lists them.
 
 The selected rig drives two passes. The direct pass at the primary surface

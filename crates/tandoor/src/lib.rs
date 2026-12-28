@@ -165,9 +165,9 @@ pub enum BakeError {
     NoDirectionSpec,
     #[error("{field} must be from 1 to 4096")]
     InvalidSize { field: &'static str },
-    #[error("the bake description has no lights")]
-    NoLights,
-    #[error("page {page} selects no lights")]
+    #[error("the bake description has no lights, and no emissive surface lights page {page}")]
+    NoLights { page: String },
+    #[error("page {page} selects no lights, and no emissive surface lights it")]
     PageHasNoLights { page: String },
     #[error("page {page} has no valid texels")]
     EmptyPage { page: String },
