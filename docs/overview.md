@@ -68,7 +68,7 @@ Metals are lit by the engine's live reflection probe, not the baked map.
 
 The tests and pictures use `fixtures/demo/`, a synthetic interior that lives in
 this repository. It has 36 light-map targets and four blockers, 197,788
-triangles, 13 lights and a second UV set for the light map. Its 15 materials and
+triangles, 14 lights and a second UV set for the light map. Its 15 materials and
 seven texture images cover matte, textured, metallic, glass, clearcoat, emissive and
 alpha-blended surfaces. Regenerate it with Blender 5.3:
 
