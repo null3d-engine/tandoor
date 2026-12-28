@@ -801,6 +801,56 @@ fn a_lamp_behind_a_clear_pane_counts_once() {
     }
 }
 
+/// A partly transmitting pane sends lamp light back by its diffuse share, at any
+/// lamp size.
+///
+/// The pane passes the rest of its light without a turn, and the pick between
+/// the two counts in the density of the bounced ray. The surroundings are black
+/// and the lamp stands between the floor and the pane, so the pane's diffuse
+/// light is all that the floor receives. A sphere wholly above a plane gives it
+/// `P h / (4 pi^2 d^3)` at any radius.
+#[test]
+fn a_partly_transmitting_pane_returns_its_diffuse_share() {
+    const TINT: f32 = 0.8;
+    const TRANSMISSION: f32 = 0.6;
+    const PANE: f32 = 0.3;
+    const LAMP: f32 = 0.15;
+    const WATTS: f32 = 10.0;
+    const RINGS: u32 = 4_096;
+    let pane = Material {
+        transmission_weight: TRANSMISSION,
+        specular_factor: 0.0,
+        ..pane_material(1.0, [TINT; 3])
+    };
+    let scene = floor_under_panes(0.0, pane, &[PANE]);
+    // Rays that leave lower than the pane's rim meet the black wall first.
+    let rim = (1.0 - PANE * PANE).sqrt();
+    let mut expected = 0.0;
+    for ring in 0..RINGS {
+        // Equal steps of the squared sine carry equal cosine weights.
+        let sine_squared = (ring as f32 + 0.5) / RINGS as f32;
+        let across = PANE * (sine_squared / (1.0 - sine_squared)).sqrt();
+        if across < rim {
+            let height = PANE - LAMP;
+            let distance = across.hypot(height);
+            expected += WATTS * height / (4.0 * PI * PI * distance.powi(3)) / RINGS as f32;
+        }
+    }
+    expected *= (1.0 - TRANSMISSION) * TINT;
+    for radius in [0.0, 0.05, 0.14] {
+        let light = sphere_lamp("lamp", [0.0, LAMP, 0.0], radius, WATTS);
+        let bake = bake(&scene, vec![light], LightMode::Indirect, 1);
+        for (path, mean) in page_means(&scene, &bake, SAMPLES) {
+            assert_near(
+                mean,
+                [expected; 3],
+                TOLERANCE,
+                &format!("radius {radius} {path}"),
+            );
+        }
+    }
+}
+
 /// The clamp leaves the emission that a texel sees directly whole and limits
 /// each contribution from the second leg on.
 #[test]
