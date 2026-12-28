@@ -3300,17 +3300,15 @@ fn ggx_dist_g(alpha2: f32, cos_nh: f32) -> f32 {
     let denominator = (1.0 - cos2) + alpha2 * cos2;
     return alpha2 / (PI * denominator * denominator);
 }
+/// The Smith term of one direction, on either side of the surface: a refracted
+/// ray leaves below it, and the squared cosine gives both sides one value.
 fn ggx_lambda_g(alpha2: f32, cos_n: f32) -> f32 {
-    if cos_n <= 0.0 {
-        return 1.0e30;
-    }
     let tan2 = max(1.0 / (cos_n * cos_n) - 1.0, 0.0);
     return 0.5 * (gsafe_sqrt(1.0 + alpha2 * tan2) - 1.0);
 }
+/// The Smith term of one direction for two roughnesses, on either side of the
+/// surface.
 fn ggx_aniso_lambda_g(ax: f32, ay: f32, view: vec3f) -> f32 {
-    if view.z <= 0.0 {
-        return 1.0e30;
-    }
     let sqr = ((ax * view.x) * (ax * view.x) + (ay * view.y) * (ay * view.y)) / (view.z * view.z);
     return 0.5 * (gsafe_sqrt(1.0 + sqr) - 1.0);
 }
@@ -3360,11 +3358,18 @@ fn micro_eval(bsdf: GMicroBsdf, wi: vec3f, wo: vec3f) -> GMicroEval {
     let inv_len_h = gsafe_divide(1.0, hlen);
     h = h * inv_len_h;
     let cos_hi = dot(h, wi);
+    let cos_ho = dot(h, wo);
+    let cos_nh = dot(n, h);
+    // A microfacet refracts light only from its front to its back, and only one
+    // whose front looks out of the surface is seen. Snell's law gives a half
+    // vector for any other pair too, but no sample ever takes it.
+    if is_trans && (cos_hi * cos_ho >= 0.0 || cos_hi * cos_nh <= 0.0) {
+        return GMicroEval(vec3f(0.0), 0.0);
+    }
     let fres = micro_fresnel(bsdf, cos_hi);
     if gfresnel_is_zero(fres.coeff) {
         return GMicroEval(vec3f(0.0), 0.0);
     }
-    let cos_nh = dot(n, h);
     var distribution: f32;
     var lambda_i: f32;
     var lambda_o: f32;
@@ -3392,7 +3397,7 @@ fn micro_eval(bsdf: GMicroBsdf, wi: vec3f, wo: vec3f) -> GMicroEval {
     var common_factor: f32;
     if is_trans {
         let eta_factor = bsdf.ior * inv_len_h;
-        common_factor = (distribution / cos_ni) * (eta_factor * eta_factor * abs(cos_hi * dot(h, wo)));
+        common_factor = (distribution / cos_ni) * (eta_factor * eta_factor * abs(cos_hi * cos_ho));
     } else {
         common_factor = distribution / cos_ni * 0.25;
     }

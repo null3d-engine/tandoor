@@ -152,6 +152,26 @@ In a room lit through such a pane, tinted by its base colour, the whole page is
 `crates/gpu/tests/light_paths.rs` holds the shadow ray and the bounced ray to one
 share.
 
+## Rough glass on a light sample
+
+A light sample asks a surface for its value between two given directions. For
+rough glass some pairs have a half vector by Snell's law and still no facet that
+can refract the light from one to the other. tandoor gives those pairs no light,
+so a light sample and a bounced ray read one function. Blender 5.3 gives them a
+value that its own bounced rays never sample, and so adds light where a lamp or
+an importance-sampled world lights rough glass. The table shows what a white
+glass sphere returns of an even light of 1 in Blender. The exact answer is 1.
+
+| Roughness | Bounced rays alone | With light samples |
+|---:|---:|---:|
+| 0.5 | 0.997 | 1.046 |
+| 1.0 | 0.994 | 1.125 |
+
+The test `each_lobe_evaluates_what_it_samples` in
+`crates/core/src/closure/energy_tests.rs` checks every lobe for this, and
+`a_white_body_vanishes_inside_a_lamp` in `crates/gpu/tests/light_paths.rs` holds
+the bake to the exact answer.
+
 ## Not yet implemented
 
 The table lists unfinished work. The scene feature in the first column is what

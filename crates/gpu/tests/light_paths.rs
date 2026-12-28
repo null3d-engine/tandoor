@@ -1333,6 +1333,149 @@ fn a_mixed_page_stores_the_same_bytes_in_batches() {
     assert_splits_agree(&cavity.scene, &bake, 256, &LIMITS, |_, _, _| {});
 }
 
+/// Add a sphere of one material, with its faces outward.
+fn push_sphere(mesh: &mut Mesh, centre: [f32; 3], radius: f32) {
+    for corners in sphere_facets(3) {
+        let facing = add(corners[0], add(corners[1], corners[2]));
+        let corners = corners.map(|corner| add(centre, scale(corner, radius)));
+        push_triangle(mesh, corners, facing);
+    }
+}
+
+/// A white material whose only lobe is a plain diffuse one.
+fn white(name: &str) -> Material {
+    matte(name, 1.0, 0.0)
+}
+
+/// Rough glass that keeps no light.
+fn white_glass(roughness: f32) -> Material {
+    Material {
+        roughness,
+        specular_factor: 1.0,
+        transmission_weight: 1.0,
+        ..white("glass")
+    }
+}
+
+/// White materials that hold every lobe between them.
+fn white_bodies() -> Vec<(&'static str, Material)> {
+    vec![
+        ("glass 0.05", white_glass(0.05)),
+        ("glass 0.5", white_glass(0.5)),
+        ("glass 1", white_glass(1.0)),
+        (
+            "stretched glass 0.5",
+            Material {
+                anisotropic: 0.3,
+                ..white_glass(0.5)
+            },
+        ),
+        (
+            "thin glass 0.5",
+            Material {
+                thin_wall: true,
+                ..white_glass(0.5)
+            },
+        ),
+        (
+            "metal 0.5",
+            Material {
+                metallic: 1.0,
+                roughness: 0.5,
+                ..white("metal")
+            },
+        ),
+        (
+            "dielectric 0.5 over diffuse",
+            Material {
+                roughness: 0.5,
+                specular_factor: 1.0,
+                ..white("plastic")
+            },
+        ),
+        (
+            "rough diffuse",
+            Material {
+                diffuse_roughness: 0.8,
+                ..white("clay")
+            },
+        ),
+        (
+            "sheen",
+            Material {
+                sheen_weight: 1.0,
+                sheen_roughness: 0.5,
+                sheen_tint: [1.0; 3],
+                ..white("cloth")
+            },
+        ),
+        (
+            "subsurface",
+            Material {
+                subsurface_weight: 1.0,
+                subsurface_radius: [0.05; 3],
+                subsurface_scale: 1.0,
+                ..white("wax")
+            },
+        ),
+    ]
+}
+
+/// A white body in an evenly lit room does not show: it returns as much light
+/// as it stands in front of, whatever its lobes do with the directions.
+///
+/// The walls emit one and reflect nothing, so every texel reads one.
+#[test]
+fn a_white_body_vanishes_in_an_even_room() {
+    const BOUNCES: u32 = 32;
+    const SAMPLES: u32 = 2_048;
+    for (label, material) in white_bodies() {
+        let cavity = cavity(matte("wall", 0.0, 1.0), None).scene;
+        let mut body = mesh("body", 1, false, 2);
+        push_sphere(&mut body, [0.0; 3], 0.6);
+        let mut meshes = cavity.meshes;
+        meshes.push(body);
+        let mut materials = cavity.materials;
+        materials.push(material);
+        let scene = scene(meshes, materials);
+        let bake = bake(&scene, vec![spent_lamp()], LightMode::Indirect, BOUNCES);
+        for (path, mean) in page_means(&scene, &bake, SAMPLES) {
+            assert_near(mean, [1.0; 3], 0.01, &format!("{label} {path}"));
+        }
+    }
+}
+
+/// The same body does not show inside a lamp that surrounds it either. Here the
+/// light samples at the body carry their share of the light, so a value that no
+/// bounced ray samples would show as added light.
+///
+/// The baked floor is black and too small to shade the body.
+#[test]
+fn a_white_body_vanishes_inside_a_lamp() {
+    const BOUNCES: u32 = 32;
+    const SAMPLES: u32 = 2_048;
+    const RADIUS: f32 = 10.0;
+    // The power of a sphere of this radius with a radiance of one.
+    let watts = 4.0 * (PI * RADIUS).powi(2);
+    for (label, material) in white_bodies() {
+        let mut floor = mesh("floor", 0, true, 0);
+        push_triangle(
+            &mut floor,
+            [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.0, 0.01]],
+            [0.0, 1.0, 0.0],
+        );
+        floor.light_uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let mut body = mesh("body", 1, false, 2);
+        push_sphere(&mut body, [0.0, 0.8, 0.0], 0.6);
+        let scene = scene(vec![floor, body], vec![matte("floor", 0.0, 0.0), material]);
+        let lamp = sphere_lamp("lamp", [0.0; 3], RADIUS, watts);
+        let bake = bake(&scene, vec![lamp], LightMode::DirectIndirect, BOUNCES);
+        for (path, mean) in page_means(&scene, &bake, SAMPLES) {
+            assert_near(mean, [1.0; 3], 0.01, &format!("{label} {path}"));
+        }
+    }
+}
+
 fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
