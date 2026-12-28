@@ -260,7 +260,14 @@ struct ProbeHit {
 @group(0) @binding(3) var<storage, read> lights: array<Light>;
 @group(0) @binding(4) var<storage, read_write> out: array<vec4f>;
 @group(0) @binding(5) var<uniform> uniforms: Uniforms;
-@group(0) @binding(6) var<storage, read_write> rays: atomic<u32>;
+/// The dispatch's ray counts.
+struct RayCounts {
+    traced: atomic<u32>,
+    // The paths and shadow rays that `TRANSPARENT_HIT_LIMIT` ended while they
+    // still carried light.
+    capped: atomic<u32>,
+};
+@group(0) @binding(6) var<storage, read_write> rays: RayCounts;
 @group(0) @binding(9) var<storage, read> probe_rays: array<ProbeRay>;
 @group(0) @binding(10) var<storage, read_write> probe_hits: array<ProbeHit>;
 // The flattened Cycles light tree nodes for the indirect and direct trees.
@@ -980,7 +987,7 @@ fn software_trace_path(
 // INSERT: trace_ray
 
 fn trace(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
-    atomicAdd(&rays, 1u);
+    atomicAdd(&rays.traced, 1u);
     return trace_ray(origin, direction, t_max, mask);
 }
 
@@ -991,7 +998,7 @@ fn trace_shadow(
     mask: u32,
     excluded_triangle: u32,
 ) -> Hit {
-    atomicAdd(&rays, 1u);
+    atomicAdd(&rays.traced, 1u);
     if excluded_triangle != NO_TRIANGLE
         && (triangles[excluded_triangle].info.z
             & (AMBIGUOUS_FLAG | COPLANAR_OVERLAP_FLAG)) != 0u
@@ -1008,7 +1015,7 @@ fn trace_path(
     mask: u32,
     excluded_triangle: u32,
 ) -> Hit {
-    atomicAdd(&rays, 1u);
+    atomicAdd(&rays.traced, 1u);
     return trace_path_ray(origin, direction, t_max, mask, excluded_triangle);
 }
 
@@ -2457,9 +2464,9 @@ fn surface_transparency(
 /// The ray marches through transparent hits, multiplying the transmission by
 /// each surface's own transparency, and stops at the first opaque hit. This is
 /// the shadow rule, not the indirect cap: up to `TRANSPARENT_HIT_LIMIT`
-/// transparent hits are crossed, and the 17th transparent hit blocks the light.
-/// This bounds the loop on a deep stack, where the remaining transmission is
-/// tiny. `reaim` turns the ray back toward the emitter after each transparent
+/// transparent hits are crossed, and the 17th transparent hit blocks the light
+/// and is counted. This bounds the loop on a deep stack, where the remaining
+/// transmission is tiny. `reaim` turns the ray back toward the emitter after each transparent
 /// hit, as a point or spot light needs; a sun keeps its direction. A shadow
 /// rule segment skips the excluded triangle and ignores hits at exactly zero
 /// distance; after a crossing it skips the surface it crossed. The hardware
@@ -2493,14 +2500,15 @@ fn march_transmission(
         let triangle = triangles[hit.triangle];
         let geometry = hit_geometry(triangle, hit);
         let transparency = surface_transparency(triangle, hit, geometry, direction);
-        if all(transparency <= vec3f(0.0)) || transparent_hits >= TRANSPARENT_HIT_LIMIT {
-            return vec3f(0.0);
-        }
-        transparent_hits = transparent_hits + 1u;
         transmission = transmission * transparency;
         if all(transmission <= vec3f(TRANSMISSION_EPSILON)) {
             return vec3f(0.0);
         }
+        if transparent_hits >= TRANSPARENT_HIT_LIMIT {
+            atomicAdd(&rays.capped, 1u);
+            return vec3f(0.0);
+        }
+        transparent_hits = transparent_hits + 1u;
         excluded_triangle = hit.triangle;
         origin = geometry.point + direction * 1e-4;
         if reaim {
@@ -8177,6 +8185,9 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> Sa
                     // surfaces: a surface at the cap was still shaded when
                     // chosen, and only the pass beyond it drops the path.
                     ended = transparent_hits >= TRANSPARENT_HIT_LIMIT;
+                    if ended && any(throughput > vec3f(0.0)) {
+                        atomicAdd(&rays.capped, 1u);
+                    }
                     transparent_hits = transparent_hits + 1u;
                     rng.offset = rng.offset + PRNG_BOUNCE_NUM;
                     // #if MIP_FILTERING

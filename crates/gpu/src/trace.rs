@@ -1038,6 +1038,12 @@ pub struct TraceReport {
     pub software: bool,
     pub radiance: Vec<[f32; 4]>,
     pub rays: u64,
+    /// The radiance pass's paths and shadow rays that the limit of sixteen
+    /// transparent crossings ended while they still carried light.
+    ///
+    /// The light beyond the limit is missing from the page. A ray whose light
+    /// has already fallen below the transmission floor is not counted.
+    pub capped_rays: u64,
     /// The most rays one radiance dispatch cast. A slow adapter drops a long
     /// command, so this is the size that the dispatch budgets hold down.
     pub peak_dispatch_rays: u64,
@@ -1078,6 +1084,9 @@ pub struct DirectionTrace {
     pub zero_vectors: u64,
     /// The shadow rays the pass cast.
     pub rays: u64,
+    /// The shadow rays that the limit of sixteen transparent crossings ended
+    /// while they still carried light.
+    pub capped_rays: u64,
     /// The pass's measured time, in seconds.
     pub seconds: f64,
 }
@@ -1194,6 +1203,36 @@ const MAX_DISPATCH_TEXELS_HARDWARE: usize = 65_536;
 /// shadow ray for each emitter sample against the same limit. This is an
 /// uncalibrated proxy and does not model the cost of a path or the light count.
 const MAX_DISPATCH_PATHS: u64 = 4_000_000;
+
+/// The bytes of a dispatch's ray counts: the rays traced and the capped ones.
+const RAY_COUNTS_BYTES: u64 = 8;
+/// The bytes of a dispatch's ray counts and its shaded-texel count.
+const DISPATCH_COUNTS_BYTES: u64 = RAY_COUNTS_BYTES + 4;
+
+/// What one dispatch counted.
+struct DispatchCounts {
+    traced: u64,
+    capped: u64,
+    shaded: u64,
+}
+
+/// Read the counts that [`GpuTrace::copy_dispatch_counts`] left in a buffer.
+fn read_dispatch_counts(device: &Device, readback: &Buffer) -> Result<DispatchCounts> {
+    let counts = read_values::<u32>(device, readback, DISPATCH_COUNTS_BYTES)?;
+    Ok(DispatchCounts {
+        traced: u64::from(counts[0]),
+        capped: u64::from(counts[1]),
+        shaded: u64::from(counts[2]),
+    })
+}
+
+/// The most rays that one sample can lose to the crossing limit in one bounce:
+/// the shadow rays of a surface and of its subsurface exit. A sample's own path
+/// and its direct shadow ray count as one bounce more.
+const CAPPED_RAYS_PER_BOUNCE: u64 = 2;
+// [`dispatch_plan`] keeps the footprint hits of a chunk's samples inside a
+// 32-bit counter, counted over the same bounces, so the capped rays fit too.
+const _: () = assert!(CAPPED_RAYS_PER_BOUNCE <= FOOTPRINT_HITS_PER_BOUNCE);
 
 /// The dispatch budgets for one intersection path.
 fn dispatch_limits(software: bool) -> (usize, u64) {
@@ -1570,12 +1609,12 @@ fn trace_page_batched(
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // The ray count comes first, then one checked and one outside
-        // counter for each target in the current dispatch, then the
-        // shaded-texel count.
+        // Each dispatch reads its ray counts and then its shaded-texel count
+        // here. Each chunk reads one checked and one outside counter for each
+        // target.
         let counters_readback = device.create_buffer(&BufferDescriptor {
             label: Some("dispatch counters readback"),
-            size: 4 + trace.counter_bytes + 4,
+            size: trace.counter_bytes.max(DISPATCH_COUNTS_BYTES),
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1638,6 +1677,7 @@ fn trace_page_batched(
     let started = Instant::now();
     let mut bands = Vec::new();
     let mut ray_total = 0_u64;
+    let mut capped_rays = 0_u64;
     let mut peak_dispatch_rays = 0_u64;
     let mut shaded_total = 0_u64;
     let mut expected_texels = 0_u64;
@@ -1745,7 +1785,7 @@ fn trace_page_batched(
 
                 gpu_scope(device, "a trace dispatch", || {
                     queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
-                    queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
+                    queue.write_buffer(&trace.ray_counter, 0, &[0; RAY_COUNTS_BYTES as usize]);
                     let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
                         label: Some("trace chunk"),
                     });
@@ -1769,15 +1809,13 @@ fn trace_page_batched(
                     let mut readback = device.create_command_encoder(&CommandEncoderDescriptor {
                         label: Some("dispatch counters readback"),
                     });
-                    readback.copy_buffer_to_buffer(&trace.ray_counter, 0, &counters_readback, 0, 4);
-                    readback.copy_buffer_to_buffer(&trace.progress, 0, &counters_readback, 4, 4);
+                    trace.copy_dispatch_counts(&mut readback, &counters_readback);
                     queue.submit(Some(readback.finish()));
                     device
                         .poll(PollType::wait_indefinitely())
                         .context("a dispatch counters readback did not finish")?;
-                    read_values::<u32>(device, &counters_readback, 8)
+                    read_dispatch_counts(device, &counters_readback)
                 })?;
-                let batch_shaded = u64::from(counters[1]);
                 let label = format!(
                     "the radiance pass, page {page_name} ({width}x{height}), rows {row_start}..{row_end}, chunk {chunk_start}..{chunk_end}, samples {batch_start}..{}",
                     batch_start + batch_count
@@ -1785,12 +1823,13 @@ fn trace_page_batched(
                 batch_index += 1;
                 check_shaded(
                     &label,
-                    batch_shaded,
+                    counters.shaded,
                     batch_index * u64::from(chunk_texels),
                     &trace.textures_memory,
                 )?;
-                ray_total += u64::from(counters[0]);
-                peak_dispatch_rays = peak_dispatch_rays.max(u64::from(counters[0]));
+                ray_total += counters.traced;
+                capped_rays += counters.capped;
+                peak_dispatch_rays = peak_dispatch_rays.max(counters.traced);
                 if first_batch {
                     shaded_total += u64::from(chunk_texels);
                     first_batch = false;
@@ -1984,6 +2023,7 @@ fn trace_page_batched(
             software,
             radiance,
             rays: ray_total,
+            capped_rays,
             peak_dispatch_rays,
             seconds,
             bands,
@@ -2123,7 +2163,7 @@ fn trace_direction(
     let ray_readback = gpu_scope(device, "the direction buffers", || {
         Ok(device.create_buffer(&BufferDescriptor {
             label: Some("direction ray readback"),
-            size: 8,
+            size: DISPATCH_COUNTS_BYTES,
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }))
@@ -2131,6 +2171,7 @@ fn trace_direction(
 
     let started = Instant::now();
     let mut rays = 0_u64;
+    let mut capped_rays = 0_u64;
     let mut shaded = 0_u64;
     let mut expected = 0_u64;
     for row_start in (0..height).step_by(band_rows as usize) {
@@ -2185,7 +2226,7 @@ fn trace_direction(
 
             gpu_scope(device, "a direction dispatch", || {
                 queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
-                queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
+                queue.write_buffer(&trace.ray_counter, 0, &[0; RAY_COUNTS_BYTES as usize]);
                 queue.write_buffer(&trace.progress, 0, &0_u32.to_le_bytes());
                 let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
                     label: Some("direction chunk"),
@@ -2203,8 +2244,7 @@ fn trace_direction(
                         1,
                     );
                 }
-                encoder.copy_buffer_to_buffer(&trace.ray_counter, 0, &ray_readback, 0, 4);
-                encoder.copy_buffer_to_buffer(&trace.progress, 0, &ray_readback, 4, 4);
+                trace.copy_dispatch_counts(&mut encoder, &ray_readback);
                 queue.submit(Some(encoder.finish()));
                 device
                     .poll(PollType::wait_indefinitely())
@@ -2212,20 +2252,20 @@ fn trace_direction(
                 Ok(())
             })?;
             let counts = gpu_scope(device, "the direction counters readback", || {
-                read_values::<u32>(device, &ray_readback, 8)
+                read_dispatch_counts(device, &ray_readback)
             })?;
-            let chunk_shaded = u64::from(counts[1]);
             let label = format!(
                 "the direction pass, page {page_name} ({width}x{height}), rows {row_start}..{row_end}, chunk {chunk_start}..{chunk_end}"
             );
             check_shaded(
                 &label,
-                chunk_shaded,
+                counts.shaded,
                 (chunk_end - chunk_start) as u64,
                 &trace.textures_memory,
             )?;
-            rays += u64::from(counts[0]);
-            shaded += chunk_shaded;
+            rays += counts.traced;
+            capped_rays += counts.capped;
+            shaded += counts.shaded;
             chunk_start = chunk_end;
         }
     }
@@ -2275,6 +2315,7 @@ fn trace_direction(
         covered_texels: inputs.raster.valid_texels(),
         zero_vectors,
         rays,
+        capped_rays,
         seconds,
     })
 }
@@ -2403,7 +2444,7 @@ pub fn probe_ray_hits(
     };
     gpu_scope(device, "the probe dispatch", || {
         queue.write_buffer(&trace.uniform, 0, bytemuck::bytes_of(&uniform));
-        queue.write_buffer(&trace.ray_counter, 0, &0_u32.to_le_bytes());
+        queue.write_buffer(&trace.ray_counter, 0, &[0; RAY_COUNTS_BYTES as usize]);
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("probe rays"),
         });
@@ -2510,6 +2551,13 @@ struct GpuTrace {
 }
 
 impl GpuTrace {
+    /// Copy the last dispatch's ray counts and shaded-texel count for
+    /// [`read_dispatch_counts`].
+    fn copy_dispatch_counts(&self, encoder: &mut wgpu::CommandEncoder, readback: &Buffer) {
+        encoder.copy_buffer_to_buffer(&self.ray_counter, 0, readback, 0, RAY_COUNTS_BYTES);
+        encoder.copy_buffer_to_buffer(&self.progress, 0, readback, RAY_COUNTS_BYTES, 4);
+    }
+
     fn new(
         device: &Device,
         queue: &Queue,
@@ -2661,8 +2709,8 @@ impl GpuTrace {
             mapped_at_creation: false,
         });
         let ray_counter = device.create_buffer(&BufferDescriptor {
-            label: Some("ray count"),
-            size: 4,
+            label: Some("ray counts"),
+            size: RAY_COUNTS_BYTES,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });

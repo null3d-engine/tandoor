@@ -1953,6 +1953,7 @@ mod tests {
             software: true,
             radiance: vec![[0.0; 4]; 64],
             rays: 0,
+            capped_rays: 0,
             peak_dispatch_rays: 0,
             seconds: 0.0,
             bands: Vec::new(),
@@ -2662,6 +2663,7 @@ mod report_tests {
             software,
             radiance: vec![[0.5, 0.25, 0.0, 1.0]; 16],
             rays: 100,
+            capped_rays: 0,
             peak_dispatch_rays: 0,
             seconds: 1.0,
             bands: vec![BandTiming {

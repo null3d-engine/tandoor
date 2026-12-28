@@ -26,7 +26,7 @@ use tandoor_core::bake::{
 use tandoor_core::closure::{FresnelThinFilm, thin_glass_fresnel};
 use tandoor_core::direction::{AREA_SAMPLES, DirectionKind, DirectionLight};
 use tandoor_core::raster::{Rasterised, rasterise};
-use tandoor_core::scene::{Material, Mesh, Scene};
+use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_gpu::{
     DirectionInputs, TraceInputs, TraceReport, UploadedScene, open_device, skip_without_adapter,
     trace_page_with_batch, trace_page_with_limits, upload_scene,
@@ -262,6 +262,24 @@ fn panel_lamp(name: &str, position: [f32; 3], side: f32, watts: f32) -> Light {
         direction: Some([0.0, -1.0, 0.0]),
         area: Some([side, side]),
         ..lamp(name, LightKind::Area, position, watts)
+    }
+}
+
+/// A point lamp as the direction pass takes it.
+fn direction_lamp(name: &str, position: [f32; 3]) -> DirectionLight {
+    DirectionLight {
+        name: name.to_owned(),
+        kind: DirectionKind::Point,
+        position,
+        direction: [0.0, -1.0, 0.0],
+        color: [1.0; 3],
+        intensity: 10.0,
+        range: 0.0,
+        cast_shadows: true,
+        inner_cos: 0.0,
+        outer_cos: 0.0,
+        area: [0.0; 2],
+        samples: AREA_SAMPLES,
     }
 }
 
@@ -758,23 +776,9 @@ fn the_direction_of_a_lamp_behind_a_pane_follows_its_share() {
     );
     scene.meshes.push(pane);
     scene.triangle_count += 1;
-    let direction_light = |name: &str, x: f32| DirectionLight {
-        name: name.to_owned(),
-        kind: DirectionKind::Point,
-        position: [x, 0.5, 0.0],
-        direction: [0.0, -1.0, 0.0],
-        color: [1.0; 3],
-        intensity: 10.0,
-        range: 0.0,
-        cast_shadows: true,
-        inner_cos: 0.0,
-        outer_cos: 0.0,
-        area: [0.0; 2],
-        samples: AREA_SAMPLES,
-    };
     let lights = [
-        direction_light("behind", -0.5),
-        direction_light("open", 0.5),
+        direction_lamp("behind", [-0.5, 0.5, 0.0]),
+        direction_lamp("open", [0.5, 0.5, 0.0]),
     ];
     let bake = bake(&scene, vec![spent_lamp()], LightMode::Indirect, 1);
     let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
@@ -832,7 +836,98 @@ fn assert_splits_agree(
             let split = path.trace(scene, bake, &raster, samples, Some(limits), None);
             assert_same_bytes(&whole, &split, &label);
             assert_eq!(whole.rays, split.rays, "{label}: the split changes no ray");
+            assert_eq!(
+                whole.capped_rays, split.capped_rays,
+                "{label}: the split changes no capped ray"
+            );
             check(&split, limits, &label);
+        }
+    }
+}
+
+/// The heights of a stack of panes over the floor.
+fn stack_heights(count: usize) -> Vec<f32> {
+    (1..=count).map(|index| index as f32 * 0.002).collect()
+}
+
+/// The report counts each path and shadow ray that the crossing limit ends, at
+/// any batch size and on both ray paths, and none in a stack within the limit.
+#[test]
+fn the_report_counts_the_rays_that_the_crossing_limit_ends() {
+    const SAMPLES: u32 = 256;
+    const SPLIT: Limits = Limits {
+        batch: 7,
+        texels: 3,
+        paths: 512,
+    };
+    let clear = pane_material(1.0, [1.0; 3]);
+    let mut veil = matte("veil", 0.0, 0.0);
+    veil.alpha_mode = AlphaMode::Blend;
+    veil.base_color_alpha = 0.05;
+    for (material, bounces) in [(clear, 1), (veil, 0)] {
+        for (count, capped) in [(16_usize, false), (17, true), (20, true)] {
+            let label = format!("{count} of {}", material.name);
+            let scene = floor_under_panes(1.0, material.clone(), &stack_heights(count));
+            let light = lamp("lamp", LightKind::Point, [0.0, 0.8, 0.0], 10.0);
+            let bake = bake(&scene, vec![light], LightMode::DirectIndirect, bounces);
+            let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+            let mut counts = Vec::new();
+            for path in ray_paths() {
+                let label = format!("{label} {}", path.label);
+                let whole = path.trace(&scene, &bake, &raster, SAMPLES, None, None);
+                let split = path.trace(&scene, &bake, &raster, SAMPLES, Some(SPLIT), None);
+                assert_eq!(whole.capped_rays, split.capped_rays, "{label}: a split");
+                let light = page_mean(&whole, &raster)[0];
+                assert_eq!(light > 0.0, !capped || bounces > 0, "{label}: {light}");
+                counts.push(whole.capped_rays);
+                if !capped {
+                    assert_eq!(whole.capped_rays, 0, "{label}");
+                    continue;
+                }
+                // A capped ray is traced once for each surface up to the 17th,
+                // which ends it. Every shadow ray meets the whole stack; a few
+                // paths leave so low that they reach the wall under a pane.
+                let stacks = whole.rays / 17;
+                if bounces == 0 {
+                    assert_eq!(whole.capped_rays, stacks, "{label}");
+                } else {
+                    let share = whole.capped_rays as f64 / stacks as f64;
+                    assert!((0.99..1.0).contains(&share), "{label}: {share}");
+                }
+            }
+            assert!(
+                counts.windows(2).all(|pair| pair[0] == pair[1]),
+                "{label}: the ray paths count {counts:?}"
+            );
+        }
+    }
+}
+
+/// The direction pass counts its own capped shadow rays.
+#[test]
+fn the_direction_pass_counts_the_rays_that_the_crossing_limit_ends() {
+    let light = direction_lamp("lamp", [0.0, 0.8, 0.0]);
+    for (count, capped) in [(16_usize, false), (17, true)] {
+        let scene = floor_under_panes(0.0, pane_material(1.0, [1.0; 3]), &stack_heights(count));
+        let bake = bake(&scene, vec![spent_lamp()], LightMode::Indirect, 0);
+        let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+        let expected = if capped {
+            raster.texels.len() as u64
+        } else {
+            0
+        };
+        for path in ray_paths() {
+            let inputs = DirectionInputs {
+                raster: &raster,
+                lights: std::slice::from_ref(&light),
+            };
+            let report = path.trace(&scene, &bake, &raster, 1, None, Some(inputs));
+            let direction = report.direction.expect("a direction map");
+            assert_eq!(
+                direction.capped_rays, expected,
+                "{count} panes {}",
+                path.label
+            );
         }
     }
 }
