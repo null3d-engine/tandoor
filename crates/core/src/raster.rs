@@ -488,10 +488,20 @@ fn rasterise_inner(
         let max_u = a_uv[0].max(b_uv[0]).max(c_uv[0]);
         let min_v = a_uv[1].min(b_uv[1]).min(c_uv[1]);
         let max_v = a_uv[1].max(b_uv[1]).max(c_uv[1]);
-        let x0 = ((min_u * width as f32).floor() as i64 - 1).max(0);
-        let y0 = ((min_v * height as f32).floor() as i64 - 1).max(0);
-        let x1 = ((max_u * width as f32).ceil() as i64 + 1).min(width as i64 - 1);
-        let y1 = ((max_v * height as f32).ceil() as i64 + 1).min(height as i64 - 1);
+        // A coordinate far off the page takes the largest integer, which one
+        // more step must not wrap.
+        let first = |least: f32, side: u32| {
+            ((least * side as f32).floor() as i64)
+                .saturating_sub(1)
+                .max(0)
+        };
+        let last = |most: f32, side: u32| {
+            ((most * side as f32).ceil() as i64)
+                .saturating_add(1)
+                .min(i64::from(side) - 1)
+        };
+        let (x0, y0) = (first(min_u, width), first(min_v, height));
+        let (x1, y1) = (last(max_u, width), last(max_v, height));
         if x0 > x1 || y0 > y1 {
             continue;
         }
@@ -1640,6 +1650,26 @@ mod tests {
         assert_eq!(raster.triangles.len(), 2);
         assert_eq!(raster.triangles[1].uvs, [[0.0, 0.0]; 3]);
         assert!(!raster.texels.is_empty());
+    }
+
+    /// Light-map coordinates beyond any integer cover no texel of the page.
+    #[test]
+    fn coordinates_far_off_the_page_do_not_overflow() {
+        let texels = |uvs: Vec<[f32; 2]>| {
+            let scene = Scene {
+                meshes: vec![mesh("panel", 0.0, true, uvs)],
+                materials: Vec::new(),
+                images: Vec::new(),
+                triangle_count: 1,
+            };
+            let raster = rasterise(&scene, &small_page(8, 8, &["panel"])).expect("the page");
+            raster.valid_texels()
+        };
+        assert_eq!(
+            texels(vec![[-1e30, -1e30], [-1e20, -1e30], [-1e30, -1e20]]),
+            0
+        );
+        assert_eq!(texels(vec![[1e30, 1e30], [1e20, 1e30], [1e30, 1e20]]), 0);
     }
 
     #[test]
