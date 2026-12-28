@@ -15,6 +15,7 @@ Check the scripts, the pages and the privacy rule:
 ```sh
 python3 scripts/check_coverage.py --self-test
 python3 scripts/check_docs.py --self-test
+python3 scripts/scenes/demo_room.py --self-test
 python3 scripts/visuals/bake_cycles.py --self-test
 python3 scripts/visuals/tandoor_vs_cycles.py --self-test
 python3 scripts/check_docs.py

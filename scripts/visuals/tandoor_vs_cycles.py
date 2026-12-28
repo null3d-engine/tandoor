@@ -40,6 +40,8 @@ import sys
 import time
 from pathlib import Path
 
+from bake_cycles import effective_settings
+
 ROOT = Path(__file__).resolve().parents[2]
 SCENE = ROOT / "fixtures" / "demo" / "demo-room.glb"
 DESCRIPTION = ROOT / "fixtures" / "demo" / "demo-room.bake.json"
@@ -355,7 +357,7 @@ def main():
         fail("the Cycles report names a different bake description")
 
     description = json.loads(DESCRIPTION.read_text(encoding="utf-8"))
-    settings = description["settings"]
+    settings = effective_settings(description, {})
     for name, expected in (
         ("samples", settings["samples"]),
         ("bounces", settings["bounces"]),

@@ -156,8 +156,9 @@ jobs:
         run: npm run site:build
       - name: Prove the checks catch faults
         run: python3 scripts/check_docs.py --self-test
-      - name: Self-test the Cycles comparison scripts
+      - name: Self-test the scene and Cycles comparison scripts
         run: |
+          python3 scripts/scenes/demo_room.py --self-test
           python3 scripts/visuals/bake_cycles.py --self-test
           python3 scripts/visuals/tandoor_vs_cycles.py --self-test
       - name: Check links, images and privacy

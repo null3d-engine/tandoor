@@ -1,4 +1,5 @@
 /target
+__pycache__/
 /local
 /out
 /node_modules
