@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::document::{self, Misspelling, UnknownField};
+use crate::light::{cross, length, normalize_or};
 use crate::names::did_you_mean;
 
 /// The schema version this crate reads and writes.
@@ -233,6 +234,44 @@ pub struct Light {
     /// An area light's width and height in metres.
     #[serde(default)]
     pub area: Option<[f32; 2]>,
+    /// The direction of an area light's width side, in the scene's frame. Only
+    /// its part in the lamp's plane counts. Without it the width is horizontal,
+    /// and along x for a lamp that points straight up or down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_direction: Option<[f32; 3]>,
+}
+
+/// The smallest sine of the angle between an area light's direction and its
+/// width direction, about a tenth of a degree. Below it the width's part in the
+/// lamp's plane is rounding, not a direction.
+const MIN_WIDTH_SINE: f32 = 2e-3;
+
+impl Light {
+    /// What is wrong with the light's width direction, if anything.
+    ///
+    /// A value that is not finite is reported with the light's other vectors.
+    fn width_direction_problem(&self) -> Option<String> {
+        let width = self.width_direction?;
+        let name = &self.name;
+        if self.kind != LightKind::Area {
+            return Some(format!(
+                "light {name} has a widthDirection, which only an area light takes"
+            ));
+        }
+        if width.iter().any(|value| !value.is_finite()) {
+            return None;
+        }
+        let width = normalize_or(width, [0.0; 3]);
+        if width == [0.0; 3] {
+            return Some(format!("light {name} has a widthDirection of no length"));
+        }
+        let normal = normalize_or(self.direction.unwrap_or([0.0, -1.0, 0.0]), [0.0, -1.0, 0.0]);
+        (length(cross(width, normal)) < MIN_WIDTH_SINE).then(|| {
+            format!(
+                "light {name} has a widthDirection along its direction; the width lies across it"
+            )
+        })
+    }
 }
 
 /// How a light emits.
@@ -1092,6 +1131,7 @@ impl BakeDescription {
                 ("position", light.position),
                 ("target", light.target),
                 ("direction", light.direction),
+                ("widthDirection", light.width_direction),
             ] {
                 if let Some(point) = point
                     && point.iter().any(|value| !value.is_finite())
@@ -1151,6 +1191,9 @@ impl BakeDescription {
                 if light.target.is_none() {
                     problems.push(format!("spot light {} has no target", light.name));
                 }
+            }
+            if let Some(problem) = light.width_direction_problem() {
+                problems.push(problem);
             }
             if light.kind == LightKind::Area && light.area.is_none() {
                 problems.push(format!("area light {} has no area", light.name));
@@ -1370,6 +1413,7 @@ mod tests {
                 range: None,
                 cast_shadows: true,
                 area: None,
+                width_direction: None,
             }],
             groups: vec![LightGroup {
                 name: "room".to_owned(),
@@ -1410,6 +1454,7 @@ mod tests {
             range: None,
             cast_shadows: true,
             area: None,
+            width_direction: None,
         }
     }
 

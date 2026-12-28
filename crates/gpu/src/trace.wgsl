@@ -123,6 +123,8 @@ struct Light {
     // x indirect tree emitter index, y spare, z extent (0 delta, 1 sphere,
     // 2 rect), w spare.
     params3: vec4f,
+    // xyz the unit direction of an area light's width side.
+    width_axis: vec4f,
 };
 
 struct LightTreeNode {
@@ -227,6 +229,8 @@ struct DirectionLight {
     params: vec4f,
     // x outer cone cosine, y area width, z area height, w samples a side.
     params2: vec4f,
+    // xyz the unit direction of an area light's width side.
+    width_axis: vec4f,
 };
 
 struct Surface {
@@ -1054,9 +1058,11 @@ fn orthonormals_normalized(normal: vec3f) -> OrthoBasis {
     return OrthoBasis(tangent, bitangent);
 }
 
-fn area_basis(normal_in: vec3f) -> OrthoBasis {
-    let normal = safe_normalize_or(normal_in, vec3f(0.0, -1.0, 0.0));
-    return orthonormals_normalized(normal);
+/// The unit directions of an area light's width and height sides.
+fn area_basis(light: Light) -> OrthoBasis {
+    let normal = safe_normalize_or(light.direction.xyz, vec3f(0.0, -1.0, 0.0));
+    let width = light.width_axis.xyz;
+    return OrthoBasis(width, cross(normal, width));
 }
 
 struct UnitLen {
@@ -1384,7 +1390,7 @@ fn light_tree_emitter_importance(
             }
         } else {
             // Area light.
-            let basis = area_basis(light.direction.xyz);
+            let basis = area_basis(light);
             let extent_u = basis.tangent * light.params2.z;
             let extent_v = basis.bitangent * light.params2.w;
             var bound_cos = 3.402823466e+38;
@@ -1982,7 +1988,7 @@ fn sample_rectangle_light(
     if area <= 0.0 {
         return invalid_emitter_sample();
     }
-    let basis = area_basis(light.direction.xyz);
+    let basis = area_basis(light);
     let position = light.position.xyz
         + basis.tangent * ((u1 - 0.5) * light.params2.z)
         + basis.bitangent * ((u2 - 0.5) * light.params2.w);
@@ -2189,7 +2195,7 @@ fn finite_light_distance(light: Light, origin: vec3f, direction: vec3f) -> f32 {
         if !(t > PATH_T_MIN) {
             return -1.0;
         }
-        let basis = area_basis(light.direction.xyz);
+        let basis = area_basis(light);
         let relative = origin + direction * t - light.position.xyz;
         let u = dot(relative, basis.tangent);
         let v = dot(relative, basis.bitangent);
@@ -8370,23 +8376,18 @@ fn direction_spot_attenuation(light: DirectionLight, unit_to_light: vec3f) -> f3
     return t * t * (3.0 - 2.0 * t);
 }
 
-/// One sample of an area light's rectangle, in the reference tool's basis.
+/// One sample of an area light's rectangle: the centre of one cell of a grid over
+/// its width and height.
 fn direction_area_sample(light: DirectionLight, sample: u32, side: u32) -> vec3f {
     let axis = unit_or(light.direction.xyz, vec3f(0.0, 1.0, 0.0));
-    let helper = select(
-        vec3f(0.0, 1.0, 0.0),
-        vec3f(1.0, 0.0, 0.0),
-        abs(axis.y) >= 0.99,
-    );
-    let tangent = unit_or(cross(axis, helper), vec3f(1.0, 0.0, 0.0));
-    let bitangent = cross(axis, tangent);
+    let height_axis = cross(axis, light.width_axis.xyz);
     let column = sample % side;
     let row = sample / side;
     let u = (f32(column) + 0.5) / f32(side) - 0.5;
     let v = (f32(row) + 0.5) / f32(side) - 0.5;
     return light.position.xyz
-        + tangent * (u * light.params2.y)
-        + bitangent * (v * light.params2.z);
+        + light.width_axis.xyz * (u * light.params2.y)
+        + height_axis * (v * light.params2.z);
 }
 
 /// One light's weighted unit-vector sum at a point, before normalisation.

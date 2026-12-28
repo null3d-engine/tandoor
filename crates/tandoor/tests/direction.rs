@@ -563,6 +563,7 @@ fn blocked_light(name: &str, position: [f32; 3], cast_shadows: bool) -> Light {
         range: None,
         cast_shadows,
         area: None,
+        width_direction: None,
     }
 }
 

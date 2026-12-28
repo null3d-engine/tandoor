@@ -112,6 +112,8 @@ Validation rejects:
 - a light with invalid power, radius, colour, position, target, direction,
   spot cone, blend, range or area, a required field that its kind needs, a
   missing spot field or a missing area;
+- a `widthDirection` without a length, along the light's `direction`, or on a
+  light that is not an area light;
 - a light that names an undeclared group, or names a mode different from its
   group's mode;
 - a direction set with an undeclared or repeated light, an unknown weighting,
@@ -242,7 +244,7 @@ The description's `lights` array carries every light. A light can be marked
 | `point` | `position`, `watts` | `radius`, `color`, `castShadows`, `group`, `mode`, `range` | A fixed point when `radius` is zero; a sphere of the given radius when positive. |
 | `spot` | `position`, `target`, `spotSizeDeg`, `spotBlend`, `watts` | `radius`, `color`, `castShadows`, `group`, `mode`, `range` | A point or sphere emitter inside a cone aimed from `position` at `target`. |
 | `sun` | `direction`, `watts` | `color`, `castShadows`, `group`, `mode`, `radius`, `range` | A delta directional light traveling along `direction`. It has no angular size. |
-| `area` | `position`, `area`, `watts` | `direction`, `color`, `castShadows`, `group`, `mode`, `range` | A one-sided rectangle with width and height `area`, emitting along `direction` (the emitting normal). |
+| `area` | `position`, `area`, `watts` | `direction`, `widthDirection`, `color`, `castShadows`, `group`, `mode`, `range` | A one-sided rectangle with width and height `area`, emitting along `direction` (the emitting normal), with its width along `widthDirection`. |
 
 Common fields:
 
@@ -262,6 +264,7 @@ Common fields:
 | `position` | required for point, spot, area | World position in scene units. |
 | `target` | required for spot | World aim point in scene units. |
 | `direction` | required for sun | Sun travel direction in the scene frame. For an area light it is the emitting normal and defaults to down (`[0, -1, 0]`). |
+| `widthDirection` | no roll | Direction of an area light's width side in the scene frame. Only its part in the lamp's plane counts. Without it the width is horizontal, and along x for a lamp that points straight up or down, as for a Blender lamp without roll. For a lamp from Blender it is the lamp's own x axis. |
 
 A zero-power light contributes nothing and is skipped by the light trees. The
 `settings.gain` multiplier scales every light's power for radiance; the

@@ -293,6 +293,15 @@
 					},
 					"minItems": 2,
 					"maxItems": 2
+				},
+				"widthDirection": {
+					"type": "array",
+					"items": {
+						"type": "number"
+					},
+					"minItems": 3,
+					"maxItems": 3,
+					"description": "The direction of an area light's width side, in the scene frame. Only its part in the lamp's plane counts. Without it the width is horizontal, and along x for a lamp that points straight up or down."
 				}
 			},
 			"additionalProperties": true

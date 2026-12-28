@@ -64,7 +64,7 @@ from types import SimpleNamespace
 try:
     import bpy
     import numpy as np
-    from mathutils import Vector
+    from mathutils import Matrix, Vector
 except ModuleNotFoundError:
     # The self-test runs without Blender; a bake needs all three.
     bpy = None
@@ -114,11 +114,54 @@ def sha256(path: str) -> str:
     return digest.hexdigest()
 
 
-def blender_up(point):
-    """Turn a glTF y-up point or vector into Blender's z-up frame."""
+def blender_axes(point):
+    """Turn the components of a glTF y-up vector into Blender's z-up frame."""
 
     x, y, z = point
-    return Vector((x, -z, y))
+    return (x, -z, y)
+
+
+def blender_up(point):
+    """Turn a glTF y-up point or vector into a Blender vector, z up."""
+
+    return Vector(blender_axes(point))
+
+
+def unit(vector):
+    """Scale three components to a length of one."""
+
+    length = math.hypot(*vector)
+    return tuple(value / length for value in vector)
+
+
+def cross(a, b):
+    """The cross product of two vectors of three components."""
+
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def area_axes(record):
+    """The unit x, y and z axes of a rectangle lamp, in Blender's frame.
+
+    A Blender lamp shines along its negative z axis, and its width runs along
+    its x axis. A record without a width direction has no roll: its width is
+    horizontal, and along x for a lamp that points straight up or down.
+    """
+
+    direction = record.get("direction", [0.0, -1.0, 0.0])
+    back = unit(tuple(-value for value in blender_axes(direction)))
+    if "widthDirection" in record:
+        width = blender_axes(record["widthDirection"])
+    elif math.hypot(back[0], back[1]) < 1e-4:
+        width = (1.0, 0.0, 0.0)
+    else:
+        width = (-back[1], back[0], 0.0)
+    height = unit(cross(back, unit(width)))
+    return cross(height, back), height, back
 
 
 def load_json(path: str) -> dict:
@@ -226,7 +269,7 @@ def make_light(record: dict, gain: float):
     if kind == "sun":
         obj.rotation_euler = rotation_towards(record["direction"])
     elif kind == "area":
-        obj.rotation_euler = rotation_towards(record["direction"])
+        obj.rotation_euler = Matrix(area_axes(record)).transposed().to_euler()
     elif kind == "spot":
         if "target" in record:
             direction = blender_up(record["target"]) - obj.location
@@ -416,6 +459,19 @@ def self_test():
     assert unsupported_inputs(
         refused, {"lightGroups": ["a"]}, {**settings, "specularTransport": False}
     ) == ["scene.unitScale", "materials", "lightGroups", "specularTransport: false"]
+
+    def axes(direction, width=None):
+        record = {"direction": direction}
+        if width is not None:
+            record["widthDirection"] = width
+        return [tuple(round(v, 6) + 0.0 for v in axis) for axis in area_axes(record)]
+
+    x, y, z = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+    # The records are y up and the axes are z up.
+    assert axes([0.0, -1.0, 0.0]) == [x, y, z], "a lamp that points down has no roll"
+    assert axes([0.0, 0.0, -2.0])[0] == x, "a lamp on a wall keeps its width level"
+    assert axes([0.0, -1.0, 0.0], [0.0, -5.0, -2.0])[0] == y, "the roll is kept"
+    assert axes([0.0, 0.0, -1.0], [0.0, 1.0, 0.0])[0] == z, "an upright width"
 
     class Layers(list):
         active_index = 0

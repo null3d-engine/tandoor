@@ -804,6 +804,8 @@ struct GpuLight {
     /// The indirect tree emitter index, a spare word, the emitter extent and
     /// a spare word.
     params3: [f32; 4],
+    /// The unit direction of an area light's width side, in xyz.
+    width_axis: [f32; 4],
 }
 
 /// The packed Cycles light tree node, matching the shader's `LightTreeNode`.
@@ -901,6 +903,8 @@ struct GpuDirectionLight {
     params: [f32; 4],
     /// The outer cone cosine, the area width and height, and the samples a side.
     params2: [f32; 4],
+    /// The unit direction of an area light's width side, in xyz.
+    width_axis: [f32; 4],
 }
 
 /// One ray for the hardware and software hit comparison.
@@ -2385,6 +2389,12 @@ fn direction_light_records(lights: &[DirectionLight]) -> Vec<GpuDirectionLight> 
                 light.area[0],
                 light.area[1],
                 light.samples as f32,
+            ],
+            width_axis: [
+                light.width_axis[0],
+                light.width_axis[1],
+                light.width_axis[2],
+                0.0,
             ],
         })
         .collect()
@@ -4533,6 +4543,12 @@ fn light_records(selection: &PageLights<'_>, gain: f32, reference: [f32; 3]) -> 
                 },
                 0.0,
             ],
+            width_axis: [
+                light.width_axis[0],
+                light.width_axis[1],
+                light.width_axis[2],
+                0.0,
+            ],
         })
         .collect();
     let mut nodes = Vec::new();
@@ -6457,6 +6473,7 @@ mod tests {
             inner_cos: 0.0,
             outer_cos: 0.0,
             area: [1.0; 2],
+            width_axis: [1.0, 0.0, 0.0],
             samples,
         };
         for software in [false, true] {

@@ -346,6 +346,7 @@ fn sized_point_light(radius: f32) -> Light {
         range: None,
         cast_shadows: true,
         area: None,
+        width_direction: None,
     }
 }
 
@@ -366,6 +367,7 @@ fn area_light(size: [f32; 2], watts: f32, cast_shadows: bool) -> Light {
         range: None,
         cast_shadows,
         area: Some(size),
+        width_direction: None,
     }
 }
 
@@ -386,6 +388,7 @@ fn sun_light(name: &str, colour: [f32; 3], watts: f32) -> Light {
         range: None,
         cast_shadows: false,
         area: None,
+        width_direction: None,
     }
 }
 
@@ -407,6 +410,7 @@ fn fixture_point_light(name: &str, group: &str, position: [f32; 3], colour: [f32
         range: None,
         cast_shadows: false,
         area: None,
+        width_direction: None,
     }
 }
 
@@ -464,6 +468,7 @@ fn rejected_spot() -> Light {
         range: None,
         cast_shadows: false,
         area: None,
+        width_direction: None,
     }
 }
 
@@ -491,6 +496,7 @@ fn fixture_bake(radius: f32, samples: u32, bounces: u32, cast_shadows: bool) -> 
             range: None,
             cast_shadows,
             area: None,
+            width_direction: None,
         }],
         groups: vec![LightGroup {
             name: "bake".to_owned(),
@@ -534,6 +540,7 @@ fn finite_lamp() -> Light {
         range: None,
         cast_shadows: false,
         area: Some([1.0, 1.0]),
+        width_direction: None,
     }
 }
 
@@ -1167,6 +1174,7 @@ fn the_direct_pass_matches_the_core_model_for_every_kind() {
             range: None,
             cast_shadows: false,
             area: None,
+            width_direction: None,
         },
         Light {
             name: "spot".to_owned(),
@@ -1184,6 +1192,7 @@ fn the_direct_pass_matches_the_core_model_for_every_kind() {
             range: None,
             cast_shadows: false,
             area: None,
+            width_direction: None,
         },
         Light {
             name: "sun".to_owned(),
@@ -1201,6 +1210,7 @@ fn the_direct_pass_matches_the_core_model_for_every_kind() {
             range: None,
             cast_shadows: false,
             area: None,
+            width_direction: None,
         },
     ];
     let scene = fixture_scene();
@@ -3605,6 +3615,7 @@ fn the_direct_pass_matches_the_core_model_with_mixed_lights() {
         range: None,
         cast_shadows: false,
         area,
+        width_direction: None,
     };
     bake.lights = vec![
         light(
@@ -4368,6 +4379,7 @@ fn the_indirect_pass_averages_every_kind_over_the_full_footprint() {
             range: None,
             cast_shadows: false,
             area: None,
+            width_direction: None,
         },
         Light {
             name: "green_spot".to_owned(),
@@ -4385,6 +4397,7 @@ fn the_indirect_pass_averages_every_kind_over_the_full_footprint() {
             range: None,
             cast_shadows: false,
             area: None,
+            width_direction: None,
         },
     ];
     bake.groups = vec![LightGroup {

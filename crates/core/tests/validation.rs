@@ -26,6 +26,7 @@ fn point_light(name: &str) -> Light {
         range: None,
         cast_shadows: true,
         area: None,
+        width_direction: None,
     }
 }
 
@@ -978,4 +979,51 @@ fn a_page_placement_must_be_a_uniformly_scaled_rotation() {
         &value,
         "page demo placement has a scale so large that its squared column length overflows a 32-bit float",
     );
+}
+
+fn panel(width_direction: [f32; 3]) -> BakeDescription {
+    let mut value = minimal();
+    value.lights = vec![Light {
+        kind: LightKind::Area,
+        area: Some([1.2, 0.4]),
+        width_direction: Some(width_direction),
+        ..point_light("panel")
+    }];
+    value
+}
+
+#[test]
+fn an_area_light_states_which_way_its_width_runs() {
+    for width in [[1.0, 0.0, 0.0], [0.0, 0.0, -30.0], [0.1, -1.0, 0.0]] {
+        panel(width).validate().expect("a width across the lamp");
+    }
+    assert_problem(&panel([f32::NAN, 0.0, 0.0]), "a non-finite widthDirection");
+    assert_problem(&panel([0.0; 3]), "a widthDirection of no length");
+    // A lamp without a direction points down.
+    for width in [[0.0, -1.0, 0.0], [0.0, 2.0, 0.0], [1e-3, -1.0, 0.0]] {
+        assert_problem(&panel(width), "a widthDirection along its direction");
+    }
+    let mut value = panel([1.0, 0.0, 0.0]);
+    value.lights[0].direction = Some([-3.0, 0.0, 0.0]);
+    assert_problem(&value, "a widthDirection along its direction");
+}
+
+#[test]
+fn only_an_area_light_takes_a_width_direction() {
+    let mut value = minimal();
+    value.lights[0].width_direction = Some([1.0, 0.0, 0.0]);
+    assert_problem(&value, "which only an area light takes");
+}
+
+#[test]
+fn the_width_direction_keeps_its_name_in_the_file() {
+    let written = serde_json::to_value(panel([0.0, 0.0, 1.0])).expect("write");
+    assert_eq!(
+        written["lights"][0]["widthDirection"],
+        serde_json::json!([0.0, 0.0, 1.0])
+    );
+    let read: BakeDescription = serde_json::from_value(written).expect("read");
+    assert_eq!(read.lights[0].width_direction, Some([0.0, 0.0, 1.0]));
+    let plain = serde_json::to_value(minimal()).expect("write");
+    assert!(plain["lights"][0].get("widthDirection").is_none());
 }

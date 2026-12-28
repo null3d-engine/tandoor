@@ -21,11 +21,11 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use tandoor_core::bake::{
-    BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SCHEMA_VERSION, SceneRef,
-    Settings,
+    BakeDescription, DirectionSpec, Light, LightGroup, LightKind, LightMode, Page, SCHEMA_VERSION,
+    SceneRef, Settings,
 };
 use tandoor_core::closure::{FresnelThinFilm, thin_glass_fresnel};
-use tandoor_core::direction::{AREA_SAMPLES, DirectionKind, DirectionLight};
+use tandoor_core::direction::{AREA_SAMPLES, DirectionKind, DirectionLight, lights_for};
 use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_gpu::{
@@ -247,6 +247,7 @@ fn lamp(name: &str, kind: LightKind, position: [f32; 3], watts: f32) -> Light {
         range: None,
         cast_shadows: true,
         area: None,
+        width_direction: None,
     }
 }
 
@@ -291,6 +292,7 @@ fn direction_lamp(name: &str, position: [f32; 3]) -> DirectionLight {
         inner_cos: 0.0,
         outer_cos: 0.0,
         area: [0.0; 2],
+        width_axis: [0.0; 3],
         samples: AREA_SAMPLES,
     }
 }
@@ -1458,20 +1460,211 @@ fn a_white_body_vanishes_inside_a_lamp() {
     // The power of a sphere of this radius with a radiance of one.
     let watts = 4.0 * (PI * RADIUS).powi(2);
     for (label, material) in white_bodies() {
-        let mut floor = mesh("floor", 0, true, 0);
-        push_triangle(
-            &mut floor,
-            [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.0, 0.01]],
-            [0.0, 1.0, 0.0],
-        );
-        floor.light_uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
         let mut body = mesh("body", 1, false, 2);
         push_sphere(&mut body, [0.0, 0.8, 0.0], 0.6);
-        let scene = scene(vec![floor, body], vec![matte("floor", 0.0, 0.0), material]);
+        let scene = scene(
+            vec![floor_speck(), body],
+            vec![matte("floor", 0.0, 0.0), material],
+        );
         let lamp = sphere_lamp("lamp", [0.0; 3], RADIUS, watts);
         let bake = bake(&scene, vec![lamp], LightMode::DirectIndirect, BOUNCES);
         for (path, mean) in page_means(&scene, &bake, SAMPLES) {
             assert_near(mean, [1.0; 3], 0.01, &format!("{label} {path}"));
+        }
+    }
+}
+
+/// A baked floor around the origin that is too small to shade anything.
+fn floor_speck() -> Mesh {
+    // A third of its side.
+    const T: f32 = 1e-3;
+    let mut floor = mesh("floor", 0, true, 0);
+    push_triangle(
+        &mut floor,
+        [[-T, 0.0, -T], [2.0 * T, 0.0, -T], [-T, 0.0, 2.0 * T]],
+        [0.0, 1.0, 0.0],
+    );
+    floor.light_uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    floor
+}
+
+/// A lamp three times as wide as high, with its true width side.
+struct Banner {
+    label: &'static str,
+    direction: [f32; 3],
+    /// What the description says of the width side.
+    width_direction: Option<[f32; 3]>,
+    /// The unit direction that the width side then has.
+    width: [f32; 3],
+}
+
+/// The sides of every banner, in metres.
+const BANNER: [f32; 2] = [3.0, 1.0];
+
+/// Their centre. From the origin every one of them looks different with its two
+/// sides swapped: the floor's light changes by 13 per cent or more.
+const BANNER_CENTRE: [f32; 3] = [1.2, 1.9, -0.4];
+
+/// Banners that point each way, with and without a stated roll. Each one lights
+/// the origin from [`BANNER_CENTRE`].
+fn banners() -> Vec<Banner> {
+    let slant = 0.5_f32.sqrt();
+    let banner = |label, direction, width_direction, width| Banner {
+        label,
+        direction,
+        width_direction,
+        width,
+    };
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let down = [0.0, -1.0, 0.0];
+    let sloped = [0.0, -slant, slant];
+    vec![
+        banner("down", down, None, x),
+        banner("down, width along z", down, Some(z), z),
+        banner(
+            "down, turned",
+            down,
+            Some([1.0, 0.0, 1.0]),
+            [slant, 0.0, slant],
+        ),
+        banner("down, tilted width", down, Some([0.0, 4.0, 2.0]), z),
+        banner("toward +z", z, None, x),
+        banner("toward +z, upright", z, Some(y), y),
+        banner("toward -x", [-1.0, 0.0, 0.0], None, z),
+        banner("toward -x, upright", [-1.0, 0.0, 0.0], Some(y), y),
+        banner("sloped", sloped, None, x),
+        banner("sloped, turned", sloped, Some(y), [0.0, slant, slant]),
+    ]
+}
+
+impl Banner {
+    fn lamp(&self, watts: f32) -> Light {
+        Light {
+            direction: Some(self.direction),
+            width_direction: self.width_direction,
+            area: Some(BANNER),
+            ..lamp("banner", LightKind::Area, BANNER_CENTRE, watts)
+        }
+    }
+
+    /// The point at a share of the width and the height from the centre.
+    fn point(&self, along: f32, up: f32) -> [f32; 3] {
+        let height = cross(self.direction, self.width);
+        let side = scale(self.width, along * BANNER[0]);
+        add(BANNER_CENTRE, add(side, scale(height, up * BANNER[1])))
+    }
+
+    /// The irradiance over pi at the origin of a floor that faces up, from
+    /// Lambert's sum over the edges of a polygon of even radiance.
+    fn floor_light(&self, watts: f32) -> f32 {
+        let corners = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
+            .map(|(along, up)| self.point(along, up));
+        assert!(corners.iter().all(|corner| corner[1] > 0.0));
+        let radiance = watts / (PI * BANNER[0] * BANNER[1]);
+        let mut sum = 0.0;
+        for (index, &corner) in corners.iter().enumerate() {
+            let (a, b) = (normalize(corner), normalize(corners[(index + 1) % 4]));
+            sum += dot(a, b).acos() * normalize(cross(a, b))[1];
+        }
+        radiance * sum.abs() / (2.0 * PI)
+    }
+
+    /// The banner that a level mirror at a height puts in this one's place. The
+    /// mirror stands low enough to keep it below the floor, out of plain sight.
+    fn reflected(&self, mirror: f32, watts: f32) -> Light {
+        let flip = |[x, y, z]: [f32; 3]| [x, -y, z];
+        let centre = flip(BANNER_CENTRE);
+        Light {
+            direction: Some(flip(self.direction)),
+            width_direction: Some(flip(self.width)),
+            position: Some([centre[0], centre[1] + 2.0 * mirror, centre[2]]),
+            ..self.lamp(watts)
+        }
+    }
+}
+
+/// The light samples of a lamp cover the rectangle that the description states.
+#[test]
+fn a_lamps_sides_lie_where_the_description_puts_them() {
+    const WATTS: f32 = 100.0;
+    let scene = scene(vec![floor_speck()], vec![matte("floor", 0.0, 0.0)]);
+    for banner in banners() {
+        let expected = banner.floor_light(WATTS);
+        let lights = vec![banner.lamp(WATTS)];
+        let bake = bake(&scene, lights, LightMode::DirectIndirect, 0);
+        for (path, mean) in page_means(&scene, &bake, 4_096) {
+            let label = format!("{} {path}", banner.label);
+            assert_near(mean, [expected; 3], 0.005, &label);
+        }
+    }
+}
+
+/// A ray meets a lamp in the same rectangle. The floor sees each lamp only in a
+/// smooth mirror, which no light sample can use.
+#[test]
+fn a_ray_meets_a_lamp_where_its_sides_lie() {
+    const WATTS: f32 = 100.0;
+    const MIRROR: f32 = 0.15;
+    let silver = Material {
+        metallic: 1.0,
+        roughness: 0.0,
+        specular_factor: 1.0,
+        ..white("silver")
+    };
+    let mut mirror = mesh("mirror", 1, false, 2);
+    push_square(&mut mirror, MIRROR, 50.0, -1.0);
+    let scene = scene(
+        vec![floor_speck(), mirror],
+        vec![matte("floor", 0.0, 0.0), silver],
+    );
+    for banner in banners() {
+        let expected = banner.floor_light(WATTS);
+        let lights = vec![banner.reflected(MIRROR, WATTS)];
+        let bake = bake(&scene, lights, LightMode::Indirect, 2);
+        for (path, mean) in page_means(&scene, &bake, SAMPLES) {
+            let label = format!("{} {path}", banner.label);
+            assert_near(mean, [expected; 3], 0.03, &label);
+        }
+    }
+}
+
+/// The direction map reads the same rectangle: its grid of samples points where
+/// four lamps at the centres of the rectangle's quarters point.
+#[test]
+fn the_direction_map_reads_a_lamps_sides() {
+    let scene = scene(vec![floor_speck()], vec![matte("floor", 0.0, 0.0)]);
+    for banner in banners() {
+        let mut bake = bake(&scene, vec![banner.lamp(10.0)], LightMode::Indirect, 1);
+        bake.direction = Some(DirectionSpec {
+            lights: vec!["banner".to_owned()],
+            weighting: "luminance".to_owned(),
+            range_cut: true,
+            size: None,
+        });
+        let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+        let panel = lights_for(&bake, true).expect("the lamp");
+        let quarters = [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)]
+            .map(|(along, up)| direction_lamp("quarter", banner.point(along, up)));
+        for path in ray_paths() {
+            let map = |lights: &[DirectionLight]| {
+                let direction = DirectionInputs {
+                    raster: &raster,
+                    lights,
+                };
+                path.trace(&scene, &bake, &raster, 1, None, Some(direction))
+                    .direction
+                    .expect("a direction map")
+                    .directions[5]
+            };
+            let (actual, expected) = (map(&panel), map(&quarters));
+            for axis in 0..3 {
+                assert!(
+                    (actual[axis] - expected[axis]).abs() < 1e-5,
+                    "{} {}: {actual:?} against {expected:?}",
+                    banner.label,
+                    path.label
+                );
+            }
         }
     }
 }

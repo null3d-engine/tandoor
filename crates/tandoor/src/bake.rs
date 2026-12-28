@@ -2198,6 +2198,7 @@ mod tests {
             assert_eq!(scaled.watts, original.watts);
             assert_eq!(scaled.color, original.color);
             assert_eq!(scaled.direction, original.direction);
+            assert_eq!(scaled.width_direction, original.width_direction);
             assert_eq!(scaled.spot_size_deg, original.spot_size_deg);
             assert_eq!(scaled.spot_blend, original.spot_blend);
             assert!((scaled.radius - original.radius * 3.0).abs() < 1e-6);

@@ -1081,8 +1081,10 @@ def light_record(obj):
         record["position"] = yup(obj.location)
     if kind == "area":
         record["area"] = [round(float(data.size), 6), round(float(data.size_y), 6)]
-        forward = obj.matrix_world.to_quaternion() @ Vector((0.0, 0.0, -1.0))
-        record["direction"] = yup(forward)
+        rotation = obj.matrix_world.to_quaternion()
+        record["direction"] = yup(rotation @ Vector((0.0, 0.0, -1.0)))
+        # The width runs along the lamp's own x axis.
+        record["widthDirection"] = yup(rotation @ Vector((1.0, 0.0, 0.0)))
     if kind == "spot":
         forward = obj.matrix_world.to_quaternion() @ Vector((0.0, 0.0, -1.0))
         record["target"] = yup(obj.location + forward)
@@ -1145,6 +1147,9 @@ def self_test():
         written = description(SCENE_FILE, size, page["targets"], page["blockers"], [])
         # Only Blender can build the lights, so their records are not compared.
         written["lights"] = committed["lights"]
+        for light in committed["lights"]:
+            if light["kind"] == "area" and "widthDirection" not in light:
+                raise SystemExit(f"{name}: {light['name']} does not state its roll")
         for key in written.keys() | committed.keys():
             if written.get(key) != committed.get(key):
                 raise SystemExit(

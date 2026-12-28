@@ -22,7 +22,7 @@ Schema version 0 is a draft.
 | `scene.file` | The glTF file, relative to the description. |
 | `scene.unitScale` | Metres in one scene unit. glTF counts metres, so the default is 1. |
 | `pages` | One atlas page per output. Each has a name, a square size, the target and blocker node names, the no-shadow-cast names, the light-map UV set, the extra page sides that a consumer samples (`sampledSizes`), and the light groups the page bakes (`lightGroups`). The audit samples the shipped size (default the page side), each `sampledSizes` entry, each caller sampled size and, when a direction request is enabled, the direction side. It does not add the bake page side unless one of those names it. |
-| `lights` | Every light, with its kind, group, watts, colour, position or direction, radius, spot cone and blend, range and shadow flag. |
+| `lights` | Every light, with its kind, group, watts, colour, position or direction, radius, spot cone and blend, range and shadow flag. An area light may also state which way its width runs, with `widthDirection`. |
 | `groups` | The light groups. A group is `indirect` or `direct-indirect`. |
 | `pages[].filter` | The page's texture filtering mode: `level0_encoded_bilinear` (default, reference-matching level-zero encoded bilinear), `trilinear`, `anisotropic` or `nearest`. The resolved mode per material slot is recorded in the manifest. A glTF sampler whose magnification or minification filter is nearest overrides its slot to nearest; linear samplers keep the page default. |
 | `pages[].lightGroups` | The light groups this page bakes. Omit it, or give an empty list, to bake every light, grouped or not. When the page names groups, a light joins the page only when it names one of them. Every named group must be declared. An ungrouped light is outside every group, so a named page leaves it out; the manifest records the omitted lights and the bake warns. A page that selects no light is an error. |
@@ -166,7 +166,9 @@ world. A page placement is validated before the device is opened.
 - The light-map UV set is 0 or 1.
 - A spot needs `target`, `spotSizeDeg` and `spotBlend`; its size is above 0 and
   at most 180 degrees, and its blend lies from 0 to 1.
-- An area light needs an `area`, with both sides above 0.
+- An area light needs an `area`, with both sides above 0. Its `widthDirection`,
+  when present, is finite, has a length and does not run along `direction`. No
+  other kind of light takes one.
 - A light's colour components are at least 0, and its position, target and
   direction are finite. `range`, when present, is above 0.
 - A direction light name must exist in `lights`, and a direction must not name

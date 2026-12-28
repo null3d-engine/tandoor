@@ -275,6 +275,7 @@ fn box_bake(bounces: u32) -> BakeDescription {
             range: None,
             cast_shadows: true,
             area: None,
+            width_direction: None,
         }],
         groups: vec![LightGroup {
             name: "room".to_owned(),

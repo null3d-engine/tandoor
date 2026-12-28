@@ -697,6 +697,7 @@ fn shared_edge_bake(page: Page) -> BakeDescription {
             range: None,
             cast_shadows: true,
             area: None,
+            width_direction: None,
         }],
         groups: vec![LightGroup {
             name: "bake".to_owned(),

@@ -916,6 +916,7 @@ fn bake_description() -> BakeDescription {
             range: None,
             cast_shadows: false,
             area: None,
+            width_direction: None,
         }],
         groups: vec![LightGroup {
             name: "bake".to_owned(),

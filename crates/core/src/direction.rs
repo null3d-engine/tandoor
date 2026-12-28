@@ -23,7 +23,7 @@
 //! to the exported EXR exactly as it applies them to the tool's payload.
 
 use crate::bake::{BakeDescription, BakeError, Light, LightKind, PageLights};
-use crate::light::{add, cross, dot, length, normalize_or, scale, subtract};
+use crate::light::{add, area_width_axis, cross, dot, length, normalize_or, scale, subtract};
 
 /// The samples along each side of an area light's emitter that the direction
 /// pass reads, matching the Null3D tool's default.
@@ -81,6 +81,8 @@ pub struct DirectionLight {
     pub outer_cos: f32,
     /// An area light's width and height in metres.
     pub area: [f32; 2],
+    /// The unit direction of an area light's width side, in the lamp's plane.
+    pub width_axis: [f32; 3],
     /// The emitter samples along each side of an area light.
     pub samples: u32,
 }
@@ -206,6 +208,11 @@ fn record(light: &Light, range_cut: bool) -> DirectionLight {
     let outer_cos = half_angle.clamp(0.0, std::f32::consts::FRAC_PI_2).cos();
     let inner_cos = inner_angle.clamp(0.0, half_angle).cos();
 
+    let width_axis = match light.kind {
+        LightKind::Area => area_width_axis(direction, light.width_direction),
+        LightKind::Point | LightKind::Spot | LightKind::Sun => [0.0; 3],
+    };
+
     DirectionLight {
         name: light.name.clone(),
         kind,
@@ -222,6 +229,7 @@ fn record(light: &Light, range_cut: bool) -> DirectionLight {
         inner_cos,
         outer_cos,
         area: light.area.unwrap_or([0.0, 0.0]),
+        width_axis,
         samples: AREA_SAMPLES,
     }
 }
@@ -333,20 +341,11 @@ pub fn unit_or_zero(sum: [f32; 3]) -> [f32; 3] {
     normalize(sum).unwrap_or([0.0; 3])
 }
 
-/// One sample of an area light's rectangle, in the reference tool's basis.
-///
-/// The sample grid spans the rectangle's full width and height, centred on the
-/// light's place. The basis is deterministic: a normal close to vertical uses
-/// the x axis as its helper, and every other normal uses y.
+/// One sample of an area light's rectangle: the centre of one cell of a grid
+/// over its width and height.
 fn area_sample(light: &DirectionLight, sample: u32, side: u32) -> [f32; 3] {
     let axis = normalize_or(light.direction, [0.0, 1.0, 0.0]);
-    let helper = if axis[1].abs() < 0.99 {
-        [0.0, 1.0, 0.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
-    let tangent = normalize_or(cross(axis, helper), [1.0, 0.0, 0.0]);
-    let bitangent = cross(axis, tangent);
+    let height_axis = cross(axis, light.width_axis);
     let column = sample % side;
     let row = sample / side;
     let u = (column as f32 + 0.5) / side as f32 - 0.5;
@@ -354,8 +353,8 @@ fn area_sample(light: &DirectionLight, sample: u32, side: u32) -> [f32; 3] {
     add(
         light.position,
         add(
-            scale(tangent, u * light.area[0]),
-            scale(bitangent, v * light.area[1]),
+            scale(light.width_axis, u * light.area[0]),
+            scale(height_axis, v * light.area[1]),
         ),
     )
 }
@@ -426,6 +425,7 @@ mod tests {
             inner_cos: 1.0,
             outer_cos: -1.0,
             area: [0.0, 0.0],
+            width_axis: [0.0; 3],
             samples: AREA_SAMPLES,
         }
     }
@@ -623,8 +623,8 @@ mod tests {
     fn the_area_samples_span_the_rectangles_full_extent() {
         let mut panel = light(DirectionKind::Area, [0.0, 2.0, 0.0], [0.0, -1.0, 0.0]);
         panel.area = [1.0, 0.5];
-        // A downward axis uses x as its helper: the tangent is +z and the
-        // bitangent is -x, so the width spans z and the height spans x.
+        panel.width_axis = [0.0, 0.0, 1.0];
+        // The width spans z and the height spans x.
         let corner = area_sample(&panel, 0, 2);
         assert_close(corner, [0.125, 2.0, -0.25], 1e-6);
         let opposite = area_sample(&panel, 3, 2);
@@ -642,6 +642,7 @@ mod tests {
     fn an_area_light_above_a_plane_points_down() {
         let mut panel = light(DirectionKind::Area, [0.0, 2.0, 0.0], [0.0, -1.0, 0.0]);
         panel.area = [1.0, 1.0];
+        panel.width_axis = [1.0, 0.0, 0.0];
         let unit = direction([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], &[panel]);
         assert_close(unit, [0.0, 1.0, 0.0], 1e-6);
     }
@@ -706,6 +707,7 @@ mod tests {
             range: Some(3.0),
             cast_shadows: false,
             area: None,
+            width_direction: None,
         }
     }
 

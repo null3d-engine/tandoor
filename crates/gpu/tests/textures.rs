@@ -214,6 +214,7 @@ fn furnace_bake(samples: u32, bounces: u32) -> BakeDescription {
             range: None,
             cast_shadows: false,
             area: None,
+            width_direction: None,
         }],
         groups: vec![LightGroup {
             name: "bake".to_owned(),
@@ -334,6 +335,7 @@ fn continuation_bake(samples: u32, bounces: u32) -> BakeDescription {
             range: None,
             cast_shadows: false,
             area: None,
+            width_direction: None,
         }],
         groups: vec![LightGroup {
             name: "bake".to_owned(),
@@ -2590,6 +2592,7 @@ fn direct_bake() -> BakeDescription {
             range: None,
             cast_shadows: true,
             area: None,
+            width_direction: None,
         }],
         groups: vec![LightGroup {
             name: "bake".to_owned(),
