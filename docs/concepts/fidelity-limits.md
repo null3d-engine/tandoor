@@ -172,6 +172,16 @@ The test `each_lobe_evaluates_what_it_samples` in
 `a_white_body_vanishes_inside_a_lamp` in `crates/gpu/tests/light_paths.rs` holds
 the bake to the exact answer.
 
+## A bake target that lets light through
+
+A target with an alpha below 1 stores its light times its alpha, because alpha is
+the share of the texel that the surface covers
+([D-0016](../decisions/0016-alpha-transport.md)). A Cycles `DIFFUSE` bake with
+the colour pass off stores the light without that factor. The same target at an
+alpha of 0.4 reads 0.193 here and 0.481 there: the ratio is the alpha. Multiply
+the Cycles page by the alpha before you compare such a target. Surfaces that only
+stand in the light's way are not affected.
+
 ## Not yet implemented
 
 The table lists unfinished work. The scene feature in the first column is what

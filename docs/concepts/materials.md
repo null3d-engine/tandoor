@@ -230,9 +230,12 @@ The transport uses that weight as follows:
   [fidelity limits](fidelity-limits.md#sixteen-transparent-crossings-on-a-shadow-ray)
   page gives the failure mode and how to detect it.
 
-The blend branch matches a consumer's `DIFFUSE` pass, which stores alpha times
-the opaque result. A consumer that compares against such a pass compares the
-same quantity.
+A target with an alpha below 1 stores its light times its alpha
+([D-0016](../decisions/0016-alpha-transport.md)). A Cycles `DIFFUSE` bake with
+its colour pass off, which is the reference bake here, stores the light without
+that factor. Multiply the Cycles page by the alpha before you compare such a
+target; see [Fidelity
+limits](fidelity-limits.md#a-bake-target-that-lets-light-through).
 
 ## Comparing a bake
 
