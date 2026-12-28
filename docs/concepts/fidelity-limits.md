@@ -34,9 +34,9 @@ one; that choice is outside this format.
 ## Cost bounds the baker chose
 
 Each bound below trades fidelity for a bounded cost or for less noise. The
-crossing cap and the texture store are silent: the bake drops the light beyond
-the cap or quantizes the source, and it reports neither at bake time. The clamp
-is off unless the description sets it, and the manifest records its value.
+tracer counts the rays that the crossing cap ends. The texture store is silent:
+the bake quantizes the source and does not report it. The clamp is off unless
+the description sets it, and the manifest records its value.
 
 ### Sixteen transparent crossings on a shadow ray
 
@@ -54,12 +54,19 @@ shadow march is conservative at the 17th. Below the cap both kinds of ray carry
 the same transmission: the alpha complement of a partly clear surface, and the
 tinted Fresnel transmittance of a smooth thin wall at the ray's own angle.
 
-Detect it: put 17 or more transparent surfaces in one shadow path and compare
-the bake with a reference that has no cap. Two tests pin the cap:
-`the_transparent_hit_cap_bounds_a_stack` and
-`the_indirect_transparent_cap_bounds_a_stack` in
-`crates/gpu/tests/textures.rs`. The bake does not count crossings in the
-manifest; per-bake reporting of truncations is planned.
+Detect it: the trace report counts every path and shadow ray that the cap ended
+while it still carried light, in `capped_rays` for the radiance and again for the
+direction map. The counts are exact, and the same for any batch size. Zero means
+that the cap removed nothing. A count above zero is the number of rays affected,
+not the light lost: the tracer does not follow those rays to see what lies
+beyond. A shadow ray that stops at the `1e-4` transmission floor is not counted.
+
+Four tests pin the cap and its counts: `the_transparent_hit_cap_bounds_a_stack`
+and `the_indirect_transparent_cap_bounds_a_stack` in
+`crates/gpu/tests/textures.rs`, and
+`the_report_counts_the_rays_that_the_crossing_limit_ends` and
+`the_direction_pass_counts_the_rays_that_the_crossing_limit_ends` in
+`crates/gpu/tests/light_paths.rs`.
 
 ### The indirect clamp
 
