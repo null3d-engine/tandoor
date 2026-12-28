@@ -126,6 +126,19 @@ pub enum BakeError {
     ReservedOutputName { path: String },
     #[error("another run has held the outputs of {folder} for a minute")]
     OutputLocked { folder: String },
+    #[error("could not lock the output folder {folder}: {source}")]
+    OutputNotLockable {
+        folder: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{original}; the finished files are kept: {files}")]
+    OutputKept {
+        #[source]
+        original: Box<BakeError>,
+        /// Each file and its temporary name.
+        files: String,
+    },
     #[error("the outputs were only partly written: {message}")]
     OutputPartial { message: String },
     #[error("{original}; also failed to clean up: {cleanup}")]

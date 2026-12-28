@@ -245,7 +245,11 @@ pub fn mask(
         raster_record: options.raster_record.clone(),
     };
     check_diagnostic_paths(Some(&requested), &[])?;
-    ensure_writable(&requested.paths(), &page.name, options.force)?;
+    let owner = Owner {
+        page: &page.name,
+        force: options.force,
+    };
+    ensure_writable(&requested.paths(), owner, cancel)?;
     let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
     let source = open_scene(&scene_path, &description, std::slice::from_ref(page))?;
     let scene = page_scene(&source, &description, page)?;
@@ -258,11 +262,7 @@ pub fn mask(
         false,
         cancel,
     )?;
-    let owner = Owner {
-        page: &page.name,
-        force: options.force,
-    };
-    let diagnostics = publish(owner, |stage| {
+    let diagnostics = publish(owner, cancel, |stage| {
         stage_diagnostics(stage, &prepared.raster, Some(&requested), None)
     })?
     .expect("the run asked for a mask");
@@ -294,7 +294,7 @@ mod tests {
             page: "mask",
             force: false,
         };
-        publish(owner, |stage| {
+        publish(owner, &CancellationToken::new(), |stage| {
             stage_diagnostics(stage, raster, options, None)
         })
     }

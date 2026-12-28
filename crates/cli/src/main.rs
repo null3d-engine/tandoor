@@ -148,7 +148,7 @@ fn run(
             };
             let report = run_bake(&options, cancel, presenter)?;
             if let Some(path) = &footprint_distance {
-                write_histogram(path, &report)?;
+                write_histogram(path, &report, cancel)?;
             }
             Ok(Outcome::Probe {
                 report: Box::new(report),
@@ -273,12 +273,21 @@ fn ensure_not_cancelled_late(cancel: &CancellationToken) -> Result<(), Box<Error
 }
 
 /// Write the footprint distance table.
-fn write_histogram(path: &Path, report: &BakeReport) -> Result<(), Box<ErrorReport>> {
+fn write_histogram(
+    path: &Path,
+    report: &BakeReport,
+    cancel: &CancellationToken,
+) -> Result<(), Box<ErrorReport>> {
     let distance = report
         .footprint_distance
         .as_ref()
         .ok_or(BakeError::MissingFootprintDistance)?;
-    write_page_file(path, &report.page.name, histogram::table(report, distance))?;
+    write_page_file(
+        path,
+        &report.page.name,
+        histogram::table(report, distance),
+        cancel,
+    )?;
     Ok(())
 }
 
@@ -353,7 +362,8 @@ mod tests {
             r#"{"format":"tandoor.manifest","page":{"name":"kitchen"},"outputs":[{"file":"kitchen.exr"}]}"#,
         )
         .expect("the kitchen's manifest");
-        let error = write_histogram(&table, &report).expect_err("another page's file");
+        let error = write_histogram(&table, &report, &CancellationToken::new())
+            .expect_err("another page's file");
         assert_eq!(error.code, "output_of_another_page");
         assert_eq!(std::fs::read(&table).expect("the file"), b"kept");
         let _ = std::fs::remove_dir_all(&folder);

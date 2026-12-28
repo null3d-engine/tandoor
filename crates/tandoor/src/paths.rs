@@ -1,8 +1,13 @@
 //! Which file a path names, and how one file's folder names another file.
 
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::BakeError;
+
+/// The most links that a path may go through.
+const MAX_LINKS: usize = 8;
 
 /// The path with its identity resolved as far as it exists.
 ///
@@ -16,17 +21,17 @@ fn comparable_path(path: &Path) -> Result<PathBuf, BakeError> {
     comparable_path_within(path, 0)
 }
 
-/// Follow at most eight links. A longer or cyclic chain is refused, because its
+/// Follow at most [`MAX_LINKS`] links. A longer or cyclic chain is refused, because its
 /// final target cannot be known and the write must not follow it.
 fn comparable_path_within(path: &Path, follows: usize) -> Result<PathBuf, BakeError> {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return Ok(canonical);
     }
     if let Ok(target) = std::fs::read_link(path) {
-        if follows >= 8 {
+        if follows >= MAX_LINKS {
             return Err(BakeError::OutputSymlinkChain {
                 path: path.display().to_string(),
-                max: 8,
+                max: MAX_LINKS,
             });
         }
         let resolved = if target.is_absolute() {
@@ -81,11 +86,80 @@ pub(crate) fn folder_of(file: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-/// True for a path that names a device or a pipe, such as `/dev/stdout`.
+/// The file that a write to `path` changes: the target of a link, or the path
+/// itself.
+pub(crate) fn written_file(path: &Path) -> Result<PathBuf, BakeError> {
+    if path.is_symlink() {
+        comparable_path(path)
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
+
+/// True for a path that takes bytes in order and is no file of its own: a
+/// device, a pipe, or an open file of this program such as `/dev/stdout`.
 ///
-/// Such a path takes bytes and holds none, so it is written in place.
+/// A shell can point an open file at a regular file. The path is a stream all
+/// the same: the program that opened the file owns it.
 pub(crate) fn is_stream(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|data| !data.is_file() && !data.is_dir())
+    open_file(path).is_some()
+        || std::fs::metadata(path).is_ok_and(|data| !data.is_file() && !data.is_dir())
+}
+
+/// Send bytes to a stream, after the bytes that it already holds.
+pub(crate) fn write_stream(path: &Path, bytes: &[u8]) -> Result<(), BakeError> {
+    fn send(mut stream: impl Write, bytes: &[u8]) -> std::io::Result<()> {
+        stream.write_all(bytes)?;
+        stream.flush()
+    }
+    // The standard streams keep their own place in a file. A second handle
+    // would write over what the program prints later.
+    match open_file(path) {
+        Some(1) => send(std::io::stdout(), bytes),
+        Some(2) => send(std::io::stderr(), bytes),
+        _ => std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .and_then(|file| send(file, bytes)),
+    }
+    .map_err(|source| BakeError::Write {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+/// The number of this program's open file that a path names, through any
+/// links, as `/dev/stdout` and `/dev/fd/3` do.
+fn open_file(path: &Path) -> Option<u32> {
+    let own = ["/proc/self/fd", "/proc/thread-self/fd", "/dev/fd"]
+        .map(|folder| std::fs::canonicalize(folder).ok());
+    let mut path = path.to_path_buf();
+    for _ in 0..=MAX_LINKS {
+        let folder = std::fs::canonicalize(folder_of(&path)).ok()?;
+        let number = path
+            .file_name()?
+            .to_str()
+            .and_then(|name| name.parse().ok());
+        if number.is_some() && own.iter().flatten().any(|own| *own == folder) {
+            return number;
+        }
+        path = folder.join(std::fs::read_link(&path).ok()?);
+    }
+    None
+}
+
+/// A unique temporary path in the final file's folder.
+pub(crate) fn temporary_path(final_path: &Path) -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let name = final_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    final_path.with_file_name(format!(
+        ".{name}.{}.{sequence}.tandoor-tmp",
+        std::process::id()
+    ))
 }
 
 /// The path of `file` from `folder`, with forward slashes.
@@ -170,6 +244,55 @@ mod tests {
         assert!(!is_stream(&root));
         assert!(!is_stream(&root.join("a")));
         assert!(!is_stream(&root.join("missing")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An open file is a stream although its path leads to a regular file.
+    #[cfg(unix)]
+    #[test]
+    fn an_open_file_is_a_stream_through_any_link() {
+        use std::os::fd::AsRawFd;
+
+        let root = test_folder("open");
+        let regular = root.join("log");
+        std::fs::write(&regular, b"before ").expect("the file");
+        let file = std::fs::File::open(&regular).expect("open the file");
+        let opened = PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&opened, &link).expect("the link");
+        for path in [&opened, &link] {
+            assert_eq!(open_file(path), u32::try_from(file.as_raw_fd()).ok());
+            assert!(is_stream(path));
+        }
+        for (name, number) in [("/dev/stdout", 1), ("/dev/stderr", 2)] {
+            assert_eq!(open_file(Path::new(name)), Some(number));
+        }
+        write_stream(&link, b"after").expect("write to the stream");
+        assert_eq!(std::fs::read(&regular).expect("the file"), b"before after");
+
+        std::fs::write(root.join("1"), b"").expect("a file with a number for a name");
+        assert!(!is_stream(&root.join("1")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_to_a_link_changes_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::fs::canonicalize(test_folder("target")).expect("the folder");
+        std::fs::write(root.join("real"), b"").expect("a file");
+        symlink("real", root.join("link")).expect("a link");
+        symlink("gone", root.join("dangling")).expect("a link");
+        symlink("loop", root.join("loop")).expect("a link");
+        let target = |name: &str| written_file(&root.join(name));
+        for (name, file) in [("link", "real"), ("dangling", "gone"), ("real", "real")] {
+            assert_eq!(target(name).expect("the target"), root.join(file));
+        }
+        assert!(matches!(
+            target("loop"),
+            Err(BakeError::OutputSymlinkChain { .. })
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

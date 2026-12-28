@@ -567,6 +567,85 @@ fn ctrl_c_ends_a_validation_and_a_mask_with_an_error_object() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// Another run holds the output folder.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_ends_the_wait_for_another_runs_lock() {
+    let folder = temp_folder("lock-wait");
+    let lock = std::fs::File::create(folder.join(".tandoor.lock")).expect("the lock file");
+    lock.lock().expect("hold the lock");
+    let mask = folder.join("mask.bin").display().to_string();
+    let scene = fixture("analytic/analytic.gltf");
+    let bake = fixture("analytic/analytic.bake.json");
+    let child = Command::new(env!("CARGO_BIN_EXE_tandoor"))
+        .args(["mask", "--json", "--out", &mask, &scene, &bake])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the mask");
+    // Without the signal, the wait is a minute.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let started = std::time::Instant::now();
+    let sent = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(sent.success());
+    let output = child.wait_with_output().expect("the mask");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(output.status.code(), Some(1));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("one object");
+    assert_eq!(value["error"]["code"], "cancelled");
+    drop(lock);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A shell can point standard output at a file. The file holds what the
+/// program prints, in order, and nothing appears beside it or beside the link.
+#[cfg(target_os = "linux")]
+#[test]
+fn standard_output_in_a_file_takes_a_table_and_a_mask() {
+    if devices_are_missing() {
+        tandoor_gpu::skip_without_adapter("the table: no GPU adapter is available");
+        return;
+    }
+    let folder = temp_folder("standard-output");
+    let log = folder.join("log");
+    let link = folder.join("link");
+    std::os::unix::fs::symlink("/dev/stdout", &link).expect("a link");
+    let scene = fixture("analytic/analytic.gltf");
+    let bake = fixture("analytic/analytic.bake.json");
+    let quick = ["--software", "--samples", "1"];
+    for path in ["/dev/stdout", &link.display().to_string()] {
+        let status = Command::new(env!("CARGO_BIN_EXE_tandoor"))
+            .args(["probe", &scene, &bake, "--footprint-distance", path])
+            .args(quick)
+            .stdout(std::fs::File::create(&log).expect("the log"))
+            .status()
+            .expect("run the probe");
+        assert_eq!(status.code(), Some(0));
+        let text = std::fs::read_to_string(&log).expect("text without holes");
+        let (table, summary) = (text.find("distance metric:"), text.find("mode: software"));
+        assert!(table.is_some() && summary.is_some(), "{text}");
+        assert!(!text.contains('\0'), "{text}");
+        assert!(link.is_symlink());
+        let files = std::fs::read_dir(&folder).expect("the folder").count();
+        assert_eq!(files, 2, "the log and the link only");
+    }
+    let status = Command::new(env!("CARGO_BIN_EXE_tandoor"))
+        .args(["mask", &scene, &bake, "--out", "/dev/stdout"])
+        .stdout(std::fs::File::create(&log).expect("the log"))
+        .status()
+        .expect("run the mask");
+    assert_eq!(status.code(), Some(0), "a stream needs no --force");
+    let bytes = std::fs::read(&log).expect("the log");
+    assert!(
+        bytes[..64].iter().all(|byte| *byte <= 1),
+        "the mask comes first"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_second_ctrl_c_ends_the_program_at_once() {

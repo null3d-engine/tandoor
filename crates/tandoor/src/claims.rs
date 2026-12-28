@@ -18,13 +18,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::BakeError;
-use crate::paths::{folder_of, is_stream, relative_name, same_path};
+use crate::paths::{folder_of, is_stream, relative_name, same_path, temporary_path, written_file};
+use crate::{BakeError, CancellationToken, ensure_running};
 
 /// The end of every manifest's file name, after the radiance file's stem.
 pub(crate) const MANIFEST_SUFFIX: &str = ".manifest.json";
 
-/// The one manifest of a folder that an earlier version wrote.
+/// The one manifest of a folder that an earlier version wrote. It claims
+/// nothing, and is reported once a new bake has made it out of date.
 const FOLDER_MANIFEST: &str = "manifest.json";
 
 /// The file that a run locks in each folder it writes to.
@@ -41,6 +42,9 @@ const LOCK_RETRY: Duration = Duration::from_millis(10);
 #[derive(Debug)]
 pub(crate) struct OutputFolders {
     folders: Vec<OutputFolder>,
+    /// The folders of links to outputs. A run writes to the link's target, and
+    /// a manifest beside the link can name the link.
+    link_folders: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -52,28 +56,45 @@ struct OutputFolder {
 }
 
 impl OutputFolders {
-    /// Lock the output folders that exist, without adding a file to them.
-    pub(crate) fn existing(outputs: &[&Path]) -> Result<Self, BakeError> {
-        Self::lock(outputs, false, LOCK_WAIT)
+    /// Lock the output folders before the run's work, without leaving a file
+    /// in them.
+    ///
+    /// A folder that the run could not write to and lock at its end is an
+    /// error now. A folder that does not exist yet stands for the one that will
+    /// hold it.
+    pub(crate) fn existing(
+        outputs: &[&Path],
+        cancel: &CancellationToken,
+    ) -> Result<Self, BakeError> {
+        Self::lock(outputs, cancel, false, LOCK_WAIT)
     }
 
     /// Lock every output folder. Each must exist.
-    pub(crate) fn for_writing(outputs: &[&Path]) -> Result<Self, BakeError> {
-        Self::lock(outputs, true, LOCK_WAIT)
+    pub(crate) fn for_writing(
+        outputs: &[&Path],
+        cancel: &CancellationToken,
+    ) -> Result<Self, BakeError> {
+        Self::lock(outputs, cancel, true, LOCK_WAIT)
     }
 
-    fn lock(outputs: &[&Path], create: bool, wait: Duration) -> Result<Self, BakeError> {
+    fn lock(
+        outputs: &[&Path],
+        cancel: &CancellationToken,
+        create: bool,
+        wait: Duration,
+    ) -> Result<Self, BakeError> {
         let mut paths = Vec::new();
-        for folder in outputs
-            .iter()
-            .filter(|output| !is_stream(output))
-            .map(|output| folder_of(output))
-        {
+        let mut link_folders = Vec::new();
+        for output in outputs.iter().filter(|output| !is_stream(output)) {
+            let file = written_file(output)?;
+            if file != **output {
+                link_folders.push(folder_of(output).to_path_buf());
+            }
+            let folder = folder_of(&file);
             match std::fs::canonicalize(folder) {
                 Ok(path) => paths.push(path),
-                // The run creates its folder later, or its write fails there.
-                Err(_) if !create => {}
-                Err(source) => return Err(write_error(folder, source)),
+                Err(_) if !create => ensure_lockable(nearest_folder(folder))?,
+                Err(source) => return Err(lock_error(folder, source)),
             }
         }
         // Every run takes the locks in one order, so no two runs wait for each
@@ -83,37 +104,36 @@ impl OutputFolders {
         let folders = paths
             .into_iter()
             .map(|path| {
-                let lock = lock_folder(&path, create, wait)?;
+                if !create {
+                    ensure_lockable(&path)?;
+                }
+                let lock = lock_folder(&path, cancel, create, wait)?;
                 Ok(OutputFolder { path, lock })
             })
             .collect::<Result<_, BakeError>>()?;
-        Ok(Self { folders })
+        Ok(Self {
+            folders,
+            link_folders,
+        })
     }
 
     /// Refuse outputs that another page's manifest describes.
-    ///
-    /// A file that this page's manifest also describes is this page's own: a
-    /// manifest of an earlier version gives a file of another folder by its
-    /// bare name, so its claim here can be a mistake.
     pub(crate) fn ensure_unclaimed(&self, outputs: &[&Path], page: &str) -> Result<(), BakeError> {
         let mut claims = Vec::new();
         for folder in &self.folders {
-            claims.extend(folder.claims()?);
+            claims.extend(read_claims(&folder.path, folder.listed()?)?);
+        }
+        for folder in &self.link_folders {
+            claims.extend(read_claims(folder, Vec::new())?);
         }
         for output in outputs.iter().filter(|output| output.exists()) {
-            let mut other = None;
-            let mut own = false;
-            for claim in &claims {
+            for claim in claims.iter().filter(|claim| claim.page != page) {
                 if claim.names(output)? {
-                    own |= claim.page == page;
-                    other = other.or((claim.page != page).then_some(claim));
+                    return Err(BakeError::OutputOfAnotherPage {
+                        path: output.display().to_string(),
+                        owner: claim.page.clone(),
+                    });
                 }
-            }
-            if let Some(claim) = other.filter(|_| !own) {
-                return Err(BakeError::OutputOfAnotherPage {
-                    path: output.display().to_string(),
-                    owner: claim.page.clone(),
-                });
             }
         }
         Ok(())
@@ -123,7 +143,7 @@ impl OutputFolders {
     /// next run finds what it names there.
     pub(crate) fn list_manifest(&mut self, manifest: &Path) -> Result<(), BakeError> {
         let home = std::fs::canonicalize(folder_of(manifest))
-            .map_err(|source| write_error(manifest, source))?;
+            .map_err(|source| lock_error(folder_of(manifest), source))?;
         for folder in self.folders.iter_mut().filter(|folder| folder.path != home) {
             folder.list(&relative_name(&folder.path, manifest)?)?;
         }
@@ -131,30 +151,28 @@ impl OutputFolders {
     }
 }
 
-impl OutputFolder {
-    /// What each manifest says about this folder's files, by manifest path.
-    fn claims(&self) -> Result<Vec<Claim>, BakeError> {
-        let read_error = |source| BakeError::Read {
-            path: self.path.display().to_string(),
-            source,
-        };
-        let mut manifests = vec![self.path.join(FOLDER_MANIFEST)];
-        for entry in std::fs::read_dir(&self.path).map_err(read_error)? {
-            let name = entry.map_err(read_error)?.file_name();
-            if name.to_string_lossy().ends_with(MANIFEST_SUFFIX) {
-                manifests.push(self.path.join(name));
-            }
+/// What the manifests of a folder, and those that `listed` names from it, say
+/// about its files, by manifest path.
+fn read_claims(folder: &Path, listed: Vec<String>) -> Result<Vec<Claim>, BakeError> {
+    let read_error = |source| BakeError::Read {
+        path: folder.display().to_string(),
+        source,
+    };
+    let mut manifests: Vec<PathBuf> = listed.iter().map(|name| folder.join(name)).collect();
+    for entry in std::fs::read_dir(folder).map_err(read_error)? {
+        let name = entry.map_err(read_error)?.file_name();
+        if name.to_string_lossy().ends_with(MANIFEST_SUFFIX) {
+            manifests.push(folder.join(name));
         }
-        for name in self.listed()? {
-            manifests.push(self.path.join(name));
-        }
-        manifests.sort();
-        Ok(manifests
-            .iter()
-            .filter_map(|path| Claim::read(path))
-            .collect())
     }
+    manifests.sort();
+    Ok(manifests
+        .iter()
+        .filter_map(|path| Claim::read(path))
+        .collect())
+}
 
+impl OutputFolder {
     /// The manifests of other folders that the lock file lists.
     ///
     /// A line that a crash cut short names nothing. Its run had not moved a
@@ -192,7 +210,7 @@ impl OutputFolder {
                 file.write_all(line.as_bytes())?;
                 file.sync_data()
             })
-            .map_err(|source| write_error(&path, source))
+            .map_err(|source| lock_error(&self.path, source))
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -200,15 +218,45 @@ impl OutputFolder {
     }
 }
 
-fn write_error(path: &Path, source: std::io::Error) -> BakeError {
-    BakeError::Write {
-        path: path.display().to_string(),
+fn lock_error(folder: &Path, source: std::io::Error) -> BakeError {
+    BakeError::OutputNotLockable {
+        folder: folder.display().to_string(),
         source,
     }
 }
 
+/// The folder itself, or the nearest one above it that exists.
+fn nearest_folder(folder: &Path) -> &Path {
+    folder
+        .ancestors()
+        .find(|ancestor| ancestor.exists())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Refuse a folder that takes no new file or no lock, such as one of a network
+/// disk without file locks. The test's own file is gone when this returns.
+fn ensure_lockable(folder: &Path) -> Result<(), BakeError> {
+    let path = temporary_path(&folder.join(LOCK_NAME));
+    let tried = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .and_then(|file| {
+            let locked = file.try_lock();
+            drop(file);
+            std::fs::remove_file(&path)?;
+            locked.map_err(std::io::Error::from)
+        });
+    tried.map_err(|source| lock_error(folder, source))
+}
+
 /// Lock one folder, and wait for a run that holds it.
-fn lock_folder(folder: &Path, create: bool, wait: Duration) -> Result<Option<File>, BakeError> {
+fn lock_folder(
+    folder: &Path,
+    cancel: &CancellationToken,
+    create: bool,
+    wait: Duration,
+) -> Result<Option<File>, BakeError> {
     let path = folder.join(LOCK_NAME);
     let opened = OpenOptions::new()
         .read(true)
@@ -221,15 +269,16 @@ fn lock_folder(folder: &Path, create: bool, wait: Duration) -> Result<Option<Fil
         // Another user's lock file can be locked without writing to it.
         Err(error) if error.kind() == ErrorKind::PermissionDenied => match File::open(&path) {
             Ok(file) => file,
-            Err(_) => return Err(write_error(&path, error)),
+            Err(_) => return Err(lock_error(folder, error)),
         },
-        Err(error) => return Err(write_error(&path, error)),
+        Err(error) => return Err(lock_error(folder, error)),
     };
     let started = Instant::now();
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(Some(file)),
             Err(TryLockError::WouldBlock) if started.elapsed() < wait => {
+                ensure_running(cancel)?;
                 std::thread::sleep(LOCK_RETRY);
             }
             Err(TryLockError::WouldBlock) => {
@@ -237,7 +286,7 @@ fn lock_folder(folder: &Path, create: bool, wait: Duration) -> Result<Option<Fil
                     folder: folder.display().to_string(),
                 });
             }
-            Err(TryLockError::Error(source)) => return Err(write_error(&path, source)),
+            Err(TryLockError::Error(source)) => return Err(lock_error(folder, source)),
         }
     }
 }
@@ -252,7 +301,7 @@ struct Claim {
 
 impl Claim {
     /// Read a manifest. A file that is not a readable tandoor manifest claims
-    /// nothing.
+    /// nothing, and no page owns a stream.
     fn read(manifest: &Path) -> Option<Self> {
         let value: Value = serde_json::from_slice(&std::fs::read(manifest).ok()?).ok()?;
         if value["format"] != tandoor_core::manifest::FORMAT {
@@ -266,6 +315,7 @@ impl Claim {
             .chain(diagnostics)
             .filter_map(|record| record["file"].as_str())
             .map(|file| folder.join(file))
+            .filter(|file| !is_stream(file))
             .collect();
         files.push(manifest.to_path_buf());
         Some(Self { page, files })
@@ -287,12 +337,11 @@ impl Claim {
 /// version wrote one manifest for the folder; it is out of date once it names a
 /// file that the new bake replaces.
 pub(crate) fn left_behind(manifest: &Path, outputs: &[&Path]) -> Result<Vec<PathBuf>, BakeError> {
-    let folder_manifest = manifest.with_file_name(FOLDER_MANIFEST);
     let mut earlier = Vec::new();
-    if let Some(claim) = Claim::read(manifest) {
-        earlier.extend(claim.files);
-    }
-    if let Some(claim) = Claim::read(&folder_manifest) {
+    for manifest in [manifest, &manifest.with_file_name(FOLDER_MANIFEST)] {
+        let Some(claim) = Claim::read(manifest) else {
+            continue;
+        };
         let mut replaced = false;
         for output in outputs {
             replaced |= claim.names(output)?;
@@ -324,7 +373,7 @@ mod tests {
 
     /// The early check of a run's outputs.
     fn ensure_unclaimed(outputs: &[&Path], page: &str) -> Result<(), BakeError> {
-        OutputFolders::existing(outputs)?.ensure_unclaimed(outputs, page)
+        OutputFolders::existing(outputs, &CancellationToken::new())?.ensure_unclaimed(outputs, page)
     }
 
     /// A folder with the files of a baked page `kitchen`.
@@ -421,15 +470,6 @@ mod tests {
     }
 
     #[test]
-    fn a_folders_one_manifest_of_an_earlier_version_claims_its_files() {
-        let folder = crate::test_folder("claims-legacy");
-        bake_files(&folder, "manifest.json", "kitchen", &["shared.exr"]);
-        ensure_unclaimed(&[&folder.join("shared.exr")], "hall").expect_err("the kitchen's file");
-        ensure_unclaimed(&[&folder.join("shared.exr")], "kitchen").expect("its own file");
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[test]
     fn a_manifest_in_another_folder_claims_the_files_it_names_here() {
         let root = crate::test_folder("claims-elsewhere");
         let (pages, diagnostics) = (root.join("pages"), root.join("diag"));
@@ -444,7 +484,7 @@ mod tests {
         let manifest = pages.join("kitchen.manifest.json");
         ensure_unclaimed(&[&mask], "hall").expect("nothing points to the manifest yet");
         for _ in 0..2 {
-            OutputFolders::for_writing(&[&manifest, &mask])
+            OutputFolders::for_writing(&[&manifest, &mask], &CancellationToken::new())
                 .and_then(|mut folders| folders.list_manifest(&manifest))
                 .expect("list the manifest");
         }
@@ -457,7 +497,7 @@ mod tests {
         // A run that was cut short leaves half a line. The next entry is whole.
         std::fs::write(diagnostics.join(LOCK_NAME), "\n\"../pages/kit").expect("half a line");
         ensure_unclaimed(&[&mask], "hall").expect("half a line names nothing");
-        OutputFolders::for_writing(&[&manifest, &mask])
+        OutputFolders::for_writing(&[&manifest, &mask], &CancellationToken::new())
             .and_then(|mut folders| folders.list_manifest(&manifest))
             .expect("list the manifest");
         ensure_unclaimed(&[&mask], "hall").expect_err("the kitchen's file");
@@ -467,38 +507,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// An earlier version recorded a file in another folder by its bare name.
-    #[test]
-    fn a_page_keeps_a_file_that_its_own_manifest_names() {
-        let folder = crate::test_folder("claims-both");
-        bake_files(&folder, "hall.manifest.json", "hall", &["m.bin"]);
-        bake_files(&folder, "kitchen.manifest.json", "kitchen", &["m.bin"]);
-        ensure_unclaimed(&[&folder.join("m.bin")], "hall").expect("its own file");
-        ensure_unclaimed(&[&folder.join("m.bin")], "attic").expect_err("another page's file");
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
     #[test]
     fn a_lock_waits_for_its_holder_and_ends_with_it() {
         let folder = crate::test_folder("claims-lock");
         let output = folder.join("hall.exr");
         let outputs = [output.as_path()];
-        let wait = Duration::from_millis(30);
-        assert!(
-            OutputFolders::existing(&outputs).expect("no lock").folders[0]
-                .lock
-                .is_none()
-        );
-        assert!(!folder.join(LOCK_NAME).exists(), "a check adds no file");
+        let (running, wait) = (CancellationToken::new(), Duration::from_millis(30));
+        let early = OutputFolders::existing(&outputs, &running).expect("no lock");
+        assert!(early.folders[0].lock.is_none());
+        let files = std::fs::read_dir(&folder).expect("the folder").count();
+        assert_eq!(files, 0, "a check leaves no file");
 
-        let held = OutputFolders::for_writing(&outputs).expect("the lock");
-        let error = OutputFolders::lock(&outputs, true, wait).expect_err("the lock is held");
-        assert!(matches!(error, BakeError::OutputLocked { .. }), "{error:?}");
+        let held = OutputFolders::for_writing(&outputs, &running).expect("the lock");
+        for create in [false, true] {
+            let error = OutputFolders::lock(&outputs, &running, create, wait)
+                .expect_err("the lock is held");
+            assert!(matches!(error, BakeError::OutputLocked { .. }), "{error:?}");
+        }
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let error = OutputFolders::for_writing(&outputs, &cancel).expect_err("the lock is held");
+        assert!(matches!(error, BakeError::Cancelled), "{error:?}");
         drop(held);
         // The file stays, as it does after a crash, and holds nobody up.
         assert!(folder.join(LOCK_NAME).exists());
-        OutputFolders::lock(&outputs, true, wait).expect("a free lock");
+        OutputFolders::lock(&outputs, &running, true, wait).expect("a free lock");
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Two runs that take their locks in different orders wait for each other.
+    #[test]
+    fn the_locks_are_taken_in_one_order() {
+        let root = std::fs::canonicalize(crate::test_folder("claims-order")).expect("the folder");
+        let outputs = ["a", "b", "c"].map(|name| {
+            std::fs::create_dir(root.join(name)).expect("the folder");
+            root.join(name).join("x.bin")
+        });
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let outputs = order.map(|index| outputs[index].as_path());
+            let locked =
+                OutputFolders::for_writing(&outputs, &CancellationToken::new()).expect("the locks");
+            let paths: Vec<&Path> = locked
+                .folders
+                .iter()
+                .map(|one| one.path.as_path())
+                .collect();
+            assert_eq!(paths, [root.join("a"), root.join("b"), root.join("c")]);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_locked_is_refused_before_the_work() {
+        let root = crate::test_folder("claims-unlockable");
+        std::fs::write(root.join("file"), b"").expect("a file");
+        for folder in ["file", "file/deep/er"] {
+            let output = root.join(folder).join("x.exr");
+            let error = ensure_unclaimed(&[&output], "hall").expect_err("no folder can be there");
+            assert!(
+                matches!(&error, BakeError::OutputNotLockable { folder, .. } if folder.ends_with("file")),
+                "{error:?}"
+            );
+        }
+        // A folder that exists and takes no new file, not even from root.
+        #[cfg(target_os = "linux")]
+        assert!(matches!(
+            ensure_unclaimed(&[Path::new("/proc/x.exr")], "hall"),
+            Err(BakeError::OutputNotLockable { .. })
+        ));
+        // A lock file that cannot be opened.
+        std::fs::create_dir(root.join(LOCK_NAME)).expect("a folder in its place");
+        let error = ensure_unclaimed(&[&root.join("x.exr")], "hall").expect_err("no lock");
+        assert!(
+            matches!(error, BakeError::OutputNotLockable { .. }),
+            "{error:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The manifest beside a link names the link, and the file is elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_belongs_to_the_page_that_names_the_link() {
+        let folder = kitchen("link");
+        let store = crate::test_folder("claims-link-store");
+        let (link, target) = (folder.join("kitchen.exr"), store.join("k.exr"));
+        std::fs::rename(&link, &target).expect("move the file");
+        std::os::unix::fs::symlink(&target, &link).expect("the link");
+        ensure_unclaimed(&[&link], "hall").expect_err("the kitchen's file");
+        ensure_unclaimed(&[&link], "kitchen").expect("its own file");
+        let _ = std::fs::remove_dir_all(&folder);
+        let _ = std::fs::remove_dir_all(&store);
     }
 
     #[test]
@@ -506,7 +605,8 @@ mod tests {
         let folder = crate::test_folder("claims-twice");
         std::fs::create_dir(folder.join("deep")).expect("the folder");
         let (first, second) = (folder.join("a.exr"), folder.join("deep/../b.exr"));
-        let folders = OutputFolders::for_writing(&[&first, &second]).expect("the lock");
+        let folders = OutputFolders::for_writing(&[&first, &second], &CancellationToken::new())
+            .expect("the lock");
         assert_eq!(folders.folders.len(), 1);
         let _ = std::fs::remove_dir_all(&folder);
     }

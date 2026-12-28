@@ -6,14 +6,15 @@
 //! never mixes two runs, and a run never takes another page's file.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use tandoor_core::bake::Page;
 use tandoor_core::hash::{sha256_bytes, sha256_file};
 
 use crate::claims::{LOCK_NAME, MANIFEST_SUFFIX, OutputFolders};
-use crate::paths::{folder_of, is_stream, relative_name};
-use crate::{BakeError, DirectionOutput, OutputTarget, write_file};
+use crate::paths::{
+    folder_of, is_stream, relative_name, temporary_path, write_stream, written_file,
+};
+use crate::{BakeError, CancellationToken, DirectionOutput, OutputTarget, write_file};
 
 /// The output files the collision guard sees: the planned bake files and the
 /// distance histogram the caller writes.
@@ -136,18 +137,30 @@ fn radiance_stem(radiance_name: &str) -> String {
 ///
 /// A file of another page is refused whatever `force` says, so it is named
 /// first. This is the early answer, before the work: [`publish`] asks again
-/// when it holds the locks.
-pub(crate) fn ensure_writable(outputs: &[&Path], page: &str, force: bool) -> Result<(), BakeError> {
-    if let Some(path) = outputs
+/// when it holds the locks. A stream belongs to its reader, so nothing here
+/// concerns it.
+pub(crate) fn ensure_writable(
+    outputs: &[&Path],
+    owner: Owner<'_>,
+    cancel: &CancellationToken,
+) -> Result<(), BakeError> {
+    let outputs: Vec<&Path> = outputs
         .iter()
-        .find(|path| path.file_name().is_some_and(|name| name == LOCK_NAME))
-    {
-        return Err(BakeError::ReservedOutputName {
-            path: path.display().to_string(),
-        });
+        .copied()
+        .filter(|path| !is_stream(path))
+        .collect();
+    for path in &outputs {
+        if written_file(path)?
+            .file_name()
+            .is_some_and(|name| name == LOCK_NAME)
+        {
+            return Err(BakeError::ReservedOutputName {
+                path: path.display().to_string(),
+            });
+        }
     }
-    OutputFolders::existing(outputs)?.ensure_unclaimed(outputs, page)?;
-    ensure_free(outputs, force)
+    OutputFolders::existing(&outputs, cancel)?.ensure_unclaimed(&outputs, owner.page)?;
+    ensure_free(&outputs, owner.force)
 }
 
 /// Refuse to replace existing files unless the caller asked.
@@ -183,17 +196,27 @@ pub(crate) struct Owner<'a> {
 /// leaves the earlier files unchanged. A failure after it reports the files
 /// that are in place, so a mixed set is never reported as success. Every
 /// failure removes the temporary files, and names one that it cannot remove.
+/// The exception is a folder that cannot be locked: the files are finished, so
+/// they stay under the temporary names that the error gives.
 ///
 /// Unix rename replaces an existing destination atomically. A platform that
 /// refuses to rename over an existing file fails here instead of removing the
 /// old file first, so the error names the files that survived.
 pub(crate) fn publish<T>(
     owner: Owner<'_>,
+    cancel: &CancellationToken,
     fill: impl FnOnce(&mut Stage) -> Result<T, BakeError>,
 ) -> Result<T, BakeError> {
     let mut stage = Stage::default();
-    let result = fill(&mut stage).and_then(|value| stage.commit(owner).map(|()| value));
-    result.map_err(|error| with_cleanup(error, stage.remove_temporaries()))
+    let result = fill(&mut stage).and_then(|value| stage.commit(owner, cancel).map(|()| value));
+    result.map_err(|error| match error {
+        BakeError::OutputNotLockable { .. } | BakeError::OutputLocked { .. }
+            if !stage.files.is_empty() =>
+        {
+            stage.kept(error)
+        }
+        error => with_cleanup(error, stage.remove_temporaries()),
+    })
 }
 
 /// The files of a set that wait under temporary names.
@@ -207,7 +230,12 @@ pub(crate) struct Stage {
 struct StagedFile {
     /// What the file is, for a message.
     role: &'static str,
+    /// The path that the caller gave.
     path: PathBuf,
+    /// The file that takes the bytes, which is the target when `path` is a
+    /// link.
+    file: PathBuf,
+    /// The bytes' own file until then, beside `file`.
     temporary: PathBuf,
 }
 
@@ -220,23 +248,35 @@ impl StagedFile {
 impl Stage {
     /// Write a file through a function that takes its temporary path, and
     /// return the file's SHA-256.
+    ///
+    /// A stream takes the finished bytes at once.
     pub(crate) fn image(
         &mut self,
         role: &'static str,
         path: &Path,
         write: impl FnOnce(&Path) -> Result<(), tandoor_core::exr::ExrError>,
     ) -> Result<String, BakeError> {
-        let temporary = self.add(role, path);
-        write(&temporary).map_err(BakeError::exr)?;
-        sha256_file(&temporary).map_err(|source| BakeError::Read {
-            path: temporary.display().to_string(),
+        let read_error = |path: &Path, source| BakeError::Read {
+            path: path.display().to_string(),
             source,
-        })
+        };
+        if is_stream(path) {
+            // The writer goes back to its header, which a stream cannot do.
+            let scratch = temporary_path(&std::env::temp_dir().join("tandoor.exr"));
+            let bytes = write(&scratch)
+                .map_err(BakeError::exr)
+                .and_then(|()| std::fs::read(&scratch).map_err(|e| read_error(&scratch, e)));
+            let _ = std::fs::remove_file(&scratch);
+            return self.bytes(role, path, &bytes?);
+        }
+        let temporary = self.add(role, path)?;
+        write(&temporary).map_err(BakeError::exr)?;
+        sha256_file(&temporary).map_err(|source| read_error(&temporary, source))
     }
 
     /// Write a file's bytes and return their SHA-256.
     ///
-    /// A device or a pipe takes the bytes at once.
+    /// A stream takes the bytes at once.
     pub(crate) fn bytes(
         &mut self,
         role: &'static str,
@@ -244,9 +284,9 @@ impl Stage {
         bytes: &[u8],
     ) -> Result<String, BakeError> {
         if is_stream(path) {
-            write_file(path, bytes)?;
+            write_stream(path, bytes)?;
         } else {
-            let temporary = self.add(role, path);
+            let temporary = self.add(role, path)?;
             write_file(&temporary, bytes)?;
         }
         Ok(sha256_bytes(bytes))
@@ -259,31 +299,52 @@ impl Stage {
         Ok(())
     }
 
-    fn add(&mut self, role: &'static str, path: &Path) -> PathBuf {
-        let temporary = temporary_path(path);
+    /// Plan a file's temporary place, in its folder, which this creates.
+    fn add(&mut self, role: &'static str, path: &Path) -> Result<PathBuf, BakeError> {
+        let file = written_file(path)?;
+        let folder = folder_of(&file);
+        std::fs::create_dir_all(folder).map_err(|source| BakeError::Write {
+            path: folder.display().to_string(),
+            source,
+        })?;
+        let temporary = temporary_path(&file);
         self.files.push(StagedFile {
             role,
             path: path.to_path_buf(),
+            file,
             temporary: temporary.clone(),
         });
-        temporary
+        Ok(temporary)
     }
 
-    fn commit(&self, owner: Owner<'_>) -> Result<(), BakeError> {
+    fn commit(&self, owner: Owner<'_>, cancel: &CancellationToken) -> Result<(), BakeError> {
         let outputs: Vec<&Path> = self.files.iter().map(|file| file.path.as_path()).collect();
         // The locks last until the end of this function.
-        let mut folders = OutputFolders::for_writing(&outputs)?;
+        let mut folders = OutputFolders::for_writing(&outputs, cancel)?;
         folders.ensure_unclaimed(&outputs, owner.page)?;
         ensure_free(&outputs, owner.force)?;
         if let Some(manifest) = &self.manifest {
             folders.list_manifest(manifest)?;
         }
         for (index, file) in self.files.iter().enumerate() {
-            if let Err(source) = std::fs::rename(&file.temporary, &file.path) {
+            if let Err(source) = std::fs::rename(&file.temporary, &file.file) {
                 return Err(partial(&self.files[..index], file, source));
             }
         }
         Ok(())
+    }
+
+    /// The error that leaves the finished files under their temporary names.
+    fn kept(&self, original: BakeError) -> BakeError {
+        let files: Vec<String> = self
+            .files
+            .iter()
+            .map(|file| format!("{} as {}", file.label(), file.temporary.display()))
+            .collect();
+        BakeError::OutputKept {
+            original: Box::new(original),
+            files: files.join("; "),
+        }
     }
 
     fn remove_temporaries(&self) -> Vec<String> {
@@ -326,25 +387,12 @@ pub fn write_page_file(
     path: &Path,
     page: &str,
     contents: impl AsRef<[u8]>,
+    cancel: &CancellationToken,
 ) -> Result<(), BakeError> {
     let owner = Owner { page, force: true };
-    publish(owner, |stage| {
+    publish(owner, cancel, |stage| {
         stage.bytes("the file", path, contents.as_ref()).map(|_| ())
     })
-}
-
-/// A unique temporary path in the final file's folder.
-fn temporary_path(final_path: &Path) -> PathBuf {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let name = final_path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let sequence = SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed);
-    final_path.with_file_name(format!(
-        ".{name}.{}.{sequence}.tandoor-tmp",
-        std::process::id()
-    ))
 }
 
 /// Remove a temporary file and record any failure other than its absence.
@@ -406,7 +454,7 @@ mod tests {
             page: "demo",
             force: true,
         };
-        publish(owner, |stage| {
+        publish(owner, &CancellationToken::new(), |stage| {
             stage.image("the radiance file", &planned.radiance, |path| {
                 tandoor_core::exr::write_radiance(path, width, height, radiance)
             })?;
@@ -668,7 +716,7 @@ mod tests {
         let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2, None)
             .expect_err("the radiance write fails");
 
-        assert!(matches!(error, BakeError::Exr { .. }), "{error}");
+        assert!(matches!(error, BakeError::Write { .. }), "{error}");
         assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
 
         let _ = std::fs::remove_dir_all(&folder);
@@ -923,7 +971,7 @@ mod tests {
         )
         .expect_err("the direction write fails");
 
-        assert!(matches!(error, BakeError::Exr { .. }), "{error}");
+        assert!(matches!(error, BakeError::Write { .. }), "{error}");
         assert!(!planned.radiance.exists(), "no radiance is left behind");
         assert!(!planned.manifest.exists());
         assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
@@ -1034,7 +1082,7 @@ mod tests {
             page: &page.name,
             force,
         };
-        publish(owner, |stage| {
+        publish(owner, &CancellationToken::new(), |stage| {
             stage.bytes("the radiance file", &planned.radiance, name.as_bytes())?;
             let text = serde_json::to_string(&manifest).expect("the manifest");
             stage.manifest(&planned.manifest, &text)
@@ -1048,7 +1096,12 @@ mod tests {
         let folder = test_folder("second");
         for name in ["a/b", "a-b"] {
             let (page, planned) = plan(&folder, name);
-            ensure_writable(&planned.paths(), &page.name, false).expect("both find a free name");
+            let owner = Owner {
+                page: &page.name,
+                force: false,
+            };
+            ensure_writable(&planned.paths(), owner, &CancellationToken::new())
+                .expect("both find a free name");
         }
         publish_named(&folder, "a/b", false).expect("the first run");
         for force in [false, true] {
@@ -1107,7 +1160,7 @@ mod tests {
             force: false,
         };
         let (image, bytes) = (folder.join("a.exr"), folder.join("a.bin"));
-        let hashes = publish(owner, |stage| {
+        let hashes = publish(owner, &CancellationToken::new(), |stage| {
             let first = stage.image("the radiance file", &image, |path| {
                 tandoor_core::exr::write_radiance(path, 1, 1, &[[1.0; 4]])
             })?;
@@ -1123,15 +1176,20 @@ mod tests {
     fn a_page_file_replaces_its_own_name_and_not_another_pages_file() {
         let folder = test_folder("page-file");
         publish_named(&folder, "kitchen", false).expect("the kitchen");
-        let error = write_page_file(&folder.join("kitchen.exr"), "hall", "table")
-            .expect_err("the kitchen's file");
+        let error = write_page_file(
+            &folder.join("kitchen.exr"),
+            "hall",
+            "table",
+            &CancellationToken::new(),
+        )
+        .expect_err("the kitchen's file");
         assert!(
             matches!(error, BakeError::OutputOfAnotherPage { .. }),
             "{error}"
         );
         let table = folder.join("table.txt");
         for text in ["one", "two"] {
-            write_page_file(&table, "hall", text).expect("a free name");
+            write_page_file(&table, "hall", text, &CancellationToken::new()).expect("a free name");
             assert_eq!(std::fs::read_to_string(&table).expect("the table"), text);
         }
         let _ = std::fs::remove_dir_all(&folder);
@@ -1140,15 +1198,111 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_device_takes_the_bytes_and_stays_a_device() {
-        write_page_file(Path::new("/dev/null"), "hall", "table").expect("the null device");
+        write_page_file(
+            Path::new("/dev/null"),
+            "hall",
+            "table",
+            &CancellationToken::new(),
+        )
+        .expect("the null device");
         assert!(is_stream(Path::new("/dev/null")));
         assert!(!Path::new("/dev").join(LOCK_NAME).exists());
+    }
+
+    /// The files are finished, so a folder without a lock does not lose them.
+    #[test]
+    fn a_set_that_cannot_be_locked_keeps_its_finished_files() {
+        let folder = test_folder("kept");
+        std::fs::create_dir(folder.join(LOCK_NAME)).expect("a folder in the lock's place");
+        let error = publish_named(&folder, "hall", false).expect_err("no lock");
+        assert!(matches!(error, BakeError::OutputKept { .. }), "{error}");
+        let kept = leftovers(&folder);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        for name in &kept {
+            assert!(error.to_string().contains(name.as_str()), "{name}: {error}");
+        }
+        let radiance = kept.iter().find(|name| name.contains("hall.exr"));
+        assert_eq!(
+            std::fs::read(folder.join(radiance.expect("the radiance"))).expect("the file"),
+            b"hall"
+        );
+        assert!(!folder.join("hall.exr").exists());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_through_a_link_keeps_the_link() {
+        let folder = test_folder("through");
+        let store = test_folder("through-store");
+        for (link, target) in [("hall.exr", "h.exr"), ("hall.manifest.json", "h.json")] {
+            std::os::unix::fs::symlink(store.join(target), folder.join(link)).expect("a link");
+        }
+        for force in [false, true] {
+            publish_named(&folder, "hall", force).expect("through the links");
+            assert_eq!(
+                std::fs::read(store.join("h.exr")).expect("the target"),
+                b"hall"
+            );
+            for link in ["hall.exr", "hall.manifest.json"] {
+                assert!(folder.join(link).is_symlink(), "{link}");
+            }
+        }
+        // The target belongs to the page as well.
+        let error = write_page_file(
+            &store.join("h.exr"),
+            "attic",
+            "table",
+            &CancellationToken::new(),
+        )
+        .expect_err("the hall's file");
+        assert!(
+            matches!(error, BakeError::OutputOfAnotherPage { .. }),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// An open file that a shell pointed at a regular file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_image_and_bytes_go_through_an_open_file() {
+        use std::os::fd::AsRawFd;
+
+        let folder = test_folder("open-file");
+        let log = folder.join("log");
+        let file = std::fs::File::create(&log).expect("the file");
+        let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        let owner = Owner {
+            page: "hall",
+            force: false,
+        };
+        let cancel = CancellationToken::new();
+        ensure_writable(&[&path], owner, &cancel).expect("a stream needs no permission");
+        let hash = publish(owner, &cancel, |stage| {
+            let hash = stage.image("the direction file", &path, |path| {
+                tandoor_core::exr::write_direction(path, 1, 1, &[[1.0; 4]])
+            })?;
+            assert_eq!(hash, sha256_file(&log).expect("the file"));
+            stage.bytes("the chart mask", &path, b"mask")
+        })
+        .expect("the stream");
+        assert_eq!(hash, sha256_bytes(b"mask"));
+        assert!(std::fs::read(&log).expect("the file").ends_with(b"mask"));
+        let files = std::fs::read_dir(&folder).expect("the folder").count();
+        assert_eq!(files, 1, "nothing appears beside the file");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
     fn the_lock_file_is_not_an_output() {
         let folder = test_folder("reserved");
-        let error = ensure_writable(&[&folder.join(LOCK_NAME)], "hall", true)
+        let owner = Owner {
+            page: "hall",
+            force: true,
+        };
+        let error = ensure_writable(&[&folder.join(LOCK_NAME)], owner, &CancellationToken::new())
             .expect_err("the lock's own file");
         assert!(
             matches!(error, BakeError::ReservedOutputName { .. }),

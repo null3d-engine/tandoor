@@ -233,6 +233,14 @@ impl From<&BakeError> for ErrorReport {
             BakeError::OutputLocked { .. } => {
                 report("output_locked").fix("wait for the other run to end, then run again")
             }
+            BakeError::OutputNotLockable { .. } => report("output_not_lockable").fix(
+                "write to a folder that you can change, on a disk with file locks, then copy the files",
+            ),
+            BakeError::OutputKept { original, .. } => Self {
+                message: error.to_string(),
+                ..Self::from(original.as_ref())
+            }
+            .fix("move each kept file to its own name"),
             BakeError::OutputPartial { .. } => report("output_partial"),
             BakeError::OutputCleanup { original, .. } => Self {
                 message: error.to_string(),
@@ -337,6 +345,10 @@ mod tests {
     #[test]
     fn every_failure_has_its_code() {
         let gpu = || BakeError::gpu(anyhow::anyhow!("lost"));
+        let not_lockable = || BakeError::OutputNotLockable {
+            folder: text("a"),
+            source: io(),
+        };
         let cases = [
             (BakeError::description(io()), "description_invalid"),
             (BakeError::scene(io()), "scene_invalid"),
@@ -371,6 +383,14 @@ mod tests {
                 "write_failed",
             ),
             (BakeError::manifest(io()), "write_failed"),
+            (not_lockable(), "output_not_lockable"),
+            (
+                BakeError::OutputKept {
+                    original: Box::new(BakeError::OutputLocked { folder: text("a") }),
+                    files: text("the radiance file a/b.exr as a/c"),
+                },
+                "output_locked",
+            ),
             (
                 BakeError::PageOutOfRange { index: 3, count: 2 },
                 "unknown_page",
@@ -487,6 +507,26 @@ mod tests {
             assert_eq!(report.page.as_deref(), Some("hall"), "{code}");
             assert_eq!(report.nodes.first().map(String::as_str), node, "{code}");
         }
+    }
+
+    #[test]
+    fn finished_files_without_a_lock_are_named_with_a_remedy() {
+        let report = ErrorReport::from(BakeError::OutputKept {
+            original: Box::new(BakeError::OutputNotLockable {
+                folder: text("out"),
+                source: io(),
+            }),
+            files: text("the radiance file out/a.exr as out/.a"),
+        });
+        assert_eq!(report.code, "output_not_lockable");
+        assert_eq!(
+            report.message,
+            "could not lock the output folder out: detail; the finished files are kept: the radiance file out/a.exr as out/.a"
+        );
+        assert_eq!(
+            report.fix.as_deref(),
+            Some("move each kept file to its own name")
+        );
     }
 
     #[test]

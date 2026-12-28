@@ -119,11 +119,19 @@ pub fn bake(
             .iter()
             .flat_map(DiagnosticOptions::paths),
     );
+    let owner = Owner {
+        page: &page.name,
+        force: options.force,
+    };
     if let Some(histogram) = histogram {
         // The caller replaces its own earlier table without asking.
-        ensure_writable(&[histogram], &page.name, true)?;
+        let owner = Owner {
+            force: true,
+            ..owner
+        };
+        ensure_writable(&[histogram], owner, cancel)?;
     }
-    ensure_writable(&files, &page.name, options.force)?;
+    ensure_writable(&files, owner, cancel)?;
 
     let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
     let scene_hash = hash(&scene_path)?;
@@ -395,22 +403,14 @@ pub fn bake(
     };
 
     ensure_running(cancel)?;
-    if let Some(planned) = &planned {
-        if let Some(warning) = stale_output(&page, &left_behind(&planned.manifest, &files)?) {
-            progress(Progress::Warning(warning.clone()));
-            warnings.push(warning);
-        }
-        std::fs::create_dir_all(&planned.folder).map_err(|source| BakeError::Write {
-            path: planned.folder.display().to_string(),
-            source,
-        })?;
+    if let Some(planned) = &planned
+        && let Some(warning) = stale_output(&page, &left_behind(&planned.manifest, &files)?)
+    {
+        progress(Progress::Warning(warning.clone()));
+        warnings.push(warning);
     }
     let write_started = Instant::now();
-    let owner = Owner {
-        page: &page.name,
-        force: options.force,
-    };
-    let diagnostics = publish(owner, |stage| {
+    let diagnostics = publish(owner, cancel, |stage| {
         let folder = planned.as_ref().map(|planned| planned.folder.as_path());
         let Some(planned) = &planned else {
             return stage_diagnostics(stage, &raster, options.diagnostics.as_ref(), folder);
@@ -2447,7 +2447,7 @@ mod report_tests {
             page: "demo",
             force: false,
         };
-        let summary = publish(owner, |stage| {
+        let summary = publish(owner, &crate::CancellationToken::new(), |stage| {
             stage_diagnostics(stage, &raster(), Some(&requested), Some(&folder))
         })
         .expect("write the diagnostics")
