@@ -33,21 +33,26 @@ one; that choice is outside this format.
 
 ## Cost bounds the baker chose
 
-Each bound below trades fidelity for a bounded cost. Both bounds are silent in
-the current code: the bake drops the light beyond the cap or quantizes the
-source, and it reports neither at bake time.
+Each bound below trades fidelity for a bounded cost or for less noise. The
+crossing cap and the texture store are silent: the bake drops the light beyond
+the cap or quantizes the source, and it reports neither at bake time. The clamp
+is off unless the description sets it, and the manifest records its value.
 
 ### Sixteen transparent crossings on a shadow ray
 
 Cause: the shadow march caps its loop on a deep stack, where the remaining
 transmission is small. The pass-through branch of an indirect ray also stops
 after the 17th crossing; the surface at the 17th is still shaded when chosen.
+A partly clear surface and a smooth thin wall (`thinWall` with a roughness of
+zero or close to it) both count as crossings.
 
 Failure mode: a shadow path through 17 or more transparent surfaces drops the
 light beyond the 16th crossing, so the shadow can be too dark. A shadow march
 also stops when its accumulated transmission falls to `1e-4` or below. For the
 indirect pass-through, a stack within the bound is exact in the mean; the
-shadow march is conservative at the 17th.
+shadow march is conservative at the 17th. Below the cap both kinds of ray carry
+the same transmission: the alpha complement of a partly clear surface, and the
+tinted Fresnel transmittance of a smooth thin wall at the ray's own angle.
 
 Detect it: put 17 or more transparent surfaces in one shadow path and compare
 the bake with a reference that has no cap. Two tests pin the cap:
@@ -55,6 +60,32 @@ the bake with a reference that has no cap. Two tests pin the cap:
 `the_indirect_transparent_cap_bounds_a_stack` in
 `crates/gpu/tests/textures.rs`. The bake does not count crossings in the
 manifest; per-bake reporting of truncations is planned.
+
+### The indirect clamp
+
+Cause: `indirectClamp` removes bright outliers from a page with few samples. A
+value above zero limits each contribution that a path collects: when the sum of
+its three channels passes three times the value, the whole colour is scaled down
+to that sum. A light sample, a lamp that a bounced ray meets and a surface's
+emission are separate contributions. The default is 0, which turns the clamp
+off.
+
+Failure mode: the light above the limit is lost, so the page is darker wherever
+strong bounced light is part of the true result, such as near a lamp or a bright
+wall. More samples do not bring it back.
+
+The limit applies to the incident light over pi, without the receiving surface's
+own colour, because that is what a texel stores. Blender limits the light after
+it has multiplied by that colour. The same nonzero value therefore cuts
+differently in the two programs, and more here the darker the receiver is. Only
+a clamp of 0 in both compares like with like. Direct light, and the emission of
+a surface that the texel sees without a bounce, are never clamped.
+
+Detect it: bake again with `indirectClamp` 0 and compare the page means. The
+tests `the_clamp_leaves_emission_seen_directly` in
+`crates/gpu/tests/light_paths.rs` and
+`the_indirect_estimator_matches_two_lights_of_one_kind` in
+`crates/gpu/tests/estimator.rs` pin what the clamp limits.
 
 ### Eight-bit texture store
 
@@ -74,6 +105,15 @@ check.
 
 The consumer's image precision is its choice. The baker's trade-off is the
 eight-bit store. A higher-precision texture path is not implemented yet.
+
+## Lamps have no body
+
+A lamp with a size emits from its surface but blocks nothing. A shadow ray and a
+bounced ray both pass through every lamp, and each lamp on a bounced ray adds
+its own light before the ray goes on to the surface behind. This is the
+reference renderer's rule, not a cost bound: a lamp's size changes how soft its
+shadows are and not how much light the room keeps. A lamp that must block light
+needs a mesh.
 
 ## Not yet implemented
 
