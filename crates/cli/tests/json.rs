@@ -51,11 +51,7 @@ fn run_json(arguments: &[&str]) -> (Option<i32>, Value) {
 fn skipped_for_no_device(value: &Value, test: &str) -> bool {
     let no_device = value["error"]["code"] == "no_adapter";
     if no_device {
-        assert!(
-            std::env::var("TANDOOR_GPU_REQUIRED").as_deref() != Ok("1"),
-            "TANDOOR_GPU_REQUIRED=1 but {test} has no adapter"
-        );
-        eprintln!("skipping {test}: no usable GPU adapter is available");
+        tandoor_gpu::skip_without_adapter(format!("{test}: no usable GPU adapter is available"));
     }
     no_device
 }
