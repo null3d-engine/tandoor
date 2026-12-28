@@ -204,6 +204,9 @@ impl MaterialCase<'_> {
         self.settings.specular_transport
             && self.material.anisotropic > 0.0
             && self
+                .overrides
+                .is_none_or(|overrides| overrides.anisotropic.is_none())
+            && self
                 .extension("KHR_materials_anisotropy")
                 .is_some_and(|anisotropy| anisotropy.contains_key("anisotropyTexture"))
     }
@@ -529,6 +532,20 @@ mod tests {
     }
 
     #[test]
+    fn an_override_answers_for_every_material_with_its_name() {
+        let found = ignored(
+            |gltf| {
+                gltf["materials"][0]["normalTexture"] = json!({ "index": 0 });
+                let white = gltf["materials"][0].clone();
+                gltf["materials"] = json!([white, white]);
+                gltf["meshes"][0]["primitives"][0]["material"] = json!(1);
+            },
+            |bake| bake["materials"] = json!({ "white": { "normal": [0.0, 1.0, 0.0] } }),
+        );
+        assert_eq!(found, []);
+    }
+
+    #[test]
     fn an_unused_material_is_not_reported() {
         let found = ignored(
             |gltf| {
@@ -578,6 +595,10 @@ mod tests {
             ["ignored_anisotropy_texture"]
         );
         assert!(material_codes(anisotropy(0.0), unchanged).is_empty());
+        let replaced = material_codes(anisotropy(0.5), |bake| {
+            bake["materials"] = json!({ "white": { "anisotropic": 0.3 } });
+        });
+        assert!(replaced.is_empty(), "the description's strength applies");
     }
 
     #[test]

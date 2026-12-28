@@ -163,16 +163,10 @@ impl Names<'_> {
     fn surfaces(&self, found: &Collisions) -> [Surface; 2] {
         found.first.map(|triangle| {
             let triangle = &self.raster.triangles[triangle as usize];
-            // The first primitive of a node carries the node's own name.
-            let node = self
-                .scene
-                .meshes
-                .iter()
-                .find(|mesh| mesh.group == triangle.group)
-                .map_or_else(
-                    || format!("mesh {}", triangle.mesh),
-                    |mesh| mesh.name.clone(),
-                );
+            let node = self.scene.meshes.get(triangle.mesh as usize).map_or_else(
+                || format!("mesh {}", triangle.mesh),
+                |mesh| self.scene.node_name(mesh).to_owned(),
+            );
             let material = self
                 .scene
                 .materials

@@ -26,7 +26,7 @@ Schema version 0 is a draft.
 | `groups` | The light groups. A group is `indirect` or `direct-indirect`. |
 | `pages[].filter` | The page's texture filtering mode: `level0_encoded_bilinear` (default, reference-matching level-zero encoded bilinear), `trilinear`, `anisotropic` or `nearest`. The resolved mode per material slot is recorded in the manifest. A glTF sampler whose magnification or minification filter is nearest overrides its slot to nearest; linear samplers keep the page default. |
 | `pages[].lightGroups` | The light groups this page bakes. Omit it, or give an empty list, to bake every light, grouped or not. When the page names groups, a light joins the page only when it names one of them. Every named group must be declared. An ungrouped light is outside every group, so a named page leaves it out; the manifest records the omitted lights and the bake warns. A page that selects no light is an error. |
-| `pages[].chartMarginTexels` | The chart margin required at each sampled page size, keyed by size and given in that size's texels. A size the map omits uses the default of 8 texels. Keys are page sizes from 1 to 4096; values are finite and above 0. A repeated size is a named error, and the page refuses an unknown field. |
+| `pages[].chartMarginTexels` | The chart margin required at each sampled page size, keyed by size and given in that size's texels. A size the map omits uses the default of 8 texels. Keys are page sizes from 1 to 4096; values are finite and above 0. A repeated size is a named error. |
 | `pages[].placement` | Optional row-major 4x4 matrix that maps the page's GLB frame to the consumer's world. The translation is the last column and the bottom row is `[0, 0, 0, 1]`. It rotates the direction map only; radiance is independent of the frame. Omitted means the identity. |
 | `direction` | The lights that build the direction map (`lights`), the weighting (`luminance`), the map's side (`size`, from 1 to 4096, default half the shipped page side) and `rangeCut` (default true). An omitted or empty `lights` list uses the page's selected rig; a named list is deliberate and independent of the page's light groups. The bake writes the map when asked; see [direction maps](../concepts/direction-maps.md). |
 | `settings` | Samples, bounces, diffuse bounces, glossy continuation bounces, the specular transport switch, the indirect clamp, seed, gain, denoise and the footprint rule. `glossyBounces` is the depth a path may follow the specular lobe, defaults to 0 and is at most `bounces`; the direct light at each hit carries one specular reflection whatever that depth, so the value caps only the continuation. The default 0 is the one-specular mode, the caustics-on component a diffuse-indirect reference carries; a full-look bake sets an explicit depth. `specularTransport` defaults to true and carries that reflection; false traces diffuse transport only as a diagnostic, and true with an explicit `glossyBounces` above zero is the full-look mode. `indirectClamp` limits each contribution of bounced light: its RGB is scaled as a whole so that the sum of the channel magnitudes is at most three times the value. The default 0 turns the clamp off. The limit applies to the incident light over pi, without the receiving surface's colour, so a nonzero value cuts differently from the same value in Blender. Direct light and the emission that a texel sees without a bounce are not clamped; see [Fidelity limits](../concepts/fidelity-limits.md#the-indirect-clamp). `footprintRingTexels` is the loader's padding ring, in texels at the `footprintLoadedSize` map side, and defaults to 8 at 2048. `footprintEpsilon` is the share of the page's checked secondary hits allowed beyond that ring, and defaults to 0.000002. The page check runs only when at least two targets contribute and the page's checked hits reach `16 / footprintEpsilon`; otherwise the target bands decide. A zero epsilon is exact: it allows no beyond hit and needs no floor. `footprintTargetEpsilon` is the share of one target's own checked hits, above the 16-hit floor, and defaults to 0.001. `maxOutsideChartShare` is a diagnostic threshold; the banded rule decides the bake. `denoise` is accepted for forward compatibility; no denoiser runs today, and the manifest records `false`. |
@@ -122,8 +122,7 @@ A page may carry `chartMarginTexels`, a map from sampled size to the margin
 required at that size, in that size's texels. A size the map omits uses the
 default of 8. The values are not scaled from the bake page: a declared 7 at 4096
 means seven texels at 4096. Keys are page sizes from 1 to 4096, values are finite
-and above zero, and a repeated size is a named error. The page refuses an
-unknown field, including a misspelled or snake_case name.
+and above zero, and a repeated size is a named error.
 
 The audit checks chart packing at every sampled size. Two triangles that claim
 one texel are a fault unless they are one light-map island without positive-area
@@ -181,11 +180,14 @@ world. A page placement is validated before the device is opened.
   mode decides. A light outside every group uses its own mode, defaulting to
   `indirect`.
 - A page that selects no light stops the bake with a named error.
+- Each page needs its own name: a repeated page name is a named error.
 - Names must not be empty or whitespace: page names, targets, blockers,
   no-shadow-cast names, page group names, group names, light names, light group
   references and direction light names.
 - `settings.samples` is above 0, `diffuseBounces` is at most `bounces`, and `glossyBounces` is at most `bounces`.
 - A page must be square; the footprint ring converts one UV distance with one page side.
 - `footprintRingTexels` is at most 4096, `footprintLoadedSize` is from 1 to 4096, and `footprintEpsilon` and `footprintTargetEpsilon` are finite and from 0 to 1.
-- Every object refuses an unknown field, including a misspelled or snake_case
-  name. The error names the field and the nearest known one.
+- Every object may hold fields that this page does not list. The bake does not
+  read them. Each one gives an `unknown_field` [warning](../cli.md#warnings) that
+  names the nearest known field, so a misspelled or snake_case name shows. A
+  top-level `$schema` gives none.

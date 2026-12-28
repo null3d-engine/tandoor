@@ -2,13 +2,17 @@
 	"$schema": "https://json-schema.org/draft/2020-12/schema",
 	"$id": "https://github.com/null3d-engine/tandoor/schemas/bake-description.schema.json",
 	"title": "Tandoor bake description",
-	"description": "What glTF cannot carry about a bake: the pages, the targets and blockers, the bake-only lights, the light groups, the direction set and the Cycles-equivalent settings. Schema version 0 is a draft.",
+	"description": "What glTF cannot carry about a bake: the pages, the targets and blockers, the bake-only lights, the light groups, the direction set and the Cycles-equivalent settings. Schema version 0 is a draft. Any object may hold further members: the baker does not read them and reports each one.",
 	"type": "object",
 	"required": [
 		"schemaVersion",
 		"scene"
 	],
 	"properties": {
+		"$schema": {
+			"type": "string",
+			"description": "The address of this schema, for an editor. The baker does not read it."
+		},
 		"schemaVersion": {
 			"const": 0,
 			"description": "The document's schema version."
@@ -31,7 +35,7 @@
 					"description": "Metres in one scene unit."
 				}
 			},
-			"additionalProperties": false
+			"additionalProperties": true
 		},
 		"pages": {
 			"type": "array",
@@ -73,7 +77,7 @@
 			"description": "Source hashes that a pipeline records and checks."
 		}
 	},
-	"additionalProperties": false,
+	"additionalProperties": true,
 	"$defs": {
 		"page": {
 			"type": "object",
@@ -184,7 +188,7 @@
 					"description": "One row-major 4x4 matrix that maps the page's GLB frame to the consumer's world. It applies to the direction map only."
 				}
 			},
-			"additionalProperties": false
+			"additionalProperties": true
 		},
 		"light": {
 			"type": "object",
@@ -291,7 +295,7 @@
 					"maxItems": 2
 				}
 			},
-			"additionalProperties": false
+			"additionalProperties": true
 		},
 		"group": {
 			"type": "object",
@@ -311,7 +315,7 @@
 					]
 				}
 			},
-			"additionalProperties": false
+			"additionalProperties": true
 		},
 		"direction": {
 			"type": "object",
@@ -342,11 +346,11 @@
 					"description": "True when each light's range cuts its effect off in the direction pass. False reads every light as unbounded."
 				}
 			},
-			"additionalProperties": false
+			"additionalProperties": true
 		},
 		"materialOverride": {
 			"type": "object",
-			"additionalProperties": false,
+			"additionalProperties": true,
 			"properties": {
 				"baseColor": {
 					"type": "array",
@@ -622,7 +626,7 @@
 					"description": "The share of one target's own checked secondary hits allowed beyond the padding ring, above the minimum-hits floor. A page-level residual can concentrate on one small target, so this share is larger than the page epsilon."
 				}
 			},
-			"additionalProperties": false
+			"additionalProperties": true
 		}
 	}
 }

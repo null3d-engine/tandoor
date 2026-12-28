@@ -12,6 +12,7 @@ exr.workspace = true
 glam.workspace = true
 gltf.workspace = true
 serde.workspace = true
+serde_ignored.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 strsim.workspace = true

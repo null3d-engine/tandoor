@@ -7,6 +7,7 @@ use tandoor_core::bake::{
     BakeDescription, BakeError, DirectionSpec, Light, LightGroup, LightKind, LightMode, Page,
     SCHEMA_VERSION, SceneRef, Settings,
 };
+use tandoor_core::document::UnknownField;
 
 fn point_light(name: &str) -> Light {
     Light {
@@ -578,41 +579,6 @@ fn the_specular_transport_switch_round_trips() {
 }
 
 #[test]
-fn an_unknown_setting_is_refused() {
-    let document = serde_json::json!({
-        "schemaVersion": 0,
-        "scene": { "file": "demo.glb" },
-        "pages": [{
-            "name": "demo",
-            "width": 8,
-            "height": 8,
-            "targets": ["floor"]
-        }],
-        "settings": { "footprintRingTexel": 8 }
-    });
-    let error = serde_json::from_value::<BakeDescription>(document)
-        .expect_err("a misspelled setting must not pass");
-    assert!(error.to_string().contains("unknown field"), "{error}");
-}
-
-#[test]
-fn an_unknown_scene_field_is_refused() {
-    let document = serde_json::json!({
-        "schemaVersion": 0,
-        "scene": { "file": "demo.glb", "unitScaled": 2.0 },
-        "pages": [{
-            "name": "demo",
-            "width": 8,
-            "height": 8,
-            "targets": ["floor"]
-        }]
-    });
-    let error = serde_json::from_value::<BakeDescription>(document)
-        .expect_err("a misspelled scene field must not pass");
-    assert!(error.to_string().contains("unknown field"), "{error}");
-}
-
-#[test]
 fn the_scene_unit_scale_reads_its_camel_case_key() {
     let document = serde_json::json!({
         "schemaVersion": 0,
@@ -628,79 +594,96 @@ fn the_scene_unit_scale_reads_its_camel_case_key() {
     assert_eq!(value.scene.unit_scale, 2.5);
 }
 
-#[test]
-fn the_schema_closes_the_scene_object() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../schemas/bake-description.schema.json");
-    let text = std::fs::read_to_string(path).expect("the schema file");
-    let schema: serde_json::Value = serde_json::from_str(&text).expect("the schema JSON");
-    assert_eq!(
-        schema["properties"]["scene"]["additionalProperties"],
-        serde_json::json!(false),
-        "the scene object must deny unknown fields like the page and settings"
-    );
-}
-
-/// The parse error of a description with one member of the document changed.
-fn parse_error(tag: &str, edit: impl FnOnce(&mut serde_json::Value)) -> String {
+/// What reading the minimal description gives after an edit of its JSON.
+fn read_edited(
+    tag: &str,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> Result<(BakeDescription, Vec<UnknownField>), BakeError> {
     let mut document = serde_json::to_value(minimal()).expect("the description as JSON");
-    document["groups"] = serde_json::json!([{ "name": "room", "mode": "indirect" }]);
-    document["direction"] = serde_json::json!({ "lights": ["key"] });
     edit(&mut document);
     let path = temp_path(tag);
     std::fs::write(&path, document.to_string()).expect("write the description");
-    let error = BakeDescription::load(&path).expect_err("a misspelt member must not pass");
+    let result = BakeDescription::read(&path);
     let _ = std::fs::remove_file(&path);
+    result
+}
+
+#[test]
+fn an_unknown_member_is_listed_and_does_not_stop_a_read() {
+    let (value, unknown) = read_edited("unknown", |document| {
+        document["$schema"] = serde_json::json!("bake-description.schema.json");
+        document["note"] = serde_json::json!("kept by a pipeline");
+        document["settings"]["footprintRingTexel"] = serde_json::json!(8);
+    })
+    .expect("an unknown member is no error");
+    assert_eq!(value.schema_version, 0);
+    let named: Vec<String> = unknown.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        named,
+        [
+            "unknown field note",
+            "unknown field settings.footprintRingTexel"
+        ]
+    );
+}
+
+#[test]
+fn a_rejected_description_names_its_unknown_members() {
+    let error = read_edited("invalid", |document| {
+        let page = document["pages"][0].as_object_mut().expect("the page");
+        let targets = page.remove("targets").expect("the targets");
+        page.insert("target".to_owned(), targets);
+    })
+    .expect_err("the page has no targets");
+    assert_eq!(
+        error.to_string(),
+        "invalid bake description: page demo has no targets; it also holds unknown field pages[0].target (did you mean targets?)"
+    );
+}
+
+#[test]
+fn a_missing_required_member_names_the_misspelt_one() {
+    let error = read_edited("missing", |document| {
+        let light = document["lights"][0].as_object_mut().expect("the light");
+        let watts = light.remove("watts").expect("the power");
+        light.insert("wats".to_owned(), watts);
+    })
+    .expect_err("the light has no power");
     assert!(matches!(error, BakeError::Parse { .. }), "{error:?}");
-    error.to_string()
+    let text = error.to_string();
+    assert!(text.contains("missing field `watts`"), "{text}");
+    assert!(
+        text.ends_with("(did you mean watts in place of wats?)"),
+        "{text}"
+    );
+}
+
+/// A committed description of the public demo, which its own script writes.
+#[test]
+fn the_sites_descriptions_still_parse() {
+    let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../site/public/demo");
+    let (_, unknown) =
+        BakeDescription::read(demo.join("site-night.bake.json")).expect("the night description");
+    let paths: Vec<&str> = unknown.iter().map(|field| field.path.as_str()).collect();
+    assert_eq!(paths, ["nightPageNote"]);
+    let (_, unknown) =
+        BakeDescription::read(demo.join("site.bake.json")).expect("the day description");
+    assert_eq!(unknown, []);
 }
 
 #[test]
-fn every_object_names_its_misspelt_field_and_the_nearest_one() {
-    /// Rename one member of an object and keep its value.
-    fn rename(object: &mut serde_json::Value, from: &str, to: &str) {
-        let members = object.as_object_mut().expect("an object");
-        let value = members.remove(from).expect("the member");
-        members.insert(to.to_owned(), value);
-    }
-    type Pick = fn(&mut serde_json::Value) -> &mut serde_json::Value;
-    let cases: [(Pick, &str, &str); 5] = [
-        (|document| document, "settings", "setings"),
-        (|document| &mut document["lights"][0], "watts", "wats"),
-        (|document| &mut document["groups"][0], "mode", "mod"),
-        (|document| &mut document["direction"], "lights", "light"),
-        (|document| &mut document["pages"][0], "targets", "target"),
-    ];
-    for (pick, name, typo) in cases {
-        let error = parse_error(typo, |document| rename(pick(document), name, typo));
-        assert!(
-            error.contains(&format!("unknown field `{typo}`"))
-                && error.ends_with(&format!("(did you mean {name}?)")),
-            "{typo}: {error}"
-        );
-    }
-
-    let error = parse_error("variant", |document| {
-        document["lights"][0]["kind"] = serde_json::json!("spott");
-    });
-    assert!(error.ends_with("(did you mean spot?)"), "{error}");
-    let error = parse_error("type", |document| {
-        document["lights"][0]["watts"] = serde_json::json!("bright");
-    });
-    assert!(!error.contains("did you mean"), "{error}");
-}
-
-#[test]
-fn the_schema_closes_every_object() {
+fn the_schema_allows_unknown_members_in_every_object() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../schemas/bake-description.schema.json");
     let text = std::fs::read_to_string(path).expect("the schema file");
     let schema: serde_json::Value = serde_json::from_str(&text).expect("the schema JSON");
-    let closed = serde_json::json!(false);
-    assert_eq!(schema["additionalProperties"], closed);
+    let open = serde_json::json!(true);
+    assert_eq!(schema["additionalProperties"], open);
+    assert_eq!(schema["properties"]["$schema"]["type"], "string");
+    assert_eq!(schema["properties"]["scene"]["additionalProperties"], open);
     for (name, object) in schema["$defs"].as_object().expect("the definitions") {
         if object.get("properties").is_some() {
-            assert_eq!(object["additionalProperties"], closed, "{name}");
+            assert_eq!(object["additionalProperties"], open, "{name}");
         }
     }
 }
@@ -712,18 +695,18 @@ fn an_undeclared_name_suggests_the_declared_one() {
         name: "room".to_owned(),
         mode: LightMode::Indirect,
     }];
-    value.pages[0].light_groups = vec!["rom".to_owned()];
+    value.pages[0].light_groups = vec!["rooom".to_owned()];
     value.lights[0].group = Some("rooms".to_owned());
     value.direction = Some(DirectionSpec {
-        lights: vec!["kay".to_owned()],
+        lights: vec!["Key".to_owned()],
         weighting: "luminance".to_owned(),
         size: None,
         range_cut: true,
     });
     for needle in [
-        "page demo names group rom, which is not declared (did you mean room?)",
+        "page demo names group rooom, which is not declared (did you mean room?)",
         "light key names group rooms, which is not declared (did you mean room?)",
-        "direction names light kay, which is not declared (did you mean key?)",
+        "direction names light Key, which is not declared (did you mean key?)",
     ] {
         assert_problem(&value, needle);
     }

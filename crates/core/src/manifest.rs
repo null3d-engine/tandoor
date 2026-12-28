@@ -111,17 +111,22 @@ pub struct TraceRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Output {
+    /// The file's path from the manifest's folder, with forward slashes.
     pub file: String,
     pub kind: String,
     #[serde(default)]
     pub light_group: Option<String>,
+    /// The file's SHA-256, as lowercase hexadecimal. A file that has another
+    /// one is not the file of this manifest's bake.
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 /// A diagnostic file that a bake wrote on request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticFileRecord {
-    /// The file's name, as the bake wrote it.
+    /// The file's path from the manifest's folder, with forward slashes.
     pub file: String,
     /// The file's length in bytes.
     pub bytes: u64,

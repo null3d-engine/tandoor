@@ -1229,6 +1229,7 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         unit_scale: inputs.description.scene.unit_scale,
     });
     manifest.outputs.push(Output {
+        sha256: None,
         file: inputs.radiance_file.to_owned(),
         kind: "radiance".to_owned(),
         light_group: None,
@@ -1258,6 +1259,7 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
             placement: inputs.page.placement,
         });
         manifest.outputs.push(Output {
+            sha256: None,
             file: file.to_owned(),
             kind: "direction".to_owned(),
             light_group: None,

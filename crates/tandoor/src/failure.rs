@@ -81,7 +81,7 @@ impl ErrorReport {
                     "add light-map coordinates to {name} as TEXCOORD_{uv_set}, or set the page's uvSet to a set it has"
                 ))
             }
-            Some(SceneError::MissingMaterialUv { mesh, name }) => report("missing_material_uv")
+            Some(SceneError::MissingMaterialUv { mesh, name, .. }) => report("missing_material_uv")
                 .node(mesh)
                 .material(name)
                 .fix(format!("add texture coordinates to {mesh} as TEXCOORD_0")),
@@ -519,6 +519,7 @@ mod tests {
             ),
             (
                 SceneError::MissingMaterialUv {
+                    node: "floor".to_owned(),
                     mesh: text("floor"),
                     name: text("oak"),
                 },
