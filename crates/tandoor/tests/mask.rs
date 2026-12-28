@@ -119,3 +119,24 @@ fn an_existing_mask_needs_force() {
 
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+#[test]
+fn a_mask_refuses_a_material_override_that_a_bake_refuses() {
+    let folder = temp_folder("override");
+    let mut options = mask_options(&folder, false);
+    let text = std::fs::read_to_string(&options.bake).expect("the description");
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    value["scene"]["file"] = serde_json::json!(options.scene);
+    value["materials"] = serde_json::json!({ "whit": { "roughness": 0.5 } });
+    options.bake = folder.join("bake.json");
+    std::fs::write(&options.bake, value.to_string()).expect("write the description");
+
+    let error = mask(&options).expect_err("an unknown material");
+    let report = tandoor::ErrorReport::from(&error);
+    assert_eq!(report.code, "unknown_name");
+    assert_eq!(report.materials, ["whit"]);
+    assert_eq!(report.fix.as_deref(), Some("use white in place of whit"));
+    assert!(!options.mask.exists(), "a refused run writes nothing");
+
+    let _ = std::fs::remove_dir_all(&folder);
+}

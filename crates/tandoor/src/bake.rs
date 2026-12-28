@@ -5,9 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 use tandoor_core::RowRange;
-use tandoor_core::bake::{
-    BakeDescription, BakeError as DescriptionError, DirectionSpec, Page, PageLights, Settings,
-};
+use tandoor_core::audit_faults::audit_faults;
+use tandoor_core::bake::{BakeDescription, DirectionSpec, Page, PageLights, Settings};
 use tandoor_core::footprint::{
     allowed_uv_distance, band_share_fails, band_texels, page_check_reason, target_band_fails,
 };
@@ -26,13 +25,16 @@ use tandoor_core::scene::Scene;
 use tandoor_gpu::{TraceInputs, TraceReport};
 
 use crate::claims::{MANIFEST_SUFFIX, ensure_unclaimed};
+use crate::diagnostics::ensure_free;
+use crate::prepare::{open_scene, page_lights, page_scene, resolve_scene};
+use crate::warning::{page_warnings, row_band};
 use crate::{
     AdapterInfo, BakeError, BakeOptions, BakeReport, BandProgress, CancellationToken,
-    DiagnosticsSummary, DirectionOutput, DirectionSummary,
+    DiagnosticOptions, DiagnosticsSummary, DirectionOutput, DirectionSummary,
     FootprintStatus as ReportFootprintStatus, FootprintSummary, NEAR_BLACK_RADIANCE, OutputPaths,
     OutputTarget, PageCheck, PageSelection, PageSummary, Progress, RadianceStats, RasterProgress,
     SceneSummary, StructureSummary, TargetFootprintSummary, TexelCounts, Timings, TraceMode,
-    TraceSummary, write_file,
+    TraceSummary, Warning, write_file,
 };
 
 /// Bake one page and return what it measured.
@@ -48,7 +50,8 @@ pub fn bake(
     let started = Instant::now();
     let load_started = Instant::now();
     let description = BakeDescription::load(&options.bake).map_err(BakeError::description)?;
-    let page = select_page(&description, &options.page)?;
+    let page_index = select_page(&description, &options.page)?;
+    let page = description.pages[page_index].clone();
     if let Some(rows) = options.rows {
         if rows.start >= rows.end {
             return Err(BakeError::InvalidRows {
@@ -66,9 +69,6 @@ pub fn bake(
         }
     }
     check_sizes(options.shipped_size, &options.sampled_sizes)?;
-    if description.lights.is_empty() {
-        return Err(BakeError::NoLights);
-    }
     let shipped_size = options.shipped_size.unwrap_or(page.width.max(page.height));
     let direction_spec = description.direction.clone();
     let direction_size = direction_size(&options.direction, direction_spec.as_ref(), shipped_size)?;
@@ -85,12 +85,7 @@ pub fn bake(
     // Scaling moves the scene's lights into metres, so the page's selection
     // reads the scaled description that the tracer will use.
     let traced_description = scale_light_distances(&description, description.scene.unit_scale);
-    let page_lights = traced_description
-        .lights_for_page(&page)
-        .map_err(|error| match error {
-            DescriptionError::EmptyPageSelection { page } => BakeError::PageHasNoLights { page },
-            other => BakeError::description(other),
-        })?;
+    let page_lights = page_lights(&traced_description, &page)?;
     let samples = options.samples.unwrap_or(description.settings.samples);
     if samples == 0 {
         return Err(BakeError::ZeroSamples);
@@ -106,48 +101,41 @@ pub fn bake(
         .as_ref()
         .map(|target| plan_output(target, &page, direction_size, &options.direction))
         .transpose()?;
-    let written = planned_output_paths(planned.as_ref(), options.footprint_distance.as_deref());
-    let diagnostic_files = options
-        .diagnostics
-        .iter()
-        .flat_map(|files| [files.mask.as_deref(), files.raster_record.as_deref()])
-        .flatten();
-    let files: Vec<&Path> = written
-        .iter()
-        .map(|(_, path)| *path)
-        .chain(diagnostic_files)
-        .collect();
+    let histogram = options.footprint_distance.as_deref();
+    crate::diagnostics::check_diagnostic_paths(
+        options.diagnostics.as_ref(),
+        &planned_output_paths(planned.as_ref(), histogram),
+    )?;
+    let mut files = planned
+        .as_ref()
+        .map(PlannedOutput::paths)
+        .unwrap_or_default();
+    files.extend(
+        options
+            .diagnostics
+            .iter()
+            .flat_map(DiagnosticOptions::paths),
+    );
     // A claimed file is refused whatever `force` says, so it is named first.
-    ensure_unclaimed(&files, &page.name)?;
-    if let Some(planned) = &planned {
-        ensure_outputs_free(planned, options.force)?;
-    }
-    if let Some(diagnostics) = &options.diagnostics {
-        crate::diagnostics::ensure_diagnostics_free(
-            [
-                diagnostics.mask.as_deref(),
-                diagnostics.raster_record.as_deref(),
-            ],
-            options.force,
-        )?;
-    }
-    crate::diagnostics::check_diagnostic_paths(options.diagnostics.as_ref(), &written)?;
+    let mut claimable = files.clone();
+    claimable.extend(histogram);
+    ensure_unclaimed(&claimable, &page.name)?;
+    ensure_free(&files, options.force)?;
 
     let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
     let scene_hash = hash(&scene_path)?;
     let bake_hash = hash(&options.bake)?;
 
-    let mut scene = Scene::load_with_materials(&scene_path, &page, &description.materials)
-        .map_err(BakeError::scene)?;
-    scene.scale(description.scene.unit_scale);
+    let source = open_scene(&scene_path, &description, std::slice::from_ref(&page))?;
+    let scene = page_scene(&source, &description, &page)?;
     let load_seconds = load_started.elapsed().as_secs_f64();
-    let scene_summary = SceneSummary {
-        meshes: scene.meshes.len(),
-        targets: scene.targets().count(),
-        triangles: scene.triangle_count,
-    };
-    let target_warnings = target_material_warnings(&scene);
+    let scene_summary = SceneSummary::of(&scene);
     progress(Progress::Scene(scene_summary.clone()));
+    let mut warnings = page_warnings(&source, &scene, &description, &page, &page_lights);
+    drop(source);
+    for warning in &warnings {
+        progress(Progress::Warning(warning.clone()));
+    }
 
     if cancel.is_cancelled() {
         return Err(BakeError::Cancelled);
@@ -215,20 +203,20 @@ pub fn bake(
         direction_size,
         options.rows.is_some(),
     )?;
+    let texels = prepared.texel_counts(shipped_size);
     let islands = prepared.islands;
     let raster = prepared.raster;
     let raster_seconds = prepared.seconds;
     let audit = prepared.audit;
-    let page_texels = u64::from(page.width) * u64::from(page.height);
     progress(Progress::Rasterised(RasterProgress {
         page: page.name.clone(),
         width: page.width,
         height: page.height,
-        page_texels,
-        valid_texels: raster.valid_texels(),
-        mirrored_triangles: raster.mirrored_triangles,
-        degenerate_triangles: raster.degenerate_triangles,
-        charts: audit.charts(shipped_size),
+        page_texels: texels.page_texels,
+        valid_texels: texels.valid_texels,
+        mirrored_triangles: texels.mirrored_triangles,
+        degenerate_triangles: texels.degenerate_triangles,
+        charts: texels.charts,
         seconds: raster_seconds,
     }));
 
@@ -337,13 +325,11 @@ pub fn bake(
     } else {
         TraceMode::Hardware
     };
-    let texels = TexelCounts {
-        page_texels,
-        valid_texels: raster.valid_texels(),
-        mirrored_triangles: raster.mirrored_triangles,
-        degenerate_triangles: raster.degenerate_triangles,
-        charts: audit.charts(shipped_size),
-    };
+    if let Some(rows) = options.rows {
+        let warning = row_band(&page, rows, traced.traced_rows);
+        progress(Progress::Warning(warning.clone()));
+        warnings.push(warning);
+    }
     let full_radiance = radiance_stats(&traced.radiance);
     ensure_finite_radiance(&page, &traced.radiance, &full_radiance)?;
     // A row-band run reports radiance statistics over the traced rows only;
@@ -446,7 +432,7 @@ pub fn bake(
                 direction: direction_record,
                 diagnostics: diagnostics.as_ref(),
                 rows: options.rows,
-                target_warnings: &target_warnings,
+                warnings: &warnings,
             })?;
             let direction_data = match (&traced.direction, &planned.direction) {
                 (Some(pass), Some(_)) => Some((
@@ -496,11 +482,7 @@ pub fn bake(
         samples: traced.samples,
         adapter: adapter_info,
         scene: scene_summary,
-        page: PageSummary {
-            name: page.name,
-            width: page.width,
-            height: page.height,
-        },
+        page: page_summary(&description, page_index),
         structures,
         texels,
         radiance,
@@ -517,26 +499,31 @@ pub fn bake(
         traced_rows: options.rows.map(|_| traced.traced_rows),
         timings,
         output,
+        warnings,
     })
 }
 
-/// Resolve the requested page and return its copy.
+/// A page's name and place in its description.
+pub(crate) fn page_summary(description: &BakeDescription, index: usize) -> PageSummary {
+    let page = &description.pages[index];
+    PageSummary {
+        name: page.name.clone(),
+        index,
+        count: description.pages.len(),
+        width: page.width,
+        height: page.height,
+    }
+}
+
+/// The index of the requested page.
 pub(crate) fn select_page(
     description: &BakeDescription,
     selection: &PageSelection,
-) -> Result<Page, BakeError> {
-    let index = match selection {
-        PageSelection::Index(index) => crate::page::check_index(description, *index)?,
-        PageSelection::Name(name) => crate::page::resolve_name(description, name)?,
-    };
-    description
-        .pages
-        .get(index)
-        .cloned()
-        .ok_or(BakeError::PageOutOfRange {
-            index,
-            count: description.pages.len(),
-        })
+) -> Result<usize, BakeError> {
+    match selection {
+        PageSelection::Index(index) => crate::page::check_index(description, *index),
+        PageSelection::Name(name) => crate::page::resolve_name(description, name),
+    }
 }
 
 /// The output files the collision guard sees: the planned bake files and the
@@ -614,6 +601,18 @@ pub(crate) struct PageRaster {
     pub(crate) seconds: f64,
 }
 
+impl PageRaster {
+    pub(crate) fn texel_counts(&self, shipped_size: u32) -> TexelCounts {
+        TexelCounts {
+            page_texels: u64::from(self.raster.width) * u64::from(self.raster.height),
+            valid_texels: self.raster.valid_texels(),
+            mirrored_triangles: self.raster.mirrored_triangles,
+            degenerate_triangles: self.raster.degenerate_triangles,
+            charts: self.audit.charts(shipped_size),
+        }
+    }
+}
+
 /// Rasterise a page and run the audits that do not need a device.
 ///
 /// The islands depend on the scene's UV and 3D topology, not on a page side, so
@@ -652,7 +651,7 @@ pub(crate) fn rasterise_page(
         zero_area: raster.zero_area.clone(),
     };
     if !diagnostic {
-        ensure_audit_clean(page, &audit)?;
+        ensure_audit_clean(page, &audit, scene, &raster)?;
         // A chart that overlaps another is an audit fault and is reported as
         // one. Once the atlas is clean, a target with area but no covered texel
         // is a chart missing from the page, whatever its hit count.
@@ -718,13 +717,18 @@ fn scale_light_distances(description: &BakeDescription, factor: f32) -> BakeDesc
     scaled
 }
 
-fn ensure_audit_clean(page: &Page, audit: &PageAudit) -> Result<(), BakeError> {
+fn ensure_audit_clean(
+    page: &Page,
+    audit: &PageAudit,
+    scene: &Scene,
+    raster: &Rasterised,
+) -> Result<(), BakeError> {
     if audit.is_clean() {
         return Ok(());
     }
     Err(BakeError::Audit {
         page: page.name.clone(),
-        message: audit.message(),
+        faults: audit_faults(audit, scene, raster),
     })
 }
 
@@ -1043,56 +1047,6 @@ fn ensure_page_has_texels(page: &Page, raster: &Rasterised) -> Result<(), BakeEr
     Ok(())
 }
 
-/// Resolve the description's scene file beside the description and require the
-/// caller's scene to be the same file.
-pub(crate) fn resolve_scene(
-    description_path: &Path,
-    named: &str,
-    provided: &Path,
-) -> Result<std::path::PathBuf, BakeError> {
-    let base = description_path.parent().unwrap_or_else(|| Path::new("."));
-    let named_path = base.join(named);
-    let named = std::fs::canonicalize(&named_path).map_err(|source| BakeError::Read {
-        path: named_path.display().to_string(),
-        source,
-    })?;
-    let provided = std::fs::canonicalize(provided).map_err(|source| BakeError::Read {
-        path: provided.display().to_string(),
-        source,
-    })?;
-    if named != provided {
-        return Err(BakeError::SceneFileMismatch {
-            description: named.display().to_string(),
-            provided: provided.display().to_string(),
-        });
-    }
-    Ok(provided)
-}
-
-/// The targets whose material is a full metal with no metallic-roughness
-/// image.
-///
-/// glTF's `metallicFactor` defaults to one, so a material that omits it is a
-/// full metal. Such a target's texels store zero by the map's convention, and
-/// the engine supplies the metal response live. The warning names each target
-/// so an unexpected empty map has a stated cause.
-fn target_material_warnings(scene: &Scene) -> Vec<String> {
-    scene
-        .meshes
-        .iter()
-        .filter(|mesh| mesh.target)
-        .filter_map(|mesh| {
-            let material = &scene.materials[mesh.material];
-            (material.metallic >= 1.0 && material.metallic_roughness_texture.is_none()).then(|| {
-                format!(
-                    "target {} is a full metal with no metallic-roughness image; its texels store zero and the engine supplies the metal response live",
-                    mesh.name
-                )
-            })
-        })
-        .collect()
-}
-
 struct ManifestInputs<'a> {
     adapter: &'a AdapterInfo,
     description: &'a BakeDescription,
@@ -1116,7 +1070,7 @@ struct ManifestInputs<'a> {
     direction: Option<(&'a str, &'a DirectionSummary)>,
     diagnostics: Option<&'a DiagnosticsSummary>,
     rows: Option<RowRange>,
-    target_warnings: &'a [String],
+    warnings: &'a [Warning],
 }
 
 fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
@@ -1380,23 +1334,12 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
     manifest
         .warnings
         .push("Phase 0: no denoiser; the back-facing count is not measured".to_owned());
-    if let Some(rows) = inputs.rows {
-        manifest.warnings.push(format!(
-            "diagnostic row-band trace: requested rows {}..{}, traced full-width bands cover rows {}..{}; rows outside the traced bands are zero and the audit, footprint and coverage checks are diagnostic",
-            rows.start, rows.end, inputs.traced.traced_rows.0, inputs.traced.traced_rows.1
-        ));
-    }
-    manifest
-        .warnings
-        .extend(inputs.target_warnings.iter().cloned());
-    if !inputs.lights.excluded_ungrouped.is_empty() {
-        manifest.warnings.push(format!(
-            "page {} names groups and leaves {} ungrouped light(s) out: {}",
-            inputs.page.name,
-            inputs.lights.excluded_ungrouped.len(),
-            inputs.lights.excluded_ungrouped.join(", ")
-        ));
-    }
+    manifest.warnings.extend(
+        inputs
+            .warnings
+            .iter()
+            .map(|warning| warning.message.clone()),
+    );
     Ok(manifest)
 }
 
@@ -1435,6 +1378,14 @@ struct PlannedOutput {
     direction: Option<PathBuf>,
     /// The direction file's name in its folder.
     direction_name: Option<String>,
+}
+
+impl PlannedOutput {
+    fn paths(&self) -> Vec<&Path> {
+        let mut paths = vec![self.radiance.as_path(), self.manifest.as_path()];
+        paths.extend(self.direction.as_deref());
+        paths
+    }
 }
 
 /// Plan the radiance, direction and manifest paths for a target.
@@ -1508,29 +1459,6 @@ fn output_folder(file: &Path) -> PathBuf {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf()
-}
-
-/// Refuse to replace output files unless the caller asked.
-fn ensure_outputs_free(planned: &PlannedOutput, force: bool) -> Result<(), BakeError> {
-    if force {
-        return Ok(());
-    }
-    let existing: Vec<String> = [
-        Some(&planned.radiance),
-        Some(&planned.manifest),
-        planned.direction.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|path| path.exists())
-    .map(|path| path.display().to_string())
-    .collect();
-    if existing.is_empty() {
-        return Ok(());
-    }
-    Err(BakeError::OutputExists {
-        paths: existing.join(", "),
-    })
 }
 
 /// A unique temporary path in the final file's folder.
@@ -1736,11 +1664,12 @@ fn radiance_stats(radiance: &[[f32; 4]]) -> RadianceStats {
 
 /// A scene whose meshes are all targets, with the given names.
 #[cfg(test)]
-fn test_scene(names: &[&str]) -> Scene {
+pub(crate) fn test_scene(names: &[&str]) -> Scene {
     Scene {
         meshes: names
             .iter()
-            .map(|name| tandoor_core::scene::Mesh {
+            .zip(0..)
+            .map(|(name, group)| tandoor_core::scene::Mesh {
                 name: (*name).to_owned(),
                 positions: Vec::new(),
                 normals: Vec::new(),
@@ -1751,7 +1680,7 @@ fn test_scene(names: &[&str]) -> Scene {
                 target: true,
                 blocker: false,
                 casts_shadow: true,
-                group: 0,
+                group,
             })
             .collect(),
         materials: Vec::new(),
@@ -1763,49 +1692,6 @@ fn test_scene(names: &[&str]) -> Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A fully metal target names its zero map; a partial or textured metal
-    /// does not.
-    #[test]
-    fn a_full_metal_target_names_the_zero_map() {
-        use tandoor_core::scene::{AlphaMode, Material};
-        use tandoor_core::texture::{MaterialTextureRef, TextureTransform, WrapMode};
-
-        let mut scene = test_scene(&["floor", "wall"]);
-        let texture = MaterialTextureRef {
-            image: 0,
-            uv_set: 0,
-            wrap: [WrapMode::Repeat; 2],
-            transform: TextureTransform::default(),
-            filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
-        };
-        scene.materials.push(Material {
-            name: "metal".to_owned(),
-            base_color: [0.5; 3],
-            base_color_alpha: 1.0,
-            metallic: 1.0,
-            roughness: 0.5,
-            emissive: [0.0; 3],
-            alpha_mode: AlphaMode::Opaque,
-            alpha_cutoff: 0.5,
-            specular_factor: 1.0,
-            ior: 1.5,
-            base_color_texture: None,
-            metallic_roughness_texture: None,
-
-            ..Material::default()
-        });
-        let warnings = target_material_warnings(&scene);
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(warnings[0].contains("floor"), "{warnings:?}");
-
-        scene.materials[0].metallic = 0.5;
-        assert!(target_material_warnings(&scene).is_empty());
-
-        scene.materials[0].metallic = 1.0;
-        scene.materials[0].metallic_roughness_texture = Some(texture);
-        assert!(target_material_warnings(&scene).is_empty());
-    }
 
     fn flat_triangle(mesh: u32, uvs: [[f32; 2]; 3]) -> tandoor_core::raster::Triangle {
         tandoor_core::raster::Triangle {
@@ -2496,6 +2382,14 @@ mod tests {
 
     #[test]
     fn an_audit_fault_is_a_named_error() {
+        let scene = Scene {
+            triangle_count: 2,
+            ..test_scene(&["floor", "wall"])
+        };
+        let mut raster = covered_raster();
+        let mut wall = flat_triangle(1, [[0.0; 2]; 3]);
+        wall.group = 1;
+        raster.triangles = vec![flat_triangle(0, [[0.0; 2]; 3]), wall];
         let audit = PageAudit {
             sizes: vec![tandoor_core::raster::SizeAudit {
                 size: 8,
@@ -2503,10 +2397,10 @@ mod tests {
                 charts: 1,
                 sub_texel_shares: None,
                 overlaps: vec![tandoor_core::raster::TriangleOverlap {
-                    first: 1,
-                    second: 2,
-                    first_material: 3,
-                    second_material: 4,
+                    first: 0,
+                    second: 1,
+                    first_material: 0,
+                    second_material: 0,
                     texels: 5,
                 }],
                 margin_conflicts: Vec::new(),
@@ -2515,12 +2409,14 @@ mod tests {
             }],
             zero_area: Vec::new(),
         };
-        let error = ensure_audit_clean(&test_page(), &audit).expect_err("an audit fault");
-        assert!(matches!(error, BakeError::Audit { .. }));
+        let error =
+            ensure_audit_clean(&test_page(), &audit, &scene, &raster).expect_err("an audit fault");
+        assert!(matches!(&error, BakeError::Audit { faults, .. } if faults.len() == 1));
         assert!(
             error
                 .to_string()
-                .contains("triangles 1 (material 3) and 2 (material 4)")
+                .starts_with("page demo failed the input audit:\n  at 8 texels: floor (material"),
+            "{error}"
         );
     }
 
@@ -2756,6 +2652,10 @@ mod report_tests {
         let footprint =
             footprint_summary(&page, &scene, &raster, &trace, &description.settings, 0.01)
                 .expect("the footprint");
+        let mut warnings: Vec<Warning> = crate::warning::ungrouped_lights(&page, &lights)
+            .into_iter()
+            .collect();
+        warnings.extend(rows.map(|rows| row_band(&page, rows, trace.traced_rows)));
         build_manifest(ManifestInputs {
             adapter: &adapter(),
             description,
@@ -2779,7 +2679,7 @@ mod report_tests {
             direction: None,
             diagnostics,
             rows,
-            target_warnings: &[],
+            warnings: &warnings,
         })
         .expect("the manifest is built")
     }
@@ -3257,7 +3157,7 @@ mod report_tests {
             direction: None,
             diagnostics: None,
             rows: None,
-            target_warnings: &[],
+            warnings: &[],
         })
         .expect("the manifest is built");
 
@@ -3365,16 +3265,16 @@ mod report_tests {
         std::fs::write(&radiance, b"keep the radiance").expect("write the radiance");
         std::fs::write(&manifest, b"keep the manifest").expect("write the manifest");
 
-        let error = ensure_outputs_free(&planned, false).expect_err("existing outputs");
+        let error = ensure_free(&planned.paths(), false).expect_err("existing outputs");
         assert_eq!(
             error.to_string(),
             format!(
-                "refusing to overwrite {}, {}; pass --force to replace it",
+                "refusing to overwrite {}, {}",
                 radiance.display(),
                 manifest.display()
             )
         );
-        ensure_outputs_free(&planned, true).expect("force replaces");
+        ensure_free(&planned.paths(), true).expect("force replaces");
         assert_eq!(
             std::fs::read(&radiance).expect("read the radiance"),
             b"keep the radiance"
@@ -3402,13 +3302,10 @@ mod report_tests {
         )
         .expect("the plan");
 
-        let error = ensure_outputs_free(&planned, false).expect_err("an existing file");
+        let error = ensure_free(&planned.paths(), false).expect_err("an existing file");
         assert_eq!(
             error.to_string(),
-            format!(
-                "refusing to overwrite {}; pass --force to replace it",
-                file.display()
-            )
+            format!("refusing to overwrite {}", file.display())
         );
 
         let _ = std::fs::remove_dir_all(&folder);
@@ -3664,7 +3561,7 @@ mod report_tests {
         let missing = temp_path("missing.glb");
         let error = resolve_scene(&description, missing.to_str().expect("a path"), &named)
             .expect_err("the named file does not exist");
-        assert!(matches!(error, BakeError::Read { .. }));
+        assert!(matches!(error, BakeError::SceneFile { .. }));
 
         let error = resolve_scene(&description, named.to_str().expect("a path"), &missing)
             .expect_err("the provided file does not exist");
@@ -3780,7 +3677,7 @@ mod report_tests {
         let direction = planned.direction.clone().expect("a direction path");
         std::fs::write(&direction, b"keep").expect("write the direction");
 
-        let error = ensure_outputs_free(&planned, false).expect_err("an existing direction");
+        let error = ensure_free(&planned.paths(), false).expect_err("an existing direction");
         assert!(error.to_string().contains("demo-direction.exr"), "{error}");
         assert_eq!(
             std::fs::read(&direction).expect("read the direction"),

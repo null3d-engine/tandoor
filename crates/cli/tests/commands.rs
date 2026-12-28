@@ -1106,7 +1106,10 @@ fn bake_refuses_an_audit_fault() {
         "the error is {stderr:?}"
     );
     if stderr.contains("failed the input audit") {
-        assert!(stderr.contains("claim"), "the error is {stderr:?}");
+        assert!(
+            stderr.contains("floor_copy (material white) overlap;"),
+            "the error is {stderr:?}"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&folder);

@@ -1482,6 +1482,7 @@ dependencies = [
  "anyhow",
  "exr",
  "naga",
+ "serde",
  "serde_json",
  "tandoor-core",
  "tandoor-gpu",
@@ -1492,10 +1493,10 @@ dependencies = [
 name = "tandoor-cli"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "clap",
  "ctrlc",
  "exr",
+ "serde",
  "serde_json",
  "tandoor",
 ]

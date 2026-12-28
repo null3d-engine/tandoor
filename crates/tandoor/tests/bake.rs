@@ -874,6 +874,7 @@ fn each_page_in_a_folder_keeps_its_own_manifest() {
     for (index, stem) in [(0, "hall"), (1, "wall-east")] {
         options.page = PageSelection::Index(index);
         let report = bake(&options, &cancel, |_| {}).expect("a page in the shared folder");
+        assert_eq!((report.page.index, report.page.count), (index, 3));
         let manifest = report.output.expect("the outputs").manifest;
         assert_eq!(manifest, output.join(format!("{stem}.manifest.json")));
     }
@@ -900,6 +901,34 @@ fn each_page_in_a_folder_keeps_its_own_manifest() {
 
     let _ = std::fs::remove_dir_all(&output);
     let _ = std::fs::remove_file(&description);
+}
+
+#[test]
+fn the_manifest_records_the_reported_warnings() {
+    if devices().is_empty() {
+        tandoor_gpu::skip_without_adapter("the warnings: no GPU adapter is available");
+        return;
+    }
+
+    let mut description =
+        BakeDescription::load(analytic_dir().join("analytic.bake.json")).expect("bake");
+    description.scene.file = analytic_dir().join("analytic.gltf").display().to_string();
+    description.settings.denoise = true;
+    let path = write_description(&description, "denoise");
+    let output = temp_dir("warnings");
+    let mut options = BakeOptions::new(analytic_dir().join("analytic.gltf"), &path);
+    options.software = true;
+    options.samples = Some(1);
+    options.output = Some(OutputTarget::Folder(output.clone()));
+    let report = bake(&options, &CancellationToken::new(), |_| {}).expect("bake");
+    let codes: Vec<&str> = report.warnings.iter().map(|warning| warning.code).collect();
+    assert_eq!(codes, ["ignored_denoise"]);
+    let text = std::fs::read_to_string(output.join("analytic.manifest.json")).expect("manifest");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("manifest json");
+    assert_eq!(value["warnings"][1], report.warnings[0].message);
+
+    let _ = std::fs::remove_dir_all(&output);
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -1529,11 +1558,19 @@ fn progress_is_ordered_and_ends_at_the_page_end() {
     let mut saw_structures = false;
     let mut saw_raster = false;
     let mut fractions = Vec::new();
+    let mut warnings = Vec::new();
     for event in &events {
         match event {
             Progress::Scene(_) => {
                 assert!(!saw_adapter, "the scene comes before the adapter");
                 saw_scene = true;
+            }
+            Progress::Warning(warning) => {
+                assert!(
+                    saw_scene && !saw_adapter,
+                    "an input warning comes before the device opens"
+                );
+                warnings.push(warning.clone());
             }
             Progress::Adapter(_) => {
                 assert!(saw_scene, "the adapter comes after the scene");
@@ -1554,6 +1591,13 @@ fn progress_is_ordered_and_ends_at_the_page_end() {
         }
     }
     assert!(saw_scene && saw_adapter && saw_structures && saw_raster);
+    assert_eq!(warnings, report.warnings, "the report repeats each warning");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.code == "ignored_normal_texture"),
+        "the demo room has normal maps: {warnings:?}"
+    );
     assert!(!fractions.is_empty());
     assert!(
         fractions.windows(2).all(|pair| pair[0] <= pair[1]),
