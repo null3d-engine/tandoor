@@ -1845,10 +1845,31 @@ fn invalid_emitter_sample() -> EmitterSample {
     );
 }
 
+/// The share of a lamp's light that leaves it toward a point, along a direction
+/// from the point to the lamp.
+///
+/// Only a spot has a cone, and the cone limits what the sphere sends outward: a
+/// point inside the sphere sees the whole emission in every direction. The
+/// light samples and the lamps that a ray meets both read this share, so the
+/// two strategies weigh one integrand.
+fn lamp_attenuation(light: Light, point: vec3f, direction: vec3f) -> f32 {
+    if u32(light.params.x) != 1u {
+        return 1.0;
+    }
+    let offset = point - light.position.xyz;
+    if dot(offset, offset) <= light.position.w * light.position.w {
+        return 1.0;
+    }
+    return spot_attenuation(
+        dot(-direction, light.direction.xyz),
+        light.params.y,
+        light.params.z,
+    );
+}
+
 fn sample_delta_light(
     light: Light,
     point: vec3f,
-    kind: u32,
 ) -> EmitterSample {
     let delta = light.position.xyz - point;
     let distance_squared = dot(delta, delta);
@@ -1857,13 +1878,9 @@ fn sample_delta_light(
     }
     let distance = sqrt(distance_squared);
     let direction = delta / distance;
-    var attenuation = 1.0;
-    if kind == 1u {
-        let cone_cosine = dot(-direction, light.direction.xyz);
-        attenuation = spot_attenuation(cone_cosine, light.params.y, light.params.z);
-        if attenuation <= 0.0 {
-            return invalid_emitter_sample();
-        }
+    let attenuation = lamp_attenuation(light, point, direction);
+    if attenuation <= 0.0 {
+        return invalid_emitter_sample();
     }
     return EmitterSample(
         light.position.xyz,
@@ -1884,7 +1901,6 @@ fn sample_sphere_light(
     u1: f32,
     u2: f32,
     has_transmission: bool,
-    kind: u32,
 ) -> EmitterSample {
     let radius = light.position.w;
     if radius <= 0.0 {
@@ -1910,13 +1926,9 @@ fn sample_sphere_light(
         let hit = point + cone.direction * t;
         let emitter_normal = safe_normalize_or(hit - light.position.xyz, cone.direction);
         let position = light.position.xyz + emitter_normal * radius;
-        var attenuation = 1.0;
-        if kind == 1u {
-            let cone_cosine = dot(-cone.direction, light.direction.xyz);
-            attenuation = spot_attenuation(cone_cosine, light.params.y, light.params.z);
-            if attenuation <= 0.0 {
-                return invalid_emitter_sample();
-            }
+        let attenuation = lamp_attenuation(light, point, cone.direction);
+        if attenuation <= 0.0 {
+            return invalid_emitter_sample();
         }
         return EmitterSample(
             position,
@@ -1955,7 +1967,7 @@ fn sample_sphere_light(
         emitter_normal,
         pdf,
         eval_fac,
-        1.0,
+        lamp_attenuation(light, point, direction),
         1u,
     );
 }
@@ -2040,7 +2052,6 @@ fn sample_emitter(
             clamped_u1,
             clamped_u2,
             has_transmission,
-            kind,
         );
     }
     // #endif
@@ -2051,7 +2062,7 @@ fn sample_emitter(
     // #endif
     // #if LIGHT_DELTA
     if kind == 0u || kind == 1u {
-        return sample_delta_light(light, point, kind);
+        return sample_delta_light(light, point);
     }
     // #endif
     return invalid_emitter_sample();
@@ -2229,14 +2240,7 @@ fn forward_lamp_light(
             let area = light.params2.z * light.params2.w;
             eval_fac = 1.0 / (PI * area);
         }
-        var attenuation = 1.0;
-        if u32(light.params.x) == 1u {
-            attenuation = spot_attenuation(
-                dot(-direction, light.direction.xyz),
-                light.params.y,
-                light.params.z,
-            );
-        }
+        let attenuation = lamp_attenuation(light, vertex.point, direction);
         let emitted = light.color.rgb * (light.params.w * eval_fac * attenuation);
         let selection_pdf = light_tree_pdf(
             root,

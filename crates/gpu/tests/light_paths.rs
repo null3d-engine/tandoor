@@ -18,6 +18,7 @@
 //! split ones to the same bytes.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use tandoor_core::bake::{
     BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SCHEMA_VERSION, SceneRef,
@@ -253,6 +254,17 @@ fn sphere_lamp(name: &str, position: [f32; 3], radius: f32, watts: f32) -> Light
     Light {
         radius,
         ..lamp(name, LightKind::Point, position, watts)
+    }
+}
+
+/// A spot lamp with a size: a 90 degree cone along `axis` with a soft edge.
+fn spot_lamp(name: &str, position: [f32; 3], axis: [f32; 3], radius: f32, watts: f32) -> Light {
+    Light {
+        target: Some(add(position, axis)),
+        radius,
+        spot_size_deg: Some(90.0),
+        spot_blend: Some(0.3),
+        ..lamp(name, LightKind::Spot, position, watts)
     }
 }
 
@@ -501,6 +513,180 @@ fn series(albedo: f32, first: i32, last: u32) -> f32 {
 /// core crate's closure formula.
 fn pane_share(ior: f32, tint: [f32; 3], cosine: f32) -> [f32; 3] {
     thin_glass_fresnel(ior, [1.0; 3], tint, FresnelThinFilm::default(), cosine).transmittance
+}
+
+/// The irradiance over pi that a sphere or spot lamp gives the side of a facet
+/// that looks along `facing`, with no light sample and no lamp hit: the mean
+/// radiance that rays with cosine-weighted directions meet, over the facet and
+/// its hemisphere.
+///
+/// A point outside the sphere sees `P / (4 pi^2 r^2)`, which a spot's cone
+/// limits by the ray's angle to its axis. A point inside sees that radiance
+/// whole in every direction. The light comes from the sphere's surface, so a ray
+/// that meets a wall first, at the distance that `reach` gives, brings none. The
+/// samples are a range of one sequence, so that facets with separate ranges do
+/// not repeat each other's error.
+fn direct_over_pi(
+    corners: [[f32; 3]; 3],
+    facing: [f32; 3],
+    light: &Light,
+    reach: impl Fn([f32; 3], [f32; 3]) -> f32,
+    samples: Range<u32>,
+) -> f64 {
+    let centre = light.position.expect("a position");
+    let r_sq = light.radius * light.radius;
+    let radiance = light.watts / (4.0 * PI * PI * r_sq);
+    let cross = cross(sub(corners[1], corners[0]), sub(corners[2], corners[0]));
+    let normal = normalize(scale(cross, dot(cross, facing).signum()));
+    let tangent = normalize(sub(corners[1], corners[0]));
+    let bitangent = self::cross(normal, tangent);
+    // The cone as the bake description defines it.
+    let axis = light.target.map(|target| normalize(sub(target, centre)));
+    let outer = (light.spot_size_deg.unwrap_or(0.0).to_radians() / 2.0).cos();
+    let width = (1.0 - outer) * light.spot_blend.unwrap_or(1.0);
+    let count = f64::from(samples.end - samples.start);
+    let mut sum = 0.0;
+    for index in samples {
+        // The four-dimensional additive sequence of the root of x^5 = x + 1.
+        let [u, v, w, turn] = [0.856_674_9, 0.733_891_9, 0.628_706_7, 0.538_597_3]
+            .map(|step: f64| ((f64::from(index) + 0.5) * step).fract() as f32);
+        let (u, v) = if u + v > 1.0 {
+            (1.0 - u, 1.0 - v)
+        } else {
+            (u, v)
+        };
+        let point = add(
+            corners[0],
+            add(
+                scale(sub(corners[1], corners[0]), u),
+                scale(sub(corners[2], corners[0]), v),
+            ),
+        );
+        let (sine, cosine) = (w.sqrt(), (1.0 - w).sqrt());
+        let (sin_turn, cos_turn) = (2.0 * PI * turn).sin_cos();
+        let direction = add(
+            scale(normal, cosine),
+            add(
+                scale(tangent, sine * cos_turn),
+                scale(bitangent, sine * sin_turn),
+            ),
+        );
+        let to_centre = sub(centre, point);
+        let along = dot(to_centre, direction);
+        let off_ray = sub(to_centre, scale(direction, along));
+        let half_chord = (r_sq - dot(off_ray, off_ray)).sqrt();
+        let encloses = dot(to_centre, to_centre) <= r_sq;
+        let distance = if encloses {
+            along + half_chord
+        } else {
+            along - half_chord
+        };
+        // A ray that misses the sphere has no chord, and compares false.
+        if !(distance > 0.0 && distance < reach(point, direction)) {
+            continue;
+        }
+        if encloses {
+            sum += 1.0;
+            continue;
+        }
+        sum += axis.map_or(1.0, |axis| {
+            let edge = ((-dot(direction, axis) - outer) / width).clamp(0.0, 1.0);
+            f64::from(edge * edge * (3.0 - 2.0 * edge))
+        });
+    }
+    f64::from(radiance) * sum / count
+}
+
+/// A spot lamp and its control in every place that a wall can have to a lamp's
+/// sphere: clear of it, touching it, or partly inside it. `wall` is a point on
+/// the wall and `outward` points through it.
+fn lamps_at_a_wall(wall: [f32; 3], outward: [f32; 3]) -> Vec<(&'static str, Light)> {
+    const RADIUS: f32 = 0.3;
+    const WATTS: f32 = 50.0;
+    let inward = scale(outward, -1.0);
+    let centre = |distance: f32| add(wall, scale(inward, distance));
+    let spot = |distance, axis| spot_lamp("lamp", centre(distance), axis, RADIUS, WATTS);
+    vec![
+        ("clear", spot(1.0, outward)),
+        ("touching", spot(RADIUS, outward)),
+        ("overlapping, aimed at the wall", spot(0.15, outward)),
+        ("overlapping, aimed away", spot(0.15, inward)),
+        (
+            "overlapping point lamp",
+            sphere_lamp("lamp", centre(0.15), RADIUS, WATTS),
+        ),
+    ]
+}
+
+/// The distance from a point in the cavity to its wall.
+fn across_the_cavity(point: [f32; 3], direction: [f32; 3]) -> f32 {
+    let along = dot(point, direction);
+    (along * along + 1.0 - dot(point, point)).sqrt() - along
+}
+
+/// A lamp with a size gives the walls the same light whether the light sample
+/// or the bounced ray finds it, wherever its sphere stands to a wall.
+///
+/// The expected page is the series of the walls' mean direct light, from a
+/// plain integral over directions. The lamp stands at the wall opposite the
+/// baked facet: a facet does not see itself, so light that gathers on it would
+/// leave the closed form.
+#[test]
+fn a_lamp_that_overlaps_a_wall_keeps_its_light() {
+    const ALBEDO: f32 = 0.6;
+    const BOUNCES: u32 = 3;
+    /// The samples of the integral on each facet.
+    const STEPS: u32 = 4_096;
+    /// Wider than the shared tolerance: a lamp that touches a wall lights a small
+    /// spot that few paths find, and the integral takes the walls as round.
+    const TOLERANCE: f32 = 0.01;
+    let cavity = cavity(matte("wall", ALBEDO, 0.0), None);
+    let facets = sphere_facets(4);
+    let [a, b, c] = facets[0];
+    let opposite = normalize(scale(add(a, add(b, c)), -1.0));
+    for (label, light) in lamps_at_a_wall(opposite, opposite) {
+        let mut arriving = 0.0;
+        let mut area = 0.0;
+        for (index, &corners) in (0_u32..).zip(&facets) {
+            let facet = f64::from(length(cross(
+                sub(corners[1], corners[0]),
+                sub(corners[2], corners[0]),
+            )));
+            let inward = scale(corners[0], -1.0);
+            let steps = index * STEPS..(index + 1) * STEPS;
+            arriving += facet * direct_over_pi(corners, inward, &light, across_the_cavity, steps);
+            area += facet;
+        }
+        let expected = (arriving / area) as f32 * series(ALBEDO, 1, BOUNCES);
+        let bake = bake(&cavity.scene, vec![light], LightMode::Indirect, BOUNCES);
+        for (path, mean) in page_means(&cavity.scene, &bake, SAMPLES) {
+            assert_near(mean, [expected; 3], TOLERANCE, &format!("{label} {path}"));
+        }
+    }
+}
+
+/// The direct light of a lamp with a size follows the same integral, on a floor
+/// clear of the lamp's sphere, touching it or inside it.
+#[test]
+fn a_lamp_that_overlaps_the_baked_floor_lights_it() {
+    const STEPS: u32 = 1 << 19;
+    const SAMPLES: u32 = 1_024;
+    let up = [0.0, 1.0, 0.0];
+    let scene = floor_under_panes(0.0, pane_material(1.0, [1.0; 3]), &[]);
+    let floor = &scene.meshes[0].positions;
+    let halves = [
+        [floor[0], floor[1], floor[2]],
+        [floor[3], floor[4], floor[5]],
+    ];
+    for (label, light) in lamps_at_a_wall([0.0; 3], [0.0, -1.0, 0.0]) {
+        let [one, other] =
+            halves.map(|half| direct_over_pi(half, up, &light, |_, _| f32::INFINITY, 0..STEPS));
+        let expected = ((one + other) / 2.0) as f32;
+        let bake = bake(&scene, vec![light], LightMode::DirectIndirect, 0);
+        for (path, mean) in page_means(&scene, &bake, SAMPLES) {
+            assert_near(mean, [expected; 3], TOLERANCE, &format!("{label} {path}"));
+        }
+    }
 }
 
 /// A lamp has no body, so its size and place do not change the light that the
