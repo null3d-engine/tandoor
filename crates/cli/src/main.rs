@@ -351,7 +351,7 @@ mod tests {
         let report = match run_bake(&options, &CancellationToken::new(), &mut presenter) {
             Ok(report) => report,
             Err(error) if error.code == "no_adapter" => {
-                eprintln!("skipping the distance table: no GPU adapter");
+                tandoor_gpu::skip_without_adapter("the distance table: no GPU adapter");
                 return;
             }
             Err(error) => panic!("the probe failed: {}", error.message),
