@@ -1062,9 +1062,12 @@ fn a_coated_pane_passes_both_kinds_of_ray_alike() {
                 &format!("coat {coat_weight} {path}"),
             );
         }
-        direct[0].1
+        direct.first().map(|(_, mean)| *mean)
     };
-    let (bare, coated) = (share(0.0), share(1.0));
+    let (Some(bare), Some(coated)) = (share(0.0), share(1.0)) else {
+        // Without an adapter no path ran, and each one named its skip.
+        return;
+    };
     // The coat reflects 4 % at normal incidence and more at an angle.
     assert!(
         coated[0] < 0.96 * bare[0],
