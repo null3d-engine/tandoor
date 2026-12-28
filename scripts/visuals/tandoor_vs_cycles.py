@@ -765,7 +765,55 @@ def self_test() -> None:
         raise AssertionError("a failed accepted gate was accepted")
 
     assert "dirty" in compare_notes(True)[0].lower()
+    self_test_binary()
     print("tandoor_vs_cycles self-test passed")
+
+
+def self_test_binary() -> None:
+    """`--build` makes the binary that the runs use."""
+    import tempfile
+    from unittest import mock
+
+    class RunsStarted(Exception):
+        pass
+
+    real_run = subprocess.run
+
+    def measure(binary: Path, *options: str) -> int:
+        def write_binary() -> None:
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text("#!/bin/sh\necho tandoor 0.1.0\n", encoding="utf-8")
+            binary.chmod(0o755)
+
+        def fake_run(command, **kwargs):
+            if command[0] != "cargo":
+                return real_run(command, **kwargs)
+            write_binary()
+            return subprocess.CompletedProcess(command, 0)
+
+        if "--build" not in options:
+            write_binary()
+        with mock.patch.object(
+            common, "GatedBakeRunner", side_effect=RunsStarted
+        ), mock.patch.object(subprocess, "run", fake_run), mock.patch.object(
+            sys, "stderr"
+        ):
+            return main(["--tandoor", str(binary), *options])
+
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        for folder, options in (
+            ("first/target/release", ["--build"]),
+            ("second/target/release", []),
+        ):
+            try:
+                measure(root / folder / "tandoor", *options)
+            except RunsStarted:
+                pass
+            except SystemExit:
+                raise AssertionError(f"{folder} {options} was refused") from None
+            else:
+                raise AssertionError(f"{folder} {options} did not reach the runs")
 
 
 def run(args) -> int:
@@ -853,15 +901,14 @@ def run(args) -> int:
         )
         return 0
 
-    binary = args.tandoor.resolve()
-    if not binary.is_file():
-        fail(f"no tandoor binary at {binary}; build it with --build")
-
     commands: List[List[str]] = []
     if args.build:
         build_command = ["cargo", "build", "--release", "-p", "tandoor-cli"]
         subprocess.run(build_command, cwd=str(ROOT), check=True)
         commands.append(build_command)
+    binary = args.tandoor.resolve()
+    if not binary.is_file():
+        fail(f"no tandoor binary at {binary}; build it with --build")
 
     thresholds = GateThresholds(
         max_load1=args.max_load, max_gpu_util=args.max_gpu
