@@ -8060,7 +8060,6 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> Sa
                 // the pre-hit throughput, so it does not depend on this split.
                 let bsdf_rand = path_rng_3d(rng.index, rng.offset + PRNG_SURFACE_BSDF);
                 let lobe_pick = bsdf_rand.z;
-                var ray_pdf = 0.0;
                 if specular_pick > 0.0 && lobe_pick < specular_pick {
                     if specular_depth >= uniforms.glossy_bounces {
                         if uniforms.finite_light_count == 0u && uniforms.has_emissive == 0u {
@@ -8142,7 +8141,6 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> Sa
                                     * specular
                                     * (next_cosine / (specular_pick * pdf));
                                 direction = normalize(next_direction);
-                                ray_pdf = specular_pick * pdf;
                                 carried = true;
                                 taken_specular = true;
                             }
@@ -8168,11 +8166,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> Sa
                                 hit_normal,
                                 vec2f(bsdf_rand.x, bsdf_rand.y),
                             );
-                            if dot(face_normal, direction) <= 0.0 {
-                                ended = true;
-                            } else {
-                                ray_pdf = diffuse_pick * max(dot(hit_normal, direction), 0.0) / PI;
-                            }
+                            ended = dot(face_normal, direction) <= 0.0;
                         }
                     } else {
                         ended = true;
@@ -8182,6 +8176,18 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> Sa
                 origin = hit_point;
                 source_triangle = hit.triangle;
                 ray_geometric = face_normal;
+                // Either lobe can send a ray along this direction, so the lamp
+                // weight reads the density of both, as at the light sample.
+                let ray_pdf = bsdf_direction_pdf(
+                    closure,
+                    hit_normal,
+                    spec_normal,
+                    face_normal,
+                    view,
+                    direction,
+                    hit_surface.roughness,
+                    specular_pick,
+                );
                 vertex = GatherVertex(hit_point, hit_normal, ray_pdf, false);
                 rng.offset = rng.offset + PRNG_BOUNCE_NUM;
                 break;
