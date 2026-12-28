@@ -188,6 +188,10 @@ struct Uniforms {
     texture_mip_filtering: u32,
     // One when any scene material has a nonzero emissive colour and strength.
     has_emissive: u32,
+    // The probe entry's trace function (0 primary, 1 shadow, 2 path) and the
+    // triangle that its shadow or path query skips.
+    probe_kind: u32,
+    probe_excluded_triangle: u32,
 };
 
 /// The per-texel sample-batch accumulators, one set for each of four kinds.
@@ -8573,7 +8577,26 @@ fn probe(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let ray = probe_rays[id.x];
-    let hit = trace(ray.origin.xyz, ray.direction.xyz, ray.origin.w, uniforms.cull_mask);
+    var hit: Hit;
+    if uniforms.probe_kind == 1u {
+        hit = trace_shadow(
+            ray.origin.xyz,
+            ray.direction.xyz,
+            ray.origin.w,
+            uniforms.cull_mask,
+            uniforms.probe_excluded_triangle,
+        );
+    } else if uniforms.probe_kind == 2u {
+        hit = trace_path(
+            ray.origin.xyz,
+            ray.direction.xyz,
+            ray.origin.w,
+            uniforms.cull_mask,
+            uniforms.probe_excluded_triangle,
+        );
+    } else {
+        hit = trace(ray.origin.xyz, ray.direction.xyz, ray.origin.w, uniforms.cull_mask);
+    }
     if hit.hit == 0u {
         probe_hits[id.x] = ProbeHit(
             0xFFFFFFFFu,

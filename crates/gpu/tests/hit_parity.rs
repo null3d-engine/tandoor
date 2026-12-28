@@ -17,7 +17,9 @@ use tandoor_core::bake::{
 };
 use tandoor_core::raster::{Triangle, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
-use tandoor_gpu::{ProbeHit, ProbeRay, TraceInputs, probe_ray_hits};
+use tandoor_gpu::{
+    ProbeHit, ProbeRay, ProbeRayKind, TraceInputs, probe_ray_hits, probe_ray_hits_kind,
+};
 
 const GATHER_CULL: u32 = 0xFF;
 const SHADOW_CULL: u32 = 0xFE;
@@ -815,11 +817,16 @@ fn the_hardware_and_software_paths_agree_on_a_shared_edge() {
     assert_eq!(software[2].triangle, u32::MAX, "the software miss");
 }
 
-/// A long dispatch of one ray from the copper kettle to the floor near a
-/// shared triangle edge must return that floor hit on every lane. A hardware
-/// miss confirms through the deterministic hierarchy, so no lane drops it.
-#[test]
-fn a_long_hardware_dispatch_keeps_every_near_edge_hit() {
+/// Probe many identical copies of one ray through the chosen ray-query kind
+/// on the demo fixture. Return the software hit for the ray and the hardware
+/// hits of one dispatch, or `None` when no ray-query adapter exists.
+fn probe_demo_copies(
+    kind: ProbeRayKind,
+    cull_mask: u32,
+    excluded_triangle: Option<u32>,
+    ray: ProbeRay,
+    copies: usize,
+) -> Option<(ProbeHit, Vec<ProbeHit>)> {
     let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
     let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake.pages[0]).expect("scene");
     let mut page = bake.pages[0].clone();
@@ -830,7 +837,7 @@ fn a_long_hardware_dispatch_keeps_every_near_edge_hit() {
         tandoor_gpu::skip_without_ray_query_device(
             "the long-dispatch hit check: no adapter with experimental ray queries is available",
         );
-        return;
+        return None;
     };
     let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("structures");
     let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
@@ -856,43 +863,53 @@ fn a_long_hardware_dispatch_keeps_every_near_edge_hit() {
         footprint_distance: false,
         rows: None,
     };
-    // The ray leaves the copper kettle and meets the floor about a millimetre
-    // from a shared triangle edge.
-    let ray = ProbeRay {
-        origin: [1.9687872, 0.33348238, -0.5016208, 1e30],
-        direction: [-0.83523786, -0.5416084, 0.09506888, 0.0],
-    };
-    let rays = vec![ray; 262_144];
-    let hardware = probe_ray_hits(&device, &queue, &hardware_inputs, false, GATHER_CULL, &rays)
-        .expect("hardware hits");
-    let software = probe_ray_hits(
+    let rays = vec![ray; copies];
+    let hardware = probe_ray_hits_kind(
+        &device,
+        &queue,
+        &hardware_inputs,
+        false,
+        cull_mask,
+        kind,
+        excluded_triangle,
+        &rays,
+    )
+    .expect("hardware hits");
+    let software = probe_ray_hits_kind(
         &device,
         &queue,
         &software_inputs,
         true,
-        GATHER_CULL,
+        cull_mask,
+        kind,
+        excluded_triangle,
         &rays[..1],
     )
     .expect("software hit");
-    let expected = software[0].triangle;
-    assert_ne!(expected, u32::MAX, "the software ray must meet the floor");
+    Some((software[0], hardware))
+}
+
+/// Require every hardware hit of an identical ray to equal the software hit.
+fn assert_every_ray_hits(software: &ProbeHit, hardware: &[ProbeHit], label: &str) {
+    let expected = software.triangle;
+    assert_ne!(expected, u32::MAX, "{label}: the software ray must hit");
     let missed = hardware
         .iter()
         .filter(|hit| hit.triangle == u32::MAX)
         .count();
-    let wrong = hardware
-        .iter()
-        .filter(|hit| hit.triangle != u32::MAX && hit.triangle != expected)
-        .count();
     assert_eq!(
         missed,
         0,
-        "the long hardware dispatch missed {missed} of {} near-edge rays",
-        rays.len()
+        "{label}: the long hardware dispatch missed {missed} of {} rays",
+        hardware.len()
     );
+    let wrong = hardware
+        .iter()
+        .filter(|hit| hit.triangle != expected)
+        .count();
     assert_eq!(
         wrong, 0,
-        "{wrong} near-edge rays took a triangle other than {expected}"
+        "{label}: {wrong} rays took a triangle other than {expected}"
     );
     let reference = hardware[0];
     assert!(
@@ -902,8 +919,171 @@ fn a_long_hardware_dispatch_keeps_every_near_edge_hit() {
                 && hit.bary[0].to_bits() == reference.bary[0].to_bits()
                 && hit.bary[1].to_bits() == reference.bary[1].to_bits()
         }),
-        "the identical rays must return identical hits"
+        "{label}: the identical rays must return identical hits"
     );
+}
+
+/// A long dispatch of one ray from the copper kettle to the floor near a
+/// shared triangle edge must return that floor hit on every lane. A hardware
+/// miss confirms through the deterministic hierarchy, so no lane drops it.
+#[test]
+fn a_long_hardware_dispatch_keeps_every_near_edge_hit() {
+    // The ray targets the demo fixture's floor about a millimetre from a
+    // shared triangle edge.
+    let ray = ProbeRay {
+        origin: [1.9687872, 0.33348238, -0.5016208, 1e30],
+        direction: [-0.83523786, -0.5416084, 0.09506888, 0.0],
+    };
+    let Some((software, hardware)) =
+        probe_demo_copies(ProbeRayKind::Primary, GATHER_CULL, None, ray, 262_144)
+    else {
+        return;
+    };
+    assert_every_ray_hits(&software, &hardware, "primary near-edge hit");
+}
+
+/// A path continuation ray that meets the floor near a shared triangle edge
+/// must keep that hit in a long hardware dispatch. A hardware miss confirms
+/// through the deterministic hierarchy, so no lane drops it.
+#[test]
+fn a_long_hardware_dispatch_keeps_every_near_edge_path_hit() {
+    // The same near-edge floor ray as the primary hit check, traced through
+    // the path query with the gather cull mask.
+    let ray = ProbeRay {
+        origin: [1.9687872, 0.33348238, -0.5016208, 1e30],
+        direction: [-0.83523786, -0.5416084, 0.09506888, 0.0],
+    };
+    let Some((software, hardware)) =
+        probe_demo_copies(ProbeRayKind::Path, GATHER_CULL, None, ray, 262_144)
+    else {
+        return;
+    };
+    assert_every_ray_hits(&software, &hardware, "path near-edge hit");
+}
+
+/// A shadow ray that leaves a candlestick texel and meets the adjacent
+/// triangle at nearly zero distance must keep that hit when the hardware
+/// reports no intersection. The deterministic hierarchy returns the hit on
+/// every lane of a long dispatch.
+#[test]
+fn a_shadow_ray_at_a_surface_keeps_the_deterministic_hit() {
+    // The ray starts on a candlestick texel of the demo fixture and heads
+    // toward a room light.
+    let ray = ProbeRay {
+        origin: [0.12639862, 0.80137753, 0.17424506, 1e30],
+        direction: [-0.04413901, 0.24396233, -0.96877974, 0.0],
+    };
+    let Some((software, hardware)) =
+        probe_demo_copies(ProbeRayKind::Shadow, SHADOW_CULL, None, ray, 262_144)
+    else {
+        return;
+    };
+    assert_every_ray_hits(&software, &hardware, "shadow surface hit");
+}
+
+/// A path ray that first meets the excluded triangle near a shared edge must
+/// skip it and keep the hit on the floor behind it on every lane of a long
+/// dispatch.
+#[test]
+fn a_path_ray_skips_its_excluded_triangle_in_a_long_dispatch() {
+    let bake = BakeDescription::load(demo_dir().join("demo-room.bake.json")).expect("bake");
+    let scene = Scene::load(demo_dir().join("demo-room.glb"), &bake.pages[0]).expect("scene");
+    let direction = [-0.83523786_f32, -0.5416084, 0.09506888];
+    let floor_index = scene
+        .meshes
+        .iter()
+        .position(|mesh| mesh.name == "floor")
+        .expect("floor");
+    let floor = scene.meshes[floor_index].clone();
+    let mut behind = floor.clone();
+    behind.name = "floor-behind".to_owned();
+    behind.target = false;
+    for position in &mut behind.positions {
+        for axis in 0..3 {
+            position[axis] += direction[axis] * 0.01;
+        }
+    }
+    let copy_start = scene.triangle_count as u32;
+    let mut scene = scene;
+    scene.meshes.push(behind);
+    scene.triangle_count += (floor.indices.len() / 3) as u64;
+    let mut page = bake.pages[0].clone();
+    page.width = 256;
+    page.height = 256;
+    let raster = rasterise(&scene, &page).expect("raster");
+    let Ok((_adapter, device, queue)) = tandoor_gpu::open_device(true) else {
+        tandoor_gpu::skip_without_ray_query_device(
+            "the excluded path walk check: no adapter with experimental ray queries is available",
+        );
+        return;
+    };
+    let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("structures");
+    let lights = bake.lights_for_page(&page).expect("page lights");
+    let inputs = TraceInputs {
+        uploaded: Some(&uploaded),
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        page_name: page.name.as_str(),
+        lights: &lights,
+        direction: None,
+        footprint_distance: false,
+        rows: None,
+    };
+    let software_inputs = TraceInputs {
+        uploaded: None,
+        ..inputs
+    };
+    let ray = ProbeRay {
+        origin: [1.9687872, 0.33348238, -0.5016208, 1e30],
+        direction: [direction[0], direction[1], direction[2], 0.0],
+    };
+    let front = probe_ray_hits_kind(
+        &device,
+        &queue,
+        &software_inputs,
+        true,
+        GATHER_CULL,
+        ProbeRayKind::Path,
+        None,
+        &[ray],
+    )
+    .expect("software front hit")[0]
+        .triangle;
+    assert!(
+        front < copy_start,
+        "the front hit {front} must lie on the floor"
+    );
+    let excluded = Some(front);
+    let software = probe_ray_hits_kind(
+        &device,
+        &queue,
+        &software_inputs,
+        true,
+        GATHER_CULL,
+        ProbeRayKind::Path,
+        excluded,
+        &[ray],
+    )
+    .expect("software behind hit")[0];
+    assert!(
+        software.triangle >= copy_start && software.triangle != u32::MAX,
+        "the excluded ray must reach the floor behind, not {}",
+        software.triangle
+    );
+    let rays = vec![ray; 262_144];
+    let hardware = probe_ray_hits_kind(
+        &device,
+        &queue,
+        &inputs,
+        false,
+        GATHER_CULL,
+        ProbeRayKind::Path,
+        excluded,
+        &rays,
+    )
+    .expect("hardware behind hits");
+    assert_every_ray_hits(&software, &hardware, "excluded path walk");
 }
 
 /// A ray passing about a micrometre from a sharp shared edge of two adjacent
