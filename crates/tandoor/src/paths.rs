@@ -275,7 +275,12 @@ mod tests {
         let root = test_folder("open");
         let regular = root.join("log");
         std::fs::write(&regular, b"before ").expect("the file");
-        let file = std::fs::File::open(&regular).expect("open the file");
+        // As a shell's `>>` opens it. macOS gives the path the access of the
+        // open file, so one opened for reading takes no bytes.
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&regular)
+            .expect("open the file");
         let opened = PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
         let link = root.join("link");
         std::os::unix::fs::symlink(&opened, &link).expect("the link");
