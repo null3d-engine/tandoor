@@ -877,7 +877,11 @@ fn an_emissive_surface_lights_a_page_without_a_lamp() {
 
     description.settings.diffuse_bounces = 1;
     write(description);
-    for software in [true, false] {
+    let hardware = devices().iter().any(|device| device.ray_query);
+    if !hardware {
+        tandoor_gpu::skip_without_ray_queries("the emission-only bake on the hardware path");
+    }
+    for software in std::iter::once(true).chain(hardware.then_some(false)) {
         options.software = software;
         let report =
             run_bake(&options, &CancellationToken::new(), |_| {}).expect("the emission-only bake");
