@@ -2898,7 +2898,8 @@ mod report_tests {
 
     #[test]
     fn a_software_manifest_records_the_trace_and_audit() {
-        let description = description();
+        let mut description = description();
+        description.settings.indirect_clamp = 1.0;
         let value = manifest(&description, TraceMode::Software, None, 0.5);
 
         assert_eq!(value.format, tandoor_core::manifest::FORMAT);

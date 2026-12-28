@@ -525,7 +525,10 @@ fn omitted_fields_take_their_defaults() {
     assert_eq!(value.settings.diffuse_bounces, 8);
     assert_eq!(value.settings.glossy_bounces, 0, "the one-specular mode");
     assert!(value.settings.specular_transport, "the caustics-on default");
-    assert_eq!(value.settings.indirect_clamp, 1.0);
+    assert_eq!(
+        value.settings.indirect_clamp, 0.0,
+        "the clamp is off by default"
+    );
     assert_eq!(value.settings.seed, 0);
     assert_eq!(value.settings.gain, 1.0);
     assert_eq!(value.settings.max_outside_chart_share, 0.01);

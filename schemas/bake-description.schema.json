@@ -568,8 +568,8 @@
 				"indirectClamp": {
 					"type": "number",
 					"minimum": 0,
-					"default": 1,
-					"description": "The Blender scene value for the indirect clamp. The effective L1 limit is three times this value; zero disables the clamp."
+					"default": 0,
+					"description": "The indirect clamp. Three times this value is the largest channel sum that one contribution to the incident light over pi keeps; zero, the default, turns the clamp off. The contribution excludes the receiving surface's colour, so a nonzero value cuts differently from the same value in Blender."
 				},
 				"seed": {
 					"type": "integer",

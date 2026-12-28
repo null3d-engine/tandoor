@@ -632,8 +632,14 @@ pub struct Settings {
     /// depth above zero is the full-look mode. The default is true.
     #[serde(default = "truth")]
     pub specular_transport: bool,
-    /// The indirect clamp. Zero means no clamp.
-    #[serde(default = "default_clamp")]
+    /// The indirect clamp, a third of the largest channel sum that one
+    /// contribution to a texel's incident light over pi keeps.
+    ///
+    /// It limits the light samples, lamp hits and emission that a path collects
+    /// after its first leg, and the light samples at the first surface it
+    /// meets. A clamp darkens the page, so the default is zero, which turns it
+    /// off.
+    #[serde(default)]
     pub indirect_clamp: f32,
     /// The sampling seed.
     #[serde(default = "default_seed")]
@@ -693,7 +699,7 @@ impl Default for Settings {
             diffuse_bounces: default_diffuse_bounces(),
             glossy_bounces: default_glossy_bounces(),
             specular_transport: truth(),
-            indirect_clamp: default_clamp(),
+            indirect_clamp: 0.0,
             seed: default_seed(),
             gain: one(),
             denoise: false,
@@ -1204,10 +1210,6 @@ fn default_diffuse_bounces() -> u32 {
 
 fn default_glossy_bounces() -> u32 {
     0
-}
-
-fn default_clamp() -> f32 {
-    1.0
 }
 
 fn default_seed() -> u32 {

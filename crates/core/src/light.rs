@@ -543,8 +543,8 @@ pub fn has_emitter_mis(light: &LightRecord) -> bool {
 
 pub use crate::light_tree::{LightTree, LightTreeEmitter, LightTreeNode, LightTreeSample};
 
-/// The Cycles indirect clamp: scale the whole colour when its summed magnitude
-/// passes the limit, so the hue stays.
+/// The indirect clamp: scale the whole colour when its summed magnitude passes
+/// the limit, so the hue stays.
 pub fn clamp_indirect(value: [f32; 3], limit: f32) -> [f32; 3] {
     if limit <= 0.0 {
         return value;
@@ -559,10 +559,12 @@ pub fn clamp_indirect(value: [f32; 3], limit: f32) -> [f32; 3] {
 
 /// The effective indirect-clamp limit for a bake description's value.
 ///
-/// A description carries the Blender scene's clamp value. Cycles applies one
-/// times-three conversion to it before it clamps, so the effective L1 limit is
-/// three times the description's value. Zero stays zero and disables the
-/// clamp.
+/// A description carries the value on the scale of a Blender scene's setting:
+/// the average of the three channels. The limit on their sum is three times
+/// that. The kernel applies it to the incident light over pi, without the
+/// receiver's colour, while Blender applies it after that colour, so the same
+/// value cuts more here the darker the receiver is. Zero stays zero and
+/// disables the clamp.
 pub fn effective_clamp(clamp: f32) -> f32 {
     clamp * 3.0
 }
