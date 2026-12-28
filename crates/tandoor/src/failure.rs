@@ -433,7 +433,6 @@ mod tests {
             ),
             (BakeError::InvalidSize { field: "a size" }, "invalid_option"),
             (BakeError::NoDirectionSpec, "no_direction"),
-            (BakeError::NoLights { page: text("hall") }, "no_lights"),
             (BakeError::MissingFootprintDistance, "gpu_failed"),
             (BakeError::NoAdapter, "no_adapter"),
             (
@@ -468,6 +467,7 @@ mod tests {
                 "invalid_option",
                 None,
             ),
+            (BakeError::NoLights { page: page() }, "no_lights", None),
             (
                 BakeError::PageHasNoLights { page: page() },
                 "no_lights",
