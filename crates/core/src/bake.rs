@@ -12,6 +12,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::names::did_you_mean;
+
 /// The schema version this crate reads and writes.
 pub const SCHEMA_VERSION: u32 = 0;
 
@@ -29,8 +31,11 @@ pub const FOOTPRINT_HITS_PER_BOUNCE: u64 = 17;
 pub const MAX_FOOTPRINT_HITS_PER_TEXEL: u64 = u32::MAX as u64;
 
 /// A bake description, as JSON beside the scene.
+///
+/// Every object in it refuses an unknown member, so a misspelt name is a named
+/// error and never a silent default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BakeDescription {
     /// The document's schema version. This crate reads version 0.
     pub schema_version: u32,
@@ -181,7 +186,7 @@ where
 
 /// A light, with Blender-equivalent values so a Cycles bake can be reproduced.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Light {
     /// The light's name, unique in the document.
     pub name: String,
@@ -272,6 +277,7 @@ pub fn spot_cosines(spot_size_deg: f32, spot_blend: f32) -> (f32, f32) {
 
 /// A group of lights that share a mode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LightGroup {
     /// The group's name.
     pub name: String,
@@ -346,7 +352,7 @@ impl PageLights<'_> {
 
 /// The lights that build the direction map.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DirectionSpec {
     /// The light names that take part, in a stable order. An empty list uses
     /// the page's selected rig.
@@ -714,10 +720,12 @@ pub enum BakeError {
         path: String,
         source: std::io::Error,
     },
-    #[error("could not parse {path}: {source}")]
+    #[error("could not parse {path}: {source}{hint}")]
     Parse {
         path: String,
         source: serde_json::Error,
+        /// The nearest accepted name, when the fault is a misspelt one.
+        hint: String,
     },
     #[error("invalid bake description: {0}")]
     Invalid(String),
@@ -735,6 +743,7 @@ impl BakeDescription {
         })?;
         let value: Self = serde_json::from_str(&text).map_err(|source| BakeError::Parse {
             path: path.display().to_string(),
+            hint: misspelling_hint(&source.to_string()),
             source,
         })?;
         value.validate()?;
@@ -851,14 +860,20 @@ impl BakeDescription {
                 problems.push(format!("page {} has an empty light group name", page.name));
             } else if self.group_mode(name).is_none() {
                 problems.push(format!(
-                    "page {} names group {name}, which is not declared",
-                    page.name
+                    "page {} names group {name}, which is not declared{}",
+                    page.name,
+                    self.group_hint(name)
                 ));
             } else if !named.insert(name.as_str()) {
                 problems.push(format!("page {} names group {name} twice", page.name));
             }
         }
         Some(named)
+    }
+
+    /// The declared group nearest to an undeclared name, as a message's end.
+    fn group_hint(&self, name: &str) -> String {
+        did_you_mean(name, self.groups.iter().map(|group| group.name.as_str()))
     }
 
     /// Collect the problems in a light's group reference and mode.
@@ -872,8 +887,9 @@ impl BakeDescription {
         }
         let Some(group_mode) = self.group_mode(group) else {
             problems.push(format!(
-                "light {} names group {group}, which is not declared",
-                light.name
+                "light {} names group {group}, which is not declared{}",
+                light.name,
+                self.group_hint(group)
             ));
             return;
         };
@@ -927,9 +943,12 @@ impl BakeDescription {
             }
         }
 
+        let mut page_names = BTreeSet::new();
         for page in &self.pages {
             if page.name.trim().is_empty() {
                 problems.push("a page has no name".to_owned());
+            } else if !page_names.insert(page.name.as_str()) {
+                problems.push(format!("page name {} is repeated", page.name));
             }
             if page.width == 0 || page.height == 0 {
                 problems.push(format!("page {} has a zero side", page.name));
@@ -1088,7 +1107,8 @@ impl BakeDescription {
                     problems.push("direction has an empty light name".to_owned());
                 } else if !names.contains(name.as_str()) {
                     problems.push(format!(
-                        "direction names light {name}, which is not declared"
+                        "direction names light {name}, which is not declared{}",
+                        did_you_mean(name, names.iter().copied())
                     ));
                 } else if !direction_names.insert(name.as_str()) {
                     problems.push(format!("direction names light {name} twice"));
@@ -1168,6 +1188,21 @@ impl BakeDescription {
             Err(BakeError::Invalid(problems.join("; ")))
         }
     }
+}
+
+/// The nearest accepted name for the unknown field or variant that a JSON
+/// error names.
+///
+/// serde quotes the unknown name first and the accepted names after it.
+fn misspelling_hint(message: &str) -> String {
+    if !(message.starts_with("unknown field") || message.starts_with("unknown variant")) {
+        return String::new();
+    }
+    let mut quoted = message.split('`').skip(1).step_by(2);
+    let Some(name) = quoted.next() else {
+        return String::new();
+    };
+    did_you_mean(name, quoted)
 }
 
 fn one() -> f32 {

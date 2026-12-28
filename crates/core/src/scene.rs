@@ -6,7 +6,7 @@
 //! module does that flattening once.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use glam::{Mat3, Mat4, Quat, Vec3};
 use gltf::scene::Transform;
@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::bake::Page;
+use crate::names;
 use crate::parallel::{for_each_chunk_mut, worker_count};
 use crate::texture::{
     MaterialTextureRef, TextureFilter, TextureImage, TextureTransform, UvDerivatives, WrapMode,
@@ -487,19 +488,23 @@ pub enum SceneError {
     NoPositions { mesh: String },
     #[error("target {name} is not a node in the glTF")]
     MissingTarget { name: String },
+    #[error("{}", join_problems(names))]
+    UnknownNames { names: Vec<UnknownName> },
     #[error("target {name} has no TEXCOORD_{uv_set} light-map coordinates")]
     MissingLightUv { name: String, uv_set: u32 },
     #[error("the glTF has no material for primitive {mesh}")]
     NoMaterial { mesh: String },
     #[error(
-        "material {material} ({name}) reads texture coordinate set {uv_set} in its {texture} texture, which the light map uses; first triangle {triangle}"
+        "material {material} ({name}) reads texture coordinate set {uv_set} in its {texture} texture, which the light map of {} uses",
+        names::list(nodes)
     )]
     TextureUvSet {
         material: u32,
         name: String,
         texture: TextureKind,
         uv_set: u32,
-        triangle: u32,
+        /// The target nodes that use the material.
+        nodes: Vec<String>,
     },
     #[error(
         "material {material} ({name}) reads texture coordinate set {uv_set} in its {texture} texture; the bake samples material textures at set 0"
@@ -510,10 +515,8 @@ pub enum SceneError {
         texture: TextureKind,
         uv_set: u32,
     },
-    #[error(
-        "mesh {mesh} reads texture set 0 through material {material}, but it has no TEXCOORD_0"
-    )]
-    MissingMaterialUv { mesh: String, material: u32 },
+    #[error("mesh {mesh} reads texture set 0 through material {name}, but it has no TEXCOORD_0")]
+    MissingMaterialUv { mesh: String, name: String },
     #[error("image {name} has a zero dimension: {width} by {height}")]
     ZeroSizeImage {
         name: String,
@@ -538,6 +541,179 @@ pub enum SceneError {
     MissingTexture { name: String, index: usize },
 }
 
+/// What a bake description uses a name for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameRole {
+    Target,
+    Blocker,
+    NoShadowCast,
+    Material,
+}
+
+impl NameRole {
+    /// The description's own words for the entry that holds the name.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Target => "target",
+            Self::Blocker => "blocker",
+            Self::NoShadowCast => "noShadowCast entry",
+            Self::Material => "material override",
+        }
+    }
+}
+
+/// A name in a bake description that the glTF does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownName {
+    pub role: NameRole,
+    pub name: String,
+    /// The page that uses the name. A material override belongs to no page.
+    pub page: Option<String>,
+    /// The closest name in the glTF, when the unknown one looks like a typo.
+    pub nearest: Option<String>,
+}
+
+impl std::fmt::Display for UnknownName {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} {}", self.role.label(), self.name)?;
+        if let Some(page) = &self.page {
+            write!(formatter, " of page {page}")?;
+        }
+        write!(
+            formatter,
+            " is not a {} in the glTF",
+            if self.role == NameRole::Material {
+                "material"
+            } else {
+                "mesh node"
+            }
+        )
+    }
+}
+
+fn join_problems(names: &[UnknownName]) -> String {
+    names
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// A parsed glTF file and its buffers, before any page flattens it.
+///
+/// One source serves every page of a description, so the file is read once.
+pub struct SceneSource {
+    path: PathBuf,
+    pub(crate) document: gltf::Document,
+    pub(crate) buffers: Vec<gltf::buffer::Data>,
+}
+
+impl SceneSource {
+    /// Parse a glTF or GLB file and read its buffers.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, SceneError> {
+        let path = path.as_ref();
+        let error = |source| SceneError::Gltf {
+            path: path.display().to_string(),
+            source,
+        };
+        let gltf::Gltf { document, blob } = gltf::Gltf::open(path).map_err(error)?;
+        let buffers =
+            gltf::import_buffers(&document, Some(gltf_base(path)), blob).map_err(error)?;
+        if document.scenes().next().is_none() {
+            return Err(SceneError::NoScene);
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            document,
+            buffers,
+        })
+    }
+
+    /// Each node of the default scene with its world matrix, in file order.
+    ///
+    /// A glTF can hold nodes that no scene, or only another scene, places.
+    /// They have no position in the baked world and are left out.
+    pub(crate) fn placements(&self) -> impl Iterator<Item = (gltf::Node<'_>, Mat4)> {
+        let mut world: HashMap<usize, Mat4> = HashMap::new();
+        let scene = self
+            .document
+            .default_scene()
+            .or_else(|| self.document.scenes().next());
+        for node in scene.iter().flat_map(|scene| scene.nodes()) {
+            visit(&node, Mat4::IDENTITY, &mut world);
+        }
+        self.document
+            .nodes()
+            .filter_map(move |node| world.get(&node.index()).map(|matrix| (node, *matrix)))
+    }
+
+    /// Refuse the names that a description uses and the glTF does not hold.
+    ///
+    /// Every unknown name of the given pages and of the material overrides is
+    /// in one error, so one run reports every typo.
+    pub fn check_names(
+        &self,
+        pages: &[Page],
+        material_overrides: &BTreeMap<String, crate::bake::MaterialOverride>,
+    ) -> Result<(), SceneError> {
+        let nodes: Vec<String> = self
+            .placements()
+            .filter(|(node, _)| node.mesh().is_some())
+            .map(|(node, _)| node_name(&node))
+            .collect();
+        let materials: Vec<&str> = self
+            .document
+            .materials()
+            .map(|material| material_name(&material))
+            .collect();
+        let unknown = |role, name: &str, page: Option<&Page>, known: &[&str]| {
+            (!known.contains(&name)).then(|| UnknownName {
+                role,
+                name: name.to_owned(),
+                page: page.map(|page| page.name.clone()),
+                nearest: names::nearest(name, known.iter().copied()).map(str::to_owned),
+            })
+        };
+        let nodes: Vec<&str> = nodes.iter().map(String::as_str).collect();
+        let mut problems = Vec::new();
+        for page in pages {
+            for (role, listed) in [
+                (NameRole::Target, &page.targets),
+                (NameRole::Blocker, &page.blockers),
+                (NameRole::NoShadowCast, &page.no_shadow_cast),
+            ] {
+                problems.extend(
+                    listed
+                        .iter()
+                        .filter_map(|name| unknown(role, name, Some(page), &nodes)),
+                );
+            }
+        }
+        problems.extend(
+            material_overrides
+                .keys()
+                .filter_map(|name| unknown(NameRole::Material, name, None, &materials)),
+        );
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(SceneError::UnknownNames { names: problems })
+        }
+    }
+}
+
+/// The name a description uses for a glTF node.
+pub(crate) fn node_name(node: &gltf::Node<'_>) -> String {
+    node.name()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("mesh-{}", node.index()))
+}
+
+/// The name a description uses for a glTF material.
+fn material_name<'a>(material: &gltf::Material<'a>) -> &'a str {
+    material.name().unwrap_or("material")
+}
+
 impl Scene {
     /// Read a glTF, flatten its nodes, and check it against one page.
     ///
@@ -554,34 +730,41 @@ impl Scene {
         page: &Page,
         material_overrides: &BTreeMap<String, crate::bake::MaterialOverride>,
     ) -> Result<Self, SceneError> {
-        let workers = worker_count().min(IMAGE_DECODE_WORKERS);
-        Self::load_with_materials_workers(path, page, material_overrides, workers)
+        Self::from_source(&SceneSource::open(path)?, page, material_overrides)
     }
 
-    /// Read a glTF and apply overrides, decoding referenced images with the
-    /// given pool size.
-    fn load_with_materials_workers(
-        path: impl AsRef<Path>,
+    /// Flatten a parsed glTF for one page and apply the material overrides.
+    pub fn from_source(
+        source: &SceneSource,
+        page: &Page,
+        material_overrides: &BTreeMap<String, crate::bake::MaterialOverride>,
+    ) -> Result<Self, SceneError> {
+        let workers = worker_count().min(IMAGE_DECODE_WORKERS);
+        Self::from_source_workers(source, page, material_overrides, workers)
+    }
+
+    /// Flatten a parsed glTF, decoding referenced images with the given pool
+    /// size.
+    fn from_source_workers(
+        source: &SceneSource,
         page: &Page,
         material_overrides: &BTreeMap<String, crate::bake::MaterialOverride>,
         workers: usize,
     ) -> Result<Self, SceneError> {
-        let path = path.as_ref();
+        let SceneSource {
+            path,
+            document,
+            buffers,
+        } = source;
         let base = gltf_base(path);
-        let error = |source| SceneError::Gltf {
-            path: path.display().to_string(),
-            source,
-        };
-        let gltf::Gltf { document, blob } = gltf::Gltf::open(path).map_err(error)?;
-        let buffers = gltf::import_buffers(&document, Some(base), blob).map_err(error)?;
 
         // Only the images that a sampled slot reads are decoded into the scene.
         // Normal and occlusion images stay out: the bake keeps geometric
         // normals and never samples an occlusion slot, so they would cost
         // memory and nothing else.
-        let referenced = referenced_image_indices(&document, page.filter)?;
+        let referenced = referenced_image_indices(document, page.filter)?;
         let mut image_data =
-            decode_referenced_images(path, base, &document, &buffers, &referenced, workers);
+            decode_referenced_images(path, base, document, buffers, &referenced, workers);
         let mut images = Vec::new();
         let mut image_layers: HashMap<usize, u32> = HashMap::new();
         let mut materials = Vec::with_capacity(document.materials().len());
@@ -618,7 +801,7 @@ impl Scene {
                         })
                         .unwrap_or(default)
                 };
-            let material_name = material.name().unwrap_or("material");
+            let material_name = material_name(&material);
 
             let specular_ext = extension_obj("KHR_materials_specular");
             let specular_factor = field_f32(specular_ext, "specularFactor", 1.0);
@@ -678,9 +861,9 @@ impl Scene {
                 1.0,
             );
             let mut resolved_textures =
-                resolve_material_textures(&material, &document, material_name, page.filter)?;
+                resolve_material_textures(&material, document, material_name, page.filter)?;
             materials.push(Material {
-                name: material.name().unwrap_or("material").to_owned(),
+                name: material_name.to_owned(),
                 base_color: pbr.base_color_factor()[..3]
                     .try_into()
                     .expect("three channels"),
@@ -832,34 +1015,16 @@ impl Scene {
         let blockers: HashSet<&str> = page.blockers.iter().map(String::as_str).collect();
         let no_shadow: HashSet<&str> = page.no_shadow_cast.iter().map(String::as_str).collect();
 
-        let scene = document
-            .default_scene()
-            .or_else(|| document.scenes().next())
-            .ok_or(SceneError::NoScene)?;
-
-        let mut world: HashMap<usize, Mat4> = HashMap::new();
-        for node in scene.nodes() {
-            visit(&node, Mat4::IDENTITY, &mut world);
-        }
-
         let mut meshes = Vec::new();
         let mut triangle_count = 0_u64;
         let mut found_targets = HashSet::new();
-        let mut target_material_triangle: BTreeMap<usize, u32> = BTreeMap::new();
+        let mut target_materials: BTreeMap<usize, Vec<String>> = BTreeMap::new();
 
-        for node in document.nodes() {
+        for (node, matrix) in source.placements() {
             let Some(mesh) = node.mesh() else {
                 continue;
             };
-            // A glTF can hold nodes that no scene, or only another scene,
-            // places. They have no position in the baked world.
-            let Some(&matrix) = world.get(&node.index()) else {
-                continue;
-            };
-            let name = node
-                .name()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("mesh-{}", node.index()));
+            let name = node_name(&node);
             let is_target = targets.contains(name.as_str());
             let is_blocker = blockers.contains(name.as_str());
             if is_target {
@@ -928,9 +1093,10 @@ impl Scene {
                 };
 
                 if is_target {
-                    target_material_triangle
-                        .entry(material)
-                        .or_insert(triangle_count as u32);
+                    let nodes = target_materials.entry(material).or_default();
+                    if nodes.last() != Some(&name) {
+                        nodes.push(name.clone());
+                    }
                 }
 
                 let mesh_name = if primitive_index == 0 {
@@ -963,7 +1129,7 @@ impl Scene {
             }
         }
 
-        for (material, triangle) in target_material_triangle {
+        for (material, nodes) in target_materials {
             for texture in &material_textures[material] {
                 if texture.uv_set == page.uv_set {
                     return Err(SceneError::TextureUvSet {
@@ -971,7 +1137,7 @@ impl Scene {
                         name: materials[material].name.clone(),
                         texture: texture.kind.clone(),
                         uv_set: texture.uv_set,
-                        triangle,
+                        nodes,
                     });
                 }
             }
@@ -993,7 +1159,7 @@ impl Scene {
                 if mesh.material_uvs.is_empty() {
                     return Err(SceneError::MissingMaterialUv {
                         mesh: mesh.name.clone(),
-                        material: mesh.material as u32,
+                        name: material.name.clone(),
                     });
                 }
             }
@@ -1113,7 +1279,7 @@ fn referenced_image_indices(
     let mut seen = HashSet::new();
     let mut indices = Vec::new();
     for material in document.materials() {
-        let material_name = material.name().unwrap_or("material");
+        let material_name = material_name(&material);
         let slots = resolve_material_textures(&material, document, material_name, page_filter)?;
         for texture in slots.slots().into_iter().flatten() {
             let index = texture.image.index();
@@ -2192,10 +2358,52 @@ mod tests {
             } => {
                 assert_eq!(*uv_set, 0);
                 assert_eq!(texture, &TextureKind::BaseColor);
-                assert!(error.to_string().contains("first triangle"));
+                assert!(error.to_string().ends_with("the light map of floor uses"));
             }
             other => panic!("expected a texture UV set conflict, got {other:?}"),
         }
+    }
+
+    /// The first page of the analytic description, with its names replaced.
+    fn named_page(targets: &[&str], blockers: &[&str], no_shadow: &[&str]) -> Page {
+        let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        let bake =
+            BakeDescription::load(analytic_dir().join("analytic.bake.json")).expect("the bake");
+        let mut page = bake.pages[0].clone();
+        page.targets = owned(targets);
+        page.blockers = owned(blockers);
+        page.no_shadow_cast = owned(no_shadow);
+        page
+    }
+
+    #[test]
+    fn every_unknown_name_is_in_one_error() {
+        let source = SceneSource::open(analytic_dir().join("analytic.gltf")).expect("the source");
+        source
+            .check_names(
+                &[named_page(&["floor"], &[], &["floor"])],
+                &BTreeMap::from([("white".to_owned(), Default::default())]),
+            )
+            .expect("every name is in the glTF");
+
+        let error = source
+            .check_names(
+                &[named_page(&["flor"], &["pillar"], &["Floor"])],
+                &BTreeMap::from([("whit".to_owned(), Default::default())]),
+            )
+            .expect_err("no name is in the glTF");
+        assert_eq!(
+            error.to_string(),
+            "target flor of page analytic is not a mesh node in the glTF; \
+             blocker pillar of page analytic is not a mesh node in the glTF; \
+             noShadowCast entry Floor of page analytic is not a mesh node in the glTF; \
+             material override whit is not a material in the glTF"
+        );
+        let SceneError::UnknownNames { names } = error else {
+            panic!("expected the unknown names, got {error:?}");
+        };
+        let nearest: Vec<_> = names.iter().map(|name| name.nearest.as_deref()).collect();
+        assert_eq!(nearest, [Some("floor"), None, Some("floor"), Some("white")]);
     }
 
     #[test]
@@ -2362,8 +2570,8 @@ mod tests {
             .collect::<Vec<_>>();
 
         for workers in [1, 4] {
-            let scene = Scene::load_with_materials_workers(
-                dir.join("scene.gltf"),
+            let scene = Scene::from_source_workers(
+                &SceneSource::open(dir.join("scene.gltf")).expect("the source"),
                 &page,
                 &BTreeMap::new(),
                 workers,

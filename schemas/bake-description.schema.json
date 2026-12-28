@@ -73,6 +73,7 @@
 			"description": "Source hashes that a pipeline records and checks."
 		}
 	},
+	"additionalProperties": false,
 	"$defs": {
 		"page": {
 			"type": "object",
@@ -290,7 +291,7 @@
 					"maxItems": 2
 				}
 			},
-			"additionalProperties": true
+			"additionalProperties": false
 		},
 		"group": {
 			"type": "object",
@@ -310,7 +311,7 @@
 					]
 				}
 			},
-			"additionalProperties": true
+			"additionalProperties": false
 		},
 		"direction": {
 			"type": "object",
@@ -341,7 +342,7 @@
 					"description": "True when each light's range cuts its effect off in the direction pass. False reads every light as unbounded."
 				}
 			},
-			"additionalProperties": true
+			"additionalProperties": false
 		},
 		"materialOverride": {
 			"type": "object",
