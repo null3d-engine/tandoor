@@ -90,7 +90,7 @@ DESCRIPTION = ROOT / "fixtures" / "demo" / "demo-room.bake.json"
 TANDOOR = ROOT / "target" / "release" / "tandoor"
 CYCLES_SCRIPT = ROOT / "scripts" / "visuals" / "bake_cycles.py"
 OUTPUT = ROOT / "out" / "visuals"
-MEASUREMENTS = ROOT / "scripts" / "visuals" / "tandoor-vs-cycles.measurements.json"
+MEASUREMENTS = ROOT / common.COMPARE_RECORD
 GENERATED_BY = "scripts/visuals/tandoor_vs_cycles.py"
 
 

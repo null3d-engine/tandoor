@@ -248,6 +248,10 @@ python3 scripts/visuals/benchmark_demo.py --update --samples 64 \
 	--description fixtures/demo/demo-room-4096.bake.json
 ```
 
+A row joins the file only when the machine, the build, the commit and the
+working tree are the same as for the rows in it. The two record files that these
+commands write do not count as a change of the tree; every other file does.
+
 The Blender comparison has its own command:
 
 ```sh

@@ -73,7 +73,7 @@ DEFAULT_SCENE = ROOT / "fixtures" / "demo" / "demo-room.glb"
 DEFAULT_DESCRIPTION = ROOT / "fixtures" / "demo" / "demo-room.bake.json"
 DEFAULT_TANDOOR = ROOT / "target" / "release" / "tandoor"
 DEFAULT_OUT = ROOT / "out" / "visuals" / "benchmark-demo"
-DEFAULT_OUTPUT = ROOT / "scripts" / "visuals" / "benchmark_measurements.json"
+DEFAULT_OUTPUT = ROOT / common.BENCHMARK_RECORD
 GENERATED_BY = "scripts/visuals/benchmark_demo.py"
 
 

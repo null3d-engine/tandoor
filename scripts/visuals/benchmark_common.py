@@ -65,6 +65,11 @@ TRACE_LINE = re.compile(
     r"trace:\s+(\d+)\s+rays in\s+([0-9.]+)\s+s,\s+wall\s+([0-9.]+)\s+s"
 )
 
+# The files that the benchmark tools write, relative to the repository root.
+BENCHMARK_RECORD = "scripts/visuals/benchmark_measurements.json"
+COMPARE_RECORD = "scripts/visuals/tandoor-vs-cycles.measurements.json"
+RECORD_FILES = (BENCHMARK_RECORD, COMPARE_RECORD)
+
 # The bake settings that a record states beside the page.
 SETTING_KEYS = (
     "samples",
@@ -167,11 +172,26 @@ def machine_info() -> Dict[str, object]:
 
 
 def git_state(root: Path = ROOT) -> Dict[str, object]:
-    """Read the commit and working-tree state."""
+    """Read the commit and working-tree state.
+
+    The two record files are left out. The tools write them and measure nothing
+    from them, so a written row must not make the next run's tree look changed.
+    """
     commit = command_output(["git", "-C", str(root), "rev-parse", "HEAD"])
     if not commit:
         raise MeasureError(f"cannot read the git commit at {root}")
-    status = command_output(["git", "-C", str(root), "status", "--porcelain"])
+    status = command_output(
+        [
+            "git",
+            "-C",
+            str(root),
+            "status",
+            "--porcelain",
+            "--",
+            ":/",
+            *(f":(top,exclude){name}" for name in RECORD_FILES),
+        ]
+    )
     dirty = bool(status)
     return {
         "commit": {
@@ -2800,8 +2820,67 @@ def self_test() -> None:
     affected_during = dict(during, load1Max=5.5, loadAffected=True)
     record = build_gate_record(before, decision, affected_during, before)
     assert record["passed"] is False and record["loadAffected"] is True
+    self_test_git_state()
     self_test_runner()
     print("benchmark_common self-test passed")
+
+
+def self_test_git_state() -> None:
+    """A tool's own record leaves the tree clean, and any other change does not."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+
+        def git(*args: str) -> None:
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    *args,
+                ],
+                cwd=root,
+                check=True,
+                capture_output=True,
+            )
+
+        source = "crates/gpu/src/trace.wgsl"
+        for name in (*RECORD_FILES, source, "scripts/visuals/tool.py"):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("one\n", encoding="utf-8")
+        git("init", "-q")
+        git("add", "-A")
+        git("commit", "-q", "-m", "start")
+        clean = git_state(root)
+        assert clean["tree"] == {"state": "clean", "dirty": False}, clean
+
+        for name in RECORD_FILES:
+            (root / name).write_text("two\n", encoding="utf-8")
+        assert git_state(root) == clean, "a written record changed the tree"
+        git("add", "-A")
+        assert git_state(root) == clean, "a staged record changed the tree"
+
+        for name in (
+            source,
+            "scripts/visuals/tool.py",
+            "scripts/visuals/new.measurements.json",
+        ):
+            path = root / name
+            before = path.read_text(encoding="utf-8") if path.is_file() else None
+            path.write_text("changed\n", encoding="utf-8")
+            assert git_state(root)["tree"]["dirty"], f"{name} was not noticed"
+            if before is None:
+                path.unlink()
+            else:
+                path.write_text(before, encoding="utf-8")
+        git("mv", source, "crates/gpu/src/moved.wgsl")
+        assert git_state(root)["tree"]["dirty"], "a moved source was not noticed"
 
 
 def self_test_runner() -> None:
