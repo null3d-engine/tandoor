@@ -664,7 +664,7 @@ impl Scene {
             let iridescence_ext = extension_obj("KHR_materials_iridescence");
             let (thin_film_thickness, thin_film_ior) = if let Some(ext) = iridescence_ext {
                 let factor = field_f32(Some(ext), "iridescenceFactor", 0.0);
-                let thickness = field_f32(Some(ext), "iridescenceThickness", 400.0);
+                let thickness = field_f32(Some(ext), "iridescenceThicknessMaximum", 400.0);
                 (
                     if factor > 1e-5 { thickness } else { 0.0 },
                     field_f32(Some(ext), "iridescenceIor", 1.3),
@@ -851,7 +851,11 @@ impl Scene {
             let Some(mesh) = node.mesh() else {
                 continue;
             };
-            let matrix = world.get(&node.index()).copied().unwrap_or(Mat4::IDENTITY);
+            // A glTF can hold nodes that no scene, or only another scene,
+            // places. They have no position in the baked world.
+            let Some(&matrix) = world.get(&node.index()) else {
+                continue;
+            };
             let name = node
                 .name()
                 .map(str::to_owned)
@@ -879,6 +883,9 @@ impl Scene {
                     .read_indices()
                     .map(|values| values.into_u32().collect())
                     .unwrap_or_else(|| (0..positions.len() as u32).collect());
+                let Some(indices) = triangle_list(primitive.mode(), indices) else {
+                    continue;
+                };
 
                 let normals: Vec<[f32; 3]> = match reader.read_normals() {
                     Some(values) => {
@@ -1045,6 +1052,34 @@ fn local_matrix(transform: Transform) -> Mat4 {
             Vec3::from_array(translation),
         ),
     }
+}
+
+/// The primitive's triangles as one list, or None for points and lines, which
+/// have no surface.
+fn triangle_list(mode: gltf::mesh::Mode, indices: Vec<u32>) -> Option<Vec<u32>> {
+    use gltf::mesh::Mode;
+    Some(match mode {
+        Mode::Triangles => indices,
+        // Every second triangle of a strip has the opposite winding.
+        Mode::TriangleStrip => indices
+            .windows(3)
+            .enumerate()
+            .flat_map(|(index, corner)| {
+                if index % 2 == 0 {
+                    [corner[0], corner[1], corner[2]]
+                } else {
+                    [corner[0], corner[2], corner[1]]
+                }
+            })
+            .collect(),
+        Mode::TriangleFan => indices
+            .get(1..)
+            .unwrap_or_default()
+            .windows(2)
+            .flat_map(|edge| [edge[0], edge[1], indices[0]])
+            .collect(),
+        Mode::Points | Mode::Lines | Mode::LineLoop | Mode::LineStrip => return None,
+    })
 }
 
 fn compute_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
@@ -2164,6 +2199,55 @@ mod tests {
     }
 
     #[test]
+    fn a_node_outside_the_default_scene_is_not_traced() {
+        let (dir, result) = texture_scene(1, |value| {
+            value["nodes"] = serde_json::json!([
+                { "name": "floor", "mesh": 0 },
+                { "name": "spare", "mesh": 0 }
+            ]);
+        });
+        let scene = result.expect("scene");
+        assert_eq!(scene.meshes.len(), 1);
+        assert_eq!(scene.meshes[0].name, "floor");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strips_and_fans_become_triangles_and_lines_have_no_surface() {
+        use gltf::mesh::Mode;
+        let indices = vec![0, 1, 2, 3, 4];
+        assert_eq!(
+            triangle_list(Mode::TriangleStrip, indices.clone()),
+            Some(vec![0, 1, 2, 1, 3, 2, 2, 3, 4])
+        );
+        assert_eq!(
+            triangle_list(Mode::TriangleFan, indices.clone()),
+            Some(vec![1, 2, 0, 2, 3, 0, 3, 4, 0])
+        );
+        assert_eq!(
+            triangle_list(Mode::TriangleFan, Vec::new()),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            triangle_list(Mode::Triangles, indices.clone()),
+            Some(indices.clone())
+        );
+        for mode in [Mode::Points, Mode::Lines, Mode::LineLoop, Mode::LineStrip] {
+            assert_eq!(triangle_list(mode, indices.clone()), None);
+        }
+
+        let (dir, result) = texture_scene(1, |value| {
+            value["meshes"][0]["primitives"][0]["mode"] = serde_json::json!(5);
+        });
+        let scene = result.expect("scene");
+        assert_eq!(
+            scene.triangle_count, 4,
+            "six strip indices hold four triangles"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_material_texture_loads_its_transform_and_wrap() {
         let (dir, result) = texture_scene(1, |value| {
             value["samplers"] = serde_json::json!([{ "wrapS": 33071, "wrapT": 33648 }]);
@@ -2708,7 +2792,7 @@ mod tests {
                 },
                 "KHR_materials_iridescence": {
                     "iridescenceFactor": 1.0,
-                    "iridescenceThickness": 350.0,
+                    "iridescenceThicknessMaximum": 350.0,
                     "iridescenceIor": 1.4
                 },
                 "KHR_materials_emissive_strength": { "emissiveStrength": 3.0 }
