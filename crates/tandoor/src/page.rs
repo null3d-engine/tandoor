@@ -61,15 +61,15 @@ pub(crate) fn resolve_name(description: &BakeDescription, name: &str) -> Result<
     if let Some(index) = description.pages.iter().position(|page| page.name == name) {
         return Ok(index);
     }
-    let names = description
+    let names: Vec<&str> = description
         .pages
         .iter()
         .map(|page| page.name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect();
     Err(BakeError::PageNotFound {
         name: name.to_owned(),
-        names,
+        nearest: tandoor_core::names::nearest(name, names.iter().copied()).map(str::to_owned),
+        names: names.join(", "),
     })
 }
 

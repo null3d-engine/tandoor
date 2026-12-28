@@ -641,6 +641,101 @@ fn the_schema_closes_the_scene_object() {
     );
 }
 
+/// The parse error of a description with one member of the document changed.
+fn parse_error(tag: &str, edit: impl FnOnce(&mut serde_json::Value)) -> String {
+    let mut document = serde_json::to_value(minimal()).expect("the description as JSON");
+    document["groups"] = serde_json::json!([{ "name": "room", "mode": "indirect" }]);
+    document["direction"] = serde_json::json!({ "lights": ["key"] });
+    edit(&mut document);
+    let path = temp_path(tag);
+    std::fs::write(&path, document.to_string()).expect("write the description");
+    let error = BakeDescription::load(&path).expect_err("a misspelt member must not pass");
+    let _ = std::fs::remove_file(&path);
+    assert!(matches!(error, BakeError::Parse { .. }), "{error:?}");
+    error.to_string()
+}
+
+#[test]
+fn every_object_names_its_misspelt_field_and_the_nearest_one() {
+    /// Rename one member of an object and keep its value.
+    fn rename(object: &mut serde_json::Value, from: &str, to: &str) {
+        let members = object.as_object_mut().expect("an object");
+        let value = members.remove(from).expect("the member");
+        members.insert(to.to_owned(), value);
+    }
+    type Pick = fn(&mut serde_json::Value) -> &mut serde_json::Value;
+    let cases: [(Pick, &str, &str); 5] = [
+        (|document| document, "settings", "setings"),
+        (|document| &mut document["lights"][0], "watts", "wats"),
+        (|document| &mut document["groups"][0], "mode", "mod"),
+        (|document| &mut document["direction"], "lights", "light"),
+        (|document| &mut document["pages"][0], "targets", "target"),
+    ];
+    for (pick, name, typo) in cases {
+        let error = parse_error(typo, |document| rename(pick(document), name, typo));
+        assert!(
+            error.contains(&format!("unknown field `{typo}`"))
+                && error.ends_with(&format!("(did you mean {name}?)")),
+            "{typo}: {error}"
+        );
+    }
+
+    let error = parse_error("variant", |document| {
+        document["lights"][0]["kind"] = serde_json::json!("spott");
+    });
+    assert!(error.ends_with("(did you mean spot?)"), "{error}");
+    let error = parse_error("type", |document| {
+        document["lights"][0]["watts"] = serde_json::json!("bright");
+    });
+    assert!(!error.contains("did you mean"), "{error}");
+}
+
+#[test]
+fn the_schema_closes_every_object() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/bake-description.schema.json");
+    let text = std::fs::read_to_string(path).expect("the schema file");
+    let schema: serde_json::Value = serde_json::from_str(&text).expect("the schema JSON");
+    let closed = serde_json::json!(false);
+    assert_eq!(schema["additionalProperties"], closed);
+    for (name, object) in schema["$defs"].as_object().expect("the definitions") {
+        if object.get("properties").is_some() {
+            assert_eq!(object["additionalProperties"], closed, "{name}");
+        }
+    }
+}
+
+#[test]
+fn an_undeclared_name_suggests_the_declared_one() {
+    let mut value = minimal();
+    value.groups = vec![LightGroup {
+        name: "room".to_owned(),
+        mode: LightMode::Indirect,
+    }];
+    value.pages[0].light_groups = vec!["rom".to_owned()];
+    value.lights[0].group = Some("rooms".to_owned());
+    value.direction = Some(DirectionSpec {
+        lights: vec!["kay".to_owned()],
+        weighting: "luminance".to_owned(),
+        size: None,
+        range_cut: true,
+    });
+    for needle in [
+        "page demo names group rom, which is not declared (did you mean room?)",
+        "light key names group rooms, which is not declared (did you mean room?)",
+        "direction names light kay, which is not declared (did you mean key?)",
+    ] {
+        assert_problem(&value, needle);
+    }
+}
+
+#[test]
+fn page_names_are_unique() {
+    let mut value = minimal();
+    value.pages.push(value.pages[0].clone());
+    assert_problem(&value, "page name demo is repeated");
+}
+
 #[test]
 fn the_footprint_rule_settings_stay_in_range() {
     let mut value = minimal();

@@ -69,7 +69,7 @@ tandoor validate room.bake.json
 tandoor bake room.glb room.bake.json --out out/room
 ```
 
-The bake writes `out/room/room.exr` and `out/room/manifest.json`. The
+The bake writes `out/room/room.exr` and `out/room/room.manifest.json`. The
 `direct-indirect` light reaches the primary surface and the bounces; omit
 `mode` or set it to `indirect` to keep only its indirect contribution.
 
@@ -92,16 +92,17 @@ is a named error.
 
 ### Bake description and validation
 
-The description is schema version 0. `tandoor validate <bake>` checks its
-references and ranges and prints the page, light and group counts; it opens no
-GPU and does not read the scene.
+The description is schema version 0. `tandoor validate <bake>` checks it against
+the scene it names and prints the page, light and group counts; it opens no GPU.
+`--description-only` does not read the scene. See [Command
+line](../cli.md#validate-bake).
 
 Validation rejects:
 
 - a `schemaVersion` other than `0`;
 - an empty scene file or a non-positive or non-finite `scene.unitScale`;
 - no pages;
-- duplicate or blank light names or group names;
+- duplicate or blank page names, light names or group names;
 - a page that is not square, is larger than 4096 x 4096, has a zero side, has
   no targets, has blank names, has a `uvSet` outside 0 and 1, or names an
   unknown group;
@@ -122,9 +123,8 @@ Validation rejects:
   overflow one 32-bit word (`samples * (diffuseBounces + 1) * 17` above
   `u32::MAX`).
 
-Page objects, the scene object, the settings object and material overrides
-refuse unknown members, including misspelled or snake_case names. A misspelled
-setting is a parse error, never a silent default.
+Every object in the description refuses unknown members, including misspelled or
+snake_case names. A misspelled setting is a parse error, never a silent default.
 
 ### Source hashes
 
@@ -898,7 +898,7 @@ scale. See [Direction maps](direction-maps.md) and D-0017.
 
 ### Manifest JSON
 
-Every bake with `--out` writes `manifest.json` beside the radiance EXR. It is
+Every bake with `--out` writes `<stem>.manifest.json` beside the radiance EXR. It is
 the baker's own record with schema version 0; the encoder reads the EXR and
 the glTF, not this file. The full field reference is in the [manifest
 reference](../reference/manifest.md).
@@ -920,7 +920,7 @@ reference](../reference/manifest.md).
 | `timings` | `load`, `setup`, `structures` (hardware only), `bvh` (software only), `raster`, `trace` and `direction`, in seconds. |
 | `texels` | Page texels, valid texels, `backFacing` (0 today), mirrored and degenerate triangles. |
 | `footprint` | The padding-ring rule, page and target counts and shares, distance buckets, diagnostic flat statuses and per-target records. |
-| `warnings` | Full-metal target warnings, excluded ungrouped lights, the no-denoiser note and any row-band note. |
+| `warnings` | Each [warning](../cli.md#warnings) that the bake printed, and the no-denoiser note. |
 
 The calibration record states `radiance: "linear E/pi"`,
 `nearBlackRadiance` (about 0.002276, the midpoint between the sRGB decodes of
@@ -937,16 +937,18 @@ bytes 7 and 8), `nearBlackTexels`, `nearBlackShare`,
   may read the EXR and manifest directly.
 - No validity mask by default. The chart mask and raster record are opt-in
   diagnostics, not part of the consumer's light-map file.
-- No report of transparent-stack truncation per bake. The caps are fixed and
-  documented in [fidelity limits](fidelity-limits.md).
+- No setting for the limit of 16 transparent crossings. A bake warns when the
+  limit ends rays that still carry light; see [fidelity
+  limits](fidelity-limits.md).
 
 ### File naming, overwrite and atomic writes
 
 With `--out <folder>`, the radiance file is named after the sanitised page
 name: ASCII letters, digits, `-` and `_` stay; every other character becomes
 `-`; a stem that is empty after trimming hyphens becomes `radiance`. Two page
-names can therefore share one stem, such as `a/b` and `a-b`. `manifest.json`
-sits in the same folder.
+names can therefore share one stem, such as `a/b` and `a-b`; the second bake is
+refused, with or without `--force`. The manifest, `<stem>.manifest.json`, sits in
+the same folder.
 
 With `--out <path>.exr` (any letter case), that exact path is the radiance
 file and the manifest goes beside it. `probe --out` is always a folder, so a
@@ -998,7 +1000,7 @@ bake per light.
 | --- | --- |
 | `tandoor devices` | Lists every wgpu adapter, whether it supports ray queries, and buffer, storage, BLAS and TLAS limits. |
 | `tandoor smoke` | Builds a triangle's acceleration structures, traces one ray in a compute shader and reads the hit back; a miss is an error. |
-| `tandoor validate <bake>` | Validates a bake description and prints page, light and group counts. No scene or GPU is needed. |
+| `tandoor validate <bake>` | Checks a bake description and the scene it names, and prints page, light and group counts. No GPU is needed. |
 | `tandoor probe <scene> <bake>` | Traces one page and measures it; with `--out` writes the radiance EXR and manifest. `--page` is a zero-based index. |
 | `tandoor mask <scene> <bake>` | Rasterises one page and writes the chart mask and optional raster record without tracing or a GPU. `--page` accepts a name or index. |
 | `tandoor bake <scene> <bake>` | Runs one page end to end and writes the radiance EXR, direction EXR when requested and manifest. `--page` accepts a name or index. |
@@ -1010,7 +1012,8 @@ option and message. Key options shared by `probe` and `bake` are
 `--max-outside-chart-share`, `--direction [PATH]`, `--mask`, `--raster-record`,
 `--out` and `--force`; `probe` adds `--footprint-distance`. `bake` adds
 `--rows START:END`. `mask` takes `--page`, `--shipped-size`, repeatable
-`--sampled-size`, `--out`, `--raster-record` and `--force`.
+`--sampled-size`, `--out`, `--raster-record` and `--force`. Every command takes
+`--json`.
 
 With no `--out`, `probe` and `bake` write no radiance, direction or manifest
 files; `--mask` and `--raster-record` still write their diagnostic files when

@@ -6,22 +6,26 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use tandoor_core::bake::BakeDescription;
 use tandoor_core::hash::{sha256_bytes, sha256_chunks};
 use tandoor_core::manifest::{DiagnosticFileRecord, DiagnosticsRecord};
 use tandoor_core::raster::{Rasterised, Texel};
-use tandoor_core::scene::Scene;
 
-use crate::bake::{check_sizes, direction_size, rasterise_page, resolve_scene, select_page};
+use crate::bake::{check_sizes, direction_size, page_summary, rasterise_page, select_page};
+use crate::claims::ensure_unclaimed;
+use crate::prepare::{open_scene, page_scene, resolve_scene};
 use crate::{
     BakeError, DiagnosticOptions, DirectionOutput, PageSelection, PageSummary, TexelCounts,
-    write_file,
+    path_text, write_file,
 };
 
 /// One diagnostic file that a run wrote.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiagnosticSummary {
     /// The path the caller asked for.
+    #[serde(serialize_with = "path_text")]
     pub path: PathBuf,
     /// The file's name, as the manifest records it.
     pub name: String,
@@ -32,7 +36,8 @@ pub struct DiagnosticSummary {
 }
 
 /// The chart mask, the raster record and the record's digest.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiagnosticsSummary {
     /// The chart-mask file, when the caller asked for one.
     pub mask: Option<DiagnosticSummary>,
@@ -81,17 +86,13 @@ fn record_digest(raster: &Rasterised) -> String {
     sha256_chunks(raster.texels.iter().map(record_entry))
 }
 
-/// Refuse to replace an existing diagnostic file unless the caller asked.
-pub(crate) fn ensure_diagnostics_free(
-    paths: [Option<&Path>; 2],
-    force: bool,
-) -> Result<(), BakeError> {
+/// Refuse to replace existing files unless the caller asked.
+pub(crate) fn ensure_free(paths: &[&Path], force: bool) -> Result<(), BakeError> {
     if force {
         return Ok(());
     }
     let existing: Vec<String> = paths
-        .into_iter()
-        .flatten()
+        .iter()
         .filter(|path| path.exists())
         .map(|path| path.display().to_string())
         .collect();
@@ -163,7 +164,7 @@ fn comparable_path_within(path: &Path, follows: usize) -> Result<PathBuf, BakeEr
 /// True when two paths name the same file, including through a file or parent
 /// symlink, a `..` component, or a case difference on a filesystem that
 /// ignores case.
-fn same_path(first: &Path, second: &Path) -> Result<bool, BakeError> {
+pub(crate) fn same_path(first: &Path, second: &Path) -> Result<bool, BakeError> {
     let first = comparable_path(first)?;
     let second = comparable_path(second)?;
     if first == second {
@@ -295,7 +296,8 @@ pub struct MaskOptions {
 }
 
 /// What a raster-only run measured and wrote.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MaskReport {
     /// The page that was rasterised.
     pub page: PageSummary,
@@ -308,7 +310,8 @@ pub struct MaskReport {
 /// Rasterise one page and write its chart mask without tracing.
 pub fn mask(options: &MaskOptions) -> Result<MaskReport, BakeError> {
     let description = BakeDescription::load(&options.bake).map_err(BakeError::description)?;
-    let page = select_page(&description, &options.page)?;
+    let index = select_page(&description, &options.page)?;
+    let page = &description.pages[index];
     check_sizes(options.shipped_size, &options.sampled_sizes)?;
     let shipped_size = options.shipped_size.unwrap_or(page.width.max(page.height));
     let direction_size = direction_size(
@@ -321,19 +324,15 @@ pub fn mask(options: &MaskOptions) -> Result<MaskReport, BakeError> {
         raster_record: options.raster_record.clone(),
     };
     check_diagnostic_paths(Some(&requested), &[])?;
-    ensure_diagnostics_free(
-        [
-            Some(options.mask.as_path()),
-            options.raster_record.as_deref(),
-        ],
-        options.force,
-    )?;
+    let files = requested.paths();
+    ensure_unclaimed(&files, &page.name)?;
+    ensure_free(&files, options.force)?;
     let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
-    let mut scene = Scene::load(&scene_path, &page).map_err(BakeError::scene)?;
-    scene.scale(description.scene.unit_scale);
+    let source = open_scene(&scene_path, &description, std::slice::from_ref(page))?;
+    let scene = page_scene(&source, &description, page)?;
     let prepared = rasterise_page(
         &scene,
-        &page,
+        page,
         &options.sampled_sizes,
         shipped_size,
         direction_size,
@@ -341,20 +340,9 @@ pub fn mask(options: &MaskOptions) -> Result<MaskReport, BakeError> {
     )?;
     let diagnostics = write_page_diagnostics(&prepared.raster, Some(&requested))?
         .expect("the run asked for a mask");
-    let page_texels = u64::from(page.width) * u64::from(page.height);
     Ok(MaskReport {
-        page: PageSummary {
-            name: page.name,
-            width: page.width,
-            height: page.height,
-        },
-        texels: TexelCounts {
-            page_texels,
-            valid_texels: prepared.raster.valid_texels(),
-            mirrored_triangles: prepared.raster.mirrored_triangles,
-            degenerate_triangles: prepared.raster.degenerate_triangles,
-            charts: prepared.audit.charts(shipped_size),
-        },
+        page: page_summary(&description, index),
+        texels: prepared.texel_counts(shipped_size),
         diagnostics,
     })
 }
@@ -788,13 +776,12 @@ mod tests {
         let folder = temp_folder("existing");
         let path = folder.join("page-mask.bin");
         std::fs::write(&path, b"keep").expect("write the file");
-        let error = ensure_diagnostics_free([Some(path.as_path()), None], false)
-            .expect_err("the file exists");
+        let error = ensure_free(&[path.as_path()], false).expect_err("the file exists");
         assert!(
             error.to_string().contains("refusing to overwrite"),
             "{error}"
         );
-        ensure_diagnostics_free([Some(path.as_path()), None], true).expect("force replaces");
+        ensure_free(&[path.as_path()], true).expect("force replaces");
         assert_eq!(std::fs::read(&path).expect("read"), b"keep");
         let _ = std::fs::remove_dir_all(&folder);
     }

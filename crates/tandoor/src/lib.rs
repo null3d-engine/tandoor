@@ -14,23 +14,31 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use serde::{Serialize, Serializer};
 use tandoor_core::manifest::FootprintDistanceBuckets;
 
 pub use tandoor_core::RowRange;
+pub use tandoor_core::audit_faults::{AuditFault, AuditFaultKind};
 pub use tandoor_core::manifest::FootprintPageCheck as PageCheck;
 
 mod bake;
+mod claims;
 mod device;
 mod diagnostics;
+mod failure;
 mod page;
+mod prepare;
+mod validate;
+mod warning;
 
 pub use bake::bake;
-pub use device::{
-    DeviceInfo, DeviceLimits, SmokeReport, ValidationReport, devices, smoke, validate,
-};
+pub use device::{DeviceInfo, DeviceLimits, SmokeReport, devices, smoke};
 pub use diagnostics::{DiagnosticSummary, DiagnosticsSummary, MaskOptions, MaskReport, mask};
+pub use failure::ErrorReport;
 pub use page::{PageSelection, page_index};
 pub use tandoor_gpu::{FootprintDistance, TargetFootprintDistance};
+pub use validate::{PageValidation, ValidationReport, validate, validate_description};
+pub use warning::Warning;
 
 /// A bake that the library could not run.
 ///
@@ -38,13 +46,13 @@ pub use tandoor_gpu::{FootprintDistance, TargetFootprintDistance};
 /// as a boxed source, so a caller never names a `tandoor-core` error type.
 #[derive(Debug, thiserror::Error)]
 pub enum BakeError {
-    #[error("the bake description is invalid: {message}")]
+    #[error("{message}")]
     Description {
         message: String,
         #[source]
         source: Box<dyn StdError + Send + Sync>,
     },
-    #[error("the scene could not be read: {message}")]
+    #[error("the scene cannot be baked: {message}")]
     Scene {
         message: String,
         #[source]
@@ -68,6 +76,12 @@ pub enum BakeError {
         #[source]
         source: std::io::Error,
     },
+    #[error("could not read {path}, which scene.file of the bake description names: {source}")]
+    SceneFile {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("could not write {path}: {source}")]
     Write {
         path: String,
@@ -83,11 +97,20 @@ pub enum BakeError {
     #[error("page {index} does not exist; the description has {count} page(s)")]
     PageOutOfRange { index: usize, count: usize },
     #[error("no page named {name}; an index is all digits; the description names: {names}")]
-    PageNotFound { name: String, names: String },
+    PageNotFound {
+        name: String,
+        names: String,
+        /// The closest page name, when the given one looks like a typo.
+        nearest: Option<String>,
+    },
     #[error("{selector} is not a valid page index")]
     InvalidPageIndex { selector: String },
-    #[error("refusing to overwrite {paths}; pass --force to replace it")]
+    #[error("refusing to overwrite {paths}")]
     OutputExists { paths: String },
+    #[error(
+        "refusing to replace {path}, which belongs to page {owner}; its manifest names the file"
+    )]
+    OutputOfAnotherPage { path: String, owner: String },
     #[error("{first} and {second} name the same file; each output needs its own path")]
     DiagnosticPathCollision { first: String, second: String },
     #[error(
@@ -123,23 +146,26 @@ pub enum BakeError {
         height: u32,
     },
     #[error(
-        "the bake was asked for a direction map, but the description has no direction light set; add a direction request naming the lights"
+        "the bake was asked for a direction map, but the description has no direction light set"
     )]
     NoDirectionSpec,
     #[error("{field} must be from 1 to 4096")]
     InvalidSize { field: &'static str },
     #[error("the bake description has no lights")]
     NoLights,
-    #[error("page {page} selects no lights; check its lightGroups")]
+    #[error("page {page} selects no lights")]
     PageHasNoLights { page: String },
-    #[error("page {page} has no valid texels; check its targets and UV set")]
+    #[error("page {page} has no valid texels")]
     EmptyPage { page: String },
     #[error(
         "page {page} target {target} has light-map area but no covered texel; its chart is missing from the atlas"
     )]
     MissingTargetChart { page: String, target: String },
-    #[error("page {page} failed the input audit: {message}")]
-    Audit { page: String, message: String },
+    #[error("page {page} failed the input audit:\n{}", list_faults(faults))]
+    Audit {
+        page: String,
+        faults: Vec<AuditFault>,
+    },
     #[error(
         "page {page} fails the footprint ring: {beyond} of {checked} secondary hit(s) ({share_percent:.6}%) landed beyond the {band_texels:.3}-texel padding ring (ring {ring} texels at {loaded} px), above the {epsilon:.3e} share of checked hits allowed"
     )]
@@ -181,7 +207,7 @@ pub enum BakeError {
     },
     #[error("no GPU adapter is available")]
     NoAdapter,
-    #[error("no GPU adapter supports ray queries, so use the software path: {detail}")]
+    #[error("no GPU adapter supports ray queries: {detail}")]
     NoRayQuery { detail: String },
     #[error("the hardware path needs acceleration structures: {detail}")]
     NoStructures { detail: String },
@@ -193,6 +219,22 @@ pub enum BakeError {
         #[source]
         source: Box<dyn StdError + Send + Sync>,
     },
+}
+
+/// The number of faults an audit error's text lists.
+const FAULT_LIST_LIMIT: usize = 16;
+
+/// One indented line for each fault, up to the list limit.
+fn list_faults(faults: &[AuditFault]) -> String {
+    let mut lines: Vec<String> = faults
+        .iter()
+        .take(FAULT_LIST_LIMIT)
+        .map(|fault| format!("  {}", fault.message))
+        .collect();
+    if faults.len() > FAULT_LIST_LIMIT {
+        lines.push(format!("  and {} more", faults.len() - FAULT_LIST_LIMIT));
+    }
+    lines.join("\n")
 }
 
 impl BakeError {
@@ -249,10 +291,11 @@ impl BakeError {
 ///
 /// The two variants differ only in the radiance file name: a folder uses the
 /// page's sanitised name, and a file uses the caller's exact path. Both write
-/// `manifest.json` in the radiance file's folder.
+/// `<stem>.manifest.json` beside the radiance file, with its stem, so every
+/// page in a folder keeps its own manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputTarget {
-    /// A folder that receives the page-named radiance EXR and `manifest.json`.
+    /// A folder that receives the page-named radiance EXR and manifest.
     Folder(PathBuf),
     /// One radiance EXR at this exact path; the manifest goes beside it.
     File(PathBuf),
@@ -306,7 +349,9 @@ pub struct BakeOptions {
     pub software: bool,
     /// Write the radiance EXR and the manifest here. None only measures.
     pub output: Option<OutputTarget>,
-    /// Replace existing output files instead of refusing.
+    /// Replace the page's existing output files instead of refusing.
+    ///
+    /// A file that another page's manifest names is never replaced.
     pub force: bool,
     /// The largest flat outside-chart share kept as a diagnostic, from 0 to 1.
     /// None uses the description's value. This value no longer decides a bake;
@@ -342,6 +387,14 @@ impl DiagnosticOptions {
     /// True when neither diagnostic file was asked for.
     pub fn is_empty(&self) -> bool {
         self.mask.is_none() && self.raster_record.is_none()
+    }
+
+    /// The files asked for.
+    pub(crate) fn paths(&self) -> Vec<&Path> {
+        [&self.mask, &self.raster_record]
+            .into_iter()
+            .filter_map(Option::as_deref)
+            .collect()
     }
 }
 
@@ -400,6 +453,9 @@ pub enum Progress {
     Adapter(AdapterInfo),
     /// The scene has loaded and flattened.
     Scene(SceneSummary),
+    /// The bake found something that the caller may not expect. The report
+    /// repeats every warning; this one still arrives when the bake then fails.
+    Warning(Warning),
     /// The acceleration structures are ready.
     Structures(StructureSummary),
     /// The page's light-map charts are rasterised.
@@ -409,7 +465,8 @@ pub enum Progress {
 }
 
 /// The path that intersects rays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum TraceMode {
     /// Hardware ray queries.
     Hardware,
@@ -428,7 +485,8 @@ impl TraceMode {
 }
 
 /// The adapter that ran the bake.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AdapterInfo {
     pub name: String,
     pub backend: String,
@@ -438,15 +496,27 @@ pub struct AdapterInfo {
 }
 
 /// The flattened scene's size.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SceneSummary {
     pub meshes: usize,
     pub targets: usize,
     pub triangles: u64,
 }
 
+impl SceneSummary {
+    pub(crate) fn of(scene: &tandoor_core::scene::Scene) -> Self {
+        Self {
+            meshes: scene.meshes.len(),
+            targets: scene.targets().count(),
+            triangles: scene.triangle_count,
+        }
+    }
+}
+
 /// The hardware acceleration structures' size and build time.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StructureSummary {
     pub meshes: usize,
     pub shadowless: usize,
@@ -479,16 +549,22 @@ pub struct BandProgress {
     pub seconds: f64,
 }
 
-/// The page that was baked.
-#[derive(Debug, Clone)]
+/// One page of a description.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PageSummary {
     pub name: String,
+    /// The page's zero-based index in the description.
+    pub index: usize,
+    /// The pages that the description has.
+    pub count: usize,
     pub width: u32,
     pub height: u32,
 }
 
 /// What the direction pass measured.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DirectionSummary {
     pub width: u32,
     pub height: u32,
@@ -509,7 +585,8 @@ pub struct DirectionSummary {
 }
 
 /// The page's texel counts and chart count.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TexelCounts {
     pub page_texels: u64,
     pub valid_texels: u64,
@@ -523,7 +600,8 @@ pub struct TexelCounts {
 pub const NEAR_BLACK_RADIANCE: f64 = 15.0 / (255.0 * 2.0 * 12.92);
 
 /// What the traced radiance holds.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RadianceStats {
     pub lit_texels: u64,
     pub mean_luminance: f64,
@@ -534,7 +612,8 @@ pub struct RadianceStats {
 }
 
 /// The trace's cost.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TraceSummary {
     pub rays: u64,
     pub seconds: f64,
@@ -544,7 +623,8 @@ pub struct TraceSummary {
 }
 
 /// Whether the footprint check ran and passed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum FootprintStatus {
     /// No secondary hit reached a target surface, so nothing was checked.
     NotChecked,
@@ -577,7 +657,8 @@ impl FootprintStatus {
 /// ring is given in texels at the loaded map's resolution and converted to UV,
 /// so its width does not depend on the page side. The flat outside-chart shares
 /// and their statuses are diagnostics.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FootprintSummary {
     /// Whether the page passed the banded rule. A target that fails its own
     /// part of the rule fails the bake with a named error before a summary is
@@ -626,7 +707,8 @@ pub struct FootprintSummary {
 }
 
 /// One target's footprint result.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TargetFootprintSummary {
     /// The scene mesh index.
     pub mesh: u32,
@@ -658,7 +740,8 @@ pub struct TargetFootprintSummary {
 /// buffer allocation, shader compilation and pipeline creation. `structures`
 /// is present only when the hardware structures were built; `bvh` only when the
 /// software hierarchy was built.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Timings {
     pub load: f64,
     pub setup: f64,
@@ -673,11 +756,15 @@ pub struct Timings {
 }
 
 /// The files that a bake wrote.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OutputPaths {
+    #[serde(serialize_with = "path_text")]
     pub radiance: PathBuf,
+    #[serde(serialize_with = "path_text")]
     pub manifest: PathBuf,
     /// The direction EXR, when the bake made one.
+    #[serde(serialize_with = "optional_path_text")]
     pub direction: Option<PathBuf>,
 }
 
@@ -685,7 +772,8 @@ pub struct OutputPaths {
 ///
 /// The mode, bounce counts and sample count are the values the kernel ran, not
 /// the description's requested settings.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BakeReport {
     pub mode: TraceMode,
     pub diffuse_bounces: u32,
@@ -703,6 +791,7 @@ pub struct BakeReport {
     /// The direction map's result, when the bake made one.
     pub direction: Option<DirectionSummary>,
     /// The outside-hit distance histogram, when the diagnostic was asked for.
+    #[serde(skip)]
     pub footprint_distance: Option<FootprintDistance>,
     /// The chart mask and raster record, when the bake wrote them.
     pub diagnostics: Option<DiagnosticsSummary>,
@@ -713,6 +802,28 @@ pub struct BakeReport {
     pub traced_rows: Option<(u32, u32)>,
     pub timings: Timings,
     pub output: Option<OutputPaths>,
+    /// What the bake did with its inputs that the caller may not expect. The
+    /// manifest records the same messages.
+    ///
+    /// The serialised report leaves them out, because a run that fails has
+    /// warnings and no report: a caller writes them beside either.
+    #[serde(skip)]
+    pub warnings: Vec<Warning>,
+}
+
+/// Serialise a path as the text that messages show for it.
+pub(crate) fn path_text<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&path.display())
+}
+
+fn optional_path_text<S: Serializer>(
+    path: &Option<PathBuf>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match path {
+        Some(path) => serializer.serialize_some(&path.display().to_string()),
+        None => serializer.serialize_none(),
+    }
 }
 
 /// Store a file, naming the path on failure.

@@ -56,7 +56,7 @@ tinted Fresnel transmittance of a smooth thin wall at the ray's own angle.
 
 Detect it: the trace report counts every path and shadow ray that the cap ended
 while it still carried light, in `capped_rays` for the radiance and again for the
-direction map. The counts are exact, and the same for any batch size. Zero means
+direction map. A count above zero gives the bake warning `crossing_limit`. The counts are exact, and the same for any batch size. Zero means
 that the cap removed nothing. A count above zero is the number of rays affected,
 not the light lost: the tracer does not follow those rays to see what lies
 beyond. A shadow ray that stops at the `1e-4` transmission floor is not counted.

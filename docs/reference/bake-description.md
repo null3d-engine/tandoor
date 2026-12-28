@@ -163,8 +163,6 @@ world. A page placement is validated before the device is opened.
 - A page side is from 1 to 4096 texels, and so is every `sampledSizes` entry.
 - A `chartMarginTexels` key is from 1 to 4096, and its value is finite and above
   0. A repeated size is a named error.
-- A page refuses an unknown field, including a misspelled or snake_case field
-  name.
 - The light-map UV set is 0 or 1.
 - A spot needs `target`, `spotSizeDeg` and `spotBlend`; its size is above 0 and
   at most 180 degrees, and its blend lies from 0 to 1.
@@ -189,5 +187,5 @@ world. A page placement is validated before the device is opened.
 - `settings.samples` is above 0, `diffuseBounces` is at most `bounces`, and `glossyBounces` is at most `bounces`.
 - A page must be square; the footprint ring converts one UV distance with one page side.
 - `footprintRingTexels` is at most 4096, `footprintLoadedSize` is from 1 to 4096, and `footprintEpsilon` and `footprintTargetEpsilon` are finite and from 0 to 1.
-- `settings` refuses an unknown field.
-- The scene object refuses an unknown field, including a misspelled or snake_case name, as the page and `settings` do.
+- Every object refuses an unknown field, including a misspelled or snake_case
+  name. The error names the field and the nearest known one.

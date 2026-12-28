@@ -157,8 +157,9 @@ fn probe_writes_the_radiance_and_the_manifest() {
     assert_eq!(status.code(), Some(0));
     assert!(stdout.contains("wrote "), "{stdout}");
     assert!(folder.join("analytic.exr").is_file());
-    assert!(folder.join("manifest.json").is_file());
-    let manifest = std::fs::read_to_string(folder.join("manifest.json")).expect("manifest");
+    assert!(folder.join("analytic.manifest.json").is_file());
+    let manifest =
+        std::fs::read_to_string(folder.join("analytic.manifest.json")).expect("manifest");
     assert!(manifest.contains("\"mode\": \"software\""), "{manifest}");
     assert!(manifest.contains("\"name\": \"analytic\""), "{manifest}");
 
@@ -357,8 +358,9 @@ fn bake_runs_the_analytic_fixture_and_writes_both_files() {
     }
     assert!(stdout.contains("100.0%) after"), "{stdout}");
     assert!(folder.join("analytic.exr").is_file(), "{stdout}");
-    assert!(folder.join("manifest.json").is_file(), "{stdout}");
-    let manifest = std::fs::read_to_string(folder.join("manifest.json")).expect("manifest");
+    assert!(folder.join("analytic.manifest.json").is_file(), "{stdout}");
+    let manifest =
+        std::fs::read_to_string(folder.join("analytic.manifest.json")).expect("manifest");
     assert!(manifest.contains("\"mode\": \"software\""), "{manifest}");
 
     let _ = std::fs::remove_dir_all(&folder);
@@ -394,7 +396,7 @@ fn bake_writes_an_exr_named_by_the_output() {
     assert_eq!(status.code(), Some(0), "{stderr}");
     assert!(file.is_file(), "the requested file is missing:\n{stdout}");
     assert!(
-        folder.join("manifest.json").is_file(),
+        folder.join("room.manifest.json").is_file(),
         "the manifest is missing:\n{stdout}"
     );
     assert!(
@@ -405,7 +407,8 @@ fn bake_writes_an_exr_named_by_the_output() {
         stdout.contains(&file.display().to_string()),
         "the summary does not name the requested file:\n{stdout}"
     );
-    let manifest = std::fs::read_to_string(folder.join("manifest.json")).expect("the manifest");
+    let manifest =
+        std::fs::read_to_string(folder.join("room.manifest.json")).expect("the manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(value["outputs"][0]["file"], "room.exr", "{manifest}");
 
@@ -439,7 +442,7 @@ fn bake_refuses_an_existing_file_target_without_force() {
 fn bake_refuses_an_existing_folder_target_without_force() {
     let folder = temp_folder("existing-folder");
     std::fs::create_dir_all(&folder).expect("the temp folder");
-    let manifest = folder.join("manifest.json");
+    let manifest = folder.join("analytic.manifest.json");
     std::fs::write(&manifest, b"keep").expect("write the manifest");
 
     let (status, _stdout, stderr) = output(bake_command().arg("--out").arg(&folder));
@@ -462,7 +465,7 @@ fn bake_refuses_when_both_targets_exist() {
     let folder = temp_folder("both-targets");
     std::fs::create_dir_all(&folder).expect("the temp folder");
     let radiance = folder.join("analytic.exr");
-    let manifest = folder.join("manifest.json");
+    let manifest = folder.join("analytic.manifest.json");
     std::fs::write(&radiance, b"keep the radiance").expect("write the radiance");
     std::fs::write(&manifest, b"keep the manifest").expect("write the manifest");
 
@@ -473,7 +476,10 @@ fn bake_refuses_when_both_targets_exist() {
         "the error is {stderr:?}"
     );
     assert!(stderr.contains("analytic.exr"), "the error is {stderr:?}");
-    assert!(stderr.contains("manifest.json"), "the error is {stderr:?}");
+    assert!(
+        stderr.contains("analytic.manifest.json"),
+        "the error is {stderr:?}"
+    );
     assert_eq!(
         std::fs::read(&radiance).expect("read the radiance"),
         b"keep the radiance",
@@ -572,7 +578,7 @@ fn probe_stops_on_sigint_without_output() {
         "a cancelled probe writes no radiance"
     );
     assert!(
-        !folder.join("manifest.json").exists(),
+        !folder.join("demo.manifest.json").exists(),
         "a cancelled probe writes no manifest"
     );
 }
@@ -613,7 +619,7 @@ fn bake_stops_on_sigint_without_output() {
         "a cancelled bake writes no radiance"
     );
     assert!(
-        !folder.join("manifest.json").exists(),
+        !folder.join("demo.manifest.json").exists(),
         "a cancelled bake writes no manifest"
     );
 }
@@ -679,7 +685,10 @@ fn bake_sanitises_the_page_name_for_the_folder_output() {
         folder.join("wall-east-1.exr").is_file(),
         "the sanitised stem is missing:\n{stdout}"
     );
-    assert!(folder.join("manifest.json").is_file(), "{stdout}");
+    assert!(
+        folder.join("wall-east-1.manifest.json").is_file(),
+        "{stdout}"
+    );
 
     let _ = std::fs::remove_dir_all(&folder);
 }
@@ -780,7 +789,7 @@ fn direction_description(tag: &str) -> (PathBuf, PathBuf) {
 
 /// The manifest that a direction run wrote.
 fn direction_manifest(output_folder: &Path) -> serde_json::Value {
-    let manifest = std::fs::read_to_string(output_folder.join("manifest.json"))
+    let manifest = std::fs::read_to_string(output_folder.join("analytic.manifest.json"))
         .expect("the manifest is written");
     serde_json::from_str(&manifest).expect("the manifest is JSON")
 }
@@ -1057,7 +1066,10 @@ fn bake_refuses_an_audit_fault() {
         "the error is {stderr:?}"
     );
     if stderr.contains("failed the input audit") {
-        assert!(stderr.contains("claim"), "the error is {stderr:?}");
+        assert!(
+            stderr.contains("floor_copy (material white) overlap;"),
+            "the error is {stderr:?}"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&folder);
@@ -1146,7 +1158,8 @@ fn bake_row_band_writes_a_full_page_diagnostic_exr_despite_audit_faults() {
     );
     assert!(stdout.contains("audit: diagnostic"), "{stdout}");
 
-    let manifest = std::fs::read_to_string(output_folder.join("manifest.json")).expect("manifest");
+    let manifest =
+        std::fs::read_to_string(output_folder.join("analytic.manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(
         value["rows"],
@@ -1318,7 +1331,8 @@ fn bake_row_band_skips_the_target_chart_coverage_check() {
         panic!("the row-band coverage bake failed: {stderr}");
     }
     assert_eq!(status.code(), Some(0), "{stderr}");
-    let manifest = std::fs::read_to_string(output_folder.join("manifest.json")).expect("manifest");
+    let manifest =
+        std::fs::read_to_string(output_folder.join("analytic.manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(value["rows"]["diagnostic"], true);
     assert_eq!(value["rows"]["tracedStart"], 0);
