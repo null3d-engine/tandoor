@@ -20,12 +20,22 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - name: Run the tests (macOS, serial)
+        if: matrix.os == 'macos-latest'
+        # Hosted macOS paravirtual Metal can drop part of a long compute
+        # command when tests share the device; serial tests keep each command
+        # whole.
+        env:
+          RUST_TEST_THREADS: "1"
+        run: cargo test --workspace
+      - name: Run the tests (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --workspace
 
   gpu:
     name: GPU tests (macOS, software path required)
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -36,6 +46,9 @@ jobs:
         # that reason in the output.
         env:
           TANDOOR_GPU_REQUIRED: "1"
+          # Hosted macOS Metal can drop part of a long GPU command under
+          # parallel test load; serial tests keep each command whole.
+          RUST_TEST_THREADS: "1"
         run: cargo test --workspace
 
   coverage:
@@ -59,6 +72,9 @@ jobs:
         env:
           # A missing adapter must fail, not silently skip the GPU path.
           TANDOOR_GPU_REQUIRED: "1"
+          # Hosted macOS Metal can drop part of a long GPU command under
+          # parallel test load; serial tests keep each command whole.
+          RUST_TEST_THREADS: "1"
         run: >
           cargo llvm-cov --workspace --json --summary-only
           --output-path target/coverage.json

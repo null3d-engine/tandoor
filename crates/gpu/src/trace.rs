@@ -2,8 +2,8 @@
 //!
 //! The page is traced in bands of rows. Each band writes its valid texels into
 //! the page's full radiance buffer; a band's valid texels are a contiguous
-//! range because the rasteriser sorts them by page index. The band keeps a
-//! dispatch well below the workgroup and watchdog limits.
+//! range because the rasteriser sorts them by page index. The dispatch plan
+//! bounds each dispatch's texels and sample paths so one command stays short.
 //!
 //! One shared shader source serves both intersection paths. The hardware
 //! variant enables ray queries and maps the instance and primitive to the flat
@@ -16,6 +16,8 @@
 //! overlap. The structure build can commit either surface, in an order that
 //! differs between processes, so those hits take the deterministic traversal.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -26,6 +28,7 @@ use tandoor_core::bvh::{Bvh, LEAF_FLAG};
 use tandoor_core::direction::DirectionLight;
 use tandoor_core::light::{Extent, LightSet, kind_index};
 use tandoor_core::light_tree::{LightTree, TreeNodeKind};
+use tandoor_core::parallel::{for_each_chunk_mut, worker_count};
 use tandoor_core::raster::Rasterised;
 use tandoor_core::scene::{Material, Scene};
 use tandoor_core::texture::{MaterialTextureRef, TextureFilter, TextureImage, WrapMode};
@@ -41,6 +44,7 @@ use wgpu::{
     TextureUsages, TextureView, TextureViewDimension,
 };
 
+use crate::host_hash;
 use crate::scene::{NO_SHADOW_MASK, SHADOW_MASK, UploadedScene, canonical_vertices};
 
 const WORKGROUP: u32 = 64;
@@ -701,8 +705,6 @@ struct GpuTriangle {
 
 /// No texture layer is bound to a material slot.
 const NO_TEXTURE: u32 = u32::MAX;
-/// The number of material texture slots the shader's slot loop samples.
-const TEXTURE_SLOT_COUNT: u32 = 10;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -862,7 +864,7 @@ struct Uniforms {
     total_samples: u32,
     /// One when the page accumulates its sample batches in the batch buffers.
     batched: u32,
-    /// One when a batch writes the page's accumulated radiance.
+    /// One when the batch writes the chunk's accumulated radiance.
     finalize: f32,
     /// One when the per-path contribution diagnostic runs.
     debug_dump: u32,
@@ -884,8 +886,6 @@ struct Uniforms {
     texture_mip_filtering: u32,
     /// One when any scene material has a nonzero emissive colour and strength.
     has_emissive: u32,
-    /// The number of per-material texture slots the material loop samples.
-    texture_slot_count: u32,
 }
 
 /// One light of the direction map, as the kernel reads it.
@@ -1163,9 +1163,76 @@ pub struct TargetFootprintDistance {
 /// transparent-hit limit.
 const FOOTPRINT_HITS_PER_BOUNCE: u64 = 17;
 
-/// The number of compact texels one dispatch may trace so that no counted
-/// counter can pass a 32-bit word.
-fn chunk_texels(samples: u32, bounces: u32) -> Result<usize> {
+/// The most compact texels one software dispatch may trace.
+///
+/// A slow adapter can drop part of a long compute command with no error. The
+/// software hierarchy executes a traversal loop for every ray, so its dispatch
+/// limit is tighter than the hardware path's. It is a geometry proxy, not a
+/// measured execution-time limit: bounces, light count and transparent hits
+/// add work per texel that it does not count.
+const MAX_DISPATCH_TEXELS_SOFTWARE: usize = 2_048;
+
+/// The most compact texels one hardware dispatch may trace.
+///
+/// The hardware path needs enough workgroups per dispatch to hide ray-query
+/// latency; a chunk that is too narrow lowers throughput sharply. The path
+/// budget bounds the work when a page has many samples, so this limit only
+/// bounds low-sample and single-sample bands. It is an uncalibrated proxy and
+/// does not model the cost of a path or the light count.
+const MAX_DISPATCH_TEXELS_HARDWARE: usize = 65_536;
+
+/// The most sample paths one dispatch may trace, counted as texels times the
+/// samples in the dispatch.
+///
+/// A direct dispatch carries all of a page's samples. When keeping that width
+/// would put more paths than this in one dispatch, a page with samples at or
+/// below the sample batch takes the chunk-local batch path so the dispatch
+/// stays wide while its sample batch shrinks. This is an uncalibrated proxy
+/// and does not model the cost of a path or the light count.
+const MAX_DISPATCH_PATHS: u64 = 4_000_000;
+
+/// The dispatch budgets for one intersection path.
+fn dispatch_limits(software: bool) -> (usize, u64) {
+    let texels = if software {
+        MAX_DISPATCH_TEXELS_SOFTWARE
+    } else {
+        MAX_DISPATCH_TEXELS_HARDWARE
+    };
+    (texels, MAX_DISPATCH_PATHS)
+}
+
+/// How one trace divides a band's texels and samples across dispatches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DispatchPlan {
+    chunk_texels: usize,
+    sample_batch: u32,
+    batched: bool,
+}
+
+/// Choose the texel chunk and sample batch for one trace.
+///
+/// The chunk stays inside the 32-bit footprint counter bound for the page's
+/// total samples and the texel and path budgets. When a direct dispatch's
+/// sample count would narrow its chunk below a quarter of the texel budget,
+/// the batch path keeps the chunk wide and divides the samples instead.
+/// The one-texel floor lets a test budget below one texel's estimate still
+/// force a chunk; a direct dispatch with more samples than the path budget
+/// likewise keeps one chunk and reports paths above the budget.
+fn dispatch_plan(
+    samples: u32,
+    bounces: u32,
+    sample_batch: u32,
+    max_band_texels: usize,
+    max_texels: usize,
+    max_paths: u64,
+) -> Result<DispatchPlan> {
+    anyhow::ensure!(samples > 0, "the sample count must be above 0");
+    anyhow::ensure!(sample_batch > 0, "the sample batch must be above 0");
+    anyhow::ensure!(
+        max_texels > 0,
+        "the dispatch texel budget must be above zero"
+    );
+    anyhow::ensure!(max_paths > 0, "the dispatch path budget must be above zero");
     let per_texel = u64::from(samples)
         .saturating_mul(u64::from(bounces) + 1)
         .saturating_mul(FOOTPRINT_HITS_PER_BOUNCE);
@@ -1173,24 +1240,53 @@ fn chunk_texels(samples: u32, bounces: u32) -> Result<usize> {
         per_texel <= u64::from(u32::MAX),
         "the sample and bounce counts need more than one 32-bit counter for a single texel"
     );
-    Ok((u64::from(u32::MAX) / per_texel.max(1)).max(1) as usize)
+    let counter_chunk = u64::from(u32::MAX) / per_texel.max(1);
+    let texel_budget = counter_chunk.min(max_texels as u64).min(max_paths).max(1);
+    let direct_paths = max_paths / u64::from(samples);
+    let width_floor = (texel_budget / 4).max(1);
+    let force_batch = samples > sample_batch;
+    let narrow_direct = direct_paths >= 1 && direct_paths < width_floor;
+    let batched = force_batch || narrow_direct;
+    let chunk_texels = if batched {
+        texel_budget as usize
+    } else {
+        texel_budget.min(direct_paths.max(1)) as usize
+    };
+    let sample_batch = if batched {
+        let width = (chunk_texels.min(max_band_texels.max(1)) as u64).max(1);
+        let allowed = (max_paths / width).max(1);
+        let chosen = u64::from(sample_batch)
+            .min(u64::from(samples))
+            .min(allowed)
+            .max(1);
+        u32::try_from(chosen).unwrap_or(sample_batch)
+    } else {
+        samples
+    };
+    Ok(DispatchPlan {
+        chunk_texels,
+        sample_batch,
+        batched,
+    })
 }
+
+/// The sample count above which a page always takes the batch-accumulator
+/// path.
+///
+/// A page at or below this count uses the direct path when its dispatch stays
+/// wide enough for the path budget, and the batch path otherwise. A batched
+/// page accumulates its sample batches into the chunk estimate; a smaller
+/// batch can be chosen to respect the dispatch path budget. A long-running
+/// command can exceed a slow adapter's execution limit and be dropped with no
+/// error, so the batch stays small enough for a slow adapter to finish each
+/// dispatch.
+pub const SAMPLE_BATCH: u32 = 4_096;
 
 /// Trace every valid texel of the page, band by band.
 ///
 /// `on_band` runs after each band with its timing and the fraction of the page
 /// the band completes. It returns true to continue. False stops the trace
 /// between bands and returns a [`Cancelled`] error.
-/// The most sample paths one dispatch may trace.
-///
-/// A long-running command can exceed a slow adapter's execution limit and be
-/// dropped with no error. Each dispatch traces at most this many samples, so
-/// the command finishes well inside the limit; the batches accumulate the
-/// weighted estimate of one page. The light-tree sampling adds work per path,
-/// so the batch stays small enough for a slow adapter to finish a dispatch
-/// while other tests run on the same device.
-pub const SAMPLE_BATCH: u32 = 4_096;
-
 pub fn trace_page(
     device: &Device,
     queue: &Queue,
@@ -1210,10 +1306,12 @@ pub fn trace_page(
     )
 }
 
-/// Trace a page with a chosen sample batch size.
+/// Trace a page with an upper bound on the samples in one batch.
 ///
-/// [`trace_page`] uses [`SAMPLE_BATCH`]. A smaller batch runs the batching path
-/// on a fast adapter, which the regression tests use.
+/// [`trace_page`] uses [`SAMPLE_BATCH`]. A page with more samples than the
+/// bound runs the batch-accumulator path. A page at or below the bound runs the
+/// direct path when its chunk stays wide enough for the path budget, and the
+/// batch path with a smaller batch otherwise.
 #[doc(hidden)]
 pub fn trace_page_with_batch(
     device: &Device,
@@ -1232,6 +1330,8 @@ pub fn trace_page_with_batch(
         software,
         sample_batch,
         false,
+        None,
+        None,
         None,
         on_band,
     )
@@ -1263,6 +1363,41 @@ pub fn trace_page_with_batch_unfinalized(
         sample_batch,
         skip_finalize,
         None,
+        None,
+        None,
+        on_band,
+    )
+    .map(|(report, _)| report)
+}
+
+/// Trace a page with chosen sample-batch, texel-chunk and path limits.
+///
+/// A test can pass small limits to force several chunks and batches in one
+/// band; normal traces use the standard limits.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn trace_page_with_limits(
+    device: &Device,
+    queue: &Queue,
+    inputs: &TraceInputs<'_>,
+    samples: u32,
+    software: bool,
+    sample_batch: u32,
+    dispatch_texels: usize,
+    dispatch_paths: u64,
+    on_band: impl FnMut(&BandTiming, f32) -> bool,
+) -> Result<TraceReport> {
+    trace_page_batched(
+        device,
+        queue,
+        inputs,
+        samples,
+        software,
+        sample_batch,
+        false,
+        None,
+        Some(dispatch_texels),
+        Some(dispatch_paths),
         on_band,
     )
     .map(|(report, _)| report)
@@ -1290,6 +1425,8 @@ pub fn trace_page_debug(
         SAMPLE_BATCH,
         false,
         Some(debug),
+        None,
+        None,
         on_band,
     )?;
     Ok((report, dump.unwrap_or_default()))
@@ -1305,6 +1442,8 @@ fn trace_page_batched(
     sample_batch: u32,
     skip_finalize: bool,
     debug: Option<&DebugInputs<'_>>,
+    dispatch_texels: Option<usize>,
+    dispatch_paths: Option<u64>,
     mut on_band: impl FnMut(&BandTiming, f32) -> bool,
 ) -> Result<(TraceReport, Option<DebugDump>)> {
     if samples == 0 {
@@ -1313,7 +1452,6 @@ fn trace_page_batched(
     if sample_batch == 0 {
         anyhow::bail!("the sample batch must be above 0");
     }
-    let batched = samples > sample_batch;
     if inputs.bake.lights.is_empty() {
         anyhow::bail!("the bake description has no lights");
     }
@@ -1326,7 +1464,6 @@ fn trace_page_batched(
         anyhow::bail!("the direction request selects no lights");
     }
 
-    let trace = GpuTrace::new_with_debug(device, queue, inputs, software, batched, debug)?;
     // The loop runs the total depth; each lobe stops at its own limit. Zero
     // diffuse bounces keeps the direct-only fast path that the fixture
     // comparison uses.
@@ -1376,7 +1513,37 @@ fn trace_page_batched(
         HARDWARE_BAND_ROWS
     };
     let (first_band_row, last_band_row) = selected_band_rows(inputs.rows, height, band_rows);
+    let mut max_band_texels = 0usize;
+    for row_start in (first_band_row..last_band_row).step_by(band_rows as usize) {
+        let row_end = (row_start + band_rows).min(height);
+        let page_start = row_start as usize * width as usize;
+        let page_end = row_end as usize * width as usize;
+        let start = inputs
+            .raster
+            .texels
+            .partition_point(|texel| (texel.page as usize) < page_start);
+        let end = inputs
+            .raster
+            .texels
+            .partition_point(|texel| (texel.page as usize) < page_end);
+        max_band_texels = max_band_texels.max(end - start);
+    }
+    let (default_texels, default_paths) = dispatch_limits(software);
+    let plan = dispatch_plan(
+        samples,
+        bounces,
+        sample_batch,
+        max_band_texels,
+        dispatch_texels.unwrap_or(default_texels),
+        dispatch_paths.unwrap_or(default_paths),
+    )?;
+    let effective_sample_batch = plan.sample_batch;
+    let chunk = plan.chunk_texels;
+    let batched = plan.batched;
+    let trace = GpuTrace::new_with_debug(device, queue, inputs, software, batched, debug)?;
     let page_bytes = width as u64 * height as u64 * 16;
+    let batch_texels = chunk.min(max_band_texels.max(1)) as u64;
+    let batch_bytes = batched.then(|| batch_buffer_sizes(batch_texels));
     let (
         output,
         readback,
@@ -1431,15 +1598,17 @@ fn trace_page_batched(
             }),
             None => empty_storage(device, "page direction"),
         };
-        // The accumulators are 96 bytes per valid texel and are allocated only
-        // for a page above the sample batch. A 4096-square page above the
-        // batch would need about 1.6 GiB; production samples stay below it.
-        let texels = inputs.raster.texels.len().max(1) as u64;
-        let (batch_sums, batch_counts, batch_head) = if batched {
+        // The accumulators cover one chunk's texels and are reused for each
+        // chunk, so their memory follows the chunk width rather than the
+        // page's valid texel count. The adapter limit check refuses a chunk
+        // whose buffers cannot bind before allocation.
+        let (batch_sums, batch_counts, batch_head) = if let Some(sizes) = batch_bytes {
+            check_batch_limits(batch_texels, &device.limits())?;
+            let [(_, sums_bytes), (_, counts_bytes), (_, head_bytes)] = sizes;
             (
-                create_storage(device, "batch sums", &vec![0_u8; (texels * 64) as usize]),
-                create_storage(device, "batch counts", &vec![0_u8; (texels * 16) as usize]),
-                create_storage(device, "batch head", &vec![0_u8; (texels * 16) as usize]),
+                create_writable_storage(device, "batch sums", &vec![0_u8; sums_bytes as usize]),
+                create_writable_storage(device, "batch counts", &vec![0_u8; counts_bytes as usize]),
+                create_writable_storage(device, "batch head", &vec![0_u8; head_bytes as usize]),
             )
         } else {
             (
@@ -1462,8 +1631,13 @@ fn trace_page_batched(
         ))
     })?;
     let zero_counters = vec![0_u8; trace.counter_bytes as usize];
-    // A dispatch is split so that one target's 32-bit counters cannot wrap.
-    let chunk = chunk_texels(samples, bounces)?;
+    let batch_zeros = batch_bytes.map(|[(_, sums), (_, counts), (_, head)]| {
+        (
+            vec![0_u8; sums as usize],
+            vec![0_u8; counts as usize],
+            vec![0_u8; head as usize],
+        )
+    });
     let mut target_checked = vec![0_u64; trace.target_meshes.len()];
     let mut target_outside = vec![0_u64; trace.target_meshes.len()];
     let bind_group = trace.bind_group(
@@ -1534,14 +1708,21 @@ fn trace_page_batched(
             // Each batch is its own submission, and the host waits for it
             // before the next, so a later batch sees the accumulators written
             // by earlier ones. A single submission with parallel batches would
-            // need an explicit barrier instead.
+            // need an explicit barrier instead. The batch accumulators cover
+            // this chunk's local texels, so they are cleared for each chunk.
             queue.write_buffer(&trace.footprint_counts, 0, &zero_counters);
             queue.write_buffer(&trace.progress, 0, &0_u32.to_le_bytes());
+            if let Some((sums, counts, head)) = &batch_zeros {
+                queue.write_buffer(&batch_sums, 0, sums);
+                queue.write_buffer(&batch_counts, 0, counts);
+                queue.write_buffer(&batch_head, 0, head);
+            }
             let mut batch_start = 0u32;
             let mut batch_index = 0u64;
             let mut first_batch = true;
             while batch_start < samples {
-                let batch_count = sample_batch.min(samples - batch_start);
+                let batch_count = effective_sample_batch.min(samples - batch_start);
+                let last_batch = batch_start + batch_count >= samples;
                 let uniform = Uniforms {
                     width,
                     height,
@@ -1565,7 +1746,11 @@ fn trace_page_batched(
                     sample_start: batch_start,
                     total_samples: samples,
                     batched: u32::from(batched),
-                    finalize: if skip_finalize { 0.0 } else { 1.0 },
+                    finalize: if skip_finalize || !last_batch {
+                        0.0
+                    } else {
+                        1.0
+                    },
                     debug_dump: u32::from(trace.debug_enabled),
                     debug_texel_count: trace.debug_texel_count,
                     debug_path_limit: trace.debug_path_limit,
@@ -1576,7 +1761,6 @@ fn trace_page_batched(
                     finite_light_count: trace.finite_light_count,
                     texture_mip_filtering: u32::from(trace.texture_mip_filtering),
                     has_emissive: u32::from(trace.has_emissive),
-                    texture_slot_count: TEXTURE_SLOT_COUNT,
                 };
 
                 gpu_scope(device, "a trace dispatch", || {
@@ -2009,7 +2193,6 @@ fn trace_direction(
                 finite_light_count: 0,
                 texture_mip_filtering: 0,
                 has_emissive: 0,
-                texture_slot_count: TEXTURE_SLOT_COUNT,
             };
             expected += (chunk_end - chunk_start) as u64;
 
@@ -2229,7 +2412,6 @@ pub fn probe_ray_hits(
 
     let uniform = Uniforms {
         cull_mask,
-        texture_slot_count: TEXTURE_SLOT_COUNT,
         ..Uniforms::zeroed()
     };
     gpu_scope(device, "the probe dispatch", || {
@@ -2532,17 +2714,37 @@ impl GpuTrace {
         // The distance diagnostic is off for every production bake, so it
         // keeps only a one-word placeholder and one lookup does nothing.
         let footprint_distance = inputs.footprint_distance;
-        let chart_distance = if footprint_distance {
-            let distance = crate::footprint_distance::chart_distance_squared(
+        let distance_words: Vec<u32> = if footprint_distance {
+            crate::footprint_distance::chart_distance_squared(
                 &inputs.raster.covered,
                 inputs.raster.width,
                 inputs.raster.height,
-            );
-            check_storage_limit("the chart distance map", distance.len() as u64 * 4, &limits)?;
-            create_storage(device, "chart distance", bytemuck::cast_slice(&distance))
+            )
         } else {
-            create_storage(device, "chart distance placeholder", &[0_u8; 4])
+            vec![0]
         };
+        if footprint_distance {
+            check_storage_limit(
+                "the chart distance map",
+                distance_words.len() as u64 * 4,
+                &limits,
+            )?;
+        }
+        let chart_distance_digest = if host_hash::enabled() {
+            Some(host_hash::digest(bytemuck::cast_slice(&distance_words)))
+        } else {
+            None
+        };
+        let chart_distance = create_storage(
+            device,
+            if footprint_distance {
+                "chart distance"
+            } else {
+                "chart distance placeholder"
+            },
+            bytemuck::cast_slice(&distance_words),
+        );
+        drop(distance_words);
         let distance_bucket_bytes = if footprint_distance {
             (target_meshes.len() as u64 + 1) * FOOTPRINT_DISTANCE_WORDS as u64 * 4
         } else {
@@ -2647,6 +2849,33 @@ impl GpuTrace {
         let direction_pipeline =
             create_pipeline(device, &pipeline_layout, &shader, "direction_main");
 
+        let finite_light_count = tables
+            .records
+            .iter()
+            .filter(|light| {
+                light.params[3] > 0.0
+                    && (light.params3[2] == 1.0 || light.params3[2] == 2.0)
+                    && (light.color[0] != 0.0 || light.color[1] != 0.0 || light.color[2] != 0.0)
+            })
+            .count() as u32;
+        if host_hash::enabled() {
+            report_host_hashes(HostHashInputs {
+                scene: inputs.scene,
+                ambiguous: &ambiguous,
+                coplanar_overlap: &coplanar_overlap,
+                duplicate: &duplicate,
+                triangles: &triangles,
+                materials: &materials,
+                tables: &tables,
+                bvh: &bvh,
+                mask_words: &mask_words,
+                chart_distance_digest: chart_distance_digest.as_deref(),
+                triangle_starts: &triangle_starts,
+                finite_light_count,
+                textures: &textures,
+            });
+        }
+
         Ok(Self {
             bind_group_layout,
             main_pipeline,
@@ -2674,15 +2903,7 @@ impl GpuTrace {
             tree_emitters: tree_emitters_buffer,
             light_tree_root: tables.indirect_root,
             direct_tree_root: tables.direct_root,
-            finite_light_count: tables
-                .records
-                .iter()
-                .filter(|light| {
-                    light.params[3] > 0.0
-                        && (light.params3[2] == 1.0 || light.params3[2] == 2.0)
-                        && (light.color[0] != 0.0 || light.color[1] != 0.0 || light.color[2] != 0.0)
-                })
-                .count() as u32,
+            finite_light_count,
             texture_mip_filtering,
             has_emissive,
             direction_texels,
@@ -2879,6 +3100,106 @@ impl GpuTrace {
     }
 }
 
+/// The host inputs whose digests identify one trace setup.
+struct HostHashInputs<'a> {
+    scene: &'a Scene,
+    ambiguous: &'a [bool],
+    coplanar_overlap: &'a [bool],
+    duplicate: &'a [bool],
+    triangles: &'a [GpuTriangle],
+    materials: &'a [GpuMaterial],
+    tables: &'a LightTables,
+    bvh: &'a Bvh,
+    mask_words: &'a [u32],
+    chart_distance_digest: Option<&'a str>,
+    triangle_starts: &'a [u32],
+    finite_light_count: u32,
+    textures: &'a UploadedTextures,
+}
+
+/// Print the digests of every GPU-visible host input.
+fn report_host_hashes(inputs: HostHashInputs<'_>) {
+    host_hash::report("triangles", bytemuck::cast_slice(inputs.triangles));
+    host_hash::report("materials", bytemuck::cast_slice(inputs.materials));
+    host_hash::report("lights", bytemuck::cast_slice(&inputs.tables.records));
+    host_hash::report("light_nodes", bytemuck::cast_slice(&inputs.tables.nodes));
+    host_hash::report(
+        "light_emitters",
+        bytemuck::cast_slice(&inputs.tables.emitters),
+    );
+    let node_count = (inputs.bvh.nodes().len() as u32).to_le_bytes();
+    host_hash::report_chunks(
+        "hierarchy",
+        [
+            node_count.as_slice(),
+            bytemuck::cast_slice(inputs.bvh.nodes()),
+            bytemuck::cast_slice(inputs.bvh.order()),
+        ],
+    );
+    host_hash::report("chart_mask", bytemuck::cast_slice(inputs.mask_words));
+    if let Some(digest) = inputs.chart_distance_digest {
+        host_hash::report_digest("chart_distance", digest);
+    }
+    host_hash::report(
+        "triangle_starts",
+        bytemuck::cast_slice(inputs.triangle_starts),
+    );
+    let roots = [
+        inputs.tables.indirect_root,
+        inputs.tables.direct_root,
+        inputs.tables.direct_count,
+        inputs.finite_light_count,
+        inputs.tables.records.len() as u32,
+        inputs.tables.nodes.len() as u32,
+        inputs.tables.emitters.len() as u32,
+    ];
+    host_hash::report("light_roots", bytemuck::cast_slice(&roots));
+    for (name, flags) in [
+        ("flags_ambiguous", inputs.ambiguous),
+        ("flags_coplanar", inputs.coplanar_overlap),
+        ("flags_duplicate", inputs.duplicate),
+    ] {
+        let bytes: Vec<u8> = flags.iter().map(|&flag| u8::from(flag)).collect();
+        host_hash::report(name, &bytes);
+    }
+    report_texture_hashes(inputs.scene, inputs.textures);
+}
+
+/// Print the digest of the texture layers and their layout.
+fn report_texture_hashes(scene: &Scene, textures: &UploadedTextures) {
+    let mut layout = Vec::new();
+    for image in &scene.images {
+        layout.extend_from_slice(&(image.name.len() as u64).to_le_bytes());
+        layout.extend_from_slice(image.name.as_bytes());
+        layout.extend_from_slice(&(image.width as u64).to_le_bytes());
+        layout.extend_from_slice(&(image.height as u64).to_le_bytes());
+        layout.extend_from_slice(&(image.rgba.len() as u64).to_le_bytes());
+    }
+    for role in [&textures.base, &textures.metallic] {
+        layout.extend_from_slice(&(role.placements.len() as u64).to_le_bytes());
+        for placement in &role.placements {
+            match placement {
+                None => layout.push(0),
+                Some((bucket, layer)) => {
+                    layout.push(1);
+                    layout.extend_from_slice(&bucket.to_le_bytes());
+                    layout.extend_from_slice(&layer.to_le_bytes());
+                }
+            }
+        }
+        layout.extend_from_slice(&(role.buckets.len() as u64).to_le_bytes());
+        for bucket in &role.buckets {
+            layout.extend_from_slice(&bucket.side.to_le_bytes());
+        }
+    }
+    let mut chunks: Vec<&[u8]> = Vec::with_capacity(1 + scene.images.len());
+    chunks.push(&layout);
+    for image in &scene.images {
+        chunks.push(&image.rgba);
+    }
+    host_hash::report_chunks("textures", chunks);
+}
+
 /// The target index of each scene mesh, and the mesh index of each target in
 /// target order. A mesh that is not a target maps to [`NO_TARGET`].
 fn target_order(scene: &Scene) -> (Vec<u32>, Vec<u32>) {
@@ -2891,6 +3212,23 @@ fn target_order(scene: &Scene) -> (Vec<u32>, Vec<u32>) {
         }
     }
     (per_mesh, meshes)
+}
+
+/// The labels and byte sizes of the per-texel batch accumulators.
+fn batch_buffer_sizes(texels: u64) -> [(&'static str, u64); 3] {
+    [
+        ("the batch sums", texels.saturating_mul(64)),
+        ("the batch counts", texels.saturating_mul(16)),
+        ("the batch head", texels.saturating_mul(16)),
+    ]
+}
+
+/// Refuse a batched trace whose accumulators the adapter cannot bind.
+fn check_batch_limits(texels: u64, limits: &wgpu::Limits) -> Result<()> {
+    for (label, bytes) in batch_buffer_sizes(texels) {
+        check_storage_limit(label, bytes, limits)?;
+    }
+    Ok(())
 }
 
 /// Refuse a storage buffer that the adapter cannot bind, naming the field and
@@ -3344,6 +3682,98 @@ fn corner_meets_surface(
         .any(|&point| point_meets_triangle(point, surface, normal, tolerance))
 }
 
+/// Triangle flags packed into 64-bit words so a worker keeps a small local
+/// set and the results combine by bitwise OR.
+struct FlagWords {
+    words: Vec<u64>,
+}
+
+impl FlagWords {
+    /// An empty flag set with one bit for each triangle.
+    fn new(count: usize) -> Self {
+        Self {
+            words: vec![0_u64; count.div_ceil(64)],
+        }
+    }
+
+    /// Mark one triangle.
+    #[inline]
+    fn set(&mut self, index: usize) {
+        self.words[index / 64] |= 1_u64 << (index % 64);
+    }
+
+    /// True when the triangle is marked.
+    #[inline]
+    fn get(&self, index: usize) -> bool {
+        self.words[index / 64] & (1_u64 << (index % 64)) != 0
+    }
+
+    /// OR another flag set into this one.
+    fn merge(&mut self, other: &Self) {
+        for (word, other_word) in self.words.iter_mut().zip(&other.words) {
+            *word |= *other_word;
+        }
+    }
+
+    /// Expand the flag set into one value for each triangle.
+    fn to_bools(&self, count: usize) -> Vec<bool> {
+        (0..count).map(|index| self.get(index)).collect()
+    }
+}
+
+/// The first occurrence of each canonical triangle key in flat index order.
+///
+/// Each triangle is present when its canonical vertex key first appears at
+/// that index. A parallel scan keeps the smallest index for each key across
+/// its chunks, so the result does not depend on worker completion order.
+fn first_occurrence_mask(
+    triangles: &[tandoor_core::raster::Triangle],
+    workers: usize,
+) -> Vec<bool> {
+    if workers <= 1 || triangles.len() <= 1 {
+        let mut seen = HashSet::new();
+        return triangles
+            .iter()
+            .map(|triangle| seen.insert(canonical_vertices(triangle.positions)))
+            .collect();
+    }
+    let stripe_count = workers.min(triangles.len());
+    let total = triangles.len();
+    let mut maps: Vec<HashMap<[u32; 9], u32>> = (0..stripe_count).map(|_| HashMap::new()).collect();
+    for_each_chunk_mut(
+        &mut maps,
+        1,
+        workers,
+        || (),
+        |_, stripe, slot| {
+            let begin = stripe * total / stripe_count;
+            let end = (stripe + 1) * total / stripe_count;
+            let map = &mut slot[0];
+            for (offset, triangle) in triangles[begin..end].iter().enumerate() {
+                let key = canonical_vertices(triangle.positions);
+                let index = (begin + offset) as u32;
+                map.entry(key)
+                    .and_modify(|first| *first = (*first).min(index))
+                    .or_insert(index);
+            }
+        },
+    );
+    let mut first: HashMap<[u32; 9], u32> = HashMap::new();
+    for map in maps {
+        for (key, index) in map {
+            first
+                .entry(key)
+                .and_modify(|minimum| *minimum = (*minimum).min(index))
+                .or_insert(index);
+        }
+    }
+    let mut present = vec![false; triangles.len()];
+    for &index in first.values() {
+        present[index as usize] = true;
+    }
+    present
+}
+
 /// Mark the triangles whose surface can tie with another surface, the subset
 /// that takes part in a coplanar overlap, and the exact repeats collapsed by
 /// the hardware structure.
@@ -3356,21 +3786,72 @@ fn corner_meets_surface(
 /// so a flagged ray still takes the exact nearest hit. A coplanar overlap
 /// pair is marked in both vectors; other tie kinds are marked only ambiguous.
 fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+    let workers = if raster.triangles.len() < 512 {
+        1
+    } else {
+        worker_count()
+    };
+    tie_triangle_flags_with_workers(raster, bvh, workers)
+}
+
+/// Push the children of an overlapping node pair, or report a leaf pair.
+///
+/// Returns true when both nodes are leaves; the caller then tests the pair.
+fn expand_pair_children(
+    first: u32,
+    second: u32,
+    bvh: &Bvh,
+    mut push: impl FnMut((u32, u32)),
+) -> bool {
+    let nodes = bvh.nodes();
+    let a = &nodes[first as usize];
+    let b = &nodes[second as usize];
+    let a_leaf = Bvh::is_leaf(a);
+    let b_leaf = Bvh::is_leaf(b);
+    if a_leaf && b_leaf {
+        return true;
+    }
+    if a_leaf {
+        push((first, b.left));
+        push((first, b.right));
+    } else if b_leaf {
+        push((a.left, second));
+        push((a.right, second));
+    } else if first == second {
+        push((a.left, a.left));
+        push((a.left, a.right));
+        push((a.right, a.right));
+    } else {
+        push((a.left, b.left));
+        push((a.left, b.right));
+        push((a.right, b.left));
+        push((a.right, b.right));
+    }
+    false
+}
+
+/// The tie flag scan with an explicit pool size.
+fn tie_triangle_flags_with_workers(
+    raster: &Rasterised,
+    bvh: &Bvh,
+    workers: usize,
+) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
     let triangles = &raster.triangles;
-    let mut flagged = vec![false; triangles.len()];
-    let mut coplanar_overlap = vec![false; triangles.len()];
+    let mut flagged = FlagWords::new(triangles.len());
+    let mut coplanar_overlap = FlagWords::new(triangles.len());
     if triangles.is_empty() {
-        return (flagged, coplanar_overlap, vec![false; triangles.len()]);
+        return (
+            flagged.to_bools(0),
+            coplanar_overlap.to_bools(0),
+            Vec::new(),
+        );
     }
 
     // A triangle that repeats an earlier one exactly is collapsed from the
-    // hardware structure, so it cannot take part in a tie.
-    let mut present = vec![false; triangles.len()];
-    let mut seen = std::collections::HashSet::new();
-    for (index, triangle) in triangles.iter().enumerate() {
-        present[index] = seen.insert(canonical_vertices(triangle.positions));
-    }
-    let duplicate: Vec<bool> = present.iter().map(|present| !present).collect();
+    // hardware structure, so it cannot take part in a tie. The single hash-set
+    // pass measured faster than parallel stripes plus a merge.
+    let present = first_occurrence_mask(triangles, 1);
+    let duplicate: Vec<bool> = present.iter().map(|&present| !present).collect();
 
     // Every triangle at a corner that two meshes share can return the same
     // distance to a ray through the contact, so flag both sides.
@@ -3396,7 +3877,7 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
             .any(|entry| entry.1 != first_mesh)
         {
             for entry in &corners[start..end] {
-                flagged[entry.2 as usize] = true;
+                flagged.set(entry.2 as usize);
             }
         }
         start = end;
@@ -3438,8 +3919,10 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
             a.min[axis] <= b.max[axis] + tolerance && b.min[axis] <= a.max[axis] + tolerance
         })
     };
-    let mut stack: Vec<(u32, u32)> = vec![(0, 0)];
-    let mut test_pair = |index: usize, other: usize| {
+    let test_pair = |index: usize,
+                     other: usize,
+                     flagged: &mut FlagWords,
+                     coplanar_overlap: &mut FlagWords| {
         if index == other || !present[index] || !present[other] {
             return;
         }
@@ -3506,8 +3989,8 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
                 shared,
                 seam_tolerance,
             ) {
-                flagged[index] = true;
-                flagged[other] = true;
+                flagged.set(index);
+                flagged.set(other);
                 return;
             }
             if alignment.abs() < 0.999 {
@@ -3537,8 +4020,8 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
                             tolerance,
                         ))
                     {
-                        flagged[index] = true;
-                        flagged[other] = true;
+                        flagged.set(index);
+                        flagged.set(other);
                     }
                     return;
                 }
@@ -3556,8 +4039,8 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
                     normal,
                     tolerance,
                 ) {
-                    flagged[index] = true;
-                    flagged[other] = true;
+                    flagged.set(index);
+                    flagged.set(other);
                 }
                 return;
             }
@@ -3574,8 +4057,8 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
             triangles[other].positions,
         );
         if overlap > COPLANAR_OVERLAP_FLOOR {
-            flagged[index] = true;
-            flagged[other] = true;
+            flagged.set(index);
+            flagged.set(other);
         }
         // Coincident coplanar overlapping triangles can tie at the same hit
         // distance. Mark both sides so gather and shadow rays take the
@@ -3592,20 +4075,15 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
             coincident_tolerance,
         );
         if coincident && overlap > COPLANAR_OVERLAP_FLOOR {
-            coplanar_overlap[index] = true;
-            coplanar_overlap[other] = true;
+            coplanar_overlap.set(index);
+            coplanar_overlap.set(other);
         }
     };
-    while let Some((first, second)) = stack.pop() {
-        if !node_overlaps(first as usize, second as usize) {
-            continue;
-        }
-        let nodes = bvh.nodes();
-        let a = &nodes[first as usize];
-        let b = &nodes[second as usize];
-        let a_leaf = Bvh::is_leaf(a);
-        let b_leaf = Bvh::is_leaf(b);
-        if a_leaf && b_leaf {
+    let process_leaf =
+        |first: u32, second: u32, flagged: &mut FlagWords, coplanar_overlap: &mut FlagWords| {
+            let nodes = bvh.nodes();
+            let a = &nodes[first as usize];
+            let b = &nodes[second as usize];
             let a_first = (a.left & !LEAF_FLAG) as usize;
             let b_first = (b.left & !LEAF_FLAG) as usize;
             for left in 0..a.right as usize {
@@ -3615,28 +4093,86 @@ fn tie_triangle_flags(raster: &Rasterised, bvh: &Bvh) -> (Vec<bool>, Vec<bool>, 
                     }
                     let left_triangle = bvh.order()[a_first + left] as usize;
                     let right_triangle = bvh.order()[b_first + right] as usize;
-                    test_pair(left_triangle, right_triangle);
+                    test_pair(left_triangle, right_triangle, flagged, coplanar_overlap);
                 }
             }
-        } else if a_leaf {
-            stack.push((first, b.left));
-            stack.push((first, b.right));
-        } else if b_leaf {
-            stack.push((a.left, second));
-            stack.push((a.right, second));
-        } else if first == second {
-            stack.push((a.left, a.left));
-            stack.push((a.left, a.right));
-            stack.push((a.right, a.right));
-        } else {
-            stack.push((a.left, b.left));
-            stack.push((a.left, b.right));
-            stack.push((a.right, b.left));
-            stack.push((a.right, b.right));
+        };
+
+    if workers <= 1 {
+        let mut stack: Vec<(u32, u32)> = vec![(0, 0)];
+        while let Some((first, second)) = stack.pop() {
+            if !node_overlaps(first as usize, second as usize) {
+                continue;
+            }
+            if expand_pair_children(first, second, bvh, |child| stack.push(child)) {
+                process_leaf(first, second, &mut flagged, &mut coplanar_overlap);
+            }
+        }
+    } else {
+        let mut tasks: Vec<(u32, u32)> = Vec::new();
+        let mut queue: VecDeque<(u32, u32)> = VecDeque::new();
+        queue.push_back((0, 0));
+        let frontier_target = workers.saturating_mul(8);
+        while tasks.len() < frontier_target {
+            let Some((first, second)) = queue.pop_front() else {
+                break;
+            };
+            if !node_overlaps(first as usize, second as usize) {
+                continue;
+            }
+            if expand_pair_children(first, second, bvh, |child| queue.push_back(child)) {
+                tasks.push((first, second));
+            }
+        }
+        tasks.extend(queue);
+        let next_task = AtomicUsize::new(0);
+        let worker_count = workers.min(tasks.len()).max(1);
+        let mut locals: Vec<(FlagWords, FlagWords)> = Vec::with_capacity(worker_count);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(scope.spawn(|| {
+                    let mut local_flagged = FlagWords::new(triangles.len());
+                    let mut local_coplanar = FlagWords::new(triangles.len());
+                    let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64);
+                    loop {
+                        let task = next_task.fetch_add(1, AtomicOrdering::Relaxed);
+                        let Some(&(first, second)) = tasks.get(task) else {
+                            break;
+                        };
+                        stack.push((first, second));
+                        while let Some((first, second)) = stack.pop() {
+                            if !node_overlaps(first as usize, second as usize) {
+                                continue;
+                            }
+                            if expand_pair_children(first, second, bvh, |child| stack.push(child)) {
+                                process_leaf(
+                                    first,
+                                    second,
+                                    &mut local_flagged,
+                                    &mut local_coplanar,
+                                );
+                            }
+                        }
+                    }
+                    (local_flagged, local_coplanar)
+                }));
+            }
+            for handle in handles {
+                locals.push(handle.join().expect("the tie flag worker completed"));
+            }
+        });
+        for (local_flagged, local_coplanar) in locals {
+            flagged.merge(&local_flagged);
+            coplanar_overlap.merge(&local_coplanar);
         }
     }
 
-    (flagged, coplanar_overlap, duplicate)
+    (
+        flagged.to_bools(triangles.len()),
+        coplanar_overlap.to_bools(triangles.len()),
+        duplicate,
+    )
 }
 
 /// Build the deterministic hierarchy over the flat triangle list.
@@ -4947,6 +5483,15 @@ fn create_storage(device: &Device, label: &str, contents: &[u8]) -> Buffer {
     })
 }
 
+/// A storage buffer that the host also clears between chunks.
+fn create_writable_storage(device: &Device, label: &str, contents: &[u8]) -> Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+    })
+}
+
 fn empty_storage(device: &Device, label: &str) -> Buffer {
     create_storage(device, label, &[0_u8; EMPTY_STORAGE_BYTES])
 }
@@ -5704,19 +6249,206 @@ mod tests {
     #[test]
     fn a_footprint_chunk_keeps_one_dispatch_inside_a_word() {
         let per_texel = 64_u64 * (8 + 1) * FOOTPRINT_HITS_PER_BOUNCE;
+        let plan =
+            dispatch_plan(64, 8, 64, 64, usize::MAX, u64::MAX).expect("a production setting");
         assert_eq!(
-            chunk_texels(64, 8).expect("a production setting"),
+            plan.chunk_texels,
             (u64::from(u32::MAX) / per_texel) as usize
         );
+        assert!(plan.chunk_texels as u64 * per_texel <= u64::from(u32::MAX));
+        assert!(!plan.batched);
+        assert_eq!(plan.sample_batch, 64);
         assert!(
-            chunk_texels(64, 8).expect("a production setting") * per_texel as usize
-                <= u32::MAX as usize
+            dispatch_plan(
+                u32::MAX,
+                8,
+                SAMPLE_BATCH,
+                64,
+                MAX_DISPATCH_TEXELS_HARDWARE,
+                MAX_DISPATCH_PATHS
+            )
+            .is_err(),
+            "one texel cannot fit"
+        );
+        // A path budget below one direct dispatch's samples keeps one texel
+        // and reports paths above the budget instead of looping forever.
+        let floor = dispatch_plan(16, 0, 16, 64, 64, 8).expect("a floor chunk");
+        assert_eq!(floor.chunk_texels, 1);
+        assert_eq!(floor.sample_batch, 16);
+        assert!(!floor.batched);
+        assert_eq!(floor.chunk_texels as u64 * 16, 16);
+        assert!(dispatch_plan(16, 0, 16, 64, 0, MAX_DISPATCH_PATHS).is_err());
+        assert!(dispatch_plan(16, 0, 16, 64, 64, 0).is_err());
+    }
+
+    /// The dispatch plan splits the reported large software bands and bounds a
+    /// production-sized high-sample page with wide chunks and a multi-sample
+    /// batch, using chunk-local accumulator memory instead of one sample per
+    /// dispatch.
+    #[test]
+    fn a_dispatch_plan_splits_large_bands_and_bounds_large_pages() {
+        let (software_texels, software_paths) = dispatch_limits(true);
+        let (hardware_texels, hardware_paths) = dispatch_limits(false);
+        assert_eq!(
+            (software_texels, software_paths),
+            (MAX_DISPATCH_TEXELS_SOFTWARE, MAX_DISPATCH_PATHS)
         );
         assert_eq!(
-            chunk_texels(1, 0).expect("direct only"),
-            u32::MAX as usize / FOOTPRINT_HITS_PER_BOUNCE as usize
+            (hardware_texels, hardware_paths),
+            (MAX_DISPATCH_TEXELS_HARDWARE, MAX_DISPATCH_PATHS)
         );
-        assert!(chunk_texels(u32::MAX, 8).is_err(), "one texel cannot fit");
+        for (band_texels, samples, bounces) in [(68_925, 1, 10), (100_336, 1, 10), (3_508, 16, 10)]
+        {
+            let plan = dispatch_plan(
+                samples,
+                bounces,
+                SAMPLE_BATCH,
+                band_texels,
+                software_texels,
+                software_paths,
+            )
+            .expect("a band plan");
+            assert!(!plan.batched, "samples {samples} must stay direct");
+            assert_eq!(plan.sample_batch, samples);
+            assert!(
+                plan.chunk_texels < band_texels,
+                "samples {samples}, bounces {bounces}: chunk {} must split band {band_texels}",
+                plan.chunk_texels
+            );
+            assert!(plan.chunk_texels <= software_texels);
+            assert!(
+                plan.chunk_texels as u64 * u64::from(samples) <= software_paths,
+                "samples {samples}: paths exceed the budget"
+            );
+            assert!(band_texels.div_ceil(plan.chunk_texels) > 1);
+        }
+        let band_texels = 512 * 256;
+        for (samples, bounces) in [(1, 10), (16, 10), (1, 8)] {
+            let plan = dispatch_plan(
+                samples,
+                bounces,
+                SAMPLE_BATCH,
+                band_texels,
+                software_texels,
+                software_paths,
+            )
+            .expect("a band plan");
+            assert!(!plan.batched);
+            assert!(plan.chunk_texels < band_texels);
+            assert!(plan.chunk_texels <= software_texels);
+            assert!(plan.chunk_texels as u64 * u64::from(samples) <= software_paths);
+            assert!(band_texels.div_ceil(plan.chunk_texels) > 1);
+            let hardware = dispatch_plan(
+                samples,
+                bounces,
+                SAMPLE_BATCH,
+                band_texels,
+                hardware_texels,
+                hardware_paths,
+            )
+            .expect("a hardware band plan");
+            assert!(!hardware.batched);
+            assert!(hardware.chunk_texels < band_texels);
+            assert!(hardware.chunk_texels <= hardware_texels);
+            assert!(hardware.chunk_texels as u64 * u64::from(samples) <= hardware_paths);
+            assert!(band_texels.div_ceil(hardware.chunk_texels) > 1);
+        }
+        // A large page at the validation sample and bounce counts uses the
+        // chunk-local batch path: the chunk stays wide, the batch covers many
+        // samples, the memory is bounded by the chunk width and the dispatch
+        // count stays far below one dispatch per sample.
+        let bands = [
+            332_107_usize,
+            1_085_176,
+            724_267,
+            606_670,
+            1_091_567,
+            282_191,
+            291_892,
+            816_665,
+        ];
+        let shading_texels: usize = bands.iter().sum();
+        assert_eq!(shading_texels, 5_230_535);
+        let band_texels = 1_091_567_usize;
+        let large = dispatch_plan(
+            1024,
+            10,
+            SAMPLE_BATCH,
+            band_texels,
+            hardware_texels,
+            hardware_paths,
+        )
+        .expect("a large-page plan");
+        assert!(
+            large.batched,
+            "the large page must use the chunk-local batch"
+        );
+        assert_eq!(large.chunk_texels, 22_429);
+        assert_eq!(large.sample_batch, 178);
+        assert_eq!(
+            large.chunk_texels as u64 * u64::from(large.sample_batch),
+            3_992_362
+        );
+        assert!(large.chunk_texels as u64 * u64::from(large.sample_batch) <= hardware_paths);
+        let chunk_batch_bytes = large.chunk_texels as u64 * 96;
+        assert_eq!(chunk_batch_bytes, 2_153_184);
+        assert!(chunk_batch_bytes <= 4 * 1024 * 1024);
+        let batches = 1024_u32.div_ceil(large.sample_batch);
+        assert_eq!(batches, 6);
+        let chunks: usize = bands
+            .iter()
+            .map(|band| band.div_ceil(large.chunk_texels))
+            .sum();
+        assert_eq!(chunks, 238);
+        let dispatches = chunks * batches as usize;
+        assert_eq!(dispatches, 1_428);
+        // A page above the sample batch still covers several samples per
+        // dispatch instead of falling to one sample.
+        let batched = dispatch_plan(
+            8192,
+            10,
+            SAMPLE_BATCH,
+            band_texels,
+            hardware_texels,
+            hardware_paths,
+        )
+        .expect("a batched plan");
+        assert!(batched.batched);
+        assert!(batched.sample_batch > 1);
+        assert!(u64::from(batched.sample_batch) * batched.chunk_texels as u64 <= hardware_paths);
+        // A sample count that still fits a wide direct chunk keeps the direct
+        // path; the path budget then limits the chunk width.
+        let paths = dispatch_plan(
+            244,
+            10,
+            SAMPLE_BATCH,
+            band_texels,
+            hardware_texels,
+            hardware_paths,
+        )
+        .expect("a path-limited plan");
+        assert!(!paths.batched);
+        assert_eq!(paths.chunk_texels, (hardware_paths / 244) as usize);
+        assert!(paths.chunk_texels as u64 * 244 <= hardware_paths);
+    }
+
+    #[test]
+    fn a_batch_accumulator_over_a_limit_names_the_field() {
+        let limits = wgpu::Limits {
+            max_storage_buffer_binding_size: 1024,
+            max_buffer_size: 4096,
+            ..wgpu::Limits::default()
+        };
+        check_batch_limits(8, &limits).expect("small batch accumulators fit");
+        let error = check_batch_limits(32, &limits).expect_err("the sums exceed the limit");
+        assert!(error.to_string().contains("the batch sums"), "{error}");
+        let buffer_limits = wgpu::Limits {
+            max_storage_buffer_binding_size: 1 << 20,
+            max_buffer_size: 1024,
+            ..wgpu::Limits::default()
+        };
+        let error = check_batch_limits(32, &buffer_limits).expect_err("the sums exceed the buffer");
+        assert!(error.to_string().contains("the batch sums"), "{error}");
     }
 
     #[test]
@@ -6073,7 +6805,7 @@ mod tests {
         }
     }
 
-    fn tie_sets(triangles: Vec<Triangle>) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+    fn tie_raster(triangles: Vec<Triangle>) -> (Rasterised, Bvh) {
         let raster = Rasterised {
             width: 1,
             height: 1,
@@ -6094,7 +6826,175 @@ mod tests {
             .map(|triangle| triangle.positions)
             .collect();
         let bvh = Bvh::build(&positions);
+        (raster, bvh)
+    }
+
+    fn tie_sets(triangles: Vec<Triangle>) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+        let (raster, bvh) = tie_raster(triangles);
         tie_triangle_flags(&raster, &bvh)
+    }
+
+    fn tie_sets_with_workers(
+        triangles: Vec<Triangle>,
+        workers: usize,
+    ) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+        let (raster, bvh) = tie_raster(triangles);
+        tie_triangle_flags_with_workers(&raster, &bvh, workers)
+    }
+
+    #[test]
+    fn the_parallel_tie_scan_matches_the_serial_scan_on_synthetic_cases() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32 / (1_u32 << 31) as f32) * 4.0
+        };
+        let mut triangles = Vec::new();
+        for index in 0..600_u32 {
+            let base = [next(), next(), next()];
+            let triangle = [base, [next(), next(), next()], [next(), next(), next()]];
+            triangles.push(raster_triangle(index % 5, triangle));
+            if index % 23 == 0 {
+                triangles.push(raster_triangle(
+                    index % 5 + 1,
+                    [triangle[2], triangle[0], triangle[1]],
+                ));
+            }
+        }
+        let first = triangles[0].positions;
+        let duplicate_index = triangles.len();
+        triangles.push(raster_triangle(7, first));
+        // Add explicit coplanar overlap, crossing, shared-corner and T-junction
+        // shapes so the parallel path sees every flag kind.
+        let coplanar = triangles.len();
+        triangles.push(raster_triangle(
+            0,
+            [[100.0, 0.0, 0.0], [100.4, 0.0, 0.0], [100.0, 0.4, 0.0]],
+        ));
+        triangles.push(raster_triangle(
+            0,
+            [[100.05, 0.05, 0.0], [100.3, 0.05, 0.0], [100.05, 0.3, 0.0]],
+        ));
+        let crossing = triangles.len();
+        triangles.push(raster_triangle(
+            0,
+            [[200.0, 0.0, 0.0], [202.0, 0.0, 0.0], [200.0, 2.0, 0.0]],
+        ));
+        triangles.push(raster_triangle(
+            1,
+            [[200.5, 0.5, -1.0], [200.5, 0.5, 1.0], [201.5, 0.5, 0.0]],
+        ));
+        let shared = triangles.len();
+        triangles.push(raster_triangle(
+            0,
+            [[300.0, 0.0, 0.0], [301.0, 0.0, 0.0], [300.0, 1.0, 0.0]],
+        ));
+        triangles.push(raster_triangle(
+            1,
+            [[301.0, 0.0, 0.0], [301.0, 1.0, 0.0], [301.0, 0.0, 1.0]],
+        ));
+        let t_junction = triangles.len();
+        triangles.push(raster_triangle(
+            0,
+            [[400.0, 0.0, 0.0], [402.0, 0.0, 0.0], [400.0, 2.0, 0.0]],
+        ));
+        triangles.push(raster_triangle(
+            1,
+            [[400.5, 0.5, 0.0], [400.5, 0.5, 2.0], [401.5, 0.5, 2.0]],
+        ));
+        let serial = tie_sets_with_workers(triangles.clone(), 1);
+        let parallel = tie_sets_with_workers(triangles, 4);
+        assert_eq!(parallel, serial);
+        assert!(parallel.0[coplanar] && parallel.1[coplanar]);
+        assert!(parallel.0[crossing]);
+        assert!(parallel.0[shared]);
+        assert!(parallel.0[t_junction]);
+        assert!(!parallel.2[0], "the first triangle is not a duplicate");
+        assert!(parallel.2[duplicate_index], "the repeat is a duplicate");
+        assert_eq!(serial.2, parallel.2);
+    }
+
+    #[test]
+    fn duplicate_detection_keeps_the_first_occurrence_across_stripes() {
+        let mut triangles = Vec::new();
+        for index in 0..10_000_u32 {
+            let x = index as f32;
+            let base = [[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 1.0, 0.0]];
+            let positions = match index {
+                0 | 2_499 => [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                5_000 => [[1.0_f32, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                7_499 => [[0.0_f32, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                _ => base,
+            };
+            triangles.push(raster_triangle(0, positions));
+        }
+        let serial = first_occurrence_mask(&triangles, 1);
+        let parallel = first_occurrence_mask(&triangles, 4);
+        assert_eq!(parallel, serial);
+        assert!(parallel[0], "index 0 is the first occurrence");
+        for index in [2_499_usize, 5_000, 7_499] {
+            assert!(
+                !parallel[index],
+                "a repeated triangle keeps only its first index, got index {index}"
+            );
+        }
+        assert!(parallel[1]);
+        assert!(parallel[9_999]);
+    }
+
+    #[test]
+    fn parallel_first_occurrence_handles_small_counts() {
+        for count in 1..=140_usize {
+            let mut triangles = Vec::with_capacity(count);
+            for index in 0..count {
+                let x = (index % 7) as f32;
+                let y = (index / 7) as f32;
+                let positions = if index % 11 == 10 {
+                    [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+                } else {
+                    [[x, y, 0.0], [x + 1.0, y, 0.0], [x, y + 1.0, 0.0]]
+                };
+                triangles.push(raster_triangle(0, positions));
+            }
+            let sequential = first_occurrence_mask(&triangles, 1);
+            for workers in [2, 4, 12] {
+                assert_eq!(
+                    first_occurrence_mask(&triangles, workers),
+                    sequential,
+                    "count {count} workers {workers}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_parallel_tie_scan_matches_the_serial_scan_on_the_demo_raster() {
+        let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo");
+        let bake =
+            BakeDescription::load(demo.join("demo-room.bake.json")).expect("bake description");
+        let scene = Scene::load(demo.join("demo-room.glb"), &bake.pages[0]).expect("demo scene");
+        let raster = tandoor_core::raster::rasterise(&scene, &bake.pages[0]).expect("demo raster");
+        let positions: Vec<[[f32; 3]; 3]> = raster
+            .triangles
+            .iter()
+            .map(|triangle| triangle.positions)
+            .collect();
+        let bvh = Bvh::build(&positions);
+        let serial = tie_triangle_flags_with_workers(&raster, &bvh, 1);
+        let parallel = tie_triangle_flags_with_workers(&raster, &bvh, worker_count());
+        assert_eq!(parallel, serial);
+        let mut seen = HashSet::new();
+        let present_expected: Vec<bool> = raster
+            .triangles
+            .iter()
+            .map(|triangle| seen.insert(canonical_vertices(triangle.positions)))
+            .collect();
+        assert_eq!(
+            parallel.2,
+            present_expected.iter().map(|p| !p).collect::<Vec<_>>()
+        );
     }
 
     fn ambiguous_set(triangles: Vec<Triangle>) -> Vec<bool> {

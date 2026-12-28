@@ -1,8 +1,9 @@
 # Implementation plan
 
-Living document, updated 23 December 2026. It records the current Phase 1
-program: the estimator parity gate that must pass before denoise, speed work and
-the public deliverables.
+Living document, updated 25 December 2026. It records the Phase 1 program: the
+estimator parity gate, which has passed and is the condition for denoise, speed
+work and the public deliverables under decision D-0011. Those follow-on
+workstreams are in the [Phase 2 program](phase2-plan.md).
 
 ## Goal
 
@@ -11,20 +12,27 @@ the scene, lights, bake settings, map meaning or shader, and it must carry the
 same physical light transport. Byte equality is not the target; no systematic
 bias is. The acceptance bars are below.
 
-## Current state (23 December 2026)
+## Current state (23 December 2026): Phase 1 parity gate PASSED
 
-The clean-scene validation was re-baked and analysed at the fixed validation
-head after the geometric-face diffuse fix. On the owner's recorded acceptance
-rule (the eight-seed equal-sample probe and the matched-sample comparison), the
-aggregate model-equality check passes: the equal-sample probe aggregate and the
-primary aggregate against the eight-seed 8192-sample reference are both inside
-the references' measured error. The previously judgeable red channel-mean
-failure is gone. The merged main head differs from the fixed validation head
-only at the level of Metal codegen rounding and path-boundary flips; aggregate
-metrics move far below the bars, but the two heads are not texel-equivalent.
-Shader specialization is required by the GitHub runner's Metal compiler, and
-bitwise identity across it is not achievable. The evidence is private and stays
-outside this repository.
+The Phase 1 parity gate has passed under decision D-0011 as of 23 December
+2026, so denoise, speed work and the public deliverables may proceed. The
+clean-scene validation was re-baked and analysed at the fixed validation head
+after the geometric-face diffuse fix. On the owner's recorded
+acceptance rule (the eight-seed equal-sample probe and the matched-sample
+comparison), the aggregate model-equality check passes: the equal-sample probe
+aggregate and the primary aggregate against the eight-seed 8192-sample
+reference are both inside the references' measured error. The previously
+judgeable red channel-mean failure is gone. The pass is on that recorded
+aggregate rule and is not a clean pass of every bar: some bars are
+reference-limited, some individual blocks remain judgeably off the block-mean
+bar, per-group comparisons are descriptive, the physical 3 per cent target is
+not assessed, and the informative equal-sample block gate flag count is above
+the frozen allowance. The merged main head differs from the fixed validation
+head only at the level of Metal codegen rounding and path-boundary flips;
+aggregate metrics move far below the bars, but the two heads are not
+texel-equivalent. Shader specialization is required by the GitHub runner's
+Metal compiler, and bitwise identity across it is not achievable. The evidence
+is private and stays outside this repository.
 
 Checks that pass:
 
@@ -65,19 +73,36 @@ Closed item:
   reference mean used to score it. Residual readings should use held-out bins
   or symmetric caps, and the whole-page aggregate.
 
-Open verification items:
+Verification items after the gate pass:
 
-- **Merged-head per-texel and auxiliary diagnostics.** Per-texel and
-  auxiliary diagnostics (block gate, firefly counts, exact residuals, encoded
-  gaps and caustic share) are measured at the fixed validation head, not
-  refreshed at the merged main head. A paired probe bounds the aggregate
-  difference: aggregate shifts are far below the bars, though the two heads
-  are not texel-equivalent. The probe covers one seed at 64 samples on the
-  hardware path.
-- **Not re-run at the fixed head.** The full 1024-sample determinism group,
-  baseline pair, crop stage, look gate and site/fixture pages were not re-run.
-  The 1024-sample determinism group remains measured on an earlier binary; the
-  fixed-head determinism evidence is the 64-sample seed 0 band check.
+The items below were follow-ups after the gate pass; the
+[Phase 2 program](phase2-plan.md) tracks their later status. They do not change
+the gate result.
+
+- **Merged-head per-texel and auxiliary diagnostics. Done under the Phase 2
+  program.** At the fixed validation head, per-texel and auxiliary diagnostics
+  (block gate, firefly counts, exact residuals, encoded gaps and caustic share)
+  were measured and had not yet been refreshed at the merged main head. A
+  paired probe bounded the aggregate difference: aggregate shifts were far
+  below the bars, though the two heads are not texel-equivalent. The probe
+  covered one seed at 64 samples on the hardware path. The
+  [Phase 2 program](phase2-plan.md) carry-over item 2 refreshed the diagnostics
+  at the merged main head: every diagnostic bar and status is unchanged from
+  the fixed head and the frozen allowance is untouched.
+- **Not re-run at the fixed head. Partly done under the Phase 2 program.** The
+  full 1024-sample determinism group, baseline pair, crop stage, look gate and
+  site/fixture pages were not re-run at the fixed head. Before the Phase 2
+  re-run, the 1024-sample determinism group was measured on an earlier binary;
+  the fixed-head determinism evidence was the 64-sample seed 0 band check. The
+  [Phase 2 program](phase2-plan.md) re-ran the full 1024-sample determinism
+  group at the merged main head as carry-over item 1: three fresh runs in
+  separate processes gave identical map bytes. The
+  [Phase 2 program](phase2-plan.md) carry-over item 3 re-ran the one-specular
+  baseline pair and the crop ten-run row-band check at the merged main head:
+  the baseline provenance and manifest checks pass, and the crop runs gave
+  identical map bytes, with the traced band matching the full page bitwise and
+  the rows outside the traced band zero. The residual profile, look gate and
+  site and fixture pages remain tracked as Phase 2 carry-over items.
 - **Physical body target.** The 3 per cent room-body bar is defined against
   the physical target and is not assessed. The reference comparison is a
   validation check, not that bar.
@@ -86,6 +111,9 @@ Open verification items:
   percentile and block-mean population bars cannot be judged on those
   channels. Per-group reference-interval exceedances are descriptive; the
   parity bar is aggregate.
+- **Block-mean bar.** The 64 by 64 block-mean population bar is
+  reference-limited and cannot be judged; some individual blocks remain
+  judgeably off the bar.
 - **Block gate.** Informative only. The primary-reference block gate is
   inside the frozen allowance; the equal-sample block gate flag count is
   still above it. The allowance was not changed and no threshold was tuned.
@@ -191,17 +219,19 @@ and the test suite; items marked open remain verification work.
    Record the factors as diagnostics; do not apply them to the model.
 6. **Errors. Done.** Independent-seed errors for the references and the bake's
    own standard error are reported in the validation.
-7. **Acceptance run. Aggregate model-equality check passed.** The primary
-   validation run is two product seeds at 1024 samples against the eight-seed
-   8192-sample Cycles reference, re-baked and analysed at the fixed validation
-   head. Under the owner's acceptance rule, the matched-sample comparison
-   against the eight-seed equal-sample probe was run at the fixed head (the
-   eight-seed Cycles probe pages were unchanged), and the aggregate
-   model-equality check passes on both references; the previously judgeable
-   red channel-mean failure is gone. The remaining open items are listed
-   under Current state: some channel-mean, per-texel and block-mean bars are
-   reference-limited, the 3 per cent physical-target bar is not assessed, and
-   the analytic box acceptance waits on item 2.
+7. **Acceptance run. Phase 1 parity gate passed.** The primary validation run
+   is two product seeds at 1024 samples against the eight-seed 8192-sample
+   Cycles reference, re-baked and analysed at the fixed validation head. Under
+   the owner's acceptance rule, the matched-sample comparison against the
+   eight-seed equal-sample probe was run at the fixed head (the eight-seed
+   Cycles probe pages were unchanged), and the aggregate model-equality check
+   passes on both references; the previously judgeable red channel-mean
+   failure is gone. The Phase 1 parity gate is therefore passed under decision
+   D-0011. The open items listed under Current state remain follow-ups: some
+   channel-mean, per-texel and block-mean bars are reference-limited, some
+   individual blocks remain judgeably off the block-mean bar, the 3 per cent
+   physical-target bar is not assessed, and the analytic box acceptance waits
+   on item 2.
 8. **Room and prop tables. Partly done.** The clean-scene tables are measured
    at the fixed validation head against the unfiltered physical-settings
    references, with the reference's measured errors stated beside the gaps.
@@ -241,17 +271,19 @@ The Cycles reference is a validation check, not a target; the block gate is
 informative only. The owner's acceptance rule sets the model-equality check as
 the eight-seed equal-sample probe and the matched-sample comparison. At the
 fixed validation head the aggregate model-equality check passes on both
-references; this is not a clean pass of every bar. The bars below remain the
-targets.
+references, so the Phase 1 parity gate is passed under decision D-0011. The
+pass is on that recorded aggregate rule and is not a clean pass of every bar.
+The bars below remain the targets.
 
 - Estimator, physical domain, chart texels, raw: median relative error at most
   2 per cent, 99th percentile at most 5 per cent, channel means within 0.5 per
   cent of one; each bar against the reference's own measured error at half the
   bar. The 64 by 64 block gate is informative only. At the fixed head, the
   per-texel median and percentile bars and the block-mean population bar are
-  reference-limited and cannot be judged. Against the 8192 reference, the
-  judgeable channel mean passes and the other channels are reference-limited;
-  against the equal-sample probe, all three channel means are reference-limited.
+  reference-limited and cannot be judged; some individual blocks remain
+  judgeably off the block-mean bar. Against the 8192 reference, the judgeable
+  channel mean passes and the other channels are reference-limited; against
+  the equal-sample probe, all three channel means are reference-limited.
 - Analytical boxes: specular-zero within 0.5 per cent; specular-0.5 and the
   directional level within 1.5 per cent; the directional ratio within 0.5 per
   cent; the box total within 1.5 per cent and 0.5 per cent per face of the

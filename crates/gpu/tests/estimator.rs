@@ -16,7 +16,9 @@ use tandoor_core::light_tree::LightTree;
 use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_gpu::trace::{DEBUG_STRIDE, DebugInputs, trace_page_debug};
-use tandoor_gpu::{TraceInputs, open_device, trace_page, trace_page_with_batch};
+use tandoor_gpu::{
+    TraceInputs, open_device, trace_page, trace_page_with_batch, trace_page_with_limits,
+};
 
 const SHADOW_MASK: u32 = 0xFF;
 const NO_SHADOW_MASK: u32 = 0x01;
@@ -4177,6 +4179,156 @@ fn sample_batches_keep_the_light_kind_turns() {
     }
 }
 
+/// Multi-bounce chunks and sample batches keep the direct trace's result and
+/// every counter, including the footprint-distance histogram.
+#[test]
+fn multi_bounce_chunks_and_batches_reproduce_the_direct_trace() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the multi-bounce chunk run: no GPU adapter");
+        return;
+    };
+    let scene = penumbra_scene();
+    let mut bake = fixture_bake(0.0, 16, 2, false);
+    bake.lights = vec![sized_point_light(0.1), area_light([0.8, 0.4], 200.0, true)];
+    bake.pages[0].targets = vec!["floor".to_owned()];
+    bake.pages[0].blockers = vec!["plate".to_owned()];
+    let raster = raster(&bake, &scene);
+    let valid = raster.texels.len();
+    assert!(valid >= 8, "the fixture needs several texels to split");
+    let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
+    let inputs = TraceInputs {
+        uploaded: None,
+        scene: &scene,
+        raster: &raster,
+        bake: &bake,
+        page_name: "penumbra",
+        lights: &lights,
+        direction: None,
+        footprint_distance: true,
+        rows: None,
+    };
+    let direct = trace_page_with_batch(&device, &queue, &inputs, 16, true, 16, |_, _| true)
+        .expect("direct multi-bounce trace");
+    assert!(
+        direct.footprint_distance.is_some(),
+        "the direct trace must record the distance histogram"
+    );
+    // Chunk the band into quarters, split the samples into batches of two
+    // through the path budget, and cross the light-kind turns.
+    let chunk_texels = (valid / 4).max(2);
+    let dispatch_paths = 2 * chunk_texels as u64;
+    let chunked = trace_page_with_limits(
+        &device,
+        &queue,
+        &inputs,
+        16,
+        true,
+        3,
+        chunk_texels,
+        dispatch_paths,
+        |_, _| true,
+    )
+    .expect("chunked multi-bounce trace");
+    assert_eq!(
+        chunked.radiance, direct.radiance,
+        "the chunked multi-bounce radiance changed"
+    );
+    assert_eq!(chunked.rays, direct.rays, "the ray count changed");
+    assert_eq!(chunked.footprint, direct.footprint, "the footprint changed");
+    assert_eq!(chunked.targets, direct.targets, "the target hits changed");
+    assert_eq!(
+        chunked.footprint_distance, direct.footprint_distance,
+        "the distance histogram changed"
+    );
+    assert_eq!(chunked.traced_rows, direct.traced_rows);
+    if let Ok((_adapter, hardware_device, hardware_queue)) = open_device(true) {
+        let uploaded = tandoor_gpu::upload_scene(&hardware_device, &hardware_queue, &scene)
+            .expect("the hardware structures");
+        let hardware_inputs = TraceInputs {
+            uploaded: Some(&uploaded),
+            scene: &scene,
+            raster: &raster,
+            bake: &bake,
+            page_name: "penumbra",
+            lights: &lights,
+            direction: None,
+            footprint_distance: true,
+            rows: None,
+        };
+        let full = trace_page_with_batch(
+            &hardware_device,
+            &hardware_queue,
+            &hardware_inputs,
+            16,
+            false,
+            16,
+            |_, _| true,
+        )
+        .expect("direct hardware multi-bounce trace");
+        let chunks = trace_page_with_limits(
+            &hardware_device,
+            &hardware_queue,
+            &hardware_inputs,
+            16,
+            false,
+            16,
+            chunk_texels,
+            u64::MAX,
+            |_, _| true,
+        )
+        .expect("chunked hardware multi-bounce trace");
+        assert_eq!(
+            chunks.radiance, full.radiance,
+            "the chunked hardware multi-bounce radiance changed"
+        );
+        assert_eq!(chunks.rays, full.rays, "the hardware ray count changed");
+        assert_eq!(
+            chunks.footprint, full.footprint,
+            "the hardware footprint changed"
+        );
+        assert_eq!(
+            chunks.targets, full.targets,
+            "the hardware target hits changed"
+        );
+        assert_eq!(
+            chunks.footprint_distance, full.footprint_distance,
+            "the hardware distance histogram changed"
+        );
+        let split = trace_page_with_limits(
+            &hardware_device,
+            &hardware_queue,
+            &hardware_inputs,
+            16,
+            false,
+            2,
+            chunk_texels,
+            dispatch_paths,
+            |_, _| true,
+        )
+        .expect("batched hardware multi-bounce trace");
+        assert_eq!(
+            split.radiance, full.radiance,
+            "the batched hardware multi-bounce radiance changed"
+        );
+        assert_eq!(
+            split.rays, full.rays,
+            "the hardware batched ray count changed"
+        );
+        assert_eq!(
+            split.footprint, full.footprint,
+            "the hardware batched footprint changed"
+        );
+        assert_eq!(
+            split.targets, full.targets,
+            "the hardware batched target hits changed"
+        );
+        assert_eq!(
+            split.footprint_distance, full.footprint_distance,
+            "the hardware batched distance histogram changed"
+        );
+    }
+}
+
 /// Two light kinds with opposite footprint gradients each match the mean over
 /// the whole texel square.
 ///
@@ -4363,6 +4515,48 @@ fn a_row_band_trace_reproduces_the_full_page_values_in_its_band() {
         band.radiance, non_batched_band.radiance,
         "the batched and non-batched row bands must agree"
     );
+    let band_texels = raster
+        .texels
+        .iter()
+        .filter(|texel| (texel.page as usize) / width >= 256)
+        .count() as u64;
+    assert!(band_texels >= 8, "the band needs several texels to split");
+    // A small texel budget forces several chunks of the band on the batched
+    // path; this fixture runs no bounces.
+    let split_texels = (band_texels / 8).max(2) as usize;
+    let split = trace_page_with_limits(
+        &device,
+        &queue,
+        &inputs,
+        samples,
+        true,
+        2,
+        split_texels,
+        u64::MAX,
+        |_, _| true,
+    )
+    .expect("chunked row-band trace");
+    assert_eq!(
+        split.radiance, non_batched_band.radiance,
+        "a small dispatch texel budget must keep the row-band pixels bit-identical"
+    );
+    assert_eq!(
+        split.rays, non_batched_band.rays,
+        "a small dispatch work budget must keep the ray count identical"
+    );
+    assert_eq!(
+        split.footprint.checked_hits,
+        non_batched_band.footprint.checked_hits
+    );
+    assert_eq!(
+        split.footprint.outside_chart_hits,
+        non_batched_band.footprint.outside_chart_hits
+    );
+    assert_eq!(
+        split.footprint.mask_bytes,
+        non_batched_band.footprint.mask_bytes
+    );
+    assert_eq!(split.traced_rows, non_batched_band.traced_rows);
     let mut lit = 0;
     for row in 0..height {
         for column in 0..width {

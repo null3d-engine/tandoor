@@ -20,6 +20,8 @@ const decisions = [
   ["0017-direction-contract", "D-0017: Direction contract"],
   ["0018-sub-texel-shares", "D-0018: Allow one mesh's sub-texel texel shares"],
   ["0019-footprint-padding-ring", "D-0019: The footprint padding ring"],
+  ["0020-principled-closure-tables", "D-0020: Read the Cycles Principled closure tables from one buffer"],
+  ["0021-denoise-direction", "D-0021: Denoise direction after the Phase 2 evaluation"],
 ].map(([id, text]) => ({ text, link: `/decisions/${id}` }));
 
 export default defineConfig({

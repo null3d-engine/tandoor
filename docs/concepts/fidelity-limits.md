@@ -77,7 +77,7 @@ eight-bit store. A higher-precision texture path is not implemented yet.
 
 ## Not yet implemented
 
-Each item is unfinished work. The scene feature in the second column is what
+The table lists unfinished work. The scene feature in the first column is what
 triggers it. These items are planned work, not permanent limits.
 
 | Scene feature | What the bake does today |
@@ -86,12 +86,19 @@ triggers it. These items are planned work, not permanent limits.
 | A normal map whose surface bumps must bend the baked light | The normal image is not loaded. A constant `normal` or `coatNormal` override in the description replaces the shading normal; a texture map does not change the result. |
 | A sun with a non-zero angular size, so its shadow edge should soften | The input has no sun-angle field, and the sun is a delta directional light with no angular extent. A future sun-angle field, such as `angleDeg`, would express the trigger. |
 | A point or spot light with a non-zero emitter radius, whose direction should spread across the texel | The radiance path uses the radius. The direction pass sums one delta direction per light and does not read a point or spot radius; an area light contributes its rectangle samples. |
-| A denoiser for a low-sample bake | No denoiser runs. `settings.denoise` is accepted, the manifest records `denoise: false`, and a warning states that no denoiser runs. |
 | `KHR_materials_volume` absorption or interior thickness | The volume extension is not read. Transmission uses the Principled thin-wall or closed-glass closure. |
 
 Closed glass refraction with back-face IOR inversion and RGB dispersion, and
 the other general Principled layers, are implemented; see [Materials and
 alpha](materials.md).
+
+## Denoise
+
+Denoise does not ship: the Phase 2 evaluation chose to keep the 1024-sample raw
+page as the default and parity path rather than ship a denoiser
+([D-0021](../decisions/0021-denoise-direction.md)). `settings.denoise` is
+accepted, the manifest records `denoise: false`, and a warning states that no
+denoiser runs.
 
 ## Next
 

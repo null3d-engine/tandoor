@@ -635,10 +635,12 @@ textures and masks.
 ### Denoise
 
 `settings.denoise` is accepted so a description can carry the field, but no
-denoiser runs today. The bake ignores the value, the manifest always records
+denoiser runs. The bake ignores the value, the manifest always records
 `"denoise": false`, and the manifest carries the warning "Phase 0: no denoiser;
-the back-facing count is not measured". Parity comparisons are measured without
-a denoiser by design (D-0011).
+the back-facing count is not measured". The Phase 2 evaluation chose to keep
+the 1024-sample raw page as the default and parity path rather than ship a
+denoiser ([D-0021](../decisions/0021-denoise-direction.md)). Parity comparisons
+are measured without a denoiser by design (D-0011).
 
 Cost: trace work grows with valid texels, samples, path depth, shadow rays and
 emitter samples. When a sample count exceeds one batch, samples are dispatched
@@ -1077,7 +1079,7 @@ not been re-measured on it. No other performance figure is claimed here.
 | A sun with a non-zero angular size | There is no sun-angle field; the sun is a delta directional light. |
 | Point or spot emitter radius in the direction map | The radiance path samples the sphere emitter; the direction pass ignores point and spot radius and sums one direction per light. Area lights use their fixed rectangle samples. |
 | Emissive surfaces as directly sampled lights | Emission is collected when a bounce path hits an emissive surface, attenuated by alpha, sheen and coat. Emissive surfaces are not in the light tree and are not directly sampled, and the primary surface's own emission is not added. |
-| `settings.denoise` | No denoiser runs. The value is accepted and the manifest records `denoise: false` with a warning. |
+| `settings.denoise` | No denoiser runs. The value is accepted and the manifest records `denoise: false` with a warning. The Phase 2 evaluation kept the 1024-sample raw path (D-0021). |
 | `KHR_materials_volume` and interior absorption | The volume extension and thickness are not read. Transmission uses the Principled thin-wall or closed-glass closure. |
 | Sixteen transparent crossings and a transmission floor | A shadow ray crosses at most 16 transparent surfaces and treats the 17th as blocked, or stops when transmission reaches `1e-4`. An indirect path allows 16 pass-through crossings; the 17th pass-through drops the path, while the surface branch at that hit is still shaded when chosen. |
 | Eight-bit texture precision | Every texture is stored as eight-bit RGBA; a 16-bit or float source loses precision. |
@@ -1085,8 +1087,9 @@ not been re-measured on it. No other performance figure is claimed here.
 
 The [fidelity limits](fidelity-limits.md) page states each cost bound with its
 cause, failure mode and detection method. Normal maps, direct sampling of
-emissive surfaces, sun angular size, direction-pass emitter radius, volume
-absorption and a denoiser are unfinished work, not contract limitations.
+emissive surfaces, sun angular size, direction-pass emitter radius and volume
+absorption are unfinished work, not contract limitations. Denoise does not
+ship: the Phase 2 evaluation kept the 1024-sample raw path (D-0021).
 
 ## Next
 
