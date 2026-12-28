@@ -20,6 +20,7 @@ pub use tandoor_core::RowRange;
 pub use tandoor_core::manifest::FootprintPageCheck as PageCheck;
 
 mod bake;
+mod claims;
 mod device;
 mod diagnostics;
 mod page;
@@ -88,6 +89,10 @@ pub enum BakeError {
     InvalidPageIndex { selector: String },
     #[error("refusing to overwrite {paths}; pass --force to replace it")]
     OutputExists { paths: String },
+    #[error(
+        "refusing to replace {path}, which belongs to page {owner}; its manifest names the file"
+    )]
+    OutputOfAnotherPage { path: String, owner: String },
     #[error("{first} and {second} name the same file; each output needs its own path")]
     DiagnosticPathCollision { first: String, second: String },
     #[error(
@@ -249,10 +254,11 @@ impl BakeError {
 ///
 /// The two variants differ only in the radiance file name: a folder uses the
 /// page's sanitised name, and a file uses the caller's exact path. Both write
-/// `manifest.json` in the radiance file's folder.
+/// `<stem>.manifest.json` beside the radiance file, with its stem, so every
+/// page in a folder keeps its own manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputTarget {
-    /// A folder that receives the page-named radiance EXR and `manifest.json`.
+    /// A folder that receives the page-named radiance EXR and manifest.
     Folder(PathBuf),
     /// One radiance EXR at this exact path; the manifest goes beside it.
     File(PathBuf),
@@ -306,7 +312,9 @@ pub struct BakeOptions {
     pub software: bool,
     /// Write the radiance EXR and the manifest here. None only measures.
     pub output: Option<OutputTarget>,
-    /// Replace existing output files instead of refusing.
+    /// Replace the page's existing output files instead of refusing.
+    ///
+    /// A file that another page's manifest names is never replaced.
     pub force: bool,
     /// The largest flat outside-chart share kept as a diagnostic, from 0 to 1.
     /// None uses the description's value. This value no longer decides a bake;

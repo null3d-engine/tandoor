@@ -461,7 +461,8 @@ fn the_default_size_is_half_the_shipped_page() {
     let direction = report.direction.as_ref().expect("a direction map");
     assert_eq!((direction.width, direction.height), (16, 16));
 
-    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let manifest =
+        std::fs::read_to_string(output.join("analytic.manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(value["direction"]["size"], 16);
     assert_eq!(value["direction"]["rangeCut"], true);
@@ -498,7 +499,8 @@ fn a_direction_file_path_is_kept() {
         Some(named.clone())
     );
     assert!(named.is_file());
-    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let manifest =
+        std::fs::read_to_string(output.join("analytic.manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(value["direction"]["file"], "custom-vectors.exr");
     assert_eq!(value["outputs"][1]["file"], "custom-vectors.exr");
@@ -1071,7 +1073,8 @@ fn an_empty_direction_set_uses_the_pages_rig() {
         vec!["lamp"],
         "the page's rig, not the whole description"
     );
-    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let manifest =
+        std::fs::read_to_string(output.join("analytic.manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(value["direction"]["lights"], serde_json::json!(["lamp"]));
 
@@ -1520,7 +1523,8 @@ fn the_zero_share_counts_chart_texels() {
     assert_eq!(direction.zero_share, 1.0);
     assert!(direction.zero_share <= 1.0);
 
-    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let paths = report.output.expect("the written files");
+    let manifest = std::fs::read_to_string(paths.manifest).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(
         value["direction"]["zeroVectors"],

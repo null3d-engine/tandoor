@@ -786,9 +786,9 @@ fn a_file_target_writes_the_named_exr_and_the_manifest_beside_it() {
     );
     let paths = report.output.expect("an output file");
     assert_eq!(paths.radiance, file);
-    assert_eq!(paths.manifest, output.join("manifest.json"));
+    assert_eq!(paths.manifest, output.join("room.manifest.json"));
     assert!(file.is_file());
-    assert!(output.join("manifest.json").is_file());
+    assert!(output.join("room.manifest.json").is_file());
     assert!(
         !output.join("demo.exr").exists(),
         "the exact-file target leaves no page-named intermediate"
@@ -820,7 +820,7 @@ fn a_forced_bake_replaces_the_manifest() {
 
     let description = small_description();
     let output = temp_dir("forced-manifest");
-    let manifest = output.join("manifest.json");
+    let manifest = output.join("demo.manifest.json");
     std::fs::write(&manifest, b"old").expect("write the old manifest");
     let mut options = options();
     options.bake = description.clone();
@@ -836,6 +836,67 @@ fn a_forced_bake_replaces_the_manifest() {
         "the manifest was replaced: {text}"
     );
     assert!(!text.contains("old"), "the old manifest is gone");
+
+    let _ = std::fs::remove_dir_all(&output);
+    let _ = std::fs::remove_file(&description);
+}
+
+/// A description of the analytic scene with one page for each name.
+fn analytic_pages(names: &[&str]) -> PathBuf {
+    let mut description =
+        BakeDescription::load(analytic_dir().join("analytic.bake.json")).expect("bake");
+    description.scene.file = analytic_dir().join("analytic.gltf").display().to_string();
+    let page = description.pages[0].clone();
+    description.pages = names
+        .iter()
+        .map(|name| tandoor_core::bake::Page {
+            name: (*name).to_owned(),
+            ..page.clone()
+        })
+        .collect();
+    write_description(&description, "pages")
+}
+
+#[test]
+fn each_page_in_a_folder_keeps_its_own_manifest() {
+    if devices().is_empty() {
+        tandoor_gpu::skip_without_adapter("the page manifests: no GPU adapter is available");
+        return;
+    }
+
+    let description = analytic_pages(&["hall", "wall east", "wall-east"]);
+    let output = temp_dir("page-manifests");
+    let mut options = BakeOptions::new(analytic_dir().join("analytic.gltf"), &description);
+    options.software = true;
+    options.samples = Some(1);
+    options.output = Some(OutputTarget::Folder(output.clone()));
+    let cancel = CancellationToken::new();
+    for (index, stem) in [(0, "hall"), (1, "wall-east")] {
+        options.page = PageSelection::Index(index);
+        let report = bake(&options, &cancel, |_| {}).expect("a page in the shared folder");
+        let manifest = report.output.expect("the outputs").manifest;
+        assert_eq!(manifest, output.join(format!("{stem}.manifest.json")));
+    }
+    let owner = |stem: &str| {
+        let text = std::fs::read_to_string(output.join(format!("{stem}.manifest.json")))
+            .expect("the manifest");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("manifest json");
+        value["page"]["name"].as_str().expect("a page").to_owned()
+    };
+    assert_eq!(owner("hall"), "hall", "the second page kept the first");
+    assert_eq!(owner("wall-east"), "wall east");
+
+    // The third page's name has the second page's file stem.
+    options.page = PageSelection::Index(2);
+    for force in [false, true] {
+        options.force = force;
+        let error = bake(&options, &cancel, |_| {}).expect_err("another page's files");
+        assert!(
+            matches!(&error, BakeError::OutputOfAnotherPage { owner, .. } if owner == "wall east"),
+            "force {force}: {error}"
+        );
+    }
+    assert_eq!(owner("wall-east"), "wall east", "the files did not change");
 
     let _ = std::fs::remove_dir_all(&output);
     let _ = std::fs::remove_file(&description);
@@ -884,7 +945,7 @@ fn an_existing_file_target_is_refused_before_the_device() {
 fn a_page_named_target_is_refused_before_the_device() {
     let description = small_description();
     let output = temp_dir("folder-refusal");
-    let manifest = output.join("manifest.json");
+    let manifest = output.join("demo.manifest.json");
     std::fs::write(&manifest, b"keep").expect("write the manifest");
     let mut options = options();
     options.bake = description.clone();
@@ -1068,7 +1129,7 @@ fn the_demo_page_reports_its_footprint_share() {
         worst.beyond_band_share
     );
 
-    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let manifest = std::fs::read_to_string(output.join("demo.manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(value["footprint"]["status"], "passed");
     assert_eq!(
@@ -1224,7 +1285,7 @@ fn a_one_target_page_relies_on_its_target_band() {
     assert!(report.footprint.beyond_band_hits > 0);
     assert_eq!(report.rows, Some(RowRange { start: 0, end: 256 }));
     assert_eq!(report.traced_rows, Some((0, 256)));
-    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let manifest = std::fs::read_to_string(output.join("demo.manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(value["rows"]["diagnostic"], true);
     assert_eq!(value["footprint"]["pageCheck"], "diagnostic");
@@ -1259,7 +1320,7 @@ fn a_page_subset_bakes_and_records_its_rig() {
 
     bake(&options, &CancellationToken::new(), |_| {}).expect("subset bake");
 
-    let manifest = std::fs::read_to_string(output.join("manifest.json")).expect("manifest");
+    let manifest = std::fs::read_to_string(output.join("demo.manifest.json")).expect("manifest");
     let value: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
     assert_eq!(
         value["page"]["lightRig"]["groups"],

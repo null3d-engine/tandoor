@@ -134,7 +134,7 @@ def run_tandoor(
         match = TRACE_LINE.search(process.stdout)
         if not match:
             fail(f"tandoor run {index} printed no trace line")
-        manifest_path = run_dir / "manifest.json"
+        manifest_path = run_dir / "demo.manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest["inputs"]["scene"] != sha256(SCENE):
             fail(f"tandoor run {index} names a different scene")

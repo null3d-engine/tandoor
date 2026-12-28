@@ -163,7 +163,7 @@ fn comparable_path_within(path: &Path, follows: usize) -> Result<PathBuf, BakeEr
 /// True when two paths name the same file, including through a file or parent
 /// symlink, a `..` component, or a case difference on a filesystem that
 /// ignores case.
-fn same_path(first: &Path, second: &Path) -> Result<bool, BakeError> {
+pub(crate) fn same_path(first: &Path, second: &Path) -> Result<bool, BakeError> {
     let first = comparable_path(first)?;
     let second = comparable_path(second)?;
     if first == second {

@@ -25,6 +25,7 @@ use tandoor_core::raster::{
 use tandoor_core::scene::Scene;
 use tandoor_gpu::{TraceInputs, TraceReport};
 
+use crate::claims::{MANIFEST_SUFFIX, ensure_unclaimed};
 use crate::{
     AdapterInfo, BakeError, BakeOptions, BakeReport, BandProgress, CancellationToken,
     DiagnosticsSummary, DirectionOutput, DirectionSummary,
@@ -105,6 +106,19 @@ pub fn bake(
         .as_ref()
         .map(|target| plan_output(target, &page, direction_size, &options.direction))
         .transpose()?;
+    let written = planned_output_paths(planned.as_ref(), options.footprint_distance.as_deref());
+    let diagnostic_files = options
+        .diagnostics
+        .iter()
+        .flat_map(|files| [files.mask.as_deref(), files.raster_record.as_deref()])
+        .flatten();
+    let files: Vec<&Path> = written
+        .iter()
+        .map(|(_, path)| *path)
+        .chain(diagnostic_files)
+        .collect();
+    // A claimed file is refused whatever `force` says, so it is named first.
+    ensure_unclaimed(&files, &page.name)?;
     if let Some(planned) = &planned {
         ensure_outputs_free(planned, options.force)?;
     }
@@ -117,10 +131,7 @@ pub fn bake(
             options.force,
         )?;
     }
-    crate::diagnostics::check_diagnostic_paths(
-        options.diagnostics.as_ref(),
-        &planned_output_paths(planned.as_ref(), options.footprint_distance.as_deref()),
-    )?;
+    crate::diagnostics::check_diagnostic_paths(options.diagnostics.as_ref(), &written)?;
 
     let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
     let scene_hash = hash(&scene_path)?;
@@ -1450,7 +1461,10 @@ fn plan_output(
             (output_folder(file), file.clone(), radiance_name)
         }
     };
-    let manifest = folder.join("manifest.json");
+    let manifest = folder.join(format!(
+        "{}{MANIFEST_SUFFIX}",
+        radiance_stem(&radiance_name)
+    ));
     let (direction, direction_name) = match (direction_size, direction_output) {
         (Some(_), DirectionOutput::File(file)) => {
             let name = file
@@ -3300,7 +3314,7 @@ mod report_tests {
         .expect("the folder plan");
         assert_eq!(planned.folder, PathBuf::from("out"));
         assert_eq!(planned.radiance, PathBuf::from("out/demo.exr"));
-        assert_eq!(planned.manifest, PathBuf::from("out/manifest.json"));
+        assert_eq!(planned.manifest, PathBuf::from("out/demo.manifest.json"));
         assert_eq!(planned.radiance_name, "demo.exr");
     }
 
@@ -3316,7 +3330,7 @@ mod report_tests {
         .expect("the file plan");
         assert_eq!(planned.folder, PathBuf::from("out"));
         assert_eq!(planned.radiance, PathBuf::from("out/room.exr"));
-        assert_eq!(planned.manifest, PathBuf::from("out/manifest.json"));
+        assert_eq!(planned.manifest, PathBuf::from("out/room.manifest.json"));
         assert_eq!(planned.radiance_name, "room.exr");
     }
 
@@ -3331,7 +3345,7 @@ mod report_tests {
         )
         .expect("the file plan");
         assert_eq!(planned.folder, PathBuf::from("."));
-        assert_eq!(planned.manifest, PathBuf::from("./manifest.json"));
+        assert_eq!(planned.manifest, PathBuf::from("./room.manifest.json"));
     }
 
     #[test]
@@ -3347,7 +3361,7 @@ mod report_tests {
         )
         .expect("the plan");
         let radiance = folder.join("demo.exr");
-        let manifest = folder.join("manifest.json");
+        let manifest = folder.join("demo.manifest.json");
         std::fs::write(&radiance, b"keep the radiance").expect("write the radiance");
         std::fs::write(&manifest, b"keep the manifest").expect("write the manifest");
 
@@ -3435,7 +3449,7 @@ mod report_tests {
     #[test]
     fn a_failed_manifest_rename_reports_the_written_radiance() {
         let folder = temp_path("partial");
-        std::fs::create_dir_all(folder.join("manifest.json")).expect("the manifest directory");
+        std::fs::create_dir_all(folder.join("demo.manifest.json")).expect("the manifest directory");
         let planned = plan_output(
             &OutputTarget::Folder(folder.clone()),
             &description().pages[0],
@@ -3451,7 +3465,7 @@ mod report_tests {
         assert!(matches!(error, BakeError::OutputPartial { .. }), "{error}");
         assert!(planned.radiance.is_file(), "the radiance survived");
         assert!(
-            folder.join("manifest.json").is_dir(),
+            folder.join("demo.manifest.json").is_dir(),
             "the manifest path was not replaced"
         );
         assert!(
@@ -3499,7 +3513,7 @@ mod report_tests {
         let planned = planned_with(
             &folder,
             blocker.join("demo.exr"),
-            folder.join("manifest.json"),
+            folder.join("demo.manifest.json"),
         );
         let manifest = Manifest::new(tandoor_core::VERSION);
 
@@ -3521,7 +3535,7 @@ mod report_tests {
         let planned = planned_with(
             &folder,
             folder.join("demo.exr"),
-            blocker.join("manifest.json"),
+            blocker.join("demo.manifest.json"),
         );
         let manifest = Manifest::new(tandoor_core::VERSION);
 
@@ -3818,7 +3832,7 @@ mod report_tests {
         let planned = planned_with_direction(
             &folder,
             folder.join("demo.exr"),
-            folder.join("manifest.json"),
+            folder.join("demo.manifest.json"),
             blocker.join("demo-direction.exr"),
         );
         let manifest = Manifest::new(tandoor_core::VERSION);
