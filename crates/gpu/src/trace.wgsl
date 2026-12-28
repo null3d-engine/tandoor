@@ -1845,10 +1845,31 @@ fn invalid_emitter_sample() -> EmitterSample {
     );
 }
 
+/// The share of a lamp's light that leaves it toward a point, along a direction
+/// from the point to the lamp.
+///
+/// Only a spot has a cone, and the cone limits what the sphere sends outward: a
+/// point inside the sphere sees the whole emission in every direction. The
+/// light samples and the lamps that a ray meets both read this share, so the
+/// two strategies weigh one integrand.
+fn lamp_attenuation(light: Light, point: vec3f, direction: vec3f) -> f32 {
+    if u32(light.params.x) != 1u {
+        return 1.0;
+    }
+    let offset = point - light.position.xyz;
+    if dot(offset, offset) <= light.position.w * light.position.w {
+        return 1.0;
+    }
+    return spot_attenuation(
+        dot(-direction, light.direction.xyz),
+        light.params.y,
+        light.params.z,
+    );
+}
+
 fn sample_delta_light(
     light: Light,
     point: vec3f,
-    kind: u32,
 ) -> EmitterSample {
     let delta = light.position.xyz - point;
     let distance_squared = dot(delta, delta);
@@ -1857,13 +1878,9 @@ fn sample_delta_light(
     }
     let distance = sqrt(distance_squared);
     let direction = delta / distance;
-    var attenuation = 1.0;
-    if kind == 1u {
-        let cone_cosine = dot(-direction, light.direction.xyz);
-        attenuation = spot_attenuation(cone_cosine, light.params.y, light.params.z);
-        if attenuation <= 0.0 {
-            return invalid_emitter_sample();
-        }
+    let attenuation = lamp_attenuation(light, point, direction);
+    if attenuation <= 0.0 {
+        return invalid_emitter_sample();
     }
     return EmitterSample(
         light.position.xyz,
@@ -1884,7 +1901,6 @@ fn sample_sphere_light(
     u1: f32,
     u2: f32,
     has_transmission: bool,
-    kind: u32,
 ) -> EmitterSample {
     let radius = light.position.w;
     if radius <= 0.0 {
@@ -1910,13 +1926,9 @@ fn sample_sphere_light(
         let hit = point + cone.direction * t;
         let emitter_normal = safe_normalize_or(hit - light.position.xyz, cone.direction);
         let position = light.position.xyz + emitter_normal * radius;
-        var attenuation = 1.0;
-        if kind == 1u {
-            let cone_cosine = dot(-cone.direction, light.direction.xyz);
-            attenuation = spot_attenuation(cone_cosine, light.params.y, light.params.z);
-            if attenuation <= 0.0 {
-                return invalid_emitter_sample();
-            }
+        let attenuation = lamp_attenuation(light, point, cone.direction);
+        if attenuation <= 0.0 {
+            return invalid_emitter_sample();
         }
         return EmitterSample(
             position,
@@ -1955,7 +1967,7 @@ fn sample_sphere_light(
         emitter_normal,
         pdf,
         eval_fac,
-        1.0,
+        lamp_attenuation(light, point, direction),
         1u,
     );
 }
@@ -2040,7 +2052,6 @@ fn sample_emitter(
             clamped_u1,
             clamped_u2,
             has_transmission,
-            kind,
         );
     }
     // #endif
@@ -2051,7 +2062,7 @@ fn sample_emitter(
     // #endif
     // #if LIGHT_DELTA
     if kind == 0u || kind == 1u {
-        return sample_delta_light(light, point, kind);
+        return sample_delta_light(light, point);
     }
     // #endif
     return invalid_emitter_sample();
@@ -2229,14 +2240,7 @@ fn forward_lamp_light(
             let area = light.params2.z * light.params2.w;
             eval_fac = 1.0 / (PI * area);
         }
-        var attenuation = 1.0;
-        if u32(light.params.x) == 1u {
-            attenuation = spot_attenuation(
-                dot(-direction, light.direction.xyz),
-                light.params.y,
-                light.params.z,
-            );
-        }
+        let attenuation = lamp_attenuation(light, vertex.point, direction);
         let emitted = light.color.rgb * (light.params.w * eval_fac * attenuation);
         let selection_pdf = light_tree_pdf(
             root,
@@ -3296,17 +3300,15 @@ fn ggx_dist_g(alpha2: f32, cos_nh: f32) -> f32 {
     let denominator = (1.0 - cos2) + alpha2 * cos2;
     return alpha2 / (PI * denominator * denominator);
 }
+/// The Smith term of one direction, on either side of the surface: a refracted
+/// ray leaves below it, and the squared cosine gives both sides one value.
 fn ggx_lambda_g(alpha2: f32, cos_n: f32) -> f32 {
-    if cos_n <= 0.0 {
-        return 1.0e30;
-    }
     let tan2 = max(1.0 / (cos_n * cos_n) - 1.0, 0.0);
     return 0.5 * (gsafe_sqrt(1.0 + alpha2 * tan2) - 1.0);
 }
+/// The Smith term of one direction for two roughnesses, on either side of the
+/// surface.
 fn ggx_aniso_lambda_g(ax: f32, ay: f32, view: vec3f) -> f32 {
-    if view.z <= 0.0 {
-        return 1.0e30;
-    }
     let sqr = ((ax * view.x) * (ax * view.x) + (ay * view.y) * (ay * view.y)) / (view.z * view.z);
     return 0.5 * (gsafe_sqrt(1.0 + sqr) - 1.0);
 }
@@ -3356,11 +3358,18 @@ fn micro_eval(bsdf: GMicroBsdf, wi: vec3f, wo: vec3f) -> GMicroEval {
     let inv_len_h = gsafe_divide(1.0, hlen);
     h = h * inv_len_h;
     let cos_hi = dot(h, wi);
+    let cos_ho = dot(h, wo);
+    let cos_nh = dot(n, h);
+    // A microfacet refracts light only from its front to its back, and only one
+    // whose front looks out of the surface is seen. Snell's law gives a half
+    // vector for any other pair too, but no sample ever takes it.
+    if is_trans && (cos_hi * cos_ho >= 0.0 || cos_hi * cos_nh <= 0.0) {
+        return GMicroEval(vec3f(0.0), 0.0);
+    }
     let fres = micro_fresnel(bsdf, cos_hi);
     if gfresnel_is_zero(fres.coeff) {
         return GMicroEval(vec3f(0.0), 0.0);
     }
-    let cos_nh = dot(n, h);
     var distribution: f32;
     var lambda_i: f32;
     var lambda_o: f32;
@@ -3388,7 +3397,7 @@ fn micro_eval(bsdf: GMicroBsdf, wi: vec3f, wo: vec3f) -> GMicroEval {
     var common_factor: f32;
     if is_trans {
         let eta_factor = bsdf.ior * inv_len_h;
-        common_factor = (distribution / cos_ni) * (eta_factor * eta_factor * abs(cos_hi * dot(h, wo)));
+        common_factor = (distribution / cos_ni) * (eta_factor * eta_factor * abs(cos_hi * cos_ho));
     } else {
         common_factor = distribution / cos_ni * 0.25;
     }
@@ -7229,7 +7238,10 @@ fn surface_general_closure(
 /// global sample order.
 fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> SampleSum {
     let root = uniforms.light_tree_root;
-    if root == NO_TREE_ROOT || uniforms.light_count == 0u {
+    // A lamp needs power to enter the tree, and an emissive surface lights a
+    // path without one. With neither, every path is black.
+    let scene_emits = uniforms.has_emissive != 0u;
+    if root == NO_TREE_ROOT && !scene_emits {
         return earlier;
     }
     var total_sum = earlier.sum;
@@ -8053,7 +8065,6 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> Sa
                 // the pre-hit throughput, so it does not depend on this split.
                 let bsdf_rand = path_rng_3d(rng.index, rng.offset + PRNG_SURFACE_BSDF);
                 let lobe_pick = bsdf_rand.z;
-                var ray_pdf = 0.0;
                 if specular_pick > 0.0 && lobe_pick < specular_pick {
                     if specular_depth >= uniforms.glossy_bounces {
                         if uniforms.finite_light_count == 0u && uniforms.has_emissive == 0u {
@@ -8135,7 +8146,6 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> Sa
                                     * specular
                                     * (next_cosine / (specular_pick * pdf));
                                 direction = normalize(next_direction);
-                                ray_pdf = specular_pick * pdf;
                                 carried = true;
                                 taken_specular = true;
                             }
@@ -8161,11 +8171,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> Sa
                                 hit_normal,
                                 vec2f(bsdf_rand.x, bsdf_rand.y),
                             );
-                            if dot(face_normal, direction) <= 0.0 {
-                                ended = true;
-                            } else {
-                                ray_pdf = diffuse_pick * max(dot(hit_normal, direction), 0.0) / PI;
-                            }
+                            ended = dot(face_normal, direction) <= 0.0;
                         }
                     } else {
                         ended = true;
@@ -8175,6 +8181,18 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> Sa
                 origin = hit_point;
                 source_triangle = hit.triangle;
                 ray_geometric = face_normal;
+                // Either lobe can send a ray along this direction, so the lamp
+                // weight reads the density of both, as at the light sample.
+                let ray_pdf = bsdf_direction_pdf(
+                    closure,
+                    hit_normal,
+                    spec_normal,
+                    face_normal,
+                    view,
+                    direction,
+                    hit_surface.roughness,
+                    specular_pick,
+                );
                 vertex = GatherVertex(hit_point, hit_normal, ray_pdf, false);
                 rng.offset = rng.offset + PRNG_BOUNCE_NUM;
                 break;

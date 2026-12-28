@@ -612,11 +612,18 @@ impl MicrofacetBsdf {
         let inv_len_h = safe_divide(1.0, length(h));
         h = scale(h, inv_len_h);
         let cos_hi = dot(h, wi);
+        let cos_ho = dot(h, wo);
+        let cos_nh = dot(n, h);
+        // A microfacet refracts light only from its front to its back, and only
+        // one whose front looks out of the surface is seen. Snell's law gives a
+        // half vector for any other pair too, but no sample ever takes it.
+        if is_transmission && (cos_hi * cos_ho >= 0.0 || cos_hi * cos_nh <= 0.0) {
+            return ([0.0; 3], 0.0);
+        }
         let (coeff, _) = self.microfacet_fresnel(cos_hi);
         if coeff.is_zero() {
             return ([0.0; 3], 0.0);
         }
-        let cos_nh = dot(n, h);
         let (distribution, lambda_i, lambda_o) = if self.alpha_x == self.alpha_y {
             let alpha2 = self.alpha_x * self.alpha_y;
             (
@@ -641,7 +648,7 @@ impl MicrofacetBsdf {
         let common = distribution / cos_ni
             * if is_transmission {
                 safe_divide(
-                    (self.ior * inv_len_h).powi(2) * (cos_hi * dot(h, wo)).abs(),
+                    (self.ior * inv_len_h).powi(2) * (cos_hi * cos_ho).abs(),
                     1.0,
                 )
             } else {
@@ -888,18 +895,16 @@ pub fn ggx_distribution(alpha2: f32, cos_nh: f32) -> f32 {
     alpha2 / (PI * denominator * denominator)
 }
 
+/// The Smith term of one direction, on either side of the surface: a refracted
+/// ray leaves below it, and the squared cosine gives both sides one value.
 fn ggx_lambda(alpha2: f32, cos_n: f32) -> f32 {
-    if cos_n <= 0.0 {
-        return f32::INFINITY;
-    }
     let tan2 = (1.0 / (cos_n * cos_n) - 1.0).max(0.0);
     0.5 * ((1.0 + alpha2 * tan2).sqrt() - 1.0)
 }
 
+/// The Smith term of one direction for two roughnesses, on either side of the
+/// surface.
 fn ggx_aniso_lambda(alpha_x: f32, alpha_y: f32, view: [f32; 3]) -> f32 {
-    if view[2] <= 0.0 {
-        return f32::INFINITY;
-    }
     let sqr_alpha_tan_n =
         ((alpha_x * view[0]).powi(2) + (alpha_y * view[1]).powi(2)) / (view[2] * view[2]);
     0.5 * ((1.0 + sqr_alpha_tan_n).sqrt() - 1.0)

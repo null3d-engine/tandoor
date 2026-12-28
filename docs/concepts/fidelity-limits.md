@@ -122,6 +122,66 @@ reference renderer's rule, not a cost bound: a lamp's size changes how soft its
 shadows are and not how much light the room keeps. A lamp that must block light
 needs a mesh.
 
+A lamp's sphere may touch or cross a surface. A point inside the sphere sees the
+whole emission in every direction, also from a spot, whose cone limits only the
+light that leaves the sphere. Light from the part of the sphere behind the
+surface does not arrive. Blender 5.3 defines the inside of a spot in the same
+way, but a bounced ray that starts there finds the lamp only when it runs toward
+the sphere's centre, so its texels inside a spot read 1 to 4 % low.
+
+## A coat over a smooth pane
+
+A shadow ray through a smooth thin wall keeps the closure's exact share, and a
+`coatWeight` above zero lowers that share by the light that the coat reflects. A
+bounced ray through the same pane loses the same light. Blender 5.3 takes the
+coat off its bounced rays only: its shadow rays pass a coated pane as if it had
+no coat.
+
+The two programs therefore differ on direct light through a coated pane. For a
+clear pane with an index of 1.5 and a full coat at its default index, the share
+of a lamp's light that arrives is:
+
+| Angle to the pane | tandoor | Blender 5.3 | Without a coat, both |
+| --- | --- | --- | --- |
+| About 0 degrees | 0.886 | 0.923 | 0.923 |
+| 49 degrees | 0.845 | 0.895 | 0.895 |
+
+In a room lit through such a pane, tinted by its base colour, the whole page is
+1.8 to 2.9 % darker than Blender's. The two agree without the coat. The test
+`a_coated_pane_passes_both_kinds_of_ray_alike` in
+`crates/gpu/tests/light_paths.rs` holds the shadow ray and the bounced ray to one
+share.
+
+## Rough glass on a light sample
+
+A light sample asks a surface for its value between two given directions. For
+rough glass some pairs have a half vector by Snell's law and still no facet that
+can refract the light from one to the other. tandoor gives those pairs no light,
+so a light sample and a bounced ray read one function. Blender 5.3 gives them a
+value that its own bounced rays never sample, and so adds light where a lamp or
+an importance-sampled world lights rough glass. The table shows what a white
+glass sphere returns of an even light of 1 in Blender. The exact answer is 1.
+
+| Roughness | Bounced rays alone | With light samples |
+|---:|---:|---:|
+| 0.5 | 0.997 | 1.046 |
+| 1.0 | 0.994 | 1.125 |
+
+The test `each_lobe_evaluates_what_it_samples` in
+`crates/core/src/closure/energy_tests.rs` checks every lobe for this, and
+`a_white_body_vanishes_inside_a_lamp` in `crates/gpu/tests/light_paths.rs` holds
+the bake to the exact answer.
+
+## A bake target that lets light through
+
+A target with an alpha below 1 stores its light times its alpha, because alpha is
+the share of the texel that the surface covers
+([D-0016](../decisions/0016-alpha-transport.md)). A Cycles `DIFFUSE` bake with
+the colour pass off stores the light without that factor. The same target at an
+alpha of 0.4 reads 0.193 here and 0.481 there: the ratio is the alpha. Multiply
+the Cycles page by the alpha before you compare such a target. Surfaces that only
+stand in the light's way are not affected.
+
 ## Not yet implemented
 
 The table lists unfinished work. The scene feature in the first column is what

@@ -182,6 +182,26 @@ impl LightRecord {
         }
     }
 
+    /// True when a point lies inside the light's emitting sphere.
+    fn encloses(&self, point: [f32; 3]) -> bool {
+        self.extent == Extent::Sphere
+            && length_squared(subtract(point, self.position)) <= self.radius * self.radius
+    }
+
+    /// The share of the light that leaves it toward a point, along a direction
+    /// from the point to the light.
+    ///
+    /// Only a spot has a cone, and the cone limits what its sphere sends
+    /// outward: a point inside the sphere sees the whole emission in every
+    /// direction.
+    fn attenuation(&self, point: [f32; 3], direction: [f32; 3]) -> f32 {
+        if self.kind != LightKind::Spot || self.encloses(point) {
+            return 1.0;
+        }
+        let cone_cosine = dot(scale(direction, -1.0), self.direction);
+        spot_attenuation(cone_cosine, self.cos_outer, self.spot_smooth)
+    }
+
     /// Sample a fixed point emitter with no radius.
     fn sample_delta(&self, point: [f32; 3], _has_transmission: bool) -> Option<EmitterSample> {
         let delta = subtract(self.position, point);
@@ -191,13 +211,9 @@ impl LightRecord {
         }
         let distance = distance_squared.sqrt();
         let direction = scale(delta, 1.0 / distance);
-        let mut attenuation = 1.0;
-        if self.kind == LightKind::Spot {
-            let cone_cosine = dot(scale(direction, -1.0), self.direction);
-            attenuation = spot_attenuation(cone_cosine, self.cos_outer, self.spot_smooth);
-            if attenuation <= 0.0 {
-                return None;
-            }
+        let attenuation = self.attenuation(point, direction);
+        if attenuation <= 0.0 {
+            return None;
         }
         Some(EmitterSample {
             position: self.position,
@@ -244,13 +260,9 @@ impl LightRecord {
             let hit = add(point, scale(direction, t));
             let emitter_normal = normalize_or(subtract(hit, self.position), direction);
             let position = add(self.position, scale(emitter_normal, radius));
-            let mut attenuation = 1.0;
-            if self.kind == LightKind::Spot {
-                let cone_cosine = dot(scale(direction, -1.0), self.direction);
-                attenuation = spot_attenuation(cone_cosine, self.cos_outer, self.spot_smooth);
-                if attenuation <= 0.0 {
-                    return None;
-                }
+            let attenuation = self.attenuation(point, direction);
+            if attenuation <= 0.0 {
+                return None;
             }
             Some(EmitterSample {
                 position,
@@ -276,8 +288,6 @@ impl LightRecord {
             let hit = add(point, scale(direction, t));
             let emitter_normal = normalize_or(subtract(hit, self.position), direction);
             let position = add(self.position, scale(emitter_normal, radius));
-            // A receiver inside the sphere is fully enclosed; no cone
-            // attenuation applies.
             Some(EmitterSample {
                 position,
                 direction,
@@ -285,7 +295,7 @@ impl LightRecord {
                 emitter_normal,
                 pdf,
                 eval_fac,
-                attenuation: 1.0,
+                attenuation: self.attenuation(point, direction),
             })
         }
     }
@@ -449,19 +459,19 @@ impl LightRecord {
             return [0.0; 3];
         }
 
-        let mut spot = 1.0;
-        if self.kind == LightKind::Spot {
-            let cone_cosine = dot(scale(to_light, -1.0), self.direction);
-            spot = spot_attenuation(cone_cosine, self.cos_outer, self.spot_smooth);
-            if spot <= 0.0 {
-                return [0.0; 3];
-            }
+        let spot = self.attenuation(point, to_light);
+        if spot <= 0.0 {
+            return [0.0; 3];
         }
 
         let value = match self.extent {
             Extent::Delta => self.watts / (4.0 * PI * PI * distance_squared) * cosine * spot,
             Extent::Sphere | Extent::Rectangle => {
-                let emitter_normal = if self.extent == Extent::Sphere {
+                // A sphere sends its light outward, and inward to a point that
+                // it encloses.
+                let emitter_normal = if self.encloses(point) {
+                    normalize_or(subtract(self.position, emitter), self.direction)
+                } else if self.extent == Extent::Sphere {
                     normalize_or(subtract(emitter, self.position), self.direction)
                 } else {
                     self.direction
@@ -979,6 +989,46 @@ mod tests {
             spot_attenuation((20.0_f32).to_radians().cos(), outer, hard),
             0.0
         );
+    }
+
+    /// A sphere's light on a point is the same from its solid-angle samples and
+    /// from its area, and a point inside sees the whole emission: a spot's cone
+    /// limits only what leaves the sphere.
+    #[test]
+    fn a_sphere_lights_a_point_inside_it_with_its_whole_emission() {
+        const RADIUS: f32 = 0.5;
+        const WATTS: f32 = 10.0;
+        const SAMPLES: u32 = 400_000;
+        let normal = [0.0, 1.0, 0.0];
+        let (cos_outer, _) = spot_cosines(90.0, 0.3);
+        let radiance = WATTS / (4.0 * PI * PI * RADIUS * RADIUS);
+        for kind in [LightKind::Point, LightKind::Spot] {
+            for direction in [[0.0, 1.0, 0.0], [0.0, -1.0, 0.0]] {
+                let light = LightRecord {
+                    direction,
+                    radius: RADIUS,
+                    cos_outer,
+                    spot_smooth: spot_smooth_factor(90.0, 0.3),
+                    extent: Extent::Sphere,
+                    ..record(kind, [0.1, 0.2, 0.0], WATTS)
+                };
+                let mut rng = Random::new(5);
+                let mut by_angle = 0.0_f64;
+                let mut by_area = 0.0_f64;
+                for _ in 0..SAMPLES {
+                    let (u1, u2) = (rng.uniform(), rng.uniform());
+                    let sample = light
+                        .sample([0.0; 3], normal, u1, u2, false)
+                        .expect("a sample from inside the sphere");
+                    let value = light.sampled_contribution_over_pi([0.0; 3], normal, &sample);
+                    by_angle += f64::from(value[0]);
+                    let emitter = add(light.position, scale(sample_uniform_sphere(u1, u2), RADIUS));
+                    by_area += f64::from(light.contribution_over_pi([0.0; 3], normal, emitter)[0]);
+                }
+                assert_close((by_angle / f64::from(SAMPLES)) as f32, radiance, 1e-3);
+                assert_close((by_area / f64::from(SAMPLES)) as f32, radiance, 1e-2);
+            }
+        }
     }
 
     #[test]
