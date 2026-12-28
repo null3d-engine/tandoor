@@ -1083,8 +1083,11 @@ hashes, settings, warm-up exclusion, median and range, rays per second and
 observed load.
 
 TBD (benchmark): quote the measured wall times and the Blender comparison from
-the measurement JSON files once they land. No other performance figure is
-claimed here.
+the measurement JSON files once they land. The only comparison so far is the run
+of 12 December 2026 on the earlier demo scene: 31.058 s for tandoor on the GPU
+and 1,047.0 s for Blender on the CPU of the same Apple M3 Max, 33.7 to 1. The
+[performance reference](../reference/performance.md#the-run-of-12-december-2026)
+holds its settings.
 
 ## Current limits
 

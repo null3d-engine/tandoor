@@ -286,9 +286,9 @@ page at 64 samples with the committed full-look description
 lights in three groups: `room` (11 lights, `indirect`), `spill` (1 light,
 `direct-indirect`) and `daylight` (2 lights, `direct-indirect`). Its settings
 are 64 samples, 10 bounces, 8 diffuse bounces, 8 glossy bounces,
-`specularTransport: true`, indirect clamp 1.0, seed 1, gain 1.0 and
-`denoise: false`. The audit, calibration, texel, footprint and timing members
-are copied from that run's `manifest.json` when it lands; the light rig and
+`specularTransport: true`, `premultiplyAlpha: false`, no indirect clamp, seed 1,
+gain 1.0 and `denoise: false`. The audit, calibration, texel, footprint and timing members
+are copied from that run's `demo.manifest.json` when it lands; the light rig and
 trace members are fixed by the committed description.
 
 ```json
@@ -327,7 +327,7 @@ trace members are fixed by the committed description.
     "glossyBounces": 8,
     "specularTransport": true,
     "seed": 1,
-    "indirectClamp": 1.0,
+    "indirectClamp": 0.0,
     "gain": 1.0,
     "maxOutsideChartShare": 0.01,
     "footprintRingTexels": 8,
@@ -350,11 +350,8 @@ TBD (manifest): append the `baker` (version 0.1.0), `adapter`, `inputs`,
   `targets` list to one illustrative record; a real manifest lists every
   target.
 - The example audits the 4096 page; its chart count is the run's audit count.
-  TBD (manifest): verify the 2048 page's valid-texel and chart counts (the
-  previous audit had 2,640,884 valid texels and 186 charts, with 0 overlaps
-  and 0 margin conflicts) against the new run. The 256 page's 2.5-texel pack
-  gap is below the default 8-texel margin, so the audit uses the 2048 page,
-  not 256.
+  The 2048 page has 2,640,900 valid texels in 186 charts, with 0 overlaps and
+  0 margin conflicts.
 
 When a named page leaves ungrouped lights out, the manifest's `warnings` gains
 one line: "A page that names groups leaves every ungrouped light out. The

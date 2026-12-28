@@ -74,7 +74,7 @@ engine's encoder. It uses GPU ray queries where the adapter supports them.
   4083f1ff), before the daylight change, the same bake took 17 min 27 s in
   Blender on the CPU and 31.1 s in tandoor on the GPU of a shared Apple M3 Max,
   on 12 December 2026. The [performance
-  page](docs/reference/performance.md#compare-with-blender) records the settings,
+  page](docs/reference/performance.md#the-run-of-12-december-2026) records the settings,
   runs and load readings. The current scene is not timed yet: TBD (benchmark):
   quote the new wall times and ratio once the benchmark JSON lands.
 - **One run per lighting state, not one bake per light.** The direct light, the
@@ -87,8 +87,8 @@ engine's encoder. It uses GPU ray queries where the adapter supports them.
 
 ## Install
 
-tandoor 0.1.0 is published as release archives for three platforms, four crates
-on crates.io, and the source in this repository. The release is recorded in
+tandoor 0.1.0 comes as release archives for three platforms, four crates on
+crates.io, and the source in this repository. The release is recorded in
 [D-0022](docs/decisions/0022-public-release.md).
 
 Download the archive for your platform from the
@@ -101,8 +101,8 @@ Download the archive for your platform from the
 | Windows (x86_64) | [tandoor-0.1.0-x86_64-pc-windows-msvc.zip](https://github.com/null3d-engine/tandoor/releases/download/v0.1.0/tandoor-0.1.0-x86_64-pc-windows-msvc.zip) | A DirectX 12 GPU. Hardware ray queries need DirectX 12 ray tracing support. |
 
 Each archive holds a folder named after the archive with the `tandoor` binary,
-`LICENSE-APACHE`, `LICENSE-MIT`, `README.md` and `CHANGELOG.md`. Verify the
-download with the release's
+`LICENSE-APACHE`, `LICENSE-MIT`, `THIRD-PARTY-NOTICES.md`, `README.md` and
+`CHANGELOG.md`. Verify the download with the release's
 [SHA256SUMS](https://github.com/null3d-engine/tandoor/releases/download/v0.1.0/SHA256SUMS)
 file (`sha256sum -c SHA256SUMS` on Linux, `shasum -a 256 -c SHA256SUMS` on
 macOS, or `Get-FileHash -Algorithm SHA256` on Windows).

@@ -8,8 +8,9 @@ summary: "The benchmark protocol for tandoor and Blender Cycles on the public de
 
 The benchmark on this page uses the public demo fixture (`fixtures/demo/`) and
 the 0.1.0 release build. It has not run yet; the [earlier
-records](#earlier-records) are dated runs on an older scene and build. The counts are the stable evidence; the times change
-with the machine state. Each run records the device, backend, driver, build,
+records](#earlier-records) are dated runs on an older scene and build.
+
+The counts are the stable evidence; the times change with the machine state. Each run records the device, backend, driver, build,
 commit, binary SHA-256, fixture and description hashes, settings, the warm-up
 exclusion, the median and range, rays per second and the observed load. TBD
 (benchmark): the run values below are filled from
@@ -29,30 +30,30 @@ The measurements have three public rows: the 2048 x 2048 page at 64 samples
 samples (the committed description unchanged), and the 4096 x 4096 page at 64
 samples (the 4096 description with `--samples 64`). The manifest records the
 effective sample count and every other setting. All rows use the full look
-(`specularTransport: true` with `glossyBounces: 8`); a full-look map measures
-more than a diffuse-indirect reference and is not a parity comparison
-([D-0011](../decisions/0011-parity-first.md)).
+(`specularTransport: true` with `glossyBounces: 8`), and Blender gets the same
+glossy depth. This page is about time; [Parity with
+Cycles](../concepts/parity.md) compares the light.
 
 ## The measured run
 
-No row is measured on the current scene yet, so every value below is open. The
+No row is timed on the current scene yet, so every ray count and time is open. The
 [earlier records](#earlier-records) hold the dated runs.
 
 | Run | Page | Samples | Valid texels | Charts | Rays | Trace time, median (range) | Manifest time sum, median (range) | Wall time, median (range) | Rays per second |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 64-sample 2048 page | 2048 x 2048 | 64 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| 256-sample 2048 page | 2048 x 2048 | 256 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| 64-sample 4096 page | 4096 x 4096 | 64 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| 64-sample 2048 page | 2048 x 2048 | 64 | 2,640,900 | 186 | TBD | TBD | TBD | TBD | TBD |
+| 256-sample 2048 page | 2048 x 2048 | 256 | 2,640,900 | 186 | TBD | TBD | TBD | TBD | TBD |
+| 64-sample 4096 page | 4096 x 4096 | 64 | 10,574,165 | 187 | TBD | TBD | TBD | TBD | TBD |
 
 The wall time is the whole bake command, including readback and the EXR write.
 The manifest time sum covers the counted stages, not the whole wall time. Rays
 per second is the ray count divided by the median trace time.
 
-The chart count is the audit count at the page side. The 2048 page's audit
-covers its valid texels and charts with no overlaps or margin conflicts; the
+The chart count is the audit count at the page side, and `tandoor validate`
+prints it without a GPU. The 2048 page has 2,640,900 valid texels in 186 charts,
+the 4096 page 10,574,165 in 187, both with no overlaps or margin conflicts. The
 256 page's 2.5-texel pack gap is below the default 8-texel margin, so the audit
-uses the 2048 page, not 256. TBD (benchmark): confirm the 2048 audit counts
-from the new run.
+uses the 2048 page, not 256.
 
 ## Device, build and load
 
@@ -112,16 +113,21 @@ the tandoor timed runs.
 The ratio is the Blender process wall time divided by the median tandoor wall
 time. TBD (benchmark): fill the table from
 `scripts/visuals/tandoor-vs-cycles.measurements.json`, including the observed
-load before and after each run and whether the gate passed. Every timed run
-checks the ray count, valid texels, chart audit and footprint status; TBD
-(benchmark): state those checks.
+load before and after each run and whether the gate passed.
+
+Every run is refused unless its manifest names the same scene and description
+hashes, page and settings as the benchmark asked for, its chart audit reports no
+conflict and its footprint check passed. The device and the trace mode must stay
+the same between runs. Every run of a row must trace the same number of rays and
+the same valid texels. A Blender run is refused when its report names another
+scene, description or setting.
 
 ### The run of 12 December 2026
 
 This record is history. The scene, the light code and the settings have changed
 since, so it does not state the current speed.
 
-The same earlier demo fixture (SHA-256
+The earlier demo fixture (SHA-256
 `4083f1ff1641f09646cce6d924244e36ee62a6ee2a35da0b60dfbe283f83c7b5`)
 and its committed description (SHA-256
 `1a7c8a7d0afe207d251c200df1a364b4850d9afccc1ade8f1b332b8e9e26259f`)
@@ -228,7 +234,25 @@ The chart count is the 4096 page's audit count. The 2048 page audit has
 The 256 page's 2.5-texel pack gap is below the default 8-texel margin, so the
 audit uses the 2048 page, not 256.
 
-## Reproduce the chart
+## Reproduce the measurements
+
+Each row of the measured run comes from one command, and `--update` adds a row to
+the same file. The scripts read the machine through macOS tools, so run them on
+an idle Mac:
+
+```sh
+cargo build --release --locked
+python3 scripts/visuals/benchmark_demo.py --samples 64
+python3 scripts/visuals/benchmark_demo.py --update
+python3 scripts/visuals/benchmark_demo.py --update --samples 64 \
+	--description fixtures/demo/demo-room-4096.bake.json
+```
+
+The Blender comparison has its own command:
+
+```sh
+python3 scripts/visuals/tandoor_vs_cycles.py --build
+```
 
 The chart is generated from the measurements beside the script:
 
@@ -238,6 +262,8 @@ python3 scripts/visuals/benchmark_chart.py
 
 The script reads `scripts/visuals/benchmark_measurements.json`, rejects
 malformed or inconsistent values, and writes
-`docs/images/reference/performance.svg`. TBD (benchmark): name the measurement
-runner scripts and their options once they land. The manifest records the same
-counts and timings for each bake; see [Manifest](manifest.md).
+`docs/images/reference/performance.svg`. It refuses the committed file until the
+new run replaces it, because that file holds the [earlier
+record](#the-4096-page-at-64-samples-and-one-bounce) in an older format. The
+manifest records the same counts and timings for each bake; see
+[Manifest](manifest.md).
