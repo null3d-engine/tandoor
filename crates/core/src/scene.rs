@@ -6,7 +6,7 @@
 //! module does that flattening once.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use glam::{Mat3, Mat4, Quat, Vec3};
 use gltf::scene::Transform;
@@ -14,6 +14,8 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::bake::Page;
+use crate::gltf_check;
+use crate::names;
 use crate::parallel::{for_each_chunk_mut, worker_count};
 use crate::texture::{
     MaterialTextureRef, TextureFilter, TextureImage, TextureTransform, UvDerivatives, WrapMode,
@@ -481,25 +483,51 @@ pub struct Scene {
 pub enum SceneError {
     #[error("could not read {path}: {source}")]
     Gltf { path: String, source: gltf::Error },
+    #[error("could not read {resource} of {path}: {source}")]
+    Resource {
+        path: String,
+        /// The buffer or image, with its file when it has one.
+        resource: String,
+        source: gltf::Error,
+    },
+    #[error("could not read {resource} of {path}: {fault}")]
+    ResourceAddress {
+        path: String,
+        resource: String,
+        fault: &'static str,
+    },
     #[error("the glTF has no scene")]
     NoScene,
+    #[error("the glTF's nodes are not a tree: {fault}")]
+    Hierarchy { fault: String, node: String },
+    #[error("node {node} cannot be read: primitive {primitive} of mesh {mesh} is broken: {fault}")]
+    MeshData {
+        node: String,
+        mesh: String,
+        primitive: usize,
+        fault: String,
+    },
     #[error("mesh {mesh} has no positions")]
     NoPositions { mesh: String },
     #[error("target {name} is not a node in the glTF")]
     MissingTarget { name: String },
+    #[error("{}", join_problems(names))]
+    UnknownNames { names: Vec<UnknownName> },
     #[error("target {name} has no TEXCOORD_{uv_set} light-map coordinates")]
     MissingLightUv { name: String, uv_set: u32 },
     #[error("the glTF has no material for primitive {mesh}")]
     NoMaterial { mesh: String },
     #[error(
-        "material {material} ({name}) reads texture coordinate set {uv_set} in its {texture} texture, which the light map uses; first triangle {triangle}"
+        "material {material} ({name}) reads texture coordinate set {uv_set} in its {texture} texture, which the light map of {} uses",
+        names::list(nodes)
     )]
     TextureUvSet {
         material: u32,
         name: String,
         texture: TextureKind,
         uv_set: u32,
-        triangle: u32,
+        /// The target nodes that use the material.
+        nodes: Vec<String>,
     },
     #[error(
         "material {material} ({name}) reads texture coordinate set {uv_set} in its {texture} texture; the bake samples material textures at set 0"
@@ -510,10 +538,13 @@ pub enum SceneError {
         texture: TextureKind,
         uv_set: u32,
     },
-    #[error(
-        "mesh {mesh} reads texture set 0 through material {material}, but it has no TEXCOORD_0"
-    )]
-    MissingMaterialUv { mesh: String, material: u32 },
+    #[error("mesh {mesh} reads texture set 0 through material {name}, but it has no TEXCOORD_0")]
+    MissingMaterialUv {
+        mesh: String,
+        /// The node that holds the mesh.
+        node: String,
+        name: String,
+    },
     #[error("image {name} has a zero dimension: {width} by {height}")]
     ZeroSizeImage {
         name: String,
@@ -538,7 +569,253 @@ pub enum SceneError {
     MissingTexture { name: String, index: usize },
 }
 
+/// What a bake description uses a name for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameRole {
+    Target,
+    Blocker,
+    NoShadowCast,
+    Material,
+}
+
+impl NameRole {
+    /// The description's own words for the entry that holds the name.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Target => "target",
+            Self::Blocker => "blocker",
+            Self::NoShadowCast => "noShadowCast entry",
+            Self::Material => "material override",
+        }
+    }
+
+    /// The role whose list this role's names belong to. A page's targets and
+    /// blockers are one list: a node is one or the other.
+    fn list(self) -> Self {
+        match self {
+            Self::Blocker => Self::Target,
+            other => other,
+        }
+    }
+}
+
+fn as_strs(names: &[String]) -> Vec<&str> {
+    names.iter().map(String::as_str).collect()
+}
+
+/// A name in a bake description that the glTF does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownName {
+    pub role: NameRole,
+    pub name: String,
+    /// The page that uses the name. A material override belongs to no page.
+    pub page: Option<String>,
+    /// The closest name in the glTF, when the unknown one looks like a typo.
+    pub nearest: Option<String>,
+}
+
+impl std::fmt::Display for UnknownName {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} {}", self.role.label(), self.name)?;
+        if let Some(page) = &self.page {
+            write!(formatter, " of page {page}")?;
+        }
+        write!(
+            formatter,
+            " is not a {} in the glTF",
+            if self.role == NameRole::Material {
+                "material"
+            } else {
+                "mesh node"
+            }
+        )
+    }
+}
+
+fn join_problems(names: &[UnknownName]) -> String {
+    names
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// A parsed glTF file and its buffers, before any page flattens it.
+///
+/// One source serves every page of a description, so the file is read once.
+pub struct SceneSource {
+    path: PathBuf,
+    pub(crate) document: gltf::Document,
+    pub(crate) buffers: Vec<gltf::buffer::Data>,
+}
+
+impl SceneSource {
+    /// Parse a glTF or GLB file and read its buffers.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, SceneError> {
+        let path = path.as_ref();
+        let gltf::Gltf { document, blob } = gltf_check::open(path)?;
+        let buffers = read_buffers(path, &document, blob)?;
+        if document.scenes().next().is_none() {
+            return Err(SceneError::NoScene);
+        }
+        gltf_check::check_hierarchy(&document)?;
+        let source = Self {
+            path: path.to_path_buf(),
+            document,
+            buffers,
+        };
+        let mut checked = HashSet::new();
+        for (node, _) in source.placements() {
+            if let Some(mesh) = node.mesh()
+                && checked.insert(mesh.index())
+            {
+                gltf_check::check_mesh(&node_name(&node), &mesh, &source.buffers)?;
+            }
+        }
+        Ok(source)
+    }
+
+    /// Each node of the default scene with its world matrix, in file order.
+    ///
+    /// A glTF can hold nodes that no scene, or only another scene, places.
+    /// They have no position in the baked world and are left out.
+    pub(crate) fn placements(&self) -> impl Iterator<Item = (gltf::Node<'_>, Mat4)> {
+        let mut world: HashMap<usize, Mat4> = HashMap::new();
+        let scene = self
+            .document
+            .default_scene()
+            .or_else(|| self.document.scenes().next());
+        let mut waiting: Vec<(gltf::Node<'_>, Mat4)> = scene
+            .iter()
+            .flat_map(|scene| scene.nodes())
+            .map(|node| (node, Mat4::IDENTITY))
+            .collect();
+        // A list in place of recursion: a deep hierarchy must not exhaust the
+        // stack. The last node goes first, so the order is reversed.
+        waiting.reverse();
+        while let Some((node, parent)) = waiting.pop() {
+            let matrix = parent * local_matrix(node.transform());
+            world.insert(node.index(), matrix);
+            waiting.extend(node.children().map(|child| (child, matrix)));
+        }
+        self.document
+            .nodes()
+            .filter_map(move |node| world.get(&node.index()).map(|matrix| (node, *matrix)))
+    }
+
+    /// Refuse the names that a description uses and the glTF does not hold.
+    ///
+    /// Every unknown name of the given pages and of the material overrides is
+    /// in one error, so one run reports every typo.
+    pub fn check_names(
+        &self,
+        pages: &[Page],
+        material_overrides: &BTreeMap<String, crate::bake::MaterialOverride>,
+    ) -> Result<(), SceneError> {
+        let nodes: Vec<String> = self
+            .placements()
+            .filter(|(node, _)| node.mesh().is_some())
+            .map(|(node, _)| node_name(&node))
+            .collect();
+        let materials: Vec<&str> = self
+            .document
+            .materials()
+            .map(|material| material_name(&material))
+            .collect();
+        // A name that the list already holds is not the one that was meant.
+        let unknown = |role, name: &str, page: Option<&Page>, known: &[&str], listed: &[&str]| {
+            (!known.contains(&name)).then(|| UnknownName {
+                role,
+                name: name.to_owned(),
+                page: page.map(|page| page.name.clone()),
+                nearest: names::nearest(
+                    name,
+                    known
+                        .iter()
+                        .copied()
+                        .filter(|known| !listed.contains(known)),
+                )
+                .map(str::to_owned),
+            })
+        };
+        let nodes: Vec<&str> = nodes.iter().map(String::as_str).collect();
+        let mut problems = Vec::new();
+        for page in pages {
+            // A node is a target or a blocker, so the two lists share names.
+            let placed = [as_strs(&page.targets), as_strs(&page.blockers)].concat();
+            let shadowless = as_strs(&page.no_shadow_cast);
+            for (role, listed, taken) in [
+                (NameRole::Target, &page.targets, &placed),
+                (NameRole::Blocker, &page.blockers, &placed),
+                (NameRole::NoShadowCast, &page.no_shadow_cast, &shadowless),
+            ] {
+                problems.extend(
+                    listed
+                        .iter()
+                        .filter_map(|name| unknown(role, name, Some(page), &nodes, taken)),
+                );
+            }
+        }
+        let overridden: Vec<&str> = material_overrides.keys().map(String::as_str).collect();
+        problems.extend(
+            overridden.iter().filter_map(|name| {
+                unknown(NameRole::Material, name, None, &materials, &overridden)
+            }),
+        );
+        // Two unknown names cannot both stand for one node of a page.
+        let contested: Vec<bool> = problems
+            .iter()
+            .map(|problem| {
+                problem.nearest.is_some()
+                    && problems
+                        .iter()
+                        .filter(|other| {
+                            other.nearest == problem.nearest
+                                && other.page == problem.page
+                                && other.role.list() == problem.role.list()
+                        })
+                        .count()
+                        > 1
+            })
+            .collect();
+        for (problem, contested) in problems.iter_mut().zip(contested) {
+            if contested {
+                problem.nearest = None;
+            }
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(SceneError::UnknownNames { names: problems })
+        }
+    }
+}
+
+/// The name a description uses for a glTF node.
+pub(crate) fn node_name(node: &gltf::Node<'_>) -> String {
+    node.name()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("mesh-{}", node.index()))
+}
+
+/// The name a description uses for a glTF material.
+fn material_name<'a>(material: &gltf::Material<'a>) -> &'a str {
+    material.name().unwrap_or("material")
+}
+
 impl Scene {
+    /// True when a surface of the scene emits light: its material's emissive
+    /// colour factor and strength are both nonzero. An emissive texture
+    /// multiplies the factor, so a zero factor stays dark.
+    pub fn emits_light(&self) -> bool {
+        self.meshes.iter().any(|mesh| {
+            self.materials.get(mesh.material).is_some_and(|material| {
+                material.emission_strength != 0.0
+                    && material.emissive.iter().any(|channel| *channel != 0.0)
+            })
+        })
+    }
+
     /// Read a glTF, flatten its nodes, and check it against one page.
     ///
     /// Only the selected page's targets, blockers and no-shadow names mark the
@@ -554,34 +831,41 @@ impl Scene {
         page: &Page,
         material_overrides: &BTreeMap<String, crate::bake::MaterialOverride>,
     ) -> Result<Self, SceneError> {
-        let workers = worker_count().min(IMAGE_DECODE_WORKERS);
-        Self::load_with_materials_workers(path, page, material_overrides, workers)
+        Self::from_source(&SceneSource::open(path)?, page, material_overrides)
     }
 
-    /// Read a glTF and apply overrides, decoding referenced images with the
-    /// given pool size.
-    fn load_with_materials_workers(
-        path: impl AsRef<Path>,
+    /// Flatten a parsed glTF for one page and apply the material overrides.
+    pub fn from_source(
+        source: &SceneSource,
+        page: &Page,
+        material_overrides: &BTreeMap<String, crate::bake::MaterialOverride>,
+    ) -> Result<Self, SceneError> {
+        let workers = worker_count().min(IMAGE_DECODE_WORKERS);
+        Self::from_source_workers(source, page, material_overrides, workers)
+    }
+
+    /// Flatten a parsed glTF, decoding referenced images with the given pool
+    /// size.
+    fn from_source_workers(
+        source: &SceneSource,
         page: &Page,
         material_overrides: &BTreeMap<String, crate::bake::MaterialOverride>,
         workers: usize,
     ) -> Result<Self, SceneError> {
-        let path = path.as_ref();
+        let SceneSource {
+            path,
+            document,
+            buffers,
+        } = source;
         let base = gltf_base(path);
-        let error = |source| SceneError::Gltf {
-            path: path.display().to_string(),
-            source,
-        };
-        let gltf::Gltf { document, blob } = gltf::Gltf::open(path).map_err(error)?;
-        let buffers = gltf::import_buffers(&document, Some(base), blob).map_err(error)?;
 
         // Only the images that a sampled slot reads are decoded into the scene.
         // Normal and occlusion images stay out: the bake keeps geometric
         // normals and never samples an occlusion slot, so they would cost
         // memory and nothing else.
-        let referenced = referenced_image_indices(&document, page.filter)?;
+        let referenced = referenced_image_indices(document, page.filter)?;
         let mut image_data =
-            decode_referenced_images(path, base, &document, &buffers, &referenced, workers);
+            decode_referenced_images(path, base, document, buffers, &referenced, workers);
         let mut images = Vec::new();
         let mut image_layers: HashMap<usize, u32> = HashMap::new();
         let mut materials = Vec::with_capacity(document.materials().len());
@@ -618,7 +902,7 @@ impl Scene {
                         })
                         .unwrap_or(default)
                 };
-            let material_name = material.name().unwrap_or("material");
+            let material_name = material_name(&material);
 
             let specular_ext = extension_obj("KHR_materials_specular");
             let specular_factor = field_f32(specular_ext, "specularFactor", 1.0);
@@ -664,7 +948,7 @@ impl Scene {
             let iridescence_ext = extension_obj("KHR_materials_iridescence");
             let (thin_film_thickness, thin_film_ior) = if let Some(ext) = iridescence_ext {
                 let factor = field_f32(Some(ext), "iridescenceFactor", 0.0);
-                let thickness = field_f32(Some(ext), "iridescenceThickness", 400.0);
+                let thickness = field_f32(Some(ext), "iridescenceThicknessMaximum", 400.0);
                 (
                     if factor > 1e-5 { thickness } else { 0.0 },
                     field_f32(Some(ext), "iridescenceIor", 1.3),
@@ -678,9 +962,9 @@ impl Scene {
                 1.0,
             );
             let mut resolved_textures =
-                resolve_material_textures(&material, &document, material_name, page.filter)?;
+                resolve_material_textures(&material, document, material_name, page.filter)?;
             materials.push(Material {
-                name: material.name().unwrap_or("material").to_owned(),
+                name: material_name.to_owned(),
                 base_color: pbr.base_color_factor()[..3]
                     .try_into()
                     .expect("three channels"),
@@ -781,11 +1065,18 @@ impl Scene {
             });
         }
         for (name, material_override) in material_overrides {
-            let Some(material) = materials.iter_mut().find(|material| &material.name == name)
-            else {
+            let mut found = false;
+            // Two materials can share a name; the description means both.
+            for material in materials
+                .iter_mut()
+                .filter(|material| &material.name == name)
+            {
+                apply_material_override(material, material_override);
+                found = true;
+            }
+            if !found {
                 return Err(SceneError::UnknownMaterialOverride { name: name.clone() });
-            };
-            apply_material_override(material, material_override);
+            }
         }
         let material_textures: Vec<Vec<MaterialTexture>> = document
             .materials()
@@ -832,30 +1123,16 @@ impl Scene {
         let blockers: HashSet<&str> = page.blockers.iter().map(String::as_str).collect();
         let no_shadow: HashSet<&str> = page.no_shadow_cast.iter().map(String::as_str).collect();
 
-        let scene = document
-            .default_scene()
-            .or_else(|| document.scenes().next())
-            .ok_or(SceneError::NoScene)?;
-
-        let mut world: HashMap<usize, Mat4> = HashMap::new();
-        for node in scene.nodes() {
-            visit(&node, Mat4::IDENTITY, &mut world);
-        }
-
         let mut meshes = Vec::new();
         let mut triangle_count = 0_u64;
         let mut found_targets = HashSet::new();
-        let mut target_material_triangle: BTreeMap<usize, u32> = BTreeMap::new();
+        let mut target_materials: BTreeMap<usize, Vec<String>> = BTreeMap::new();
 
-        for node in document.nodes() {
+        for (node, matrix) in source.placements() {
             let Some(mesh) = node.mesh() else {
                 continue;
             };
-            let matrix = world.get(&node.index()).copied().unwrap_or(Mat4::IDENTITY);
-            let name = node
-                .name()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("mesh-{}", node.index()));
+            let name = node_name(&node);
             let is_target = targets.contains(name.as_str());
             let is_blocker = blockers.contains(name.as_str());
             if is_target {
@@ -863,7 +1140,9 @@ impl Scene {
             }
             let casts_shadow = !no_shadow.contains(name.as_str());
 
-            for (primitive_index, primitive) in mesh.primitives().enumerate() {
+            // A primitive without a surface is left out and takes no number.
+            let mut surfaces = 0;
+            for primitive in mesh.primitives() {
                 let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
                 let positions: Vec<[f32; 3]> = reader
                     .read_positions()
@@ -879,6 +1158,9 @@ impl Scene {
                     .read_indices()
                     .map(|values| values.into_u32().collect())
                     .unwrap_or_else(|| (0..positions.len() as u32).collect());
+                let Some(indices) = triangle_list(primitive.mode(), indices) else {
+                    continue;
+                };
 
                 let normals: Vec<[f32; 3]> = match reader.read_normals() {
                     Some(values) => {
@@ -921,16 +1203,18 @@ impl Scene {
                 };
 
                 if is_target {
-                    target_material_triangle
-                        .entry(material)
-                        .or_insert(triangle_count as u32);
+                    let nodes = target_materials.entry(material).or_default();
+                    if nodes.last() != Some(&name) {
+                        nodes.push(name.clone());
+                    }
                 }
 
-                let mesh_name = if primitive_index == 0 {
+                let mesh_name = if surfaces == 0 {
                     name.clone()
                 } else {
-                    format!("{name}-{primitive_index}")
+                    format!("{name}-{surfaces}")
                 };
+                surfaces += 1;
                 triangle_count += (indices.len() / 3) as u64;
                 meshes.push(Mesh {
                     name: mesh_name,
@@ -956,7 +1240,7 @@ impl Scene {
             }
         }
 
-        for (material, triangle) in target_material_triangle {
+        for (material, nodes) in target_materials {
             for texture in &material_textures[material] {
                 if texture.uv_set == page.uv_set {
                     return Err(SceneError::TextureUvSet {
@@ -964,7 +1248,7 @@ impl Scene {
                         name: materials[material].name.clone(),
                         texture: texture.kind.clone(),
                         uv_set: texture.uv_set,
-                        triangle,
+                        nodes,
                     });
                 }
             }
@@ -986,7 +1270,8 @@ impl Scene {
                 if mesh.material_uvs.is_empty() {
                     return Err(SceneError::MissingMaterialUv {
                         mesh: mesh.name.clone(),
-                        material: mesh.material as u32,
+                        node: owner_name(&meshes, mesh.group).to_owned(),
+                        name: material.name.clone(),
                     });
                 }
             }
@@ -998,6 +1283,14 @@ impl Scene {
             images,
             triangle_count,
         })
+    }
+
+    /// The name of the glTF node that owns a mesh.
+    ///
+    /// A mesh's own name differs from it for each surface of a node after the
+    /// first.
+    pub fn node_name(&self, mesh: &Mesh) -> &str {
+        owner_name(&self.meshes, mesh.group)
     }
 
     /// The meshes that take light on the selected page.
@@ -1023,13 +1316,12 @@ impl Scene {
     }
 }
 
-fn visit(node: &gltf::Node<'_>, parent: Mat4, world: &mut HashMap<usize, Mat4>) {
-    let local = local_matrix(node.transform());
-    let matrix = parent * local;
-    world.insert(node.index(), matrix);
-    for child in node.children() {
-        visit(&child, matrix, world);
-    }
+/// The name of a node, which its first mesh carries.
+fn owner_name(meshes: &[Mesh], group: u32) -> &str {
+    meshes
+        .iter()
+        .find(|mesh| mesh.group == group)
+        .map_or("", |mesh| &mesh.name)
 }
 
 fn local_matrix(transform: Transform) -> Mat4 {
@@ -1045,6 +1337,34 @@ fn local_matrix(transform: Transform) -> Mat4 {
             Vec3::from_array(translation),
         ),
     }
+}
+
+/// The primitive's triangles as one list, or None for points and lines, which
+/// have no surface.
+fn triangle_list(mode: gltf::mesh::Mode, indices: Vec<u32>) -> Option<Vec<u32>> {
+    use gltf::mesh::Mode;
+    Some(match mode {
+        Mode::Triangles => indices,
+        // Every second triangle of a strip has the opposite winding.
+        Mode::TriangleStrip => indices
+            .windows(3)
+            .enumerate()
+            .flat_map(|(index, corner)| {
+                if index % 2 == 0 {
+                    [corner[0], corner[1], corner[2]]
+                } else {
+                    [corner[0], corner[2], corner[1]]
+                }
+            })
+            .collect(),
+        Mode::TriangleFan => indices
+            .get(1..)
+            .unwrap_or_default()
+            .windows(2)
+            .flat_map(|edge| [edge[0], edge[1], indices[0]])
+            .collect(),
+        Mode::Points | Mode::Lines | Mode::LineLoop | Mode::LineStrip => return None,
+    })
 }
 
 fn compute_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
@@ -1069,6 +1389,84 @@ fn gltf_base(path: &Path) -> &Path {
     path.parent().unwrap_or_else(|| Path::new("./"))
 }
 
+/// Read each buffer of a glTF, and name the one that cannot be read.
+fn read_buffers(
+    path: &Path,
+    document: &gltf::Document,
+    mut blob: Option<Vec<u8>>,
+) -> Result<Vec<gltf::buffer::Data>, SceneError> {
+    document
+        .buffers()
+        .map(|buffer| {
+            let uri = match buffer.source() {
+                gltf::buffer::Source::Uri(uri) => Some(uri),
+                gltf::buffer::Source::Bin => None,
+            };
+            let resource = resource("buffer", buffer.index(), uri);
+            check_uri(path, &resource, uri)?;
+            gltf::buffer::Data::from_source_and_blob(
+                buffer.source(),
+                Some(gltf_base(path)),
+                &mut blob,
+            )
+            .and_then(|data| {
+                if data.len() < buffer.length() {
+                    return Err(gltf::Error::BufferLength {
+                        buffer: buffer.index(),
+                        expected: buffer.length(),
+                        actual: data.len(),
+                    });
+                }
+                Ok(data)
+            })
+            .map_err(|source| SceneError::Resource {
+                path: path.display().to_string(),
+                resource,
+                source,
+            })
+        })
+        .collect()
+}
+
+/// A buffer or an image in words, with its file unless the glTF embeds it.
+pub(crate) fn resource(kind: &str, index: usize, uri: Option<&str>) -> String {
+    match uri.filter(|uri| !uri.starts_with("data:")) {
+        Some(uri) => format!("{kind} {index} ({uri})"),
+        None => format!("{kind} {index}"),
+    }
+}
+
+/// Refuse an address whose percent escapes are not UTF-8 text, which the glTF
+/// reader takes for granted.
+fn check_uri(path: &Path, resource: &str, uri: Option<&str>) -> Result<(), SceneError> {
+    let Some(uri) = uri.filter(|uri| uri.contains('%') && !uri.contains(':')) else {
+        return Ok(());
+    };
+    let mut bytes = Vec::with_capacity(uri.len());
+    let mut rest = uri.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        let escaped = after
+            .get(..2)
+            .filter(|_| byte == b'%')
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        bytes.push(escaped.unwrap_or(byte));
+        rest = if escaped.is_some() {
+            &after[2..]
+        } else {
+            after
+        };
+    }
+    match std::str::from_utf8(&bytes) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(SceneError::ResourceAddress {
+            path: path.display().to_string(),
+            resource: resource.to_owned(),
+            fault: "the percent escapes of its address are not UTF-8 text",
+        }),
+    }
+}
+
 /// The glTF image indices that sampled material slots read, in first-reference
 /// order without repeats.
 fn referenced_image_indices(
@@ -1078,7 +1476,7 @@ fn referenced_image_indices(
     let mut seen = HashSet::new();
     let mut indices = Vec::new();
     for material in document.materials() {
-        let material_name = material.name().unwrap_or("material");
+        let material_name = material_name(&material);
         let slots = resolve_material_textures(&material, document, material_name, page_filter)?;
         for texture in slots.slots().into_iter().flatten() {
             let index = texture.image.index();
@@ -1129,13 +1527,29 @@ fn decode_gltf_image(
     buffers: &[gltf::buffer::Data],
 ) -> Result<TextureImage, SceneError> {
     let name = image.name().unwrap_or("image");
-    let mut data =
-        gltf::image::Data::from_source(image.source(), base, buffers).map_err(|source| {
-            SceneError::Gltf {
-                path: path.display().to_string(),
-                source,
-            }
-        })?;
+    let source = image.source();
+    let uri = match &source {
+        gltf::image::Source::Uri { uri, .. } => Some(*uri),
+        gltf::image::Source::View { .. } => None,
+    };
+    let resource = resource("image", image.index(), uri);
+    check_uri(path, &resource, uri)?;
+    if let gltf::image::Source::View { view, .. } = &source
+        && gltf_check::view_bytes(view, buffers).is_none()
+    {
+        return Err(SceneError::ResourceAddress {
+            path: path.display().to_string(),
+            resource,
+            fault: "its buffer view reaches past the end of its buffer",
+        });
+    }
+    let mut data = gltf::image::Data::from_source(source, base, buffers).map_err(|source| {
+        SceneError::Resource {
+            path: path.display().to_string(),
+            resource,
+            source,
+        }
+    })?;
     decode_image(name, &mut data)
 }
 
@@ -2157,10 +2571,438 @@ mod tests {
             } => {
                 assert_eq!(*uv_set, 0);
                 assert_eq!(texture, &TextureKind::BaseColor);
-                assert!(error.to_string().contains("first triangle"));
+                assert!(error.to_string().ends_with("the light map of floor uses"));
             }
             other => panic!("expected a texture UV set conflict, got {other:?}"),
         }
+    }
+
+    /// The first page of the analytic description, with its names replaced.
+    fn named_page(targets: &[&str], blockers: &[&str], no_shadow: &[&str]) -> Page {
+        let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        let bake =
+            BakeDescription::load(analytic_dir().join("analytic.bake.json")).expect("the bake");
+        let mut page = bake.pages[0].clone();
+        page.targets = owned(targets);
+        page.blockers = owned(blockers);
+        page.no_shadow_cast = owned(no_shadow);
+        page
+    }
+
+    #[test]
+    fn every_unknown_name_is_in_one_error() {
+        let source = SceneSource::open(analytic_dir().join("analytic.gltf")).expect("the source");
+        source
+            .check_names(
+                &[named_page(&["floor"], &[], &["floor"])],
+                &BTreeMap::from([("white".to_owned(), Default::default())]),
+            )
+            .expect("every name is in the glTF");
+
+        let error = source
+            .check_names(
+                &[named_page(&["flor"], &["pillar"], &["Floor"])],
+                &BTreeMap::from([("whit".to_owned(), Default::default())]),
+            )
+            .expect_err("no name is in the glTF");
+        assert_eq!(
+            error.to_string(),
+            "target flor of page analytic is not a mesh node in the glTF; \
+             blocker pillar of page analytic is not a mesh node in the glTF; \
+             noShadowCast entry Floor of page analytic is not a mesh node in the glTF; \
+             material override whit is not a material in the glTF"
+        );
+        let SceneError::UnknownNames { names } = error else {
+            panic!("expected the unknown names, got {error:?}");
+        };
+        let nearest: Vec<_> = names.iter().map(|name| name.nearest.as_deref()).collect();
+        assert_eq!(nearest, [Some("floor"), None, Some("floor"), Some("white")]);
+    }
+
+    #[test]
+    fn a_suggestion_is_never_a_name_that_the_page_already_uses() {
+        let (dir, result) = texture_scene(1, |value| {
+            value["nodes"] = serde_json::json!([
+                { "name": "floor", "mesh": 0 },
+                { "name": "wall_left", "mesh": 0 }
+            ]);
+            value["scenes"][0]["nodes"] = serde_json::json!([0, 1]);
+        });
+        result.expect("the scene");
+        let source = SceneSource::open(dir.join("scene.gltf")).expect("the source");
+        let nearest = |targets: &[&str], blockers: &[&str], no_shadow: &[&str]| {
+            let error = source
+                .check_names(
+                    &[named_page(targets, blockers, no_shadow)],
+                    &BTreeMap::new(),
+                )
+                .expect_err("an unknown name");
+            let SceneError::UnknownNames { names } = error else {
+                panic!("expected the unknown names, got {error:?}");
+            };
+            names
+                .into_iter()
+                .map(|name| name.nearest)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(nearest(&["flor"], &[], &[]), [Some("floor".to_owned())]);
+        assert_eq!(nearest(&["floor", "flor"], &[], &[]), [None]);
+        assert_eq!(
+            nearest(&["floor"], &["flor"], &[]),
+            [None],
+            "a target is not a blocker as well"
+        );
+        assert_eq!(
+            nearest(&["flor", "flooor"], &[], &[]),
+            [None, None],
+            "one name cannot stand for both"
+        );
+        assert_eq!(
+            nearest(&["floor"], &[], &["flor"]),
+            [Some("floor".to_owned())],
+            "a target may cast no shadow"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The error of the analytic scene after an edit of its JSON.
+    fn broken_scene(edit: impl FnOnce(&mut serde_json::Value)) -> String {
+        let (dir, result) = texture_scene(1, edit);
+        let _ = std::fs::remove_dir_all(&dir);
+        result.expect_err("a broken glTF").to_string()
+    }
+
+    #[test]
+    fn a_node_hierarchy_that_is_no_tree_is_refused() {
+        let itself = broken_scene(|value| value["nodes"][0]["children"] = serde_json::json!([0]));
+        assert!(itself.ends_with("floor is its own ancestor"), "{itself}");
+        let nodes = |children: [serde_json::Value; 3]| {
+            let [first, second, third] = children;
+            serde_json::json!([
+                { "name": "floor", "mesh": 0, "children": first },
+                { "name": "arm", "children": second },
+                { "children": third }
+            ])
+        };
+        let ring = broken_scene(|value| {
+            value["nodes"] = nodes([[1].into(), [2].into(), [0].into()]);
+        });
+        assert!(ring.contains("is its own ancestor"), "{ring}");
+        let shared = broken_scene(|value| {
+            value["nodes"] = nodes([[2].into(), [2].into(), serde_json::json!([])]);
+            for node in value["nodes"].as_array_mut().expect("the nodes") {
+                if node["children"] == serde_json::json!([]) {
+                    node.as_object_mut().expect("a node").remove("children");
+                }
+            }
+        });
+        assert!(
+            shared.ends_with("node-2 is a child of both floor and arm"),
+            "{shared}"
+        );
+    }
+
+    #[test]
+    fn a_deep_hierarchy_does_not_exhaust_the_stack() {
+        const DEPTH: usize = 100_000;
+        let (dir, result) = texture_scene(1, |value| {
+            let mut nodes: Vec<serde_json::Value> = (0..DEPTH)
+                .map(|index| serde_json::json!({ "children": [index + 1] }))
+                .collect();
+            nodes.push(serde_json::json!({ "name": "floor", "mesh": 0 }));
+            value["nodes"] = nodes.into();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(result.expect("a deep scene").meshes.len(), 1);
+    }
+
+    #[test]
+    fn broken_mesh_data_names_its_node_and_mesh() {
+        type Edit = fn(&mut serde_json::Value);
+        let cases: [(Edit, &str); 10] = [
+            (
+                |value| {
+                    for accessor in 0..4 {
+                        value["accessors"][accessor]["count"] = serde_json::json!(3);
+                    }
+                },
+                "the index list names vertex 3, but there are 3 vertices",
+            ),
+            (
+                |value| value["accessors"][3]["count"] = serde_json::json!(2),
+                "TEXCOORD_1 has 2 value(s) for 4 vertices",
+            ),
+            (
+                |value| value["accessors"][1]["count"] = serde_json::json!(2),
+                "NORMAL has 2 value(s) for 4 vertices",
+            ),
+            (
+                |value| value["accessors"][0]["count"] = serde_json::json!(40),
+                "POSITION reaches past the end of its buffer view",
+            ),
+            (
+                |value| value["accessors"][0]["count"] = serde_json::json!(u64::MAX),
+                "POSITION reaches past the end of its buffer view",
+            ),
+            (
+                |value| value["accessors"][0]["count"] = serde_json::json!(0),
+                "POSITION is empty",
+            ),
+            (
+                |value| value["bufferViews"][0]["byteOffset"] = serde_json::json!(4000),
+                "POSITION reaches past the end of its buffer view",
+            ),
+            (
+                |value| value["bufferViews"][0]["byteStride"] = serde_json::json!(4),
+                "POSITION has a stride of 4 byte(s) for values of 12",
+            ),
+            (
+                |value| value["accessors"][3]["type"] = serde_json::json!("VEC3"),
+                "TEXCOORD_1 holds Vec3 F32 values, which glTF does not allow there",
+            ),
+            (
+                |value| {
+                    value["accessors"][0]["sparse"] = serde_json::json!({
+                        "count": 9,
+                        "indices": { "bufferView": 4, "componentType": 5123 },
+                        "values": { "bufferView": 0 }
+                    });
+                },
+                "the sparse index list of POSITION reaches past the end of its buffer view",
+            ),
+        ];
+        for (edit, fault) in cases {
+            let error = broken_scene(edit);
+            assert!(
+                error.starts_with(
+                    "node floor cannot be read: primitive 0 of mesh floor is broken: "
+                ) && error.contains(fault),
+                "{fault}: {error}"
+            );
+        }
+        let absent = broken_scene(|value| {
+            value["meshes"][0]["primitives"][0]["attributes"]["POSITION"] = 99.into();
+        });
+        assert!(
+            absent.ends_with("there is no accessor 99 for POSITION"),
+            "{absent}"
+        );
+        let missing = broken_scene(|value| {
+            let accessor = value["accessors"][0].as_object_mut().expect("the accessor");
+            accessor.remove("bufferView");
+        });
+        assert!(
+            missing.contains("accessors[0].bufferView: Missing data"),
+            "{missing}"
+        );
+        let past = broken_scene(|value| {
+            sparse_positions(value);
+            value["bufferViews"][6]["byteLength"] = 12.into();
+        });
+        assert!(
+            past.contains("the sparse values of POSITION reaches past the end of its buffer view"),
+            "{past}"
+        );
+    }
+
+    /// Replace vertices 1 and 3 of the floor with a sparse list.
+    fn sparse_positions(value: &mut serde_json::Value) {
+        // Two 16-bit indices, 1 and 3, then the values (1, 2, 3) and (4, 5, 6).
+        let list = "AQADAAAAgD8AAABAAABAQAAAgEAAAKBAAADAQA==";
+        let mut append = |list: &str, item: serde_json::Value| {
+            value[list].as_array_mut().expect("the list").push(item);
+        };
+        append(
+            "buffers",
+            serde_json::json!({
+                "uri": format!("data:application/octet-stream;base64,{list}"),
+                "byteLength": 28
+            }),
+        );
+        append(
+            "bufferViews",
+            serde_json::json!({ "buffer": 1, "byteLength": 4 }),
+        );
+        append(
+            "bufferViews",
+            serde_json::json!({ "buffer": 1, "byteOffset": 4, "byteLength": 24 }),
+        );
+        value["accessors"][0]["sparse"] = serde_json::json!({
+            "count": 2,
+            "indices": { "bufferView": 5, "componentType": 5123 },
+            "values": { "bufferView": 6 }
+        });
+    }
+
+    #[test]
+    fn a_sparse_list_replaces_values_of_its_base_or_of_zeros() {
+        let positions = |edit: fn(&mut serde_json::Value)| {
+            let (dir, result) = texture_scene(1, edit);
+            let _ = std::fs::remove_dir_all(&dir);
+            result.expect("the scene").meshes[0].positions.clone()
+        };
+        let base = positions(|_| {});
+        let (second, fourth) = ([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]);
+        assert_eq!(
+            positions(sparse_positions),
+            [base[0], second, base[2], fourth]
+        );
+        let zeros = positions(|value| {
+            sparse_positions(value);
+            let accessor = value["accessors"][0].as_object_mut().expect("the accessor");
+            accessor.remove("bufferView");
+        });
+        assert_eq!(zeros, [[0.0; 3], second, [0.0; 3], fourth]);
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_file_of_the_scene_is_named() {
+        let missing = broken_scene(|value| value["buffers"][0]["uri"] = "none.bin".into());
+        assert!(
+            missing.starts_with("could not read buffer 0 (none.bin) of "),
+            "{missing}"
+        );
+        let short = broken_scene(|value| value["buffers"][0]["byteLength"] = 4000.into());
+        assert!(
+            short.starts_with("could not read buffer 0 (analytic.bin) of "),
+            "{short}"
+        );
+        let escaped = broken_scene(|value| value["buffers"][0]["uri"] = "%FF.bin".into());
+        assert!(escaped.contains("buffer 0 (%FF.bin)"), "{escaped}");
+        assert!(escaped.ends_with("are not UTF-8 text"), "{escaped}");
+        let embedded = broken_scene(|value| {
+            value["buffers"][0]["uri"] = "data:application/octet-stream;base64,!".into();
+        });
+        assert!(
+            embedded.starts_with("could not read buffer 0 of "),
+            "{embedded}"
+        );
+
+        let image = |edit: fn(&mut serde_json::Value)| {
+            broken_scene(move |value| {
+                value["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] =
+                    serde_json::json!({ "index": 0 });
+                edit(value);
+            })
+        };
+        let missing = image(|value| value["images"][0]["uri"] = "none.png".into());
+        assert!(
+            missing.starts_with("could not read image 0 (none.png) of "),
+            "{missing}"
+        );
+        let nameless = image(|value| value["images"][0] = serde_json::json!({ "name": "cloth" }));
+        assert!(
+            nameless.starts_with("could not read image 0 of ")
+                && nameless.ends_with("it names no file and no buffer view"),
+            "{nameless}"
+        );
+        let untyped = image(|value| value["images"][0] = serde_json::json!({ "bufferView": 0 }));
+        assert!(untyped.ends_with("gives no mimeType"), "{untyped}");
+        let past = image(|value| {
+            value["images"][0] = serde_json::json!({ "bufferView": 0, "mimeType": "image/png" });
+            value["bufferViews"][0]["byteLength"] = 4000.into();
+            value["accessors"][0]["bufferView"] = 1.into();
+        });
+        assert!(
+            past.starts_with("could not read image 0 of ")
+                && past.ends_with("its buffer view reaches past the end of its buffer"),
+            "{past}"
+        );
+    }
+
+    #[test]
+    fn an_address_with_escapes_is_read() {
+        let (dir, result) = texture_scene(1, |value| {
+            value["buffers"][0]["uri"] = "%61nalytic.bin".into();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        result.expect("an escaped letter");
+    }
+
+    #[test]
+    fn an_override_applies_to_every_material_with_its_name() {
+        let (dir, _) = texture_scene(1, |value| {
+            let white = value["materials"][0].clone();
+            value["materials"] = serde_json::json!([white, white]);
+            value["meshes"][0]["primitives"][0]["material"] = 1.into();
+        });
+        let page = named_page(&["floor"], &[], &[]);
+        let overrides = BTreeMap::from([(
+            "white".to_owned(),
+            crate::bake::MaterialOverride {
+                roughness: Some(0.25),
+                ..Default::default()
+            },
+        )]);
+        let scene = Scene::load_with_materials(dir.join("scene.gltf"), &page, &overrides)
+            .expect("the scene");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(scene.materials[0].roughness, 0.25);
+        assert_eq!(scene.materials[1].roughness, 0.25);
+    }
+
+    #[test]
+    fn a_nodes_first_surface_carries_its_name() {
+        let (dir, result) = texture_scene(1, |value| {
+            let surface = value["meshes"][0]["primitives"][0].clone();
+            let mut lines = surface.clone();
+            lines["mode"] = 1.into();
+            value["meshes"][0]["primitives"] = serde_json::json!([lines, surface, surface]);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let scene = result.expect("the scene");
+        let names: Vec<&str> = scene.meshes.iter().map(|mesh| mesh.name.as_str()).collect();
+        assert_eq!(names, ["floor", "floor-1"]);
+        assert_eq!(scene.node_name(&scene.meshes[1]), "floor");
+    }
+
+    #[test]
+    fn a_node_outside_the_default_scene_is_not_traced() {
+        let (dir, result) = texture_scene(1, |value| {
+            value["nodes"] = serde_json::json!([
+                { "name": "floor", "mesh": 0 },
+                { "name": "spare", "mesh": 0 }
+            ]);
+        });
+        let scene = result.expect("scene");
+        assert_eq!(scene.meshes.len(), 1);
+        assert_eq!(scene.meshes[0].name, "floor");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strips_and_fans_become_triangles_and_lines_have_no_surface() {
+        use gltf::mesh::Mode;
+        let indices = vec![0, 1, 2, 3, 4];
+        assert_eq!(
+            triangle_list(Mode::TriangleStrip, indices.clone()),
+            Some(vec![0, 1, 2, 1, 3, 2, 2, 3, 4])
+        );
+        assert_eq!(
+            triangle_list(Mode::TriangleFan, indices.clone()),
+            Some(vec![1, 2, 0, 2, 3, 0, 3, 4, 0])
+        );
+        assert_eq!(
+            triangle_list(Mode::TriangleFan, Vec::new()),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            triangle_list(Mode::Triangles, indices.clone()),
+            Some(indices.clone())
+        );
+        for mode in [Mode::Points, Mode::Lines, Mode::LineLoop, Mode::LineStrip] {
+            assert_eq!(triangle_list(mode, indices.clone()), None);
+        }
+
+        let (dir, result) = texture_scene(1, |value| {
+            value["meshes"][0]["primitives"][0]["mode"] = serde_json::json!(5);
+        });
+        let scene = result.expect("scene");
+        assert_eq!(
+            scene.triangle_count, 4,
+            "six strip indices hold four triangles"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2278,8 +3120,8 @@ mod tests {
             .collect::<Vec<_>>();
 
         for workers in [1, 4] {
-            let scene = Scene::load_with_materials_workers(
-                dir.join("scene.gltf"),
+            let scene = Scene::from_source_workers(
+                &SceneSource::open(dir.join("scene.gltf")).expect("the source"),
                 &page,
                 &BTreeMap::new(),
                 workers,
@@ -2430,7 +3272,7 @@ mod tests {
         assert!(
             matches!(
                 error,
-                SceneError::Gltf {
+                SceneError::Resource {
                     source: gltf::Error::Io(_),
                     ..
                 }
@@ -2455,7 +3297,7 @@ mod tests {
         assert!(
             matches!(
                 error,
-                SceneError::Gltf {
+                SceneError::Resource {
                     source: gltf::Error::Image(_),
                     ..
                 }
@@ -2489,7 +3331,7 @@ mod tests {
         assert!(
             matches!(
                 error,
-                SceneError::Gltf {
+                SceneError::Resource {
                     source: gltf::Error::Image(_),
                     ..
                 }
@@ -2708,7 +3550,7 @@ mod tests {
                 },
                 "KHR_materials_iridescence": {
                     "iridescenceFactor": 1.0,
-                    "iridescenceThickness": 350.0,
+                    "iridescenceThicknessMaximum": 350.0,
                     "iridescenceIor": 1.4
                 },
                 "KHR_materials_emissive_strength": { "emissiveStrength": 3.0 }

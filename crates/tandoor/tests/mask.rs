@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tandoor::{DirectionOutput, MaskOptions, PageSelection, mask};
+use tandoor::{
+    BakeError, CancellationToken, DirectionOutput, MaskOptions, MaskReport, PageSelection, mask,
+};
 use tandoor_core::bake::BakeDescription;
 use tandoor_core::raster::{rasterise_with_islands, scene_islands};
 use tandoor_core::scene::Scene;
@@ -38,11 +40,15 @@ fn mask_options(folder: &Path, force: bool) -> MaskOptions {
     }
 }
 
+fn run_mask(options: &MaskOptions) -> Result<MaskReport, BakeError> {
+    mask(options, &CancellationToken::new(), |_| {})
+}
+
 #[test]
 fn the_raster_only_counts_match_a_direct_rasterisation() {
     let folder = temp_folder("counts");
     let options = mask_options(&folder, false);
-    let report = mask(&options).expect("rasterise the analytic page");
+    let report = run_mask(&options).expect("rasterise the analytic page");
 
     let description = BakeDescription::load(&options.bake).expect("load the description");
     let page = description.pages[0].clone();
@@ -88,7 +94,7 @@ fn one_path_for_both_files_is_refused() {
     let folder = temp_folder("collision");
     let mut options = mask_options(&folder, false);
     options.raster_record = Some(options.mask.clone());
-    let error = mask(&options).expect_err("one path cannot hold two files");
+    let error = run_mask(&options).expect_err("one path cannot hold two files");
     assert!(error.to_string().contains("name the same file"), "{error}");
     assert!(!options.mask.exists(), "no file is written");
 
@@ -100,7 +106,7 @@ fn an_existing_mask_needs_force() {
     let folder = temp_folder("existing");
     let options = mask_options(&folder, false);
     std::fs::write(&options.mask, b"keep").expect("write the existing mask");
-    let error = mask(&options).expect_err("the mask exists");
+    let error = run_mask(&options).expect_err("the mask exists");
     assert!(
         error.to_string().contains("refusing to overwrite"),
         "{error}"
@@ -111,11 +117,73 @@ fn an_existing_mask_needs_force() {
     );
 
     let options = mask_options(&folder, true);
-    mask(&options).expect("force replaces the mask");
+    run_mask(&options).expect("force replaces the mask");
     assert!(
         std::fs::read(&options.mask).expect("read the mask").len() == 32 * 32,
         "the mask is replaced"
     );
 
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_mask_refuses_a_material_override_that_a_bake_refuses() {
+    let folder = temp_folder("override");
+    let mut options = mask_options(&folder, false);
+    let text = std::fs::read_to_string(&options.bake).expect("the description");
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    value["scene"]["file"] = serde_json::json!(options.scene);
+    value["materials"] = serde_json::json!({ "whit": { "roughness": 0.5 } });
+    options.bake = folder.join("bake.json");
+    std::fs::write(&options.bake, value.to_string()).expect("write the description");
+
+    let error = run_mask(&options).expect_err("an unknown material");
+    let report = tandoor::ErrorReport::from(&error);
+    assert_eq!(report.code, "unknown_name");
+    assert_eq!(report.materials, ["whit"]);
+    assert_eq!(report.fix.as_deref(), Some("use white in place of whit"));
+    assert!(!options.mask.exists(), "a refused run writes nothing");
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A manifest of the page `kitchen` that names one file, and that file.
+fn kitchen_file(folder: &Path, name: &str) -> PathBuf {
+    let manifest = serde_json::json!({
+        "format": "tandoor.manifest",
+        "page": { "name": "kitchen" },
+        "outputs": [{ "file": name, "kind": "radiance" }]
+    });
+    std::fs::write(folder.join("kitchen.manifest.json"), manifest.to_string())
+        .expect("the manifest");
+    let file = folder.join(name);
+    std::fs::write(&file, b"kept").expect("the file");
+    file
+}
+
+#[test]
+fn a_mask_does_not_replace_another_pages_file() {
+    let folder = temp_folder("another-page");
+    let kept = kitchen_file(&folder, "analytic-mask.bin");
+    for force in [false, true] {
+        let error = run_mask(&mask_options(&folder, force)).expect_err("the kitchen's file");
+        assert!(
+            matches!(&error, BakeError::OutputOfAnotherPage { owner, .. } if owner == "kitchen"),
+            "force {force}: {error}"
+        );
+    }
+    assert_eq!(std::fs::read(&kept).expect("the file"), b"kept");
+    assert!(!folder.join("analytic-record.bin").exists());
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_cancelled_mask_writes_nothing() {
+    let folder = temp_folder("cancelled");
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let error = mask(&mask_options(&folder, false), &cancel, |_| {}).expect_err("a cancelled run");
+    assert!(matches!(error, BakeError::Cancelled), "{error}");
+    assert_eq!(std::fs::read_dir(&folder).expect("the folder").count(), 0);
     let _ = std::fs::remove_dir_all(&folder);
 }

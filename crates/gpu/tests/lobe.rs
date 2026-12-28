@@ -1,8 +1,8 @@
 //! The grazing specular estimator at the roughness clamp.
 //!
-//! The GGX peak at the clamp is narrower than f32 can resolve: a half vector
-//! one representable step below the normal changes the distribution by roughly
-//! ten orders of magnitude. The estimator's weight must cancel that value, so
+//! The GGX peak at the clamp is narrower than one f32 step of the half vector's
+//! cosine: a half vector whose cosine is one step below one changes the
+//! distribution by roughly ten orders of magnitude. The estimator's weight must cancel that value, so
 //! the lobe and the sampling density have to use the same half vector. This
 //! test compiles the real shader's functions, samples a half vector one step
 //! off the normal, and checks that the contribution stays bounded; rebuilding
@@ -68,6 +68,22 @@ fn probe_lobe() {
     out[0] = vec4f(exact.x * weight, mismatched.x * weight, cosine, pdf);
     out[1] = vec4f(n_dot_h, dot(normal, rebuilt), pdf_ggx, roughness);
 }
+
+// The densities at a normal's own direction, for a half vector whose length
+// rounded to the given value.
+@compute @workgroup_size(1)
+fn probe_peak() {
+    let normal = normalize(probe_params.xyz);
+    let half = normal * probe_params.w;
+    let roughness = 1e-3;
+    let alpha_sq = 1e-12;
+    out[0] = vec4f(
+        ggx_visible_pdf(normal, normal, half, roughness),
+        ggx_specular_geometry(normal, normal, normal, half, roughness),
+        ggx_facets(alpha_sq, normal, half, 1.0, 1.0).distribution,
+        0.0,
+    );
+}
 "#;
 
 /// Read every word of a mapped buffer as f32.
@@ -88,11 +104,11 @@ fn read_words(device: &wgpu::Device, buffer: &wgpu::Buffer, bytes: u64) -> Vec<f
     values
 }
 
-#[test]
-fn the_grazing_estimator_cancels_the_lobe_at_the_sampled_half() {
+/// Run one probe entry of the shader for each set of parameters.
+fn run_probe(entry: &str, runs: &[[f32; 4]]) -> Option<Vec<Vec<f32>>> {
     let Ok((_adapter, device, queue)) = open_device(false) else {
-        skip_without_adapter("no GPU adapter for the grazing lobe probe");
-        return;
+        skip_without_adapter(format!("no GPU adapter for {entry}"));
+        return None;
     };
     let source = format!("{}{}", shader_source(true), PROBE);
     let shader = device.create_shader_module(ShaderModuleDescriptor {
@@ -126,7 +142,7 @@ fn the_grazing_estimator_cancels_the_lobe_at_the_sampled_half() {
         label: Some("lobe probe"),
         layout: Some(&pipeline_layout),
         module: &shader,
-        entry_point: Some("probe_lobe"),
+        entry_point: Some(entry),
         compilation_options: Default::default(),
         cache: None,
     });
@@ -150,11 +166,6 @@ fn the_grazing_estimator_cancels_the_lobe_at_the_sampled_half() {
         usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    queue.write_buffer(
-        &params,
-        0,
-        bytemuck::cast_slice(&[N_DOT_V, N_DOT_H, ROUGHNESS, 0.0]),
-    );
     let tables = tandoor_core::closure::closure_table_values();
     let table_buffer = device.create_buffer(&BufferDescriptor {
         label: Some("lobe probe closure tables"),
@@ -182,22 +193,38 @@ fn the_grazing_estimator_cancels_the_lobe_at_the_sampled_half() {
         ],
     });
 
-    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-        label: Some("lobe probe"),
-    });
-    {
-        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-            label: Some("lobe probe"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, bytes);
-    queue.submit(Some(encoder.finish()));
+    let results = runs
+        .iter()
+        .map(|run| {
+            queue.write_buffer(&params, 0, cast_slice(run));
+            let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("lobe probe"),
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                    label: Some("lobe probe"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, bytes);
+            queue.submit(Some(encoder.finish()));
 
-    let words = read_words(&device, &readback, bytes);
+            read_words(&device, &readback, bytes)
+        })
+        .collect();
+    Some(results)
+}
+
+#[test]
+fn the_grazing_estimator_cancels_the_lobe_at_the_sampled_half() {
+    let runs = [[N_DOT_V, N_DOT_H, ROUGHNESS, 0.0]];
+    let Some(results) = run_probe("probe_lobe", &runs) else {
+        return;
+    };
+    let words = &results[0];
     let exact = words[0];
     let rebuilt = words[1];
     let cosine = words[2];
@@ -212,7 +239,11 @@ fn the_grazing_estimator_cancels_the_lobe_at_the_sampled_half() {
     assert!(cosine > 0.0, "the reflected direction leaves the surface");
     assert!(pdf > 0.0 && pdf_ggx > 0.0, "the densities are positive");
     assert_eq!(sampled_half, N_DOT_H, "the sampled half is passed through");
-    assert_eq!(rebuilt_half, N_DOT_H, "the rebuilt half agrees here");
+    // A device may round the normalised half a few steps from unit length.
+    assert!(
+        (rebuilt_half - N_DOT_H).abs() <= 4.0 * f32::EPSILON,
+        "the rebuilt half's cosine is {rebuilt_half}"
+    );
 
     // The sampled half's lobe and density cancel to the Fresnel-weighted
     // masking ratio, which is at most about one, plus the small multiple term.
@@ -227,4 +258,35 @@ fn the_grazing_estimator_cancels_the_lobe_at_the_sampled_half() {
         rebuilt > 1.0e3 * exact,
         "the mismatched half's contribution is {rebuilt} against {exact}"
     );
+}
+
+/// A device may round a normalised vector a few steps short of unit length. A
+/// smooth surface keeps its whole peak then: with the peak lost, the cosine arm
+/// of the mixture takes a share of the light that the lobe then does not carry.
+#[test]
+fn a_half_vector_that_rounds_short_keeps_the_peak() {
+    let normals = [[0.0, 1.0, 0.0], [0.3, 0.8, 0.52], [-0.7, 0.1, 0.4]];
+    let runs: Vec<[f32; 4]> = normals
+        .iter()
+        .flat_map(|&[x, y, z]| {
+            (0..=4).map(move |steps| [x, y, z, 1.0 - steps as f32 * f32::EPSILON / 2.0])
+        })
+        .collect();
+    let Some(results) = run_probe("probe_peak", &runs) else {
+        return;
+    };
+    // One over pi alpha squared, and a quarter of it for the two densities.
+    let peak = 1.0 / (std::f32::consts::PI * 1e-12);
+    for (run, words) in runs.iter().zip(&results) {
+        for (name, value, expected) in [
+            ("the sampling density", words[0], 0.25 * peak),
+            ("the lobe", words[1], 0.25 * peak),
+            ("the facets", words[2], peak),
+        ] {
+            assert!(
+                (value / expected - 1.0).abs() < 0.05,
+                "{name} at {run:?} is {value} against {expected}"
+            );
+        }
+    }
 }

@@ -19,12 +19,16 @@ The Cycles bake can be measured in a separate job and merged:
         --cycles-wall 1480.2
 
 The wall value is the measured process time of that job, not an estimate.
+
+``--self-test`` checks the recorded clamp without running either tool.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import platform
@@ -36,6 +40,8 @@ import sys
 import time
 from pathlib import Path
 
+from bake_cycles import effective_settings
+
 ROOT = Path(__file__).resolve().parents[2]
 SCENE = ROOT / "fixtures" / "demo" / "demo-room.glb"
 DESCRIPTION = ROOT / "fixtures" / "demo" / "demo-room.bake.json"
@@ -43,6 +49,9 @@ TANDOOR = ROOT / "target" / "release" / "tandoor"
 CYCLES_SCRIPT = ROOT / "scripts" / "visuals" / "bake_cycles.py"
 OUTPUT = ROOT / "out" / "visuals"
 MEASUREMENTS = ROOT / "scripts" / "visuals" / "tandoor-vs-cycles.measurements.json"
+
+# Tandoor and Cycles both multiply the clamp by this to get the channel-sum limit.
+CLAMP_L1_PER_SCENE_VALUE = 3.0
 
 TRACE_LINE = re.compile(
     r"trace:\s+(\d+)\s+rays in\s+([0-9.]+)\s+s,\s+wall\s+([0-9.]+)\s+s"
@@ -134,7 +143,7 @@ def run_tandoor(
         match = TRACE_LINE.search(process.stdout)
         if not match:
             fail(f"tandoor run {index} printed no trace line")
-        manifest_path = run_dir / "manifest.json"
+        manifest_path = run_dir / "demo.manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest["inputs"]["scene"] != sha256(SCENE):
             fail(f"tandoor run {index} names a different scene")
@@ -156,6 +165,7 @@ def run_tandoor(
             "samples": manifest["settings"]["samples"],
             "diffuseBounces": manifest["settings"]["diffuseBounces"],
             "glossyBounces": manifest["settings"]["glossyBounces"],
+            "premultiplyAlpha": manifest["settings"]["premultiplyAlpha"],
             "indirectClamp": manifest["settings"]["indirectClamp"],
             "seed": manifest["settings"]["seed"],
             "audit": manifest["audit"]["chartOverlaps"] == 0
@@ -245,6 +255,46 @@ def merge_cycles(report_path: Path, wall: float) -> dict:
     return clean_cycles_report(report)
 
 
+def clamp_record(scene_value: float, cycles_value: float) -> dict:
+    """The clamp that each program ran with, as a value and as an L1 limit."""
+
+    if abs(cycles_value - scene_value) > 1e-6 * max(1.0, scene_value):
+        fail(
+            f"Cycles used an indirect clamp of {cycles_value}, "
+            f"not the description's {scene_value}"
+        )
+    return {
+        "description": scene_value,
+        "tandoorL1": round(scene_value * CLAMP_L1_PER_SCENE_VALUE, 6),
+        "cyclesUi": cycles_value,
+        "cyclesStoredL1": round(cycles_value * CLAMP_L1_PER_SCENE_VALUE, 6),
+        "note": (
+            "Both programs limit a contribution's channel sum to three times the "
+            "scene value, and zero turns the limit off. Cycles limits the "
+            "contribution with the baked surface's colour in it and tandoor "
+            "without it, so a value above zero removes different light."
+        ),
+    }
+
+
+def self_test() -> None:
+    record = clamp_record(1.0, 1.0)
+    assert record["description"] == record["cyclesUi"] == 1.0
+    assert record["tandoorL1"] == record["cyclesStoredL1"] == 3.0
+    off = clamp_record(0.0, 0.0)
+    assert off["tandoorL1"] == off["cyclesStoredL1"] == 0.0
+    # Blender stores the value as a float32.
+    assert clamp_record(0.1, 0.10000000149011612)["cyclesStoredL1"] == 0.3
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            clamp_record(1.0, 1.0 / 3.0)
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("a Cycles run at another clamp must be refused")
+    print("self-test passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", action="store_true", help="build the release CLI")
@@ -260,7 +310,13 @@ def main():
         default=MEASUREMENTS,
         help="the measurements JSON",
     )
+    parser.add_argument(
+        "--self-test", action="store_true", help="check the recorded clamp and stop"
+    )
     args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        return
     if args.runs < 1:
         fail("--runs must be at least 1")
 
@@ -302,12 +358,12 @@ def main():
         fail("the Cycles report names a different bake description")
 
     description = json.loads(DESCRIPTION.read_text(encoding="utf-8"))
-    settings = description["settings"]
+    settings = effective_settings(description, {})
     for name, expected in (
         ("samples", settings["samples"]),
         ("bounces", settings["bounces"]),
         ("diffuseBounces", settings["diffuseBounces"]),
-        ("glossyBounces", settings.get("glossyBounces", 8)),
+        ("glossyBounces", settings["glossyBounces"]),
         ("seed", settings["seed"]),
     ):
         if cycles.get(name) != expected:
@@ -323,7 +379,7 @@ def main():
         state_before["loadAverage"][0] <= 5.0
         and state_after["loadAverage"][0] <= 5.0
     )
-    cycles_ui_clamp = cycles.get("indirectClampCycles")
+    cycles_settings = cycles["cyclesSettings"]
     measurements = {
         "format": "tandoor.compare",
         "schemaVersion": 0,
@@ -368,30 +424,22 @@ def main():
             "samples": settings["samples"],
             "bounces": settings["bounces"],
             "diffuseBounces": settings["diffuseBounces"],
-            "glossyBounces": settings.get("glossyBounces", 8),
+            "glossyBounces": settings["glossyBounces"],
+            "premultiplyAlpha": settings["premultiplyAlpha"],
             "indirectClamp": settings["indirectClamp"],
             "seed": settings["seed"],
-            "clamp": {
-                "tandoorL1": settings["indirectClamp"],
-                "cyclesUi": cycles_ui_clamp,
-                "cyclesStoredL1": (
-                    round(cycles_ui_clamp * 3.0, 6)
-                    if isinstance(cycles_ui_clamp, (int, float))
-                    else None
-                ),
-                "note": (
-                    "The description's 1.0 is the L1 sum; Cycles shows one "
-                    "third of it, because Cycles stores three times the UI value."
-                ),
-            },
+            "clamp": clamp_record(
+                settings["indirectClamp"], cycles_settings["sample_clamp_indirect"]
+            ),
             "cycles": {
-                "device": "CPU",
-                "maxBounces": settings["bounces"],
-                "diffuseBounces": settings["diffuseBounces"],
-                "glossyBounces": settings.get("glossyBounces", 8),
-                "transmissionBounces": 0,
-                "adaptiveSampling": False,
-                "clampIndirect": settings["indirectClamp"] / 3.0,
+                "device": cycles_settings["device"],
+                "maxBounces": cycles_settings["max_bounces"],
+                "diffuseBounces": cycles_settings["diffuse_bounces"],
+                "glossyBounces": cycles_settings["glossy_bounces"],
+                "transmissionBounces": cycles_settings["transmission_bounces"],
+                "adaptiveSampling": cycles_settings["use_adaptive_sampling"],
+                "clampIndirect": cycles_settings["sample_clamp_indirect"],
+                "blurGlossy": cycles_settings["blur_glossy"],
                 "passes": [
                     "indirect: every light, no direct",
                     "direct: the direct-indirect group only",
@@ -421,7 +469,8 @@ def main():
             "The machine is shared; the load gate readings are recorded in gate, and a failed gate makes the times a reading under load, not a bound.",
             "The working tree state at the run is recorded in inputs.tree; the demo scene and bake description hashes are the measured inputs.",
             "Cycles has no area light in glTF, so the bake script rebuilds every light from the description.",
-            "The clamp pair is recorded in settings.clamp; Cycles stores three times the UI value.",
+            "The clamp pair is recorded in settings.clamp; both programs limit the channel sum to three times the scene value.",
+            *cycles["notes"],
         ],
         "commands": commands,
     }

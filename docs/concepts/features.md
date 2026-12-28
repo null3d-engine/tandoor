@@ -29,7 +29,7 @@ and links to the detailed page.
 | Direction map | One unit vector per covered texel toward the aggregate light, with luminance weights, range cut, visibility and optional placement | [Direction maps](direction-maps.md) |
 | Diagnostics | Chart mask, per-texel raster record, footprint distance histogram, row-band tracing and parity comparison | [Command line](../cli.md) |
 | Determinism | Same inputs, seed and GPU give the same EXR bit for bit | [Manifest](../reference/manifest.md) |
-| Speed | One run per lighting state, not one bake per light; measured 33.7 times faster than Blender on the public demo bake | [Performance](../reference/performance.md) |
+| Speed | One run per lighting state, not one bake per light; measured 33.7 times faster than Blender on the earlier public demo scene | [Performance](../reference/performance.md) |
 
 ## Smallest example
 
@@ -69,7 +69,7 @@ tandoor validate room.bake.json
 tandoor bake room.glb room.bake.json --out out/room
 ```
 
-The bake writes `out/room/room.exr` and `out/room/manifest.json`. The
+The bake writes `out/room/room.exr` and `out/room/room.manifest.json`. The
 `direct-indirect` light reaches the primary surface and the bounces; omit
 `mode` or set it to `indirect` to keep only its indirect contribution.
 
@@ -92,16 +92,17 @@ is a named error.
 
 ### Bake description and validation
 
-The description is schema version 0. `tandoor validate <bake>` checks its
-references and ranges and prints the page, light and group counts; it opens no
-GPU and does not read the scene.
+The description is schema version 0. `tandoor validate <bake>` checks it against
+the scene it names and prints the page, light and group counts; it opens no GPU.
+`--description-only` does not read the scene. See [Command
+line](../cli.md#validate-bake).
 
 Validation rejects:
 
 - a `schemaVersion` other than `0`;
 - an empty scene file or a non-positive or non-finite `scene.unitScale`;
 - no pages;
-- duplicate or blank light names or group names;
+- duplicate or blank page names, light names or group names;
 - a page that is not square, is larger than 4096 x 4096, has a zero side, has
   no targets, has blank names, has a `uvSet` outside 0 and 1, or names an
   unknown group;
@@ -111,6 +112,8 @@ Validation rejects:
 - a light with invalid power, radius, colour, position, target, direction,
   spot cone, blend, range or area, a required field that its kind needs, a
   missing spot field or a missing area;
+- a `widthDirection` without a length, along the light's `direction`, or on a
+  light that is not an area light;
 - a light that names an undeclared group, or names a mode different from its
   group's mode;
 - a direction set with an undeclared or repeated light, an unknown weighting,
@@ -122,9 +125,10 @@ Validation rejects:
   overflow one 32-bit word (`samples * (diffuseBounces + 1) * 17` above
   `u32::MAX`).
 
-Page objects, the scene object, the settings object and material overrides
-refuse unknown members, including misspelled or snake_case names. A misspelled
-setting is a parse error, never a silent default.
+The scene, the pages, the material overrides and the settings refuse unknown
+members, including misspelled or snake_case names. An unknown member elsewhere is
+a warning, on standard error, in the JSON output and in the manifest. Both name
+the nearest known member. A misspelled setting is never a silent default.
 
 ### Source hashes
 
@@ -240,7 +244,7 @@ The description's `lights` array carries every light. A light can be marked
 | `point` | `position`, `watts` | `radius`, `color`, `castShadows`, `group`, `mode`, `range` | A fixed point when `radius` is zero; a sphere of the given radius when positive. |
 | `spot` | `position`, `target`, `spotSizeDeg`, `spotBlend`, `watts` | `radius`, `color`, `castShadows`, `group`, `mode`, `range` | A point or sphere emitter inside a cone aimed from `position` at `target`. |
 | `sun` | `direction`, `watts` | `color`, `castShadows`, `group`, `mode`, `radius`, `range` | A delta directional light traveling along `direction`. It has no angular size. |
-| `area` | `position`, `area`, `watts` | `direction`, `color`, `castShadows`, `group`, `mode`, `range` | A one-sided rectangle with width and height `area`, emitting along `direction` (the emitting normal). |
+| `area` | `position`, `area`, `watts` | `direction`, `widthDirection`, `color`, `castShadows`, `group`, `mode`, `range` | A one-sided rectangle with width and height `area`, emitting along `direction` (the emitting normal), with its width along `widthDirection`. |
 
 Common fields:
 
@@ -260,6 +264,7 @@ Common fields:
 | `position` | required for point, spot, area | World position in scene units. |
 | `target` | required for spot | World aim point in scene units. |
 | `direction` | required for sun | Sun travel direction in the scene frame. For an area light it is the emitting normal and defaults to down (`[0, -1, 0]`). |
+| `widthDirection` | no roll | Direction of an area light's width side in the scene frame. Only its part in the lamp's plane counts. Without it the width is horizontal, and along x for a lamp that points straight up or down, as for a Blender lamp without roll. For a lamp from Blender it is the lamp's own x axis. |
 
 A zero-power light contributes nothing and is skipped by the light trees. The
 `settings.gain` multiplier scales every light's power for radiance; the
@@ -288,7 +293,8 @@ Each group in `groups` has a `name` and a `mode`: `indirect` or
   every named group must be declared and must not be listed twice;
 - ungrouped lights are outside every group, so a named page leaves them out;
   the bake warns and the manifest records them in `excludedUngrouped`;
-- a page that selects no light stops the bake with a named error;
+- a page that selects no light bakes from its emissive surfaces alone, and
+  stops the bake with a named error when no emission reaches it;
 - resolved groups follow declaration order, not the order the page lists them.
 
 The selected rig drives two passes. The direct pass at the primary surface
@@ -418,7 +424,9 @@ reduced by its glTF alpha mode:
 
 The transport uses that weight:
 
-- the primary diffuse light is multiplied by alpha;
+- the target's own alpha does not change the light that its texel stores, at any
+  value and on both sides of a mask's cutoff; `premultiplyAlpha` true multiplies
+  that light by the alpha instead;
 - an indirect ray takes the surface with probability alpha and passes through
   with probability one minus alpha, with no inverse weight, so the estimator is
   unbiased;
@@ -501,7 +509,8 @@ refuses unknown fields.
 | `diffuseBounces` | `8` | 0 to `bounces` | Maximum diffuse surfaces a path shades. The primary receiver's cosine continuation counts as the first diffuse bounce. |
 | `glossyBounces` | `0` | 0 to `bounces` | Maximum specular continuations a path may take. The direct light at each indirect hit still carries one specular reflection. |
 | `specularTransport` | `true` | boolean | True carries the specular reflection and layers; false traces diffuse transport only. |
-| `indirectClamp` | `1.0` | finite, 0 or more | Blender scene value for the indirect clamp. The effective L1 limit is three times this value; zero disables the clamp. |
+| `premultiplyAlpha` | `false` | boolean | False stores the light that arrives at the target, whatever its own alpha. True stores that light times the alpha. |
+| `indirectClamp` | `0` | finite, 0 or more | Zero leaves the light unclamped. A value above zero limits each indirect contribution to three times that value and makes the map darker. |
 | `seed` | `0` | integer, 0 or more | Sampling seed. |
 | `gain` | `1.0` | finite, 0 or more | Multiplies every light's power for radiance. |
 | `denoise` | `false` | boolean | Accepted but no denoiser runs; see [Denoise](#denoise). |
@@ -512,9 +521,18 @@ refuses unknown fields.
 | `footprintTargetEpsilon` | `1e-3` | 0 to 1 | Share of one target's checked hits allowed beyond the ring once it passes the hit floor. |
 
 The indirect clamp scales a contribution's RGB as a whole so the sum of its
-channel magnitudes stays at or below the limit, keeping its hue. It applies to
-each indirect path contribution, including secondary next-event light, forward
-emitter hits and emission, and not to the primary direct pass.
+channel magnitudes stays at or below the limit, keeping its hue. The limit is
+three times the setting, the conversion that Blender applies to its own scene
+value. From the second leg of a path on, next-event light, forward emitter hits
+and emission are clamped as separate contributions. The primary direct pass is
+not clamped, and neither is emission that the texel sees directly on the first
+leg.
+
+The contribution that tandoor limits is incident light over pi, without the
+receiving surface's colour, so the light stored on a surface does not depend on
+that surface's colour. Cycles includes the colour in the value it limits. The
+same value above zero therefore cuts more light here than in Blender, most on
+dark surfaces. D-0023 records the measurements and the default.
 
 ### Direct pass
 
@@ -522,8 +540,8 @@ The direct pass computes the light at the primary surface. It samples a light
 tree of the selected `direct-indirect` lights with positive power using the
 page's texel samples, casts a shadow ray at each emitter sample and averages
 the accepted samples. The stored direct value is the incident light divided by
-pi, multiplied by the surface alpha and by zero when the primary surface is a
-full metal. A light marked `indirect` does not contribute to this pass; it
+pi, multiplied by zero when the primary surface is a full metal and by the
+surface alpha when `premultiplyAlpha` is true. A light marked `indirect` does not contribute to this pass; it
 reaches the map through the bounces.
 
 ### Indirect pass
@@ -544,9 +562,8 @@ LTC distribution, microfacet lobes with visible-normal GGX sampling for
 reflection or refraction, and thin transmission with a mirrored direction.
 `diffuseBounces` and `glossyBounces` cap the two kinds of continuation within
 the total `bounces` loop. After the last surface bounce, one extra pass along
-the continuation ray looks only for a forward hit on a finite emitter; a lamp
-hit ends the path without adding a surface bounce. A path that hits no surface
-ends.
+the continuation ray looks only for light that the ray meets, and adds no
+surface bounce. A path that hits no surface ends.
 
 ### Light tree and multiple importance sampling
 
@@ -561,7 +578,9 @@ Finite emitters, meaning sphere lights with positive radius and area lights,
 take part in multiple importance sampling. A next-event sample is weighted by
 the power heuristic against the BSDF density, and a gather ray that hits a
 finite emitter forward adds its emitted radiance weighted by the power
-heuristic against the emitter's solid-angle density. Delta emitters (point and
+heuristic against the emitter's solid-angle density. An emitter does not block
+the ray, as it does not block a shadow ray: the path goes on to what lies
+behind, and every finite emitter on the ray adds its light. Delta emitters (point and
 spot lights with zero radius, and suns) are not intersected forward and carry
 weight one.
 
@@ -574,8 +593,9 @@ point and spot lights. A sun keeps its direction.
 
 The shadow march composes transmission through transparent surfaces:
 
-- at each transparent hit it multiplies transmission by one minus alpha and
-  continues;
+- at each transparent hit it multiplies transmission by the share of light the
+  surface passes straight on, and continues. That is one minus alpha, plus the
+  transparent weight of the closure on a smooth `thinWall` surface;
 - it stops at the first opaque hit;
 - it crosses at most 16 transparent surfaces; the 17th transparent hit blocks
   the light;
@@ -609,12 +629,10 @@ are resolved independently of how the acceleration structure was built:
 The hardware path compares every candidate in a tie window around the
 committed hit using a watertight triangle test, then keeps the nearest
 distance and, on an exact tie, the lowest flat triangle index. The software
-traversal walks the deterministic hierarchy in a fixed order and keeps a hit
-only when its recomputed distance is strictly less than the current best, so
-an exact tie keeps the first triangle in traversal order. Both paths are
-deterministic across structure builds and agree on the hit point and distance,
-but an unflagged exact tie can select a different triangle, and so a different
-material, on the two paths.
+traversal walks the deterministic hierarchy and applies the same rule: the
+nearest recomputed distance, then the lowest flat triangle index. Both paths are
+deterministic across structure builds and select the same triangle, and so the
+same material, on an exact tie.
 
 ### GPU paths
 
@@ -825,10 +843,8 @@ mask or raster record is refused and named.
 Each trace band prints its row range, texel count, seconds and completed
 percentage. Ctrl-C sets a shared cancellation token. The tracer checks the
 token between bands and stops. The facade checks it before writing, so a
-cancel before the write writes no radiance, direction or manifest files,
-leaves earlier files in place and exits non-zero with `the bake was cancelled`.
-A chart mask or raster record requested in the same run was written before
-tracing and remains. A cancel that arrives while the outputs are being written
+cancel before the write writes no file, leaves earlier files in place and exits
+non-zero with `the run was cancelled`. A cancel that arrives while the outputs are being written
 cannot be undone; the command prints a generic late-cancel message that points
 to the output folder for a complete radiance and manifest pair and exits
 non-zero. It names no individual files.
@@ -889,7 +905,7 @@ scale. See [Direction maps](direction-maps.md) and D-0017.
 
 ### Manifest JSON
 
-Every bake with `--out` writes `manifest.json` beside the radiance EXR. It is
+Every bake with `--out` writes `<stem>.manifest.json` beside the radiance EXR. It is
 the baker's own record with schema version 0; the encoder reads the EXR and
 the glTF, not this file. The full field reference is in the [manifest
 reference](../reference/manifest.md).
@@ -899,7 +915,7 @@ reference](../reference/manifest.md).
 | `format`, `schemaVersion`, `baker` | `tandoor.manifest`, version 0, and the baker's name and version. |
 | `adapter` | GPU name, backend, driver, driver info and device type. |
 | `inputs` | SHA-256 of the scene and bake description, plus the description's `sources` entries. |
-| `settings` | Mode, samples, diffuse and glossy bounces, `specularTransport`, seed, indirect clamp, gain, footprint fields, page filter, largest allocated mip level, `maxOutsideChartShare` and `denoise: false`. |
+| `settings` | Mode, samples, diffuse and glossy bounces, `specularTransport`, `premultiplyAlpha`, seed, indirect clamp, gain, footprint fields, page filter, largest allocated mip level, `maxOutsideChartShare` and `denoise: false`. |
 | `trace` | Actual path (`hardware` or `software`), diffuse bounces, samples and software hierarchy node count (0 for hardware). |
 | `page` | Name, width, height, UV set, resolved filter, maximum mip level and the resolved light rig (`groups`, `lights`, counts, `excludedUngrouped`). |
 | `audit` | Shipped, bake, sampled and coarsest sizes, overlaps, sub-texel shares, zero-area count, UV conflicts, margins, per-size records and per-model density and margin. |
@@ -911,7 +927,7 @@ reference](../reference/manifest.md).
 | `timings` | `load`, `setup`, `structures` (hardware only), `bvh` (software only), `raster`, `trace` and `direction`, in seconds. |
 | `texels` | Page texels, valid texels, `backFacing` (0 today), mirrored and degenerate triangles. |
 | `footprint` | The padding-ring rule, page and target counts and shares, distance buckets, diagnostic flat statuses and per-target records. |
-| `warnings` | Full-metal target warnings, excluded ungrouped lights, the no-denoiser note and any row-band note. |
+| `warnings` | Each [warning](../cli.md#warnings) that the bake printed, and the no-denoiser note. |
 
 The calibration record states `radiance: "linear E/pi"`,
 `nearBlackRadiance` (about 0.002276, the midpoint between the sRGB decodes of
@@ -928,16 +944,18 @@ bytes 7 and 8), `nearBlackTexels`, `nearBlackShare`,
   may read the EXR and manifest directly.
 - No validity mask by default. The chart mask and raster record are opt-in
   diagnostics, not part of the consumer's light-map file.
-- No report of transparent-stack truncation per bake. The caps are fixed and
-  documented in [fidelity limits](fidelity-limits.md).
+- No setting for the limit of 16 transparent crossings. A bake warns when the
+  limit ends rays that still carry light; see [fidelity
+  limits](fidelity-limits.md).
 
 ### File naming, overwrite and atomic writes
 
 With `--out <folder>`, the radiance file is named after the sanitised page
 name: ASCII letters, digits, `-` and `_` stay; every other character becomes
 `-`; a stem that is empty after trimming hyphens becomes `radiance`. Two page
-names can therefore share one stem, such as `a/b` and `a-b`. `manifest.json`
-sits in the same folder.
+names can therefore share one stem, such as `a/b` and `a-b`; the second bake is
+refused, with or without `--force`, even when the two run at the same time. The manifest, `<stem>.manifest.json`, sits in
+the same folder.
 
 With `--out <path>.exr` (any letter case), that exact path is the radiance
 file and the manifest goes beside it. `probe --out` is always a folder, so a
@@ -947,10 +965,12 @@ is the default name.
 
 Without `--force`, the command refuses to overwrite any planned radiance,
 direction or manifest file that exists and names every file it would replace.
-The chart-mask and raster-record files have the same overwrite rule.
+The chart-mask and raster-record files have the same overwrite rule. A file that
+another page's manifest names is refused in every folder.
 
-The output set is written to temporary names in the destination folder and
-renamed into place, radiance first, direction next and manifest last. A failure
+The output set is written to temporary names in the destination folders and
+renamed into place under a lock on each folder, radiance first, direction next
+and manifest last. A failure
 before the renames removes the temporaries and leaves earlier files unchanged.
 A failure between renames removes the remaining temporaries and reports the
 files that survived, so a mixed set is never reported as success. A platform
@@ -989,7 +1009,7 @@ bake per light.
 | --- | --- |
 | `tandoor devices` | Lists every wgpu adapter, whether it supports ray queries, and buffer, storage, BLAS and TLAS limits. |
 | `tandoor smoke` | Builds a triangle's acceleration structures, traces one ray in a compute shader and reads the hit back; a miss is an error. |
-| `tandoor validate <bake>` | Validates a bake description and prints page, light and group counts. No scene or GPU is needed. |
+| `tandoor validate <bake>` | Checks a bake description and the scene it names, and prints page, light and group counts. No GPU is needed. |
 | `tandoor probe <scene> <bake>` | Traces one page and measures it; with `--out` writes the radiance EXR and manifest. `--page` is a zero-based index. |
 | `tandoor mask <scene> <bake>` | Rasterises one page and writes the chart mask and optional raster record without tracing or a GPU. `--page` accepts a name or index. |
 | `tandoor bake <scene> <bake>` | Runs one page end to end and writes the radiance EXR, direction EXR when requested and manifest. `--page` accepts a name or index. |
@@ -1001,7 +1021,8 @@ option and message. Key options shared by `probe` and `bake` are
 `--max-outside-chart-share`, `--direction [PATH]`, `--mask`, `--raster-record`,
 `--out` and `--force`; `probe` adds `--footprint-distance`. `bake` adds
 `--rows START:END`. `mask` takes `--page`, `--shipped-size`, repeatable
-`--sampled-size`, `--out`, `--raster-record` and `--force`.
+`--sampled-size`, `--out`, `--raster-record` and `--force`. Every command takes
+`--json`.
 
 With no `--out`, `probe` and `bake` write no radiance, direction or manifest
 files; `--mask` and `--raster-record` still write their diagnostic files when

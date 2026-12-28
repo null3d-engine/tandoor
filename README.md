@@ -9,14 +9,13 @@
 
 **Blender Cycles is the reference. tandoor is the replacement.**
 
-tandoor is the light-map baker that replaces Blender. It has one-to-one parity
-with Blender Cycles' light-mapping model: the same Principled closures,
-light-tree sampling with MIS, multi-scatter GGX and bounce depth, measured
-against converged Cycles references at the reference's settings, without a
-denoiser in the comparison. It bakes the same scene in a fraction of the time,
-headless and engine-agnostic. The output is linear OpenEXR radiance plus a
-JSON manifest for your engine's encoder. It uses GPU ray queries where the
-adapter supports them.
+tandoor is a light-map baker that takes over the bake from Blender. It follows
+Blender Cycles' light-mapping model: the same Principled closures, light-tree
+sampling with MIS, multi-scatter GGX and bounce depth. Its result is
+[measured against Cycles](#why) without a denoiser. It bakes the same scene in a
+fraction of the time, headless and engine-agnostic. The output is linear OpenEXR
+radiance plus a JSON manifest for your engine's encoder. It uses GPU ray queries
+where the adapter supports them.
 
 <div align="center">
 
@@ -40,24 +39,35 @@ adapter supports them.
     </picture>
   </a>
   <br />
-  <sub>The demo bake at 2048 x 2048, 256 samples and 10 bounces (8 diffuse) on a shared Apple M3 Max, measured on the earlier demo scene (fixture 4083f1ff): <strong>Tandoor is 33.7 times faster than Blender.</strong></sub>
+  <sub>The demo bake at 2048 x 2048, 256 samples and 10 bounces (8 diffuse) on a shared Apple M3 Max, Tandoor on its GPU and Blender on its CPU, measured on 12 December 2026 on the earlier demo scene (fixture 4083f1ff): <strong>Tandoor is 33.7 times faster than Blender.</strong></sub>
 </p>
 
 ## Why
 
-- **One-to-one parity with Blender Cycles.** The same closures, light sampling,
-  multi-scatter energy and bounce depth as the Cycles 5.3 reference. No
-  denoiser in the comparison, no calibration and no compensation. Cycles is
-  the reference; tandoor is measured against it. The [fidelity
+- **Measured against Blender Cycles.** The parity gate passed on 23 December
+  2026: on one private scene the aggregate result was within the measured error
+  of the Cycles 5.3 reference, with no denoiser, calibration or compensation.
+  That was not a pass of every accuracy bar. The run recorded two limits: a
+  small difference in diffuse light that remained, and glowing materials that
+  the bake lit and the reference had switched off. The code that carries light
+  past lamps and through glass, and the default clamp, changed on 28 December,
+  and the gate has not been repeated since. The scene and its measurements are not
+  public.
+- **The public demo room is about 0.1 per cent brighter than Cycles.** That is
+  the page mean against Cycles 5.3.1 with the indirect clamp off, at 512 x 512 and 32
+  samples, for two seeds on the software path. Three Cycles seeds spread by 0.4
+  per cent. The mean leaves out metals and chart edges.
+- **Checks you can repeat.** The public tests hold the closures, lookup tables,
+  light tree and random sequence against Cycles 5.3 values, and a closed room
+  against a separate CPU calculation of its bounces.
+  `scripts/visuals/bake_cycles.py` bakes the demo room in Cycles and writes its
+  linear pixels. The [fidelity
   page](docs/concepts/fidelity-limits.md) lists the scene features the bake
   carries today.
-- **The only alternative with that parity.** Engine lightmappers, preview
-  renderers and agent tools target an in-engine frame, a preview or one
-  platform. tandoor is the only alternative to Blender's own lightmapper with
-  Cycles one-to-one parity, and it writes the map for any engine.
 - **33.7 times faster than Blender.** On the earlier demo scene (fixture
   4083f1ff), before the daylight change, the same bake took 17 min 27 s in
-  Blender and 31.1 s in tandoor on a shared Apple M3 Max. The [performance
+  Blender on the CPU and 31.1 s in tandoor on the GPU of a shared Apple M3 Max,
+  on 12 December 2026. The [performance
   page](docs/reference/performance.md#compare-with-blender) records the settings,
   runs and load readings.
 - **One run per lighting state, not one bake per light.** The direct light, the
@@ -101,7 +111,7 @@ Validate and bake the demo scene:
   fixtures/demo/demo-room.bake.json --out out/demo
 ```
 
-The bake writes a linear EXR and `manifest.json`. [Your first
+The bake writes `demo.exr` and `demo.manifest.json`. [Your first
 bake](docs/getting-started/first-bake.md) shows the encode step for one
 consumer.
 
@@ -131,7 +141,7 @@ with limits and links to the detailed pages.
 | [Light groups and passes](docs/concepts/light-groups.md) | A page selects groups; `direct-indirect` lights reach the primary direct pass, while every selected light reaches the bounces. Ungrouped lights are reported when a named page excludes them. |
 | [Light tree and MIS](docs/concepts/features.md#light-tree-and-multiple-importance-sampling) | A Cycles-equivalent light tree with the 12-bucket split heuristic and eight-emitter leaves, plus power-heuristic MIS for finite emitters. |
 | [Direct and indirect passes](docs/concepts/features.md#direct-pass) | Cycles-equivalent diffuse bounces, glossy continuation depth, one specular reflection at each indirect hit by default, and the `specularTransport` caustics-off switch. |
-| [Clamping, gain and seed](docs/reference/bake-description.md) | Samples, total and per-lobe bounce depths, the Blender-scale indirect clamp with its three-times L1 conversion, light gain and deterministic seed. |
+| [Clamping, gain and seed](docs/reference/bake-description.md) | Samples, total and per-lobe bounce depths, an indirect clamp that is off by default, light gain and deterministic seed. |
 | [Shadow rule](docs/concepts/features.md#shadow-rays-and-transparent-stacks) | Cycles shadow origins, transparent stack marching up to 16 crossings, exact-zero distance handling and shadowless lights and meshes. |
 | [Deterministic hit ties](docs/concepts/features.md#deterministic-hit-resolution) | Exact duplicate collapse, ambiguous-triangle detection and a deterministic hierarchy for tied, edge and coplanar hits on both GPU paths. |
 | [GPU paths](docs/getting-started/install.md) | Hardware ray queries, with a software hierarchy option for any Vulkan, DirectX 12 or Metal GPU. |
@@ -206,4 +216,6 @@ The night bake removes the sun and keeps all twelve lamps.
 
 ## Licence
 
-MIT OR Apache-2.0. The licence files are at the repository root.
+MIT OR Apache-2.0. The licence files are at the repository root. The [third-party
+notices](THIRD-PARTY-NOTICES.md) name the files that derive from Blender Cycles
+and other sources.

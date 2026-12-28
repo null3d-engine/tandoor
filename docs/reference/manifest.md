@@ -6,7 +6,8 @@ summary: "The JSON that records a bake's inputs, page identity, audit, calibrati
 
 # Manifest
 
-Every probe with `--out` writes `manifest.json` beside the radiance EXR. It is
+Every probe or bake with `--out` writes `<stem>.manifest.json` beside the
+radiance EXR `<stem>.exr`, so each page in a folder keeps its own record. It is
 the baker's own record; the encoder reads the EXR and the glTF, not this file.
 Schema version 0 is a draft.
 
@@ -19,19 +20,19 @@ Schema version 0 is a draft.
 | `baker` | The baker's name and version. |
 | `adapter` | The GPU's name, backend, driver, driver info and device type. |
 | `inputs` | The scene and bake-description SHA-256 hashes, plus the description's `sources` entries. |
-| `settings` | The settings the tracer ran with: `mode`, `samples`, `diffuseBounces`, `glossyBounces`, `seed`, `indirectClamp`, `gain`, `denoise`, `footprintRingTexels`, `footprintLoadedSize`, `footprintEpsilon`, `footprintTargetEpsilon`, `textureFilter`, `textureMaxLevel` and `maxOutsideChartShare` (a diagnostic). |
+| `settings` | The settings the tracer ran with: `mode`, `samples`, `diffuseBounces`, `glossyBounces`, `specularTransport`, `premultiplyAlpha`, `seed`, `indirectClamp`, `gain`, `denoise`, `footprintRingTexels`, `footprintLoadedSize`, `footprintEpsilon`, `footprintTargetEpsilon`, `textureFilter`, `textureMaxLevel` and `maxOutsideChartShare` (a diagnostic). |
 | `trace` | The actual path and counts: `mode` (`hardware` or `software`), `diffuseBounces`, `samples` and `bvhNodes` (0 on the hardware path). |
 | `page` | The page's `name`, `width`, `height`, `uvSet`, resolved `filter` (default `level0_encoded_bilinear`), `textureMaxLevel` and the light rig it traced, below. |
 | `audit` | The input audit's counts, density-report size and per-model densities, below. |
 | `calibration` | The radiance convention and intensity convention, below. |
 | `direction` | The direction map's record, when one was written, below. |
-| `outputs` | The files written, with each output's kind (`radiance` or `direction`). |
+| `outputs` | The files written, with each output's kind (`radiance` or `direction`) and `sha256`. An EXR with another SHA-256 is not from this bake. Each `file` in the manifest is a path from the manifest's folder: a bare name beside it, or one such as `../maps/demo-direction.exr`. |
 | `diagnostics` | Present when `--mask` or `--raster-record` wrote a chart mask or raster record, below. |
 | `rows` | Present only for a diagnostic row-band run: the requested and traced page row spans and `diagnostic: true`, below. A manifest with `rows` is not a gate product. |
 | `timings` | `load`, `setup`, `structures` (hardware only), `bvh` (software only), `raster` and `trace`, in seconds. |
 | `texels` | `pageTexels`, `validTexels`, `mirroredTriangles` and `degenerateTriangles`. `backFacing` is 0 until that measurement lands. |
 | `footprint` | The secondary-hit test: the padding ring, the page and target epsilons, the checked, outside-chart and beyond-band counts and shares, the six distance bands, the chart-mask bytes and one record per target, below. |
-| `warnings` | Anything the bake wants the reader to know. |
+| `warnings` | The text of each [warning](../cli.md#warnings) that the bake printed, and a note that the bake has no denoiser and does not measure the back-facing count. |
 
 The light rig records what the page actually baked after its `lightGroups`
 filter. `groups` lists each resolved group and its mode, in declaration order; a
@@ -225,7 +226,7 @@ When a bake writes a direction map, `direction` holds:
 
 | Member | Value |
 | --- | --- |
-| `file` | The direction EXR's name. |
+| `file` | The direction EXR's path from the manifest's folder. |
 | `size` | The map's side in texels. |
 | `rangeCut` | True when each light's range cut its effect off. |
 | `lights` | The resolved light names, in request order. |

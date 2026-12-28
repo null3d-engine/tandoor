@@ -31,7 +31,8 @@ Metals are lit by the engine's live reflection probe, not the baked map.
 
 - **33.7 times faster than Blender.** On the earlier demo scene (fixture
   4083f1ff), before the daylight change, the same bake took 17 min 27 s in
-  Blender and 31.1 s in tandoor on a shared Apple M3 Max. The [performance
+  Blender on the CPU and 31.1 s in tandoor on the GPU of a shared Apple M3 Max,
+  on 12 December 2026. The [performance
   page](reference/performance.md#compare-with-blender) records the settings,
   runs and load readings.
 - **One run per lighting state, not one bake per light.** The direct light, the
@@ -67,7 +68,7 @@ Metals are lit by the engine's live reflection probe, not the baked map.
 
 The tests and pictures use `fixtures/demo/`, a synthetic interior that lives in
 this repository. It has 36 light-map targets and four blockers, 197,788
-triangles, 13 lights and a second UV set for the light map. Its 15 materials and
+triangles, 14 lights and a second UV set for the light map. Its 15 materials and
 seven texture images cover matte, textured, metallic, glass, clearcoat, emissive and
 alpha-blended surfaces. Regenerate it with Blender 5.3:
 

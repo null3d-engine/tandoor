@@ -4,18 +4,23 @@
 //! table, the EXR writer and the manifest live here. The GPU crate owns the
 //! wgpu device, the acceleration structures and the tracers.
 
+pub mod audit_faults;
 pub mod bake;
 pub mod bvh;
 pub mod closure;
 mod closure_tables;
 pub mod differential;
 pub mod direction;
+pub mod document;
 pub mod exr;
 pub mod footprint;
+mod gltf_check;
 pub mod hash;
+pub mod ignored;
 pub mod light;
 pub mod light_tree;
 pub mod manifest;
+pub mod names;
 pub mod parallel;
 pub mod path_rng;
 pub mod placement;
@@ -27,7 +32,7 @@ pub mod texture;
 ///
 /// A diagnostic row-band trace runs the full-width bands that intersect this
 /// range. The range is zero-based and the end is exclusive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct RowRange {
     /// The first selected row.
     pub start: u32,

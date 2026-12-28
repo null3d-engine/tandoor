@@ -28,6 +28,7 @@ use tandoor::{
     BakeOptions, CancellationToken, DirectionOutput, OutputTarget, PageSelection, bake, devices,
 };
 use tandoor_core::bake::{BakeDescription, DirectionSpec, Light, LightKind};
+use tandoor_core::light::area_width_axis;
 
 fn demo_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo")
@@ -96,6 +97,25 @@ fn normalize(value: [f32; 3]) -> [f32; 3] {
     }
 }
 
+/// A rectangle's width and height as the tool lays them out.
+///
+/// The tool takes no roll. Its width runs along z for a lamp that points
+/// straight up or down, and is horizontal for any other.
+fn tool_area(area: [f32; 2], direction: [f32; 3], width_axis: [f32; 3]) -> [f32; 2] {
+    let axis = normalize(direction);
+    let width = if axis[1].abs() < 0.99 {
+        normalize([-axis[2], 0.0, axis[0]])
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let along: f32 = (0..3).map(|part| width[part] * width_axis[part]).sum();
+    match along.abs() {
+        along if along > 0.999 => area,
+        along if along < 0.001 => [area[1], area[0]],
+        along => panic!("the tool cannot turn a lamp's sides: {along}"),
+    }
+}
+
 /// The tool's light record for one description light.
 fn tool_light(light: &Light) -> serde_json::Value {
     let position = light.position.unwrap_or([0.0; 3]);
@@ -131,8 +151,13 @@ fn tool_light(light: &Light) -> serde_json::Value {
             record["outerConeAngle"] = serde_json::json!(half);
         }
         LightKind::Area => {
-            let area = light.area.unwrap_or([1.0, 1.0]);
-            record["direction"] = serde_json::json!(light.direction.unwrap_or([0.0, -1.0, 0.0]));
+            let direction = light.direction.unwrap_or([0.0, -1.0, 0.0]);
+            let area = tool_area(
+                light.area.unwrap_or([1.0, 1.0]),
+                direction,
+                area_width_axis(direction, light.width_direction),
+            );
+            record["direction"] = serde_json::json!(direction);
             record["width"] = serde_json::json!(area[0]);
             record["height"] = serde_json::json!(area[1]);
             record["samples"] = serde_json::json!(2);

@@ -78,3 +78,11 @@ traced. Sun angular size, emitter radius in the direction pass, and glossy or
 glass bounce transport are also not implemented. These are planned work, not
 permanent limits. The cost bounds, their behaviour today and the detection
 methods are in [fidelity limits](../concepts/fidelity-limits.md).
+
+## Amendment (2026-12-28)
+
+[D-0024](0024-target-alpha.md) replaces the sentence that the primary diffuse
+light is multiplied by alpha, and the reason that a `DIFFUSE` pass stores alpha
+times the opaque result. A texel now stores the light that arrives at the target,
+without the target's own alpha, unless `settings.premultiplyAlpha` is true. The
+rules for indirect rays, shadow rays and textures are unchanged.

@@ -1,6 +1,6 @@
 # Implementation plan
 
-Living document, updated 25 December 2026. It records the Phase 1 program: the
+Living document, updated 28 December 2026. It records the Phase 1 program: the
 estimator parity gate, which has passed and is the condition for denoise, speed
 work and the public deliverables under decision D-0011. Those follow-on
 workstreams are in the [Phase 2 program](phase2-plan.md).
@@ -119,9 +119,10 @@ the gate result.
   still above it. The allowance was not changed and no threshold was tuned.
 - **Firefly count.** The product pages still have more firefly-rule
   replacements than the reference and companion pages.
-- **Deferred code nits.** The engine review accepted deferring a stale shader
-  comment and an unused shader uniform: a WGSL edit could alter Metal codegen
-  and rounding, so they stay to keep the verified shader source identical.
+- **Code nits. Done under the Phase 2 program.** The stale shader comment and
+  the unused shader uniform that the engine review found are removed, with a
+  paired bitwise output check and fresh validation evidence, because a WGSL edit
+  can alter Metal codegen and rounding.
 
 ## Rules the program obeys
 
@@ -167,10 +168,11 @@ the gate result.
 - The visible surface's own glossy response stays in the engine's live gloss and
   is not in the map.
 - Materials are metallic-roughness with the physical dielectric lobe: single
-  scatter plus a Kulla-Conty multiple-scattering term; metal F0 is the base
-  colour; the specular factor and IOR come from `KHR_materials_specular` and
-  `KHR_materials_ior`. The exact multiple-scattering integral and its box bound
-  are pending verification (item 2).
+  scatter with multiple-scattering energy compensation from the Cycles GGX
+  directional-albedo tables (D-0020); metal F0 is the base colour; the specular
+  factor and IOR come from `KHR_materials_specular` and `KHR_materials_ior`. The
+  compensated energy at the box angles is pending verification against an exact
+  multiple-scattering integral (item 2).
 - The map stores `E / pi`. The engine applies the base colour, the metalness
   presence and the per-view specular complement live. A fully metal surface's
   diffuse-indirect is physically zero; the map stores zero there and `E / pi`
@@ -204,8 +206,8 @@ and the test suite; items marked open remain verification work.
 2. **Box physical level. Open.** Compute the box's physical specular content
    independently — the reference beauty image's diffuse part or an independent
    Monte Carlo — and compare it with the baker's continuation. Add the
-   Kulla-Conty bound at the box angles and keep the single and multiple-scatter
-   components consistent.
+   exact multiple-scattering bound at the box angles and keep the single and
+   multiple-scatter components consistent.
 3. **One-glossy target. Open.** Converge the physical value to a standard
    error of at most one per cent of its converged value, using the uniform or a
    receiver-stratified sampler, with an independent cross-check agreeing within
@@ -310,8 +312,9 @@ programme risks still open are:
 
 - The box's physical specular level is not yet computed independently; the
   implied pass factor is inferred, not measured (item 2).
-- The exact Kulla-Conty integral and the box bound are pending; the model
-  includes the term but its numerical verification is open (item 2).
+- The exact multiple-scattering integral and the box bound are pending; the
+  model carries the Cycles energy compensation but its check against that
+  integral is open (item 2).
 - The camera-render beauty proof is pending; the combined bake pass is
   unavailable (item 4).
 - The pass factor's scope for the room and prop scenes is unmeasured (item 5).

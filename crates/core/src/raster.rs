@@ -154,51 +154,6 @@ impl PageAudit {
                 .all(|size| size.overlaps.is_empty() && size.margin_conflicts.is_empty())
     }
 
-    /// The faults, as one message for the caller.
-    pub fn message(&self) -> String {
-        let mut parts = Vec::new();
-        for size in &self.sizes {
-            for overlap in &size.overlaps {
-                parts.push(format!(
-                    "at {} texels: triangles {} (material {}) and {} (material {}) claim {} texel(s) together",
-                    size.size,
-                    overlap.first,
-                    overlap.first_material,
-                    overlap.second,
-                    overlap.second_material,
-                    overlap.texels
-                ));
-            }
-            for margin in &size.margin_conflicts {
-                parts.push(format!(
-                    "at {} texels: charts {} and {} are {} texels apart, closer than the {:.0}-texel margin (triangles {}/material {} and {}/material {})",
-                    size.size,
-                    margin.first_chart,
-                    margin.second_chart,
-                    margin.distance,
-                    size.margin_texels,
-                    margin.first_triangle,
-                    margin.first_material,
-                    margin.second_triangle,
-                    margin.second_material
-                ));
-            }
-        }
-        for zero in &self.zero_area {
-            parts.push(format!(
-                "triangle {} (material {}) has no light-map area",
-                zero.triangle, zero.material
-            ));
-        }
-        const LIMIT: usize = 12;
-        if parts.len() > LIMIT {
-            let hidden = parts.len() - LIMIT;
-            parts.truncate(LIMIT);
-            parts.push(format!("{hidden} more fault(s)"));
-        }
-        parts.join("; ")
-    }
-
     /// The audit at the shipped size, when it was sampled.
     pub fn shipped(&self, shipped_size: u32) -> Option<&SizeAudit> {
         self.sizes.iter().find(|size| size.size == shipped_size)
@@ -533,10 +488,20 @@ fn rasterise_inner(
         let max_u = a_uv[0].max(b_uv[0]).max(c_uv[0]);
         let min_v = a_uv[1].min(b_uv[1]).min(c_uv[1]);
         let max_v = a_uv[1].max(b_uv[1]).max(c_uv[1]);
-        let x0 = ((min_u * width as f32).floor() as i64 - 1).max(0);
-        let y0 = ((min_v * height as f32).floor() as i64 - 1).max(0);
-        let x1 = ((max_u * width as f32).ceil() as i64 + 1).min(width as i64 - 1);
-        let y1 = ((max_v * height as f32).ceil() as i64 + 1).min(height as i64 - 1);
+        // A coordinate far off the page takes the largest integer, which one
+        // more step must not wrap.
+        let first = |least: f32, side: u32| {
+            ((least * side as f32).floor() as i64)
+                .saturating_sub(1)
+                .max(0)
+        };
+        let last = |most: f32, side: u32| {
+            ((most * side as f32).ceil() as i64)
+                .saturating_add(1)
+                .min(i64::from(side) - 1)
+        };
+        let (x0, y0) = (first(min_u, width), first(min_v, height));
+        let (x1, y1) = (last(max_u, width), last(max_v, height));
         if x0 > x1 || y0 > y1 {
             continue;
         }
@@ -1611,6 +1576,7 @@ fn closest_barycentric(point: Vec2, a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit_faults::audit_faults;
     use crate::bake::{BakeDescription, Page};
     use crate::scene::{Mesh, Scene};
     use std::path::{Path, PathBuf};
@@ -1684,6 +1650,26 @@ mod tests {
         assert_eq!(raster.triangles.len(), 2);
         assert_eq!(raster.triangles[1].uvs, [[0.0, 0.0]; 3]);
         assert!(!raster.texels.is_empty());
+    }
+
+    /// Light-map coordinates beyond any integer cover no texel of the page.
+    #[test]
+    fn coordinates_far_off_the_page_do_not_overflow() {
+        let texels = |uvs: Vec<[f32; 2]>| {
+            let scene = Scene {
+                meshes: vec![mesh("panel", 0.0, true, uvs)],
+                materials: Vec::new(),
+                images: Vec::new(),
+                triangle_count: 1,
+            };
+            let raster = rasterise(&scene, &small_page(8, 8, &["panel"])).expect("the page");
+            raster.valid_texels()
+        };
+        assert_eq!(
+            texels(vec![[-1e30, -1e30], [-1e20, -1e30], [-1e30, -1e20]]),
+            0
+        );
+        assert_eq!(texels(vec![[1e30, 1e30], [1e20, 1e30], [1e30, 1e20]]), 0);
     }
 
     #[test]
@@ -2509,7 +2495,11 @@ mod tests {
         let page = small_page(8, 8, &["panel"]);
         let raster = rasterise(&scene, &page).expect("raster");
         let audit = audit_page_at(&scene, &raster, 8);
-        assert!(audit.is_clean(), "{}", audit.message());
+        assert!(
+            audit.is_clean(),
+            "{:?}",
+            audit_faults(&audit, &scene, &raster)
+        );
     }
 
     #[test]
@@ -2569,6 +2559,7 @@ mod tests {
         );
         first.material = 2;
         second.material = 3;
+        second.group = first.group + 1;
         let scene = Scene {
             meshes: vec![first, second],
             materials: Vec::new(),
@@ -2582,7 +2573,16 @@ mod tests {
         assert!(!audit.sizes[0].overlaps.is_empty(), "the charts overlap");
         assert_eq!(audit.sizes[0].overlaps[0].first, 0);
         assert_eq!(audit.sizes[0].overlaps[0].second, 1);
-        assert!(audit.message().contains("claim"));
+        let faults = audit_faults(&audit, &scene, &raster);
+        assert_eq!(faults.len(), 1);
+        assert_eq!(faults[0].nodes, ["first", "second"]);
+        assert!(
+            faults[0]
+                .message
+                .starts_with("at 64 texels: first (material 2) and second (material 3) overlap;"),
+            "{}",
+            faults[0].message
+        );
         assert_eq!(audit.chart_overlaps(), 1);
     }
 
@@ -2600,7 +2600,12 @@ mod tests {
         let audit = audit_page_at(&scene, &raster, 8);
         assert_eq!(audit.zero_area.len(), 1);
         assert_eq!(audit.zero_area[0].triangle, 0);
-        assert!(audit.message().contains("no light-map area"));
+        let faults = audit_faults(&audit, &scene, &raster);
+        assert_eq!(
+            faults[0].message,
+            "panel (material 0) has 1 triangle(s) with no light-map area, first triangle 0"
+        );
+        assert_eq!(faults[0].nodes, ["panel"]);
     }
 
     #[test]
@@ -2792,7 +2797,15 @@ mod tests {
         assert_eq!(conflict.first_material, 2);
         assert_eq!(conflict.second_material, 3);
         let page = audit_page_at(&scene, &raster, 1024);
-        assert!(page.message().contains("margin"));
+        let faults = audit_faults(&page, &scene, &raster);
+        assert_eq!(faults.len(), 1);
+        assert!(
+            faults[0].message.contains(
+                "are 2 texel(s) apart, closer than the 8-texel margin; 1 chart pair(s), first at triangles 0 and 1"
+            ),
+            "{}",
+            faults[0].message
+        );
     }
 
     #[test]
@@ -2826,7 +2839,11 @@ mod tests {
 
         let raster = rasterise(&scene, &page).expect("raster");
         let audit = audit_page_at(&scene, &raster, 2048);
-        assert!(audit.is_clean(), "{}", audit.message());
+        assert!(
+            audit.is_clean(),
+            "{:?}",
+            audit_faults(&audit, &scene, &raster)
+        );
         assert!(audit.charts(2048) > 0);
         let models = audit.models(2048);
         assert!(!models.is_empty());

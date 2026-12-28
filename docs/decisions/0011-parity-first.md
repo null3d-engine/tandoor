@@ -32,7 +32,11 @@ stay self-describing.
 The reference's indirect clamp is the Blender scene value. Cycles applies one
 times-three conversion to it, so the effective L1 limit is three times the
 description's value; the baker carries the scene value and applies the same
-conversion, and zero disables the clamp.
+conversion, and zero disables the clamp. The default is zero, so a parity bake
+is unclamped unless its description asks for a clamp. A value above zero does
+not reproduce the reference's cut, because Cycles includes the receiving
+surface's colour in the value it limits and the baker does not. D-0023 records
+the default, the clamped quantity and the measured difference.
 
 *Added 2026-12-13: the shipped-page comparison showed that the full look made
 every page brighter than the diffuse-only reference, and the component bakes

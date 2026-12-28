@@ -35,7 +35,7 @@ jobs:
   gpu:
     name: GPU tests (macOS, software path required)
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -43,13 +43,37 @@ jobs:
         # The software GPU path must run; a missing adapter or a failed device
         # creation is a failure here. A hardware ray-query test may still skip
         # when the runner's Metal device lacks ray tracing, and the skip names
-        # that reason in the output.
+        # that reason in the output. The hardware ray-query job covers it.
         env:
           TANDOOR_GPU_REQUIRED: "1"
           # Hosted macOS Metal can drop part of a long GPU command under
           # parallel test load; serial tests keep each command whole.
           RUST_TEST_THREADS: "1"
         run: cargo test --workspace
+
+  ray-query:
+    name: Hardware ray-query tests (Ubuntu, lavapipe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the software Vulkan driver
+        # Mesa's lavapipe implements Vulkan ray queries on the CPU, so the
+        # hardware trace path runs without a graphics card.
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          dpkg-query --show mesa-vulkan-drivers
+      - name: Trace one hardware ray
+        run: cargo run -p tandoor-cli -- smoke
+      - name: Run the tests with ray queries required
+        # A missing adapter or a missing ray-query feature is a failure here,
+        # so no hardware test can pass by skipping.
+        env:
+          TANDOOR_GPU_REQUIRED: "1"
+          TANDOOR_RAY_QUERY_REQUIRED: "1"
+        run: cargo test --workspace --no-fail-fast
 
   coverage:
     name: Coverage (macos-latest, Metal)
@@ -58,7 +82,7 @@ jobs:
     # The Metal software path instruments cleanly, so the numbers come from a
     # real adapter with the software trace path.
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -132,5 +156,10 @@ jobs:
         run: npm run site:build
       - name: Prove the checks catch faults
         run: python3 scripts/check_docs.py --self-test
+      - name: Self-test the scene and Cycles comparison scripts
+        run: |
+          python3 scripts/scenes/demo_room.py --self-test
+          python3 scripts/visuals/bake_cycles.py --self-test
+          python3 scripts/visuals/tandoor_vs_cycles.py --self-test
       - name: Check links, images and privacy
         run: python3 scripts/check_docs.py

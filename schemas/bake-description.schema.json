@@ -2,13 +2,17 @@
 	"$schema": "https://json-schema.org/draft/2020-12/schema",
 	"$id": "https://github.com/null3d-engine/tandoor/schemas/bake-description.schema.json",
 	"title": "Tandoor bake description",
-	"description": "What glTF cannot carry about a bake: the pages, the targets and blockers, the bake-only lights, the light groups, the direction set and the Cycles-equivalent settings. Schema version 0 is a draft.",
+	"description": "What glTF cannot carry about a bake: the pages, the targets and blockers, the bake-only lights, the light groups, the direction set and the Cycles-equivalent settings. Schema version 0 is a draft. The scene, the pages, the material overrides and the settings refuse further members. The other objects may hold them: the baker does not read them and reports each one.",
 	"type": "object",
 	"required": [
 		"schemaVersion",
 		"scene"
 	],
 	"properties": {
+		"$schema": {
+			"type": "string",
+			"description": "The address of this schema, for an editor. The baker does not read it."
+		},
 		"schemaVersion": {
 			"const": 0,
 			"description": "The document's schema version."
@@ -73,6 +77,7 @@
 			"description": "Source hashes that a pipeline records and checks."
 		}
 	},
+	"additionalProperties": true,
 	"$defs": {
 		"page": {
 			"type": "object",
@@ -288,6 +293,15 @@
 					},
 					"minItems": 2,
 					"maxItems": 2
+				},
+				"widthDirection": {
+					"type": "array",
+					"items": {
+						"type": "number"
+					},
+					"minItems": 3,
+					"maxItems": 3,
+					"description": "The direction of an area light's width side, in the scene frame. Only its part in the lamp's plane counts. Without it the width is horizontal, and along x for a lamp that points straight up or down."
 				}
 			},
 			"additionalProperties": true
@@ -565,11 +579,16 @@
 					"default": true,
 					"description": "True to carry the specular reflection at each hit, the caustics-on component of a diffuse-indirect reference. False traces diffuse transport only as a diagnostic. With an explicit glossyBounces above zero it is the full-look mode."
 				},
+				"premultiplyAlpha": {
+					"type": "boolean",
+					"default": false,
+					"description": "True to store a target's light times its own alpha. False stores the light that arrives at the target, whatever its alpha is, so a consumer applies the alpha once. Paths and shadow rays keep alpha as coverage either way."
+				},
 				"indirectClamp": {
 					"type": "number",
 					"minimum": 0,
-					"default": 1,
-					"description": "The Blender scene value for the indirect clamp. The effective L1 limit is three times this value; zero disables the clamp."
+					"default": 0,
+					"description": "The indirect clamp. Three times this value is the largest channel sum that one contribution to the incident light over pi keeps; zero, the default, turns the clamp off. The contribution excludes the receiving surface's colour, so a nonzero value cuts differently from the same value in Blender."
 				},
 				"seed": {
 					"type": "integer",
