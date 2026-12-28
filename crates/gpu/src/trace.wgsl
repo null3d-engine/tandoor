@@ -3303,17 +3303,14 @@ fn micro_fresnel(bsdf: GMicroBsdf, cos_i: f32) -> GMicroFresnel {
     // #endif
     return GMicroFresnel(gfresnel_split(flags, f), false, 0.0);
 }
-fn ggx_dist_g(alpha2: f32, cos_nh: f32) -> f32 {
-    let cos2 = min(cos_nh * cos_nh, 1.0);
-    let denominator = (1.0 - cos2) + alpha2 * cos2;
-    return alpha2 / (PI * denominator * denominator);
-}
 /// The facet density at a half vector, and the Smith terms of the view and the
 /// light.
 struct GFacets { distribution: f32, lambda_i: f32, lambda_o: f32 }
-fn ggx_facets(alpha2: f32, cos_nh: f32, cos_ni: f32, cos_no: f32) -> GFacets {
+fn ggx_facets(alpha2: f32, normal: vec3f, half: vec3f, cos_ni: f32, cos_no: f32) -> GFacets {
     return GFacets(
-        ggx_dist_g(alpha2, cos_nh), ggx_lambda_g(alpha2, cos_ni), ggx_lambda_g(alpha2, cos_no),
+        ggx_distribution(normal, half, alpha2),
+        ggx_lambda_g(alpha2, cos_ni),
+        ggx_lambda_g(alpha2, cos_no),
     );
 }
 /// The same for two roughnesses, from directions in the lobe's own frame.
@@ -3394,7 +3391,7 @@ fn micro_eval(bsdf: GMicroBsdf, wi: vec3f, wo: vec3f) -> GMicroEval {
     if gfresnel_is_zero(fres.coeff) {
         return GMicroEval(vec3f(0.0), 0.0);
     }
-    var facets = ggx_facets(bsdf.alpha_x * bsdf.alpha_y, cos_nh, cos_ni, cos_no);
+    var facets = ggx_facets(bsdf.alpha_x * bsdf.alpha_y, n, h, cos_ni, cos_no);
     // #if ANISOTROPY
     if bsdf.alpha_x != bsdf.alpha_y {
         let basis = gmake_orthonormals_tangent(n, select(gmake_orthonormals(n)[0], bsdf.tangent, bsdf.has_tangent));
@@ -3488,7 +3485,7 @@ fn micro_sample(bsdf: GMicroBsdf, ng: vec3f, wi: vec3f, rand: vec3f) -> GMicroSa
         eval = eval * 1.0e6;
         pdf = pdf * 1.0e6;
     } else {
-        var facets = ggx_facets(ax * ay, local_h.z, cos_ni, cos_no);
+        var facets = ggx_facets(ax * ay, vec3f(0.0, 0.0, 1.0), local_h, cos_ni, cos_no);
         // #if ANISOTROPY
         if ax != ay {
             let local_o = vec3f(dot(x_axis, wo), dot(y_axis, wo), cos_no);
@@ -3946,14 +3943,16 @@ fn smith_g2(n_dot_i: f32, n_dot_o: f32, alpha_sq: f32) -> f32 {
 /// The luminance weights the light choice reads.
 const LIGHT_LUMA: vec3f = vec3f(0.2126, 0.7152, 0.0722);
 
-/// The GGX normal distribution at one half-vector cosine.
+/// The GGX normal distribution at one half vector.
 ///
-/// The stable form keeps the alpha squared term; the algebraically equal
-/// `n_h^2 (alpha^2 - 1) + 1` subtracts one from a tiny alpha squared and
-/// rounds to zero at the peak.
-fn ggx_distribution(n_dot_h: f32, alpha_sq: f32) -> f32 {
-    let n_dot_h_sq = n_dot_h * n_dot_h;
-    let denominator = n_dot_h_sq * alpha_sq + (1.0 - n_dot_h_sq);
+/// The squared sine comes from the cross product. `1 - cosine^2` is the same
+/// number, but a unit vector's length rounds by about 1e-7 and a smooth
+/// surface's alpha squared is 1e-12, so that difference is all rounding there:
+/// a half vector one step short of unit length loses the whole peak.
+fn ggx_distribution(normal: vec3f, half: vec3f, alpha_sq: f32) -> f32 {
+    let cosine = dot(normal, half);
+    let across = cross(normal, half);
+    let denominator = cosine * cosine * alpha_sq + dot(across, across);
     return alpha_sq / (PI * denominator * denominator);
 }
 
@@ -5858,7 +5857,7 @@ fn ggx_specular_geometry(
     let limited = clamp(roughness, 1e-3, 1.0);
     let alpha = limited * limited;
     let alpha_sq = alpha * alpha;
-    let distribution = ggx_distribution(n_dot_h, alpha_sq);
+    let distribution = ggx_distribution(normal, half, alpha_sq);
     let geometry = smith_g2(n_dot_i, n_dot_o, alpha_sq);
     return distribution * geometry
         / (4.0e8 * max(n_dot_i, 1e-4) * max(n_dot_o, 1e-4))
@@ -5976,7 +5975,7 @@ fn ggx_visible_pdf(
     let limited = clamp(roughness, 1e-3, 1.0);
     let alpha = limited * limited;
     let alpha_sq = alpha * alpha;
-    return ggx_distribution(n_dot_h, alpha_sq) * smith_g1(n_dot_v, alpha_sq)
+    return ggx_distribution(normal, half, alpha_sq) * smith_g1(n_dot_v, alpha_sq)
         / (4.0 * n_dot_v * GGX_TRUNCATION);
 }
 

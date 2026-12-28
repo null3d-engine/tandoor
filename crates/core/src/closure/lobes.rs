@@ -627,7 +627,7 @@ impl MicrofacetBsdf {
         let (distribution, lambda_i, lambda_o) = if self.alpha_x == self.alpha_y {
             let alpha2 = self.alpha_x * self.alpha_y;
             (
-                ggx_distribution(alpha2, cos_nh),
+                ggx_distribution(n, h, alpha2),
                 ggx_lambda(alpha2, cos_ni),
                 ggx_lambda(alpha2, cos_no),
             )
@@ -746,14 +746,12 @@ impl MicrofacetBsdf {
             eval = scale(eval, 1e6);
             pdf *= 1e6;
         } else {
-            let (distribution, lambda_i, lambda_o, cos_nh) = if alpha_x == alpha_y {
+            let (distribution, lambda_i, lambda_o) = if alpha_x == alpha_y {
                 let alpha2 = alpha_x * alpha_y;
-                let cos_nh = local_h[2];
                 (
-                    ggx_distribution(alpha2, cos_nh),
+                    ggx_distribution([0.0, 0.0, 1.0], local_h, alpha2),
                     ggx_lambda(alpha2, cos_ni),
                     ggx_lambda(alpha2, cos_no),
-                    cos_nh,
                 )
             } else {
                 let local_o = [dot(x_axis, wo), dot(y_axis, wo), cos_no];
@@ -761,10 +759,8 @@ impl MicrofacetBsdf {
                     ggx_aniso_distribution(alpha_x, alpha_y, local_h),
                     ggx_aniso_lambda(alpha_x, alpha_y, local_i),
                     ggx_aniso_lambda(alpha_x, alpha_y, local_o),
-                    local_h[2],
                 )
             };
-            let _ = cos_nh;
             let common = if do_refract {
                 let cos_ho = cos_ho_opt.unwrap_or(0.0);
                 distribution / cos_ni * (cos_hi * cos_ho).abs()
@@ -889,9 +885,14 @@ fn ggx_metal_or_dielectric_interpolation(rough: f32, cos_ni: f32, ior: f32, meta
     }
 }
 
-pub fn ggx_distribution(alpha2: f32, cos_nh: f32) -> f32 {
-    let cos2 = (cos_nh * cos_nh).min(1.0);
-    let denominator = (1.0 - cos2) + alpha2 * cos2;
+/// The GGX normal distribution at one half vector.
+///
+/// The squared sine comes from the cross product. `1 - cosine^2` is the same
+/// number, but on a smooth surface it is all rounding.
+pub fn ggx_distribution(normal: [f32; 3], half: [f32; 3], alpha2: f32) -> f32 {
+    let cosine = dot(normal, half);
+    let across = cross(normal, half);
+    let denominator = cosine * cosine * alpha2 + dot(across, across);
     alpha2 / (PI * denominator * denominator)
 }
 

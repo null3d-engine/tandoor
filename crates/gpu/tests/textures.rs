@@ -1313,9 +1313,10 @@ fn smith_g2(n_dot_i: f32, n_dot_o: f32, alpha_sq: f32) -> f32 {
     1.0 / (1.0 + smith_lambda(n_dot_i, alpha_sq) + smith_lambda(n_dot_o, alpha_sq))
 }
 
-fn ggx_distribution(n_dot_h: f32, alpha_sq: f32) -> f32 {
-    let n_dot_h_sq = n_dot_h * n_dot_h;
-    let denominator = n_dot_h_sq * alpha_sq + (1.0 - n_dot_h_sq);
+fn ggx_distribution(normal: [f32; 3], half: [f32; 3], alpha_sq: f32) -> f32 {
+    let cosine = dot(normal, half);
+    let across = cross(normal, half);
+    let denominator = cosine * cosine * alpha_sq + dot(across, across);
     alpha_sq / (std::f32::consts::PI * denominator * denominator)
 }
 
@@ -1347,7 +1348,7 @@ fn ggx_specular_geometry(
     let limited = roughness.clamp(1e-3, 1.0);
     let alpha = limited * limited;
     let alpha_sq = alpha * alpha;
-    let distribution = ggx_distribution(n_dot_h, alpha_sq);
+    let distribution = ggx_distribution(normal, half, alpha_sq);
     let geometry = smith_g2(n_dot_i, n_dot_o, alpha_sq);
     distribution * geometry / (4.0e8 * n_dot_i.max(1e-4) * n_dot_o.max(1e-4)) * 1.0e8
 }
@@ -1500,7 +1501,7 @@ fn ggx_visible_pdf(normal: [f32; 3], view: [f32; 3], half: [f32; 3], roughness: 
     let limited = roughness.clamp(1e-3, 1.0);
     let alpha = limited * limited;
     let alpha_sq = alpha * alpha;
-    ggx_distribution(n_dot_h, alpha_sq) * smith_g1(n_dot_v, alpha_sq)
+    ggx_distribution(normal, half, alpha_sq) * smith_g1(n_dot_v, alpha_sq)
         / (4.0 * n_dot_v * GGX_TRUNCATION)
 }
 
