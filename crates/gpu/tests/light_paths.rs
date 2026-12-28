@@ -851,6 +851,51 @@ fn a_partly_transmitting_pane_returns_its_diffuse_share() {
     }
 }
 
+/// A page whose lamps give no light still holds the light of its emissive
+/// surfaces, at every bounce.
+#[test]
+fn emission_needs_no_lamp_with_power() {
+    const ALBEDO: f32 = 0.5;
+    const EMISSION: f32 = 2.0;
+    const BOUNCES: u32 = 3;
+    let expected = EMISSION * series(ALBEDO, 0, BOUNCES);
+    let plain = cavity(matte("wall", ALBEDO, EMISSION), None);
+    // A pane of index one changes no light, and takes the path that handles
+    // every material.
+    let paned = cavity(
+        matte("wall", ALBEDO, EMISSION),
+        Some((pane_material(1.0, [1.0; 3]), &[0.0])),
+    );
+    let black = Light {
+        color: [0.0; 3],
+        ..sphere_lamp("black", [0.0; 3], 0.3, 10.0)
+    };
+    for (label, lights) in [
+        ("point", vec![lamp("lamp", LightKind::Point, [0.0; 3], 0.0)]),
+        ("black", vec![black]),
+        (
+            "several",
+            vec![
+                sphere_lamp("sphere", [0.0; 3], 0.3, 0.0),
+                panel_lamp("panel", [0.0; 3], 0.5, 0.0),
+                lamp("point", LightKind::Point, [0.0; 3], 0.0),
+            ],
+        ),
+    ] {
+        for (room, cavity) in [("plain", &plain), ("paned", &paned)] {
+            let bake = bake(&cavity.scene, lights.clone(), LightMode::Indirect, BOUNCES);
+            for (path, mean) in page_means(&cavity.scene, &bake, 256) {
+                assert_near(
+                    mean,
+                    [expected; 3],
+                    TOLERANCE,
+                    &format!("{label} {room} {path}"),
+                );
+            }
+        }
+    }
+}
+
 /// The clamp leaves the emission that a texel sees directly whole and limits
 /// each contribution from the second leg on.
 #[test]

@@ -7233,7 +7233,10 @@ fn surface_general_closure(
 /// global sample order.
 fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> SampleSum {
     let root = uniforms.light_tree_root;
-    if root == NO_TREE_ROOT || uniforms.light_count == 0u {
+    // A lamp needs power to enter the tree, and an emissive surface lights a
+    // path without one. With neither, every path is black.
+    let scene_emits = uniforms.has_emissive != 0u;
+    if root == NO_TREE_ROOT && !scene_emits {
         return earlier;
     }
     var total_sum = earlier.sum;

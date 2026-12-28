@@ -180,7 +180,8 @@ world. A page placement is validated before the device is opened.
 - A light that names a group must not also name a different `mode`. The group's
   mode decides. A light outside every group uses its own mode, defaulting to
   `indirect`.
-- A page that selects no light stops the bake with a named error.
+- A page that selects no light stops the bake with a named error. A light of 0 W
+  counts as selected, so a page lit by emissive surfaces alone names one.
 - Names must not be empty or whitespace: page names, targets, blockers,
   no-shadow-cast names, page group names, group names, light names, light group
   references and direction light names.
