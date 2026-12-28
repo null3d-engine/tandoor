@@ -1,0 +1,949 @@
+//! What light meets on its way: lamps with a size, thin panes, the clamp and
+//! the sample batches.
+//!
+//! Most checks use a closed cavity, a faceted sphere seen from inside. A point
+//! on a sphere sees every other point through the same form factor, so light
+//! that has left the wall once arrives evenly everywhere and the bounce series
+//! has a closed form for any lamp inside:
+//!
+//! `E / pi = L * sum(rho^k, k = 0..n) + P / (pi A) * sum(rho^k, k = 1..n)`
+//!
+//! `L` is the wall's own emission, `rho` its diffuse albedo, `P` the lamps'
+//! total power, `A` the area of the facets and `n` the bounce count. The lamp's
+//! direct light is left out because the lamps are indirect-only. The value does
+//! not depend on where a lamp stands, how large it is or how many there are, so
+//! a lamp that stops a ray, or counts twice, shows as a missing or extra share.
+//!
+//! Every page is traced on both ray paths. The batch checks hold whole pages and
+//! split ones to the same bytes.
+
+use std::collections::BTreeMap;
+
+use tandoor_core::bake::{
+    BakeDescription, Light, LightGroup, LightKind, LightMode, Page, SCHEMA_VERSION, SceneRef,
+    Settings,
+};
+use tandoor_core::closure::{FresnelThinFilm, thin_glass_fresnel};
+use tandoor_core::direction::{AREA_SAMPLES, DirectionKind, DirectionLight};
+use tandoor_core::raster::{Rasterised, rasterise};
+use tandoor_core::scene::{Material, Mesh, Scene};
+use tandoor_gpu::{
+    DirectionInputs, TraceInputs, TraceReport, UploadedScene, open_device, skip_without_adapter,
+    trace_page_with_batch, trace_page_with_limits, upload_scene,
+};
+
+const PI: f32 = std::f32::consts::PI;
+/// The page side of every fixture here.
+const SIDE: u32 = 4;
+/// The samples of a cavity probe.
+const SAMPLES: u32 = 16_384;
+/// The allowed relative error of a cavity probe: above twice the noise of the
+/// noisiest one, and far below the share that one stopped ray would cost.
+const TOLERANCE: f32 = 0.003;
+
+/// A purely diffuse material that may emit.
+fn matte(name: &str, albedo: f32, emission: f32) -> Material {
+    Material {
+        name: name.to_owned(),
+        base_color: [albedo; 3],
+        metallic: 0.0,
+        specular_factor: 0.0,
+        roughness: 1.0,
+        emissive: [emission; 3],
+        ..Material::default()
+    }
+}
+
+/// A smooth thin wall of clear or tinted glass.
+fn pane_material(ior: f32, tint: [f32; 3]) -> Material {
+    Material {
+        name: "pane".to_owned(),
+        base_color: tint,
+        metallic: 0.0,
+        specular_factor: 1.0,
+        roughness: 0.0,
+        ior,
+        transmission_weight: 1.0,
+        thin_wall: true,
+        ..Material::default()
+    }
+}
+
+fn mesh(name: &str, material: usize, target: bool, group: u32) -> Mesh {
+    Mesh {
+        name: name.to_owned(),
+        positions: Vec::new(),
+        normals: Vec::new(),
+        light_uvs: Vec::new(),
+        material_uvs: Vec::new(),
+        indices: Vec::new(),
+        material,
+        target,
+        blocker: !target,
+        casts_shadow: true,
+        group,
+    }
+}
+
+/// Add one flat triangle, wound so that its face looks along `facing`.
+fn push_triangle(mesh: &mut Mesh, corners: [[f32; 3]; 3], facing: [f32; 3]) {
+    let normal = cross(sub(corners[1], corners[0]), sub(corners[2], corners[0]));
+    let flip = dot(normal, facing) < 0.0;
+    let ordered = if flip {
+        [corners[0], corners[2], corners[1]]
+    } else {
+        corners
+    };
+    let normal = normalize(if flip { scale(normal, -1.0) } else { normal });
+    let base = mesh.positions.len() as u32;
+    mesh.positions.extend(ordered);
+    mesh.normals.extend([normal; 3]);
+    mesh.indices.extend([base, base + 1, base + 2]);
+}
+
+/// A horizontal square at one height, facing up or down.
+fn push_square(mesh: &mut Mesh, height: f32, half: f32, facing: f32) {
+    let corner = |x: f32, z: f32| [x * half, height, z * half];
+    let normal = [0.0, facing, 0.0];
+    push_triangle(
+        mesh,
+        [corner(-1.0, -1.0), corner(1.0, -1.0), corner(-1.0, 1.0)],
+        normal,
+    );
+    push_triangle(
+        mesh,
+        [corner(1.0, 1.0), corner(-1.0, 1.0), corner(1.0, -1.0)],
+        normal,
+    );
+}
+
+/// The facets of a unit sphere: an icosahedron split the given times.
+fn sphere_facets(splits: u32) -> Vec<[[f32; 3]; 3]> {
+    let g = (1.0 + 5.0_f32.sqrt()) / 2.0;
+    let v = [
+        [-1.0, g, 0.0],
+        [1.0, g, 0.0],
+        [-1.0, -g, 0.0],
+        [1.0, -g, 0.0],
+        [0.0, -1.0, g],
+        [0.0, 1.0, g],
+        [0.0, -1.0, -g],
+        [0.0, 1.0, -g],
+        [g, 0.0, -1.0],
+        [g, 0.0, 1.0],
+        [-g, 0.0, -1.0],
+        [-g, 0.0, 1.0],
+    ]
+    .map(normalize);
+    let mut facets: Vec<[[f32; 3]; 3]> = [
+        [0, 11, 5],
+        [0, 5, 1],
+        [0, 1, 7],
+        [0, 7, 10],
+        [0, 10, 11],
+        [1, 5, 9],
+        [5, 11, 4],
+        [11, 10, 2],
+        [10, 7, 6],
+        [7, 1, 8],
+        [3, 9, 4],
+        [3, 4, 2],
+        [3, 2, 6],
+        [3, 6, 8],
+        [3, 8, 9],
+        [4, 9, 5],
+        [2, 4, 11],
+        [6, 2, 10],
+        [8, 6, 7],
+        [9, 8, 1],
+    ]
+    .map(|[a, b, c]: [usize; 3]| [v[a], v[b], v[c]])
+    .to_vec();
+    for _ in 0..splits {
+        facets = facets
+            .into_iter()
+            .flat_map(|[a, b, c]| {
+                let ab = normalize(add(a, b));
+                let bc = normalize(add(b, c));
+                let ca = normalize(add(c, a));
+                [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]
+            })
+            .collect();
+    }
+    facets
+}
+
+/// A closed cavity of radius one, its baked facet, and the facets' area.
+struct Cavity {
+    scene: Scene,
+    area: f32,
+}
+
+/// The cavity with one wall material and any extra meshes and their material.
+fn cavity(wall: Material, pane: Option<(Material, &[f32])>) -> Cavity {
+    let mut floor = mesh("floor", 0, true, 0);
+    let mut walls = mesh("walls", 0, false, 1);
+    let mut area = 0.0;
+    for (index, corners) in sphere_facets(4).into_iter().enumerate() {
+        let centre = add(corners[0], add(corners[1], corners[2]));
+        area += 0.5
+            * length(cross(
+                sub(corners[1], corners[0]),
+                sub(corners[2], corners[0]),
+            ));
+        let part = if index == 0 { &mut floor } else { &mut walls };
+        push_triangle(part, corners, scale(centre, -1.0));
+    }
+    floor.light_uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    let mut meshes = vec![floor, walls];
+    let mut materials = vec![wall];
+    if let Some((material, heights)) = pane {
+        meshes.push(pane_mesh(heights));
+        materials.push(material);
+    }
+    Cavity {
+        scene: scene(meshes, materials),
+        area,
+    }
+}
+
+/// Square panes across the scene, one for each height, made of material one.
+fn pane_mesh(heights: &[f32]) -> Mesh {
+    let mut panes = mesh("panes", 1, false, 2);
+    for &height in heights {
+        push_square(&mut panes, height, 3.0, 1.0);
+    }
+    panes
+}
+
+fn scene(meshes: Vec<Mesh>, materials: Vec<Material>) -> Scene {
+    let triangle_count = meshes
+        .iter()
+        .map(|mesh| mesh.indices.len() as u64 / 3)
+        .sum();
+    Scene {
+        meshes,
+        materials,
+        images: Vec::new(),
+        triangle_count,
+    }
+}
+
+fn lamp(name: &str, kind: LightKind, position: [f32; 3], watts: f32) -> Light {
+    Light {
+        name: name.to_owned(),
+        kind,
+        group: Some("lamps".to_owned()),
+        mode: None,
+        position: Some(position),
+        target: None,
+        direction: None,
+        color: [1.0; 3],
+        watts,
+        radius: 0.0,
+        spot_size_deg: None,
+        spot_blend: None,
+        range: None,
+        cast_shadows: true,
+        area: None,
+    }
+}
+
+fn sphere_lamp(name: &str, position: [f32; 3], radius: f32, watts: f32) -> Light {
+    Light {
+        radius,
+        ..lamp(name, LightKind::Point, position, watts)
+    }
+}
+
+/// A square panel that shines down.
+fn panel_lamp(name: &str, position: [f32; 3], side: f32, watts: f32) -> Light {
+    Light {
+        direction: Some([0.0, -1.0, 0.0]),
+        area: Some([side, side]),
+        ..lamp(name, LightKind::Area, position, watts)
+    }
+}
+
+/// A lamp whose light is too weak to read, for a scene lit by emission alone.
+fn spent_lamp() -> Light {
+    lamp("spent", LightKind::Point, [0.0, 0.5, 0.0], 1e-12)
+}
+
+fn bake(scene: &Scene, lights: Vec<Light>, mode: LightMode, bounces: u32) -> BakeDescription {
+    let names = |target: bool| {
+        scene
+            .meshes
+            .iter()
+            .filter(|mesh| mesh.target == target)
+            .map(|mesh| mesh.name.clone())
+            .collect::<Vec<_>>()
+    };
+    BakeDescription {
+        schema_version: SCHEMA_VERSION,
+        scene: SceneRef {
+            file: "paths.glb".to_owned(),
+            unit_scale: 1.0,
+        },
+        pages: vec![Page {
+            name: "paths".to_owned(),
+            width: SIDE,
+            height: SIDE,
+            uv_set: 1,
+            sampled_sizes: Vec::new(),
+            chart_margin_texels: BTreeMap::new(),
+            targets: names(true),
+            blockers: names(false),
+            no_shadow_cast: Vec::new(),
+            light_groups: Vec::new(),
+            placement: None,
+            filter: tandoor_core::texture::TextureFilter::Level0EncodedBilinear,
+        }],
+        lights,
+        groups: vec![LightGroup {
+            name: "lamps".to_owned(),
+            mode,
+        }],
+        direction: None,
+        settings: Settings {
+            bounces,
+            diffuse_bounces: bounces,
+            glossy_bounces: bounces,
+            indirect_clamp: 0.0,
+            ..Settings::default()
+        },
+        sources: BTreeMap::new(),
+        materials: BTreeMap::new(),
+    }
+}
+
+/// One adapter's device for one of the two ray paths.
+struct RayPath {
+    label: &'static str,
+    software: bool,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+/// Both ray paths that this machine offers, the software one first.
+fn ray_paths() -> Vec<RayPath> {
+    let mut paths = Vec::new();
+    match open_device(false) {
+        Ok((_, device, queue)) => paths.push(RayPath {
+            label: "software",
+            software: true,
+            device,
+            queue,
+        }),
+        Err(error) => skip_without_adapter(error),
+    }
+    match open_device(true) {
+        Ok((_, device, queue)) => paths.push(RayPath {
+            label: "hardware",
+            software: false,
+            device,
+            queue,
+        }),
+        Err(error) => tandoor_gpu::skip_without_ray_query_device(error),
+    }
+    paths
+}
+
+/// The sample batch and the dispatch budgets of one trace.
+#[derive(Clone, Copy)]
+struct Limits {
+    batch: u32,
+    texels: usize,
+    paths: u64,
+}
+
+impl RayPath {
+    fn upload(&self, scene: &Scene) -> Option<UploadedScene> {
+        (!self.software)
+            .then(|| upload_scene(&self.device, &self.queue, scene).expect("structures"))
+    }
+
+    fn trace(
+        &self,
+        scene: &Scene,
+        bake: &BakeDescription,
+        raster: &Rasterised,
+        samples: u32,
+        limits: Option<Limits>,
+        direction: Option<DirectionInputs<'_>>,
+    ) -> TraceReport {
+        let uploaded = self.upload(scene);
+        let lights = bake.lights_for_page(&bake.pages[0]).expect("lights");
+        let inputs = TraceInputs {
+            uploaded: uploaded.as_ref(),
+            scene,
+            raster,
+            bake,
+            page_name: "paths",
+            lights: &lights,
+            direction,
+            footprint_distance: false,
+            rows: None,
+        };
+        let (device, queue) = (&self.device, &self.queue);
+        match limits {
+            None => trace_page_with_batch(
+                device,
+                queue,
+                &inputs,
+                samples,
+                self.software,
+                samples,
+                |_, _| true,
+            ),
+            Some(Limits {
+                batch,
+                texels,
+                paths,
+            }) => trace_page_with_limits(
+                device,
+                queue,
+                &inputs,
+                samples,
+                self.software,
+                batch,
+                texels,
+                paths,
+                |_, _| true,
+            ),
+        }
+        .expect("the page traces")
+    }
+}
+
+/// The mean of the page's covered texels.
+fn page_mean(report: &TraceReport, raster: &Rasterised) -> [f32; 3] {
+    let mut sum = [0.0_f64; 3];
+    for texel in &raster.texels {
+        for (sum, &value) in sum.iter_mut().zip(&report.radiance[texel.page as usize]) {
+            *sum += f64::from(value);
+        }
+    }
+    sum.map(|sum| (sum / raster.texels.len() as f64) as f32)
+}
+
+/// The page mean on each ray path.
+fn page_means(
+    scene: &Scene,
+    bake: &BakeDescription,
+    samples: u32,
+) -> Vec<(&'static str, [f32; 3])> {
+    let raster = rasterise(scene, &bake.pages[0]).expect("raster");
+    assert!(!raster.texels.is_empty(), "the page covers no texel");
+    ray_paths()
+        .iter()
+        .map(|path| {
+            let report = path.trace(scene, bake, &raster, samples, None, None);
+            (path.label, page_mean(&report, &raster))
+        })
+        .collect()
+}
+
+fn assert_same_bytes(one: &TraceReport, other: &TraceReport, label: &str) {
+    let bits = |report: &TraceReport| {
+        report
+            .radiance
+            .iter()
+            .map(|texel| texel.map(f32::to_bits))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(bits(one), bits(other), "{label}: the pages differ");
+}
+
+fn assert_near(actual: [f32; 3], expected: [f32; 3], tolerance: f32, label: &str) {
+    for channel in 0..3 {
+        let error = (actual[channel] - expected[channel]) / expected[channel];
+        println!(
+            "{label} channel {channel}: {:.5} against {:.5} ({:+.3} %)",
+            actual[channel],
+            expected[channel],
+            error * 100.0
+        );
+    }
+    for channel in 0..3 {
+        let error = (actual[channel] - expected[channel]) / expected[channel];
+        assert!(
+            error.abs() <= tolerance,
+            "{label} channel {channel}: {actual:?} against {expected:?}"
+        );
+    }
+}
+
+/// `sum(rho^k, k = first..=last)`.
+fn series(albedo: f32, first: i32, last: u32) -> f32 {
+    (first..=last as i32).map(|power| albedo.powi(power)).sum()
+}
+
+/// The share of light that one smooth thin pane passes at an angle, from the
+/// core crate's closure formula.
+fn pane_share(ior: f32, tint: [f32; 3], cosine: f32) -> [f32; 3] {
+    thin_glass_fresnel(ior, [1.0; 3], tint, FresnelThinFilm::default(), cosine).transmittance
+}
+
+/// A lamp has no body, so its size and place do not change the light that the
+/// walls exchange.
+#[test]
+fn a_large_lamp_keeps_a_closed_rooms_energy() {
+    const ALBEDO: f32 = 0.8;
+    const BOUNCES: u32 = 8;
+    const WATTS: f32 = 50.0;
+    let cavity = cavity(matte("wall", ALBEDO, 0.0), None);
+    let expected = WATTS / (PI * cavity.area) * series(ALBEDO, 1, BOUNCES);
+    for (label, light) in [
+        ("sphere", sphere_lamp("lamp", [0.0; 3], 0.5, WATTS)),
+        (
+            "off-centre sphere",
+            sphere_lamp("lamp", [0.2, -0.3, 0.1], 0.4, WATTS),
+        ),
+        ("panel", panel_lamp("lamp", [0.0, 0.2, 0.0], 1.0, WATTS)),
+        ("small sphere", sphere_lamp("lamp", [0.0; 3], 0.02, WATTS)),
+    ] {
+        let bake = bake(&cavity.scene, vec![light], LightMode::Indirect, BOUNCES);
+        for (path, mean) in page_means(&cavity.scene, &bake, SAMPLES) {
+            assert_near(mean, [expected; 3], TOLERANCE, &format!("{label} {path}"));
+        }
+    }
+}
+
+/// Every lamp that one ray meets counts once, whether the lamps stand in a row
+/// or one inside another.
+#[test]
+fn several_lamps_on_one_ray_all_count() {
+    const ALBEDO: f32 = 0.6;
+    const BOUNCES: u32 = 3;
+    let cavity = cavity(matte("wall", ALBEDO, 0.0), None);
+    for (label, lights) in [
+        (
+            "nested spheres",
+            vec![
+                sphere_lamp("outer", [0.0; 3], 0.7, 20.0),
+                sphere_lamp("middle", [0.0; 3], 0.5, 30.0),
+                sphere_lamp("inner", [0.0; 3], 0.3, 40.0),
+            ],
+        ),
+        (
+            "stacked panels",
+            vec![
+                panel_lamp("top", [0.0, 0.4, 0.0], 1.0, 20.0),
+                panel_lamp("middle", [0.0, 0.2, 0.0], 1.0, 30.0),
+                panel_lamp("bottom", [0.0, 0.0, 0.0], 1.0, 40.0),
+            ],
+        ),
+    ] {
+        let watts: f32 = lights.iter().map(|light| light.watts).sum();
+        let expected = watts / (PI * cavity.area) * series(ALBEDO, 1, BOUNCES);
+        let bake = bake(&cavity.scene, lights, LightMode::Indirect, BOUNCES);
+        for (path, mean) in page_means(&cavity.scene, &bake, SAMPLES) {
+            assert_near(mean, [expected; 3], TOLERANCE, &format!("{label} {path}"));
+        }
+    }
+}
+
+/// A lamp in front of an emissive wall hides none of the wall's light, on the
+/// last leg as on the others.
+#[test]
+fn a_lamp_does_not_hide_the_emission_behind_it() {
+    const ALBEDO: f32 = 0.5;
+    const EMISSION: f32 = 2.0;
+    const WATTS: f32 = 10.0;
+    let cavity = cavity(matte("wall", ALBEDO, EMISSION), None);
+    for bounces in [1, 3] {
+        let expected = EMISSION * series(ALBEDO, 0, bounces)
+            + WATTS / (PI * cavity.area) * series(ALBEDO, 1, bounces);
+        let bake = bake(
+            &cavity.scene,
+            vec![sphere_lamp("lamp", [0.0; 3], 0.6, WATTS)],
+            LightMode::Indirect,
+            bounces,
+        );
+        for (path, mean) in page_means(&cavity.scene, &bake, SAMPLES) {
+            assert_near(
+                mean,
+                [expected; 3],
+                TOLERANCE,
+                &format!("{bounces} bounces {path}"),
+            );
+        }
+    }
+}
+
+/// A pane of index one reflects nothing, so the lamps behind it light the room
+/// as if it were not there. The light samples and the forward hits both reach
+/// through it, and their weights must still sum to one.
+#[test]
+fn a_lamp_behind_a_clear_pane_counts_once() {
+    const ALBEDO: f32 = 0.6;
+    const BOUNCES: u32 = 3;
+    const WATTS: f32 = 50.0;
+    let cavity = cavity(
+        matte("wall", ALBEDO, 0.0),
+        Some((pane_material(1.0, [1.0; 3]), &[0.0, 0.01, -0.3])),
+    );
+    let expected = WATTS / (PI * cavity.area) * series(ALBEDO, 1, BOUNCES);
+    for (label, light) in [
+        ("sphere", sphere_lamp("lamp", [0.0, 0.1, 0.0], 0.5, WATTS)),
+        ("panel", panel_lamp("lamp", [0.0, 0.2, 0.0], 1.0, WATTS)),
+        ("point", sphere_lamp("lamp", [0.0, 0.4, 0.0], 0.0, WATTS)),
+    ] {
+        let bake = bake(&cavity.scene, vec![light], LightMode::Indirect, BOUNCES);
+        for (path, mean) in page_means(&cavity.scene, &bake, SAMPLES) {
+            assert_near(mean, [expected; 3], TOLERANCE, &format!("{label} {path}"));
+        }
+    }
+}
+
+/// The clamp leaves the emission that a texel sees directly whole and limits
+/// each contribution from the second leg on.
+#[test]
+fn the_clamp_leaves_emission_seen_directly() {
+    const EMISSION: f32 = 5.0;
+    const LIMIT: f32 = 1.0;
+    // A black wall leaves only the light that the texel sees directly.
+    let black = cavity(matte("wall", 0.0, EMISSION), None);
+    let mut description = bake(&black.scene, vec![spent_lamp()], LightMode::Indirect, 1);
+    description.settings.indirect_clamp = LIMIT;
+    for (path, mean) in page_means(&black.scene, &description, 1_024) {
+        assert_near(mean, [EMISSION; 3], 1e-5, &format!("first leg {path}"));
+    }
+
+    // One bounce adds the wall's emission after its albedo, 2.5 in each
+    // channel, which the clamp holds to the limit.
+    const ALBEDO: f32 = 0.5;
+    let grey = cavity(matte("wall", ALBEDO, EMISSION), None);
+    let mut description = bake(&grey.scene, vec![spent_lamp()], LightMode::Indirect, 1);
+    for (limit, second) in [(0.0, ALBEDO * EMISSION), (LIMIT, LIMIT)] {
+        description.settings.indirect_clamp = limit;
+        for (path, mean) in page_means(&grey.scene, &description, 1_024) {
+            assert_near(
+                mean,
+                [EMISSION + second; 3],
+                1e-5,
+                &format!("clamp {limit} {path}"),
+            );
+        }
+    }
+}
+
+/// A black floor in the middle of an emissive cavity, under a stack of panes.
+/// A wider black ground takes the light that a pane sends back down.
+fn floor_under_panes(emission: f32, material: Material, heights: &[f32]) -> Scene {
+    let mut floor = mesh("floor", 0, true, 0);
+    push_square(&mut floor, 0.0, 0.01, 1.0);
+    floor.light_uvs = vec![
+        [0.0, 0.0],
+        [0.0, 1.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [1.0, 0.0],
+        [0.0, 1.0],
+    ];
+    let mut ground = mesh("ground", 0, false, 1);
+    push_square(&mut ground, -0.001, 3.0, 1.0);
+    let mut walls = mesh("walls", 2, false, 1);
+    for corners in sphere_facets(3) {
+        let centre = add(corners[0], add(corners[1], corners[2]));
+        push_triangle(&mut walls, corners, scale(centre, -1.0));
+    }
+    let mut meshes = vec![floor, ground, walls];
+    if !heights.is_empty() {
+        meshes.push(pane_mesh(heights));
+    }
+    scene(
+        meshes,
+        vec![
+            matte("floor", 0.0, 0.0),
+            material,
+            matte("wall", 0.0, emission),
+        ],
+    )
+}
+
+/// The panes' heights over the floor: close to it, so that no light comes in
+/// under them.
+const PANE_HEIGHTS: [f32; 3] = [0.002, 0.004, 0.006];
+
+/// Light that a wall sends through a stack of panes keeps the product of the
+/// panes' transmissions.
+///
+/// The surroundings are black, so light that a pane reflects never returns.
+/// The irradiance over pi is then the cosine-weighted mean of the transmission
+/// to the power of the pane count.
+#[test]
+fn bounced_light_passes_a_stack_of_panes() {
+    const IOR: f32 = 1.5;
+    const TINT: [f32; 3] = [0.9, 0.7, 0.4];
+    const STEPS: u32 = 20_000;
+    for count in 0..=PANE_HEIGHTS.len() {
+        let scene = floor_under_panes(1.0, pane_material(IOR, TINT), &PANE_HEIGHTS[..count]);
+        let bake = bake(&scene, vec![spent_lamp()], LightMode::Indirect, 1);
+        let mut expected = [0.0_f64; 3];
+        for step in 0..STEPS {
+            // Equal steps of the squared sine carry equal cosine weights.
+            let sine_squared = (step as f32 + 0.5) / STEPS as f32;
+            let share = pane_share(IOR, TINT, (1.0 - sine_squared).sqrt());
+            for (expected, share) in expected.iter_mut().zip(share) {
+                *expected += f64::from(share.powi(count as i32)) / f64::from(STEPS);
+            }
+        }
+        let expected = expected.map(|value| value as f32);
+        for (path, mean) in page_means(&scene, &bake, SAMPLES) {
+            assert_near(mean, expected, TOLERANCE, &format!("{count} panes {path}"));
+        }
+    }
+}
+
+/// A shadow ray through panes keeps the product of their transmissions at the
+/// ray's own angle.
+#[test]
+fn a_lamps_direct_light_passes_thin_panes() {
+    const IOR: f32 = 1.5;
+    const TINT: [f32; 3] = [0.9, 0.7, 0.4];
+    for (height, offset) in [(0.8, 0.0), (0.4, 0.6)] {
+        let light = lamp("lamp", LightKind::Point, [offset, height, 0.0], 10.0);
+        let direct = |count: usize| {
+            let scene = floor_under_panes(0.0, pane_material(IOR, TINT), &PANE_HEIGHTS[..count]);
+            let bake = bake(&scene, vec![light.clone()], LightMode::DirectIndirect, 0);
+            page_means(&scene, &bake, 256)
+        };
+        let open = direct(0);
+        let cosine = height / (height * height + offset * offset).sqrt();
+        let share = pane_share(IOR, TINT, cosine);
+        for count in 1..=PANE_HEIGHTS.len() {
+            for ((path, mean), (_, open)) in direct(count).into_iter().zip(&open) {
+                let expected: [f32; 3] = std::array::from_fn(|channel| {
+                    open[channel] * share[channel].powi(count as i32)
+                });
+                // The floor's texels see slightly different angles.
+                assert_near(
+                    mean,
+                    expected,
+                    2e-3,
+                    &format!("offset {offset}, {count} panes {path}"),
+                );
+            }
+        }
+    }
+}
+
+/// The diffuse-only mode has no transmission, so a pane passes light to
+/// neither kind of ray.
+#[test]
+fn a_pane_stops_light_without_specular_transport() {
+    let scene = floor_under_panes(1.0, pane_material(1.5, [1.0; 3]), &PANE_HEIGHTS[..1]);
+    let light = lamp("lamp", LightKind::Point, [0.0, 0.8, 0.0], 10.0);
+    let mut bake = bake(&scene, vec![light], LightMode::DirectIndirect, 1);
+    bake.settings.specular_transport = false;
+    for (path, mean) in page_means(&scene, &bake, 256) {
+        assert_eq!(mean, [0.0; 3], "{path}");
+    }
+}
+
+/// The direction map weighs a lamp behind a pane by the light that arrives.
+#[test]
+fn the_direction_of_a_lamp_behind_a_pane_follows_its_share() {
+    const IOR: f32 = 1.5;
+    let tint = [0.9, 0.7, 0.4];
+    let mut scene = floor_under_panes(0.0, pane_material(IOR, tint), &[]);
+    // The pane covers one side only: one lamp shines through it.
+    let mut pane = mesh("panes", 1, false, 2);
+    push_triangle(
+        &mut pane,
+        [[-0.1, 0.0, -4.0], [-0.1, 0.0, 4.0], [-0.1, 4.0, 0.0]],
+        [1.0, 0.0, 0.0],
+    );
+    scene.meshes.push(pane);
+    scene.triangle_count += 1;
+    let direction_light = |name: &str, x: f32| DirectionLight {
+        name: name.to_owned(),
+        kind: DirectionKind::Point,
+        position: [x, 0.5, 0.0],
+        direction: [0.0, -1.0, 0.0],
+        color: [1.0; 3],
+        intensity: 10.0,
+        range: 0.0,
+        cast_shadows: true,
+        inner_cos: 0.0,
+        outer_cos: 0.0,
+        area: [0.0; 2],
+        samples: AREA_SAMPLES,
+    };
+    let lights = [
+        direction_light("behind", -0.5),
+        direction_light("open", 0.5),
+    ];
+    let bake = bake(&scene, vec![spent_lamp()], LightMode::Indirect, 1);
+    let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+    // The rays meet the upright pane at 45 degrees.
+    let share = pane_share(IOR, tint, 0.5_f32.sqrt());
+    let luminance = share[0] * 0.2126 + share[1] * 0.7152 + share[2] * 0.0722;
+    let expected = (1.0 - luminance) / (1.0 + luminance);
+    for path in ray_paths() {
+        let report = path.trace(
+            &scene,
+            &bake,
+            &raster,
+            16,
+            None,
+            Some(DirectionInputs {
+                raster: &raster,
+                lights: &lights,
+            }),
+        );
+        let direction = report.direction.expect("a direction map");
+        // The four middle texels surround the floor's centre.
+        let mut slope = 0.0;
+        for texel in [5_usize, 6, 9, 10] {
+            let vector = direction.directions[texel];
+            slope += vector[0] / vector[1] / 4.0;
+        }
+        println!("{}: slope {slope:.4} against {expected:.4}", path.label);
+        assert!(
+            (slope - expected).abs() < 5e-3,
+            "{}: slope {slope} against {expected}",
+            path.label
+        );
+    }
+}
+
+/// Traces one description on both ray paths, whole and at each limit, and
+/// checks that no split changes a stored byte or a ray.
+fn assert_splits_agree(
+    scene: &Scene,
+    bake: &BakeDescription,
+    samples: u32,
+    limits: &[Limits],
+    check: impl Fn(&TraceReport, Limits, &str),
+) {
+    let raster = rasterise(scene, &bake.pages[0]).expect("raster");
+    for path in ray_paths() {
+        let whole = path.trace(scene, bake, &raster, samples, None, None);
+        assert!(
+            page_mean(&whole, &raster).iter().all(|&value| value > 0.0),
+            "{}: the page holds light",
+            path.label
+        );
+        for &limits in limits {
+            let label = format!("{} batch {}", path.label, limits.batch);
+            let split = path.trace(scene, bake, &raster, samples, Some(limits), None);
+            assert_same_bytes(&whole, &split, &label);
+            assert_eq!(whole.rays, split.rays, "{label}: the split changes no ray");
+            check(&split, limits, &label);
+        }
+    }
+}
+
+/// The path budget bounds the direct light of a dispatch as it bounds its
+/// paths, and no split changes a stored byte.
+#[test]
+fn the_dispatch_budget_covers_direct_light() {
+    const SAMPLES: u32 = 256;
+    const LIMITS: [Limits; 4] = [
+        Limits {
+            batch: SAMPLES,
+            texels: 16,
+            paths: 512,
+        },
+        Limits {
+            batch: 1,
+            texels: 16,
+            paths: 512,
+        },
+        Limits {
+            batch: 7,
+            texels: 3,
+            paths: 512,
+        },
+        Limits {
+            batch: 100,
+            texels: 16,
+            paths: 1_600,
+        },
+    ];
+    let cavity = cavity(matte("wall", 0.5, 0.0), None);
+    let lights = vec![
+        sphere_lamp("sphere", [0.2, 0.1, 0.0], 0.2, 10.0),
+        panel_lamp("panel", [-0.2, 0.3, 0.1], 0.5, 20.0),
+    ];
+    let bake = bake(&cavity.scene, lights, LightMode::DirectIndirect, 0);
+    assert_splits_agree(
+        &cavity.scene,
+        &bake,
+        SAMPLES,
+        &LIMITS,
+        |split, limits, label| {
+            // Each direct sample casts at most one shadow ray here.
+            assert!(
+                split.peak_dispatch_rays <= limits.paths,
+                "{label}: one dispatch cast {} rays, over its budget of {} samples",
+                split.peak_dispatch_rays,
+                limits.paths
+            );
+        },
+    );
+}
+
+/// Direct light, lamps on a ray, panes, emission and the clamp together store
+/// the same bytes at any batch size.
+#[test]
+fn a_mixed_page_stores_the_same_bytes_in_batches() {
+    const LIMITS: [Limits; 2] = [
+        Limits {
+            batch: 7,
+            texels: 3,
+            paths: u64::MAX,
+        },
+        Limits {
+            batch: 64,
+            texels: 16,
+            paths: 512,
+        },
+    ];
+    let cavity = cavity(
+        matte("wall", 0.5, 0.5),
+        Some((pane_material(1.5, [0.9, 0.7, 0.4]), &[0.0, -0.2])),
+    );
+    let lights = vec![
+        sphere_lamp("sphere", [0.2, 0.1, 0.0], 0.4, 10.0),
+        panel_lamp("panel", [-0.2, 0.3, 0.1], 0.5, 20.0),
+    ];
+    let mut bake = bake(&cavity.scene, lights, LightMode::DirectIndirect, 2);
+    bake.settings.indirect_clamp = 1.0;
+    assert_splits_agree(&cavity.scene, &bake, 256, &LIMITS, |_, _, _| {});
+}
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale(value: [f32; 3], factor: f32) -> [f32; 3] {
+    value.map(|part| part * factor)
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn length(value: [f32; 3]) -> f32 {
+    dot(value, value).sqrt()
+}
+
+fn normalize(value: [f32; 3]) -> [f32; 3] {
+    scale(value, 1.0 / length(value))
+}

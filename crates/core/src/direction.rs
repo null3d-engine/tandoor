@@ -85,6 +85,18 @@ pub struct DirectionLight {
     pub samples: u32,
 }
 
+impl DirectionLight {
+    /// The emitter samples along each side: an area light's own count, and one
+    /// for a light that shines from a single place or direction.
+    pub fn sample_side(&self) -> u32 {
+        if self.kind == DirectionKind::Area {
+            self.samples.max(1)
+        } else {
+            1
+        }
+    }
+}
+
 /// The direction lights a description names explicitly, in its order.
 ///
 /// The page-derived set is [`lights_for_page`]; this function keeps the
@@ -218,9 +230,9 @@ fn record(light: &Light, range_cut: bool) -> DirectionLight {
 ///
 /// `visibility` is called with the unit vector toward the emitter and the
 /// distance to it, once for each emitter sample whose weight is positive. It
-/// returns the share of the light that reaches the surface: one for a clear
-/// line, a value below one through transparent surfaces, and zero when an
-/// opaque surface stops it. A sun passes an infinite distance. A light that
+/// returns the share of the light's luminance that reaches the surface: one for
+/// a clear line, a value below one through transparent surfaces, and zero when
+/// an opaque surface stops it. A sun passes an infinite distance. A light that
 /// casts no shadow never calls it and contributes in full.
 pub fn light_contribution(
     light: &DirectionLight,
@@ -236,11 +248,7 @@ pub fn light_contribution(
     {
         return [0.0; 3];
     }
-    let side = if light.kind == DirectionKind::Area {
-        light.samples.max(1)
-    } else {
-        1
-    };
+    let side = light.sample_side();
     let divisor = (side * side) as f32;
 
     let mut sum = [0.0; 3];

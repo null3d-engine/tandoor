@@ -166,7 +166,7 @@ struct Uniforms {
     // The squared radius of the loader's padding ring, in bake-page texels.
     band_squared: f32,
     // The first sample index of this batch and the page's total sample count.
-    // A batch covers `samples` paths starting at `sample_start`.
+    // A batch covers `samples` direct samples and paths from `sample_start`.
     sample_start: u32,
     total_samples: u32,
     // One when the page accumulates its sample batches in the batch buffers.
@@ -190,17 +190,20 @@ struct Uniforms {
     has_emissive: u32,
 };
 
-/// The per-texel sample-batch accumulators, one set for each of four kinds.
+/// The running sum of one texel's samples of one light pass.
+struct SampleSum {
+    sum: vec3f,
+    count: u32,
+};
+
+/// The per-texel sample-batch accumulators: the direct light's running sum,
+/// then the indirect light's.
 ///
-/// A batched page adds every path's contribution here in global sample order,
-/// then the chunk's last batch divides once and writes the radiance. The
-/// addition order is the same as a single dispatch, so the two agree bit for
-/// bit.
-@group(0) @binding(45) var<storage, read_write> batch_sums: array<vec4f>;
-@group(0) @binding(46) var<storage, read_write> batch_counts: array<u32>;
-/// xyz is the primary direct light, w the primary alpha times the metal
-/// presence.
-@group(0) @binding(47) var<storage, read_write> batch_head: array<vec4f>;
+/// A batch starts from the stored sum, adds its own samples in global sample
+/// order and stores the result; the chunk's last batch also divides and writes
+/// the radiance. The addition order is the same as a single dispatch, so the
+/// two agree bit for bit.
+@group(0) @binding(45) var<storage, read_write> batch_sums: array<SampleSum>;
 // The per-path diagnostic: the listed page texels, the records and their
 // append counter. The bake binds placeholders and never writes to them.
 @group(0) @binding(48) var<storage, read> debug_texels: array<u32>;
@@ -2124,80 +2127,128 @@ fn emitter_pdf_solid(
     return distance_squared;
 }
 
-struct LampHit {
-    hit: u32,
-    light_index: u32,
-    distance: f32,
-    point: vec3f,
-};
-
-fn intersect_finite_lights(origin: vec3f, direction: vec3f, t_max: f32) -> LampHit {
-    var best = LampHit(0u, 0u, t_max, vec3f(0.0));
-    if uniforms.finite_light_count == 0u {
-        return best;
+/// The distance at which a ray meets a finite lamp's emitting surface, or a
+/// negative value when it does not.
+///
+/// A sphere emits outward from its near side, or toward an origin inside it. A
+/// rectangle emits from one face.
+fn finite_light_distance(light: Light, origin: vec3f, direction: vec3f) -> f32 {
+    let extent = u32(light.params3.z);
+    if light.params.w <= 0.0 || all(light.color.rgb == vec3f(0.0)) {
+        return -1.0;
     }
+    if extent == 1u {
+        let radius = light.position.w;
+        if radius <= 0.0 {
+            return -1.0;
+        }
+        let oc = origin - light.position.xyz;
+        let b = dot(oc, direction);
+        let c = dot(oc, oc) - radius * radius;
+        let discriminant = b * b - c;
+        if discriminant < 0.0 {
+            return -1.0;
+        }
+        let root = sqrt(discriminant);
+        var t = -b - root;
+        if t <= PATH_T_MIN {
+            t = -b + root;
+        }
+        return select(-1.0, t, t > PATH_T_MIN);
+    }
+    if extent == 2u {
+        let area_u = light.params2.z;
+        let area_v = light.params2.w;
+        if area_u <= 0.0 || area_v <= 0.0 {
+            return -1.0;
+        }
+        let emitter_normal = safe_normalize_or(light.direction.xyz, vec3f(0.0, -1.0, 0.0));
+        let denominator = dot(direction, emitter_normal);
+        if denominator >= 0.0 {
+            return -1.0;
+        }
+        let t = dot(light.position.xyz - origin, emitter_normal) / denominator;
+        if !(t > PATH_T_MIN) {
+            return -1.0;
+        }
+        let basis = area_basis(light.direction.xyz);
+        let relative = origin + direction * t - light.position.xyz;
+        let u = dot(relative, basis.tangent);
+        let v = dot(relative, basis.bitangent);
+        return select(-1.0, t, abs(u) <= 0.5 * area_u && abs(v) <= 0.5 * area_v);
+    }
+    return -1.0;
+}
+
+/// The vertex a gather ray leaves, with what the lamp weights read from it.
+struct GatherVertex {
+    point: vec3f,
+    normal: vec3f,
+    // The solid-angle density with which the vertex sampled the ray.
+    ray_pdf: f32,
+    has_transmission: bool,
+}
+
+/// The light a gather ray collects from every finite lamp it meets between two
+/// distances from its vertex.
+///
+/// A lamp has no body: it blocks no shadow ray, so it stops no gather ray
+/// either, and each lamp on the ray adds its own light. The next-event samples
+/// at the vertex reach each of those lamps through the same surfaces, so one
+/// lamp's weight does not depend on the others. A pane splits the ray into
+/// spans at increasing distances from the same vertex, so each lamp falls in
+/// one span and counts once.
+fn forward_lamp_light(
+    root: u32,
+    vertex: GatherVertex,
+    throughput: vec3f,
+    origin: vec3f,
+    direction: vec3f,
+    span_start: f32,
+    span_end: f32,
+) -> vec3f {
+    var sum = vec3f(0.0);
     for (var index = 0u; index < uniforms.light_count; index = index + 1u) {
         let light = lights[index];
-        let extent = u32(light.params3.z);
-        if extent != 1u && extent != 2u {
+        let distance = finite_light_distance(light, origin, direction);
+        if !(distance >= span_start && distance < span_end) {
             continue;
         }
-        if light.params.w <= 0.0
-            || (light.color.r == 0.0 && light.color.g == 0.0 && light.color.b == 0.0)
-        {
-            continue;
-        }
-        if extent == 1u {
+        var eval_fac = 0.0;
+        if u32(light.params3.z) == 1u {
             let radius = light.position.w;
-            if radius <= 0.0 {
-                continue;
-            }
-            let oc = origin - light.position.xyz;
-            let b = dot(oc, direction);
-            let c = dot(oc, oc) - radius * radius;
-            let discriminant = b * b - c;
-            if discriminant < 0.0 {
-                continue;
-            }
-            let root = sqrt(discriminant);
-            var t = -b - root;
-            if t <= PATH_T_MIN {
-                t = -b + root;
-            }
-            if t > PATH_T_MIN && t < best.distance {
-                best = LampHit(
-                    1u,
-                    index,
-                    t,
-                    origin + direction * t,
-                );
-            }
+            eval_fac = 1.0 / (4.0 * PI * PI * radius * radius);
         } else {
-            let area_u = light.params2.z;
-            let area_v = light.params2.w;
-            if area_u <= 0.0 || area_v <= 0.0 {
-                continue;
-            }
-            let emitter_normal = safe_normalize_or(light.direction.xyz, vec3f(0.0, -1.0, 0.0));
-            let denominator = dot(direction, emitter_normal);
-            if denominator >= 0.0 {
-                continue;
-            }
-            let t = dot(light.position.xyz - origin, emitter_normal) / denominator;
-            if !(t > PATH_T_MIN) || !(t < best.distance) {
-                continue;
-            }
-            let hit_point = origin + direction * t;
-            let basis = area_basis(light.direction.xyz);
-            let relative = hit_point - light.position.xyz;
-            let u = dot(relative, basis.tangent);
-            let v = dot(relative, basis.bitangent);
-            if abs(u) <= 0.5 * area_u && abs(v) <= 0.5 * area_v {
-                best = LampHit(1u, index, t, hit_point);
-            }
+            let area = light.params2.z * light.params2.w;
+            eval_fac = 1.0 / (PI * area);
         }
+        var attenuation = 1.0;
+        if u32(light.params.x) == 1u {
+            attenuation = spot_attenuation(
+                dot(-direction, light.direction.xyz),
+                light.params.y,
+                light.params.z,
+            );
+        }
+        let emitted = light.color.rgb * (light.params.w * eval_fac * attenuation);
+        let selection_pdf = light_tree_pdf(
+            root,
+            vertex.point,
+            vertex.normal,
+            vertex.has_transmission,
+            u32(light.params3.x),
+        );
+        let emitter_pdf = emitter_pdf_solid(
+            index,
+            vertex.point,
+            vertex.normal,
+            origin + direction * distance,
+            vertex.has_transmission,
+        );
+        let mis_weight = power_heuristic(vertex.ray_pdf, selection_pdf * emitter_pdf);
+        sum = sum + clamp_contribution(throughput * emitted * mis_weight);
     }
-    return best;
+    return sum;
 }
 
 /// A shadow ray's starting point and whether it ignores the surface it leaves.
@@ -2367,18 +2418,53 @@ fn shadow_ray_origin(
     return start.origin;
 }
 
+/// The share of a straight ray's light that one surface passes on, by channel.
+///
+/// Alpha passes its complement. A smooth thin wall also passes the transparent
+/// weight of its own closure, evaluated as the path evaluates it, so a shadow
+/// ray and a gather ray carry the same light through one pane.
+fn surface_transparency(
+    triangle: Triangle,
+    hit: Hit,
+    geometry: HitGeometry,
+    direction: vec3f,
+) -> vec3f {
+    let material = materials[triangle.info.x];
+    let alpha = material_alpha_point(material, geometry.uv);
+    var transparency = vec3f(1.0 - alpha);
+    // #if THIN_WALL
+    if alpha > 0.0 && material.general.w > 0.5 {
+        let closure = surface_general_closure(
+            material,
+            material_principled(material, geometry.uv, zero_derivatives()),
+            triangle,
+            hit,
+            geometry.normal,
+            geometry.face_normal,
+            direction,
+            uniforms.specular_transport != 0u,
+            0.0,
+            false,
+        );
+        transparency = transparency + alpha * closure.transparent;
+    }
+    // #endif
+    return transparency;
+}
+
 /// The share of a light that reaches a point through transparent surfaces.
 ///
 /// The ray marches through transparent hits, multiplying the transmission by
-/// one minus each hit's alpha, and stops at the first opaque hit. This is the
-/// shadow rule, not the indirect cap: up to `TRANSPARENT_HIT_LIMIT` transparent
-/// hits are crossed, and the 17th transparent hit blocks the light. `reaim`
-/// turns the ray back toward the emitter after each transparent hit, as a point
-/// or spot light needs; a sun keeps its direction. A shadow rule segment skips
-/// the excluded triangle and ignores hits at exactly zero distance. The
-/// hardware path checks the recomputed hit distance and takes the software
-/// walk when it is not positive, so a rounded query hit at the origin is
-/// ignored too.
+/// each surface's own transparency, and stops at the first opaque hit. This is
+/// the shadow rule, not the indirect cap: up to `TRANSPARENT_HIT_LIMIT`
+/// transparent hits are crossed, and the 17th transparent hit blocks the light.
+/// This bounds the loop on a deep stack, where the remaining transmission is
+/// tiny. `reaim` turns the ray back toward the emitter after each transparent
+/// hit, as a point or spot light needs; a sun keeps its direction. A shadow
+/// rule segment skips the excluded triangle and ignores hits at exactly zero
+/// distance; after a crossing it skips the surface it crossed. The hardware
+/// path checks the recomputed hit distance and takes the software walk when it
+/// is not positive, so a rounded query hit at the origin is ignored too.
 fn march_transmission(
     origin_in: vec3f,
     direction_in: vec3f,
@@ -2386,12 +2472,13 @@ fn march_transmission(
     emitter: vec3f,
     reaim: bool,
     shadow_rule: bool,
-    excluded_triangle: u32,
-) -> f32 {
+    excluded_in: u32,
+) -> vec3f {
     var origin = origin_in;
     var direction = direction_in;
     var t_max = t_max_in;
-    var transmission = 1.0;
+    var excluded_triangle = excluded_in;
+    var transmission = vec3f(1.0);
     var transparent_hits = 0u;
     loop {
         var hit: Hit;
@@ -2404,90 +2491,32 @@ fn march_transmission(
             return transmission;
         }
         let triangle = triangles[hit.triangle];
-        let h1 = hit.bary.x;
-        let h2 = hit.bary.y;
-        let h0 = 1.0 - h1 - h2;
-        let hit_point = triangle_point(triangle, vec3f(h0, h1, h2));
-        let material_uv = triangle.uv0.zw * h0 + triangle.uv1.zw * h1 + triangle.uv2.zw * h2;
-        let alpha = material_alpha_point(materials[triangle.info.x], material_uv);
-        if alpha >= 1.0 {
-            return 0.0;
-        }
-        // In the shadow march, up to TRANSPARENT_HIT_LIMIT transparent hits are
-        // crossed; the 17th transparent hit blocks the light. This bounds the
-        // loop on a deep stack, where the remaining transmission is tiny.
-        if transparent_hits >= TRANSPARENT_HIT_LIMIT {
-            return 0.0;
+        let geometry = hit_geometry(triangle, hit);
+        let transparency = surface_transparency(triangle, hit, geometry, direction);
+        if all(transparency <= vec3f(0.0)) || transparent_hits >= TRANSPARENT_HIT_LIMIT {
+            return vec3f(0.0);
         }
         transparent_hits = transparent_hits + 1u;
-        transmission = transmission * (1.0 - alpha);
-        if transmission <= TRANSMISSION_EPSILON {
-            return 0.0;
+        transmission = transmission * transparency;
+        if all(transmission <= vec3f(TRANSMISSION_EPSILON)) {
+            return vec3f(0.0);
         }
-        origin = hit_point + direction * 1e-4;
+        excluded_triangle = hit.triangle;
+        origin = geometry.point + direction * 1e-4;
         if reaim {
             let delta = emitter - origin;
             let distance = length(delta);
+            if distance <= 1e-4 {
+                // The emitter stands at the surface just crossed.
+                return transmission;
+            }
             direction = delta / distance;
             t_max = distance - 1e-4;
         }
     }
     // The loop only leaves by returning; the value keeps the type checker
     // satisfied.
-    return 0.0;
-}
-
-/// The shadow ray's transparent-surface march.
-///
-/// This is the shadow rule only: each hit comes from the gather ray that skips
-/// the excluded triangle, and the march stops at the first opaque hit or the
-/// transparent crossing cap.
-fn march_shadow_transmission(
-    origin_in: vec3f,
-    direction_in: vec3f,
-    t_max_in: f32,
-    emitter: vec3f,
-    reaim_in: bool,
-    excluded_triangle: u32,
-) -> f32 {
-    var origin = origin_in;
-    var direction = direction_in;
-    var t_max = t_max_in;
-    var reaim = reaim_in;
-    var transmission = 1.0;
-    var transparent_hits = 0u;
-    loop {
-        let hit = trace_shadow(origin, direction, t_max, SHADOW_CULL, excluded_triangle);
-        if hit.hit == 0u {
-            return transmission;
-        }
-        let triangle = triangles[hit.triangle];
-        let h1 = hit.bary.x;
-        let h2 = hit.bary.y;
-        let h0 = 1.0 - h1 - h2;
-        let hit_point = triangle_point(triangle, vec3f(h0, h1, h2));
-        let material_uv = triangle.uv0.zw * h0 + triangle.uv1.zw * h1 + triangle.uv2.zw * h2;
-        let alpha = material_alpha_point(materials[triangle.info.x], material_uv);
-        if alpha >= 1.0 {
-            return 0.0;
-        }
-        if transparent_hits >= TRANSPARENT_HIT_LIMIT {
-            return 0.0;
-        }
-        transparent_hits = transparent_hits + 1u;
-        transmission = transmission * (1.0 - alpha);
-        if transmission <= TRANSMISSION_EPSILON {
-            return 0.0;
-        }
-        origin = hit_point + direction * 1e-4;
-        if reaim {
-            let delta = emitter - origin;
-            let distance = length(delta);
-            direction = delta / distance;
-            t_max = distance - 1e-4;
-        }
-    }
-    return 0.0;
+    return vec3f(0.0);
 }
 
 /// The share of a light that reaches a point through transparent surfaces.
@@ -2496,7 +2525,8 @@ fn march_shadow_transmission(
 /// and length from the lifted point, then applies the gather-ray origin offset
 /// when it skips the source triangle. The source triangle is skipped when the
 /// light lies in front of the geometric face (`ray.self.prim`). Other
-/// triangles on the same mesh still cast shadows.
+/// triangles on the same mesh still cast shadows. A lamp's own body is not
+/// geometry, so no lamp shadows another.
 fn shadow_transmission(
     point: vec3f,
     triangle: Triangle,
@@ -2506,7 +2536,7 @@ fn shadow_transmission(
     source_triangle: u32,
     index: u32,
     emitter: vec3f,
-) -> f32 {
+) -> vec3f {
     let light = lights[index];
     let start = shadow_ray_start(point, triangle, weights, normal, geometric, light, emitter);
     let excluded_triangle = select(NO_TRIANGLE, source_triangle, start.skip_self);
@@ -2517,35 +2547,37 @@ fn shadow_transmission(
         let delta = emitter - start.origin;
         let distance = length(delta);
         if !(distance > 0.0) {
-            return 1.0;
+            return vec3f(1.0);
         }
         direction = delta / distance;
         t_max = distance;
     }
     let origin = shadow_ray_origin(start, direction, geometric, triangle);
-    // #if ALPHA
-    return march_shadow_transmission(
+    // #if TRANSPARENT_SHADOWS
+    return march_transmission(
         origin,
         direction,
         t_max,
         emitter,
         !is_distant,
+        true,
         excluded_triangle,
     );
     // #else
     let hit = trace_shadow(origin, direction, t_max, SHADOW_CULL, excluded_triangle);
-    return select(0.0, 1.0, hit.hit == 0u);
+    return select(vec3f(0.0), vec3f(1.0), hit.hit == 0u);
     // #endif
 }
 
 /// The share of a direction light that reaches a point.
 ///
 /// A direction light uses the radiance pass's shadow rule: the ray starts one
-/// part of the scene's diagonal along the normal, passes transparent surfaces
-/// with their alpha removed, and an opaque surface stops it. The first segment
-/// also honors the reference tool's minimum: half of that offset along the
-/// ray. The shared intersection starts at `T_MIN`, so the origin moves to the
-/// tool's minimum and the far end shortens by the same distance.
+/// part of the scene's diagonal along the normal, passes each transparent
+/// surface with that surface's transparency, and an opaque surface stops it.
+/// The first segment also honors the reference tool's minimum: half of that
+/// offset along the ray. The shared intersection starts at `T_MIN`, so the
+/// origin moves to the tool's minimum and the far end shortens by the same
+/// distance.
 fn direction_transmission(
     point: vec3f,
     normal: vec3f,
@@ -2553,20 +2585,21 @@ fn direction_transmission(
     distance: f32,
     emitter: vec3f,
     sun: bool,
-) -> f32 {
+) -> vec3f {
     let offset = uniforms.direction_offset;
     let shift = max(offset * 0.5 - T_MIN, 0.0);
     let origin = point + normal * offset + unit * shift;
     let t_max = select(distance - offset, 1e30, sun) - shift;
     if !(t_max > T_MIN) {
         // A light closer than the offsets is not stopped by its own surface.
-        return 1.0;
+        return vec3f(1.0);
     }
     return march_transmission(origin, unit, t_max, emitter, !sun, false, NO_TRIANGLE);
 }
 
-/// The Cycles indirect clamp: scale the whole colour when its summed magnitude
-/// passes the limit, so the hue stays.
+/// The indirect clamp: scale the whole colour when its summed magnitude passes
+/// the limit, so the hue stays. The value is one contribution to the incident
+/// light over pi, without the receiving surface's colour.
 fn clamp_contribution(value: vec3f) -> vec3f {
     if uniforms.clamp <= 0.0 {
         return value;
@@ -2576,6 +2609,17 @@ fn clamp_contribution(value: vec3f) -> vec3f {
         return value * (uniforms.clamp / magnitude);
     }
     return value;
+}
+
+/// A surface's emission met by a gather ray, under the clamp of its leg.
+///
+/// The first leg leaves the texel itself, so the emission it meets is light
+/// that the texel sees directly and the indirect clamp leaves it whole.
+fn clamp_emission(emitted: vec3f, bounce: u32) -> vec3f {
+    if bounce == 0u {
+        return emitted;
+    }
+    return clamp_contribution(emitted);
 }
 
 /// Fold one texture coordinate into the unit interval by its wrap mode.
@@ -5750,6 +5794,12 @@ fn general_closure_has_transmission(
     return false;
 }
 
+/// The weight a continuation is drawn against: every layer's and the
+/// transparent pass's.
+fn closure_selection_weight(closure: GeneralClosure) -> f32 {
+    return closure.total_sample_weight + average3(closure.transparent);
+}
+
 /// The directional densities of a general closure: the chosen layer alone
 /// and the whole mixture, in one pass over the layers.
 fn general_closure_direction_pdf_pair(
@@ -5758,7 +5808,7 @@ fn general_closure_direction_pdf_pair(
     view: vec3f,
     direction: vec3f,
 ) -> vec2f {
-    let total = closure.total_sample_weight;
+    let total = closure_selection_weight(closure);
     var chosen_pdf = 0.0;
     var total_pdf = 0.0;
     for (var i = 0u; i < closure.layer_count; i = i + 1u) {
@@ -6200,19 +6250,20 @@ fn primary_weights(
 /// footprint samples are averaged, and each selected light's contribution is
 /// divided by the selection density, so the estimate is unbiased over the
 /// direct set. Each attempt reads the Cycles light dimension keyed by the
-/// per-texel hash and global sample index, so batch boundaries do not change
-/// a sample.
-fn direct_lighting(texel: Texel, triangle: Triangle) -> vec3f {
+/// per-texel hash and global sample index. The batch's samples add to the
+/// earlier batches' sum in global sample order, so batch boundaries do not
+/// change the result.
+fn direct_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> SampleSum {
     let root = uniforms.direct_tree_root;
     if root == NO_TREE_ROOT || uniforms.direct_count == 0u {
-        return vec3f(0.0);
+        return earlier;
     }
-    let attempts = max(uniforms.total_samples, 1u);
     let rng_pixel = per_texel_rng_pixel(texel);
     let sequence_length = blue_noise_sequence_length(uniforms.total_samples);
-    var accumulated = vec3f(0.0);
-    var accepted = 0u;
-    for (var attempt = 0u; attempt < attempts; attempt = attempt + 1u) {
+    var accumulated = earlier.sum;
+    var accepted = earlier.count;
+    for (var offset = 0u; offset < uniforms.samples; offset = offset + 1u) {
+        let attempt = uniforms.sample_start + offset;
         let weights = primary_weights(texel, triangle, attempt, rng_pixel, sequence_length);
         if weights.x < -1e-6 || weights.y < -1e-6 || weights.z < -1e-6 {
             continue;
@@ -6274,10 +6325,7 @@ fn direct_lighting(texel: Texel, triangle: Triangle) -> vec3f {
         // #endif
         accumulated = accumulated + value;
     }
-    if accepted > 0u {
-        return accumulated / f32(accepted);
-    }
-    return vec3f(0.0);
+    return SampleSum(accumulated, accepted);
 }
 
 /// The shading normal of a secondary hit from the interpolated vertex normal.
@@ -6287,6 +6335,35 @@ fn direct_lighting(texel: Texel, triangle: Triangle) -> vec3f {
 fn hit_shading_normal(normal: vec3f, front_face: u32) -> vec3f {
     let unit = normalize(normal);
     return select(unit, -unit, front_face == 0u);
+}
+
+/// The surface point a ray meets, with its normals turned toward the ray.
+struct HitGeometry {
+    weights: vec3f,
+    point: vec3f,
+    normal: vec3f,
+    face_normal: vec3f,
+    uv: vec2f,
+}
+
+fn hit_geometry(triangle: Triangle, hit: Hit) -> HitGeometry {
+    let h1 = hit.bary.x;
+    let h2 = hit.bary.y;
+    let h0 = 1.0 - h1 - h2;
+    let geometric_normal = normalize(cross(
+        triangle.p1.xyz - triangle.p0.xyz,
+        triangle.p2.xyz - triangle.p0.xyz,
+    ));
+    return HitGeometry(
+        vec3f(h0, h1, h2),
+        triangle_point(triangle, vec3f(h0, h1, h2)),
+        hit_shading_normal(
+            triangle.n0.xyz * h0 + triangle.n1.xyz * h1 + triangle.n2.xyz * h2,
+            hit.front_face,
+        ),
+        select(geometric_normal, -geometric_normal, hit.front_face == 0u),
+        triangle.uv0.zw * h0 + triangle.uv1.zw * h1 + triangle.uv2.zw * h2,
+    );
 }
 
 /// Rotate a smooth shading normal toward the geometric normal just enough that
@@ -7056,7 +7133,7 @@ fn general_nee_and_pdf(
     sample: EmitterSample,
 ) -> GeneralNee {
     let to_light = sample.direction;
-    let total = closure.total_sample_weight;
+    let total = closure_selection_weight(closure);
     var sum = vec3f(0.0);
     var pdf = 0.0;
     for (var i = 0u; i < closure.layer_count; i = i + 1u) {
@@ -7140,14 +7217,15 @@ fn surface_general_closure(
     );
 }
 
-fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3f {
+/// Indirect light from the batch's paths, added to the earlier batches' sum in
+/// global sample order.
+fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> SampleSum {
     let root = uniforms.light_tree_root;
     if root == NO_TREE_ROOT || uniforms.light_count == 0u {
-        return vec3f(0.0);
+        return earlier;
     }
-    let batch_slot = batch_index * 4u;
-    var total_sum = vec3f(0.0);
-    var accepted_paths = 0u;
+    var total_sum = earlier.sum;
+    var accepted_paths = earlier.count;
     // #if MIP_FILTERING
     let primary_differential = primary_differentials(texel, triangle);
     // #endif
@@ -7171,10 +7249,9 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
         ray_dP = primary_differential.d_p_compact;
         // #endif
         let shading_normal = primary.normal;
-        var prev_point = primary.point;
-        var prev_normal = shading_normal;
-        var mis_ray_pdf = 0.0;
-        var mis_has_transmission = false;
+        // The light the texel receives straight from a lamp belongs to the
+        // direct pass, so the first leg reads no lamp and needs no density.
+        var vertex = GatherVertex(primary.point, shading_normal, 0.0, false);
         let raw_geometric = normalize(cross(
             triangle.p1.xyz - triangle.p0.xyz,
             triangle.p2.xyz - triangle.p0.xyz,
@@ -7222,9 +7299,9 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
             PRNG_BOUNCE_NUM + PRNG_WAVELENGTH,
         );
         // #endif
-        // One extra pass after the last surface bounce looks only for a
-        // forward finite-emitter hit along the continuation ray; a lamp hit
-        // ends the path without adding another surface bounce. A surface at a
+        // One extra pass after the last surface bounce looks only for the
+        // light that its continuation ray meets, a finite emitter's or an
+        // emissive surface's, and adds no surface bounce. A surface at a
         // depth limit starts the same pass, because its NEE was weighted
         // against the continuation it sampled.
         for (var bounce = 0u; bounce <= uniforms.bounces; bounce = bounce + 1u) {
@@ -7238,83 +7315,39 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
             {
                 break;
             }
-            var ray_origin = path_ray_origin(
+            // The leg's origin stays with its vertex while the ray passes
+            // transparent surfaces; `span_start` is how far it has come.
+            let leg_origin = path_ray_origin(
                 origin,
                 direction,
                 ray_geometric,
                 triangles[source_triangle],
             );
+            var ray_origin = leg_origin;
+            var span_start = 0.0;
             var transparent_hits = 0u;
+            // One turn for each surface the ray meets. A `continue` passes the
+            // surface: the continuing block then moves the ray behind it.
             loop {
-                var lamp = LampHit(0u, 0u, 1e30, vec3f(0.0));
+                let hit = trace_path(ray_origin, direction, 1e30, GATHER_CULL, source_triangle);
+                let triangle = triangles[select(hit.triangle, 0u, hit.hit == 0u)];
+                var geometry: HitGeometry;
+                var span_end = 1e30;
+                if hit.hit != 0u {
+                    geometry = hit_geometry(triangle, hit);
+                    span_end = dot(geometry.point - leg_origin, direction);
+                }
                 // #if FINITE_LIGHTS
                 if bounce > 0u && uniforms.finite_light_count > 0u {
-                    lamp = intersect_finite_lights(ray_origin, direction, 1e30);
-                }
-                // #endif
-                let hit = trace_path(ray_origin, direction, 1e30, GATHER_CULL, source_triangle);
-                // #if FINITE_LIGHTS
-                if lamp.hit != 0u {
-                    var triangle_distance = 1e30;
-                    if hit.hit != 0u {
-                        let triangle_at_hit = triangles[hit.triangle];
-                        let th1 = hit.bary.x;
-                        let th2 = hit.bary.y;
-                        let th0 = 1.0 - th1 - th2;
-                        let point_at_hit = triangle_point(triangle_at_hit, vec3f(th0, th1, th2));
-                        triangle_distance = dot(point_at_hit - ray_origin, direction);
-                    }
-                    if lamp.distance < triangle_distance {
-                        let light = lights[lamp.light_index];
-                        let extent = u32(light.params3.z);
-                        var eval_fac = 1.0 / (4.0 * PI);
-                        if extent == 1u {
-                            let radius = light.position.w;
-                            eval_fac = 1.0 / (4.0 * PI * PI * radius * radius);
-                        } else if extent == 2u {
-                            let area = light.params2.z * light.params2.w;
-                            eval_fac = 1.0 / (PI * area);
-                        }
-                        var attenuation = 1.0;
-                        if u32(light.params.x) == 1u {
-                            attenuation = spot_attenuation(
-                                dot(-direction, light.direction.xyz),
-                                light.params.y,
-                                light.params.z,
-                            );
-                        }
-                        let emitted = light.color.rgb
-                            * (light.params.w * eval_fac * attenuation);
-                        let emitter_index = u32(light.params3.x);
-                        let selection_pdf = light_tree_pdf(
-                            root,
-                            prev_point,
-                            prev_normal,
-                            mis_has_transmission,
-                            emitter_index,
-                        );
-                        let emitter_pdf = emitter_pdf_solid(
-                            lamp.light_index,
-                            prev_point,
-                            prev_normal,
-                            lamp.point,
-                            mis_has_transmission,
-                        );
-                        let mis_weight = power_heuristic(mis_ray_pdf, selection_pdf * emitter_pdf);
-                        let forward = clamp_contribution(throughput * emitted * mis_weight);
-                        // #if BATCHED
-                        if uniforms.batched != 0u {
-                            batch_sums[batch_slot] = batch_sums[batch_slot] + vec4f(forward, 0.0);
-                        } else {
-                        // #else
-                        {
-                        // #endif
-
-                            total_sum = total_sum + forward;
-                        }
-                        ended = true;
-                        break;
-                    }
+                    total_sum = total_sum + forward_lamp_light(
+                        root,
+                        vertex,
+                        throughput,
+                        leg_origin,
+                        direction,
+                        span_start,
+                        span_end,
+                    );
                 }
                 // #endif
                 if hit.hit == 0u {
@@ -7322,24 +7355,11 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                     break;
                 }
 
-                let triangle = triangles[hit.triangle];
-                let h1 = hit.bary.x;
-                let h2 = hit.bary.y;
-                let h0 = 1.0 - h1 - h2;
-                let hit_point = triangle_point(triangle, vec3f(h0, h1, h2));
-                let hit_normal = hit_shading_normal(
-                    triangle.n0.xyz * h0 + triangle.n1.xyz * h1 + triangle.n2.xyz * h2,
-                    hit.front_face,
-                );
-                let geometric_normal = normalize(cross(
-                    triangle.p1.xyz - triangle.p0.xyz,
-                    triangle.p2.xyz - triangle.p0.xyz,
-                ));
-                let face_normal =
-                    select(geometric_normal, -geometric_normal, hit.front_face == 0u);
+                let hit_point = geometry.point;
+                let hit_normal = geometry.normal;
+                let face_normal = geometry.face_normal;
                 let material = materials[triangle.info.x];
-                let material_uv =
-                    triangle.uv0.zw * h0 + triangle.uv1.zw * h1 + triangle.uv2.zw * h2;
+                let material_uv = geometry.uv;
 
                 var hit_uv_derivatives = zero_derivatives();
                 var transferred_dP = 0.0;
@@ -7438,74 +7458,34 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                     // #endif
                 }
                 // #endif
-                if lamp_only {
-                    if surface {
-                        // A terminated path still adds the emission of an
-                        // emissive surface it meets, weighted like the surface
-                        // path below but with no BSDF sample or light sample.
-                        // #if GENERAL
-                        if general_material {
-                            let emitted = clamp_contribution(
-                                throughput * closure_dispersion * closure.emission,
-                            );
-                            if any(emitted > vec3f(0.0)) {
-                                // #if BATCHED
-                                if uniforms.batched != 0u {
-                                    batch_sums[batch_slot] = batch_sums[batch_slot] + vec4f(emitted, 0.0);
-                                } else {
-                                // #else
-                                {
-                                // #endif
-
-                                    total_sum = total_sum + emitted;
-                                }
-                            }
+                if lamp_only && surface {
+                    // A terminated path still adds the emission of an emissive
+                    // surface it meets, weighted like the surface path below
+                    // but with no BSDF sample or light sample. It passes on
+                    // through the surface's transparent weight, because the
+                    // light samples at its vertex passed there too.
+                    // #if GENERAL
+                    if general_material {
+                        let path_throughput = throughput * closure_dispersion;
+                        total_sum = total_sum
+                            + clamp_emission(path_throughput * closure.emission, bounce);
+                        if any(closure.transparent > vec3f(0.0)) {
+                            throughput = path_throughput * closure.transparent;
+                            continue;
                         }
-                        // #endif
-                        ended = true;
-                        break;
-                    }
-                    if transparent_hits >= TRANSPARENT_HIT_LIMIT {
-                        ended = true;
-                        break;
-                    }
-                    transparent_hits = transparent_hits + 1u;
-                    rng.offset = rng.offset + PRNG_BOUNCE_NUM;
-// #if MIP_FILTERING
-                    if uniforms.texture_mip_filtering != 0u {
-                        ray_dP = transferred_dP;
                     }
                     // #endif
-                    source_triangle = hit.triangle;
-                    ray_geometric = face_normal;
-                    ray_origin = hit_point + direction * 1e-4;
-                    continue;
+                    ended = true;
+                    break;
                 }
                 // The engine samples the page for any target surface that
                 // shades light, whether this sample takes the surface branch
                 // or passes the light through. A fully clear surface shades
                 // nothing, so it is not checked.
-                if alpha > 0.0 {
+                if alpha > 0.0 && !lamp_only {
                     count_footprint(triangle, hit.bary);
                 }
                 if !surface {
-                    // The cap bounds pass-through crossings, not surfaces: this
-                    // hit's surface branch was available above, and only a pass
-                    // beyond the limit drops the path.
-                    if transparent_hits >= TRANSPARENT_HIT_LIMIT {
-                        ended = true;
-                        break;
-                    }
-                    transparent_hits = transparent_hits + 1u;
-                    rng.offset = rng.offset + PRNG_BOUNCE_NUM;
-// #if MIP_FILTERING
-                    if uniforms.texture_mip_filtering != 0u {
-                        ray_dP = transferred_dP;
-                    }
-                    // #endif
-                    source_triangle = hit.triangle;
-                    ray_geometric = face_normal;
-                    ray_origin = hit_point + direction * 1e-4;
                     continue;
                 }
 
@@ -7526,7 +7506,6 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                         closure,
                         principled.transmission_weight,
                     );
-                    mis_has_transmission = has_transmission;
                     let path_throughput = throughput * closure_dispersion;
                     let emitted = path_throughput * closure.emission;
                     let light_rand = path_rng_3d(rng.index, rng.offset + PRNG_LIGHT);
@@ -7576,7 +7555,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                                 light_value = light_value * shadow_transmission(
                                     hit_point,
                                     triangle,
-                                    vec3f(h0, h1, h2),
+                                    geometry.weights,
                                     hit_normal,
                                     face_normal,
                                     hit.triangle,
@@ -7587,22 +7566,13 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                             // #endif
                         }
                     }
-                    let sampled = clamp_contribution(light_value + emitted);
-                    if any(sampled > vec3f(0.0)) {
-                        // #if BATCHED
-                        if uniforms.batched != 0u {
-                            batch_sums[batch_slot] = batch_sums[batch_slot] + vec4f(sampled, 0.0);
-                        } else {
-                        // #else
-                        {
-                        // #endif
-
-                            total_sum = total_sum + sampled;
-                        }
-                    }
+                    // The sampled light and the surface's own emission are two
+                    // contributions, each with its own clamp.
+                    total_sum = total_sum
+                        + (clamp_contribution(light_value) + clamp_emission(emitted, bounce));
 
                     let transparent_average = average3(closure.transparent);
-                    let total_weight = closure.total_sample_weight + transparent_average;
+                    let total_weight = closure_selection_weight(closure);
                     if total_weight <= 0.0 {
                         ended = true;
                     } else {
@@ -7610,27 +7580,12 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                         let selection = bsdf_rand.z;
                         let selection_target = clamp(selection, 0.0, 0.999999) * total_weight;
                         if selection_target < transparent_average {
-                            if transparent_hits >= TRANSPARENT_HIT_LIMIT {
-                                ended = true;
-                            } else {
-                                transparent_hits = transparent_hits + 1u;
-                                let pick_probability = transparent_average / total_weight;
-                                throughput = path_throughput * closure.transparent / pick_probability;
-// #if MIP_FILTERING
-                                if uniforms.texture_mip_filtering != 0u {
-                                    ray_dP = transferred_dP;
-                                }
-                                // #endif
-                                origin = hit_point;
-                                source_triangle = hit.triangle;
-                                ray_geometric = select(face_normal, -face_normal, dot(face_normal, direction) >= 0.0);
-                                mis_ray_pdf = GENERAL_DELTA_MIS_PDF;
-                                prev_point = hit_point;
-                                prev_normal = light_normal;
-                                mis_has_transmission = has_transmission;
-                                rng.offset = rng.offset + PRNG_BOUNCE_NUM;
-                                continue;
-                            }
+                            // The pane passes the ray straight on, so the leg
+                            // keeps its vertex: the light samples there reach
+                            // the lamps behind the pane as well.
+                            let pick_probability = transparent_average / total_weight;
+                            throughput = path_throughput * closure.transparent / pick_probability;
+                            continue;
                         } else {
                             var partial = transparent_average;
                             var chosen = 0u;
@@ -7822,19 +7777,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                                                         }
                                                         // #endif
                                                         let exit_sampled = clamp_contribution(exit_value);
-                                                        if any(exit_sampled > vec3f(0.0)) {
-                                                            // #if BATCHED
-                                                            if uniforms.batched != 0u {
-                                                                batch_sums[batch_slot] = batch_sums[batch_slot]
-                                                                    + vec4f(exit_sampled, 0.0);
-                                                            } else {
-                                                            // #else
-                                                            {
-                                                            // #endif
-
-                                                                total_sum = total_sum + exit_sampled;
-                                                            }
-                                                        }
+                                                        total_sum = total_sum + exit_sampled;
                                                     }
                                                 }
                                                 let exit_direction = path_rng_3d(
@@ -7854,13 +7797,15 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                                                     source_triangle = exit_state.triangle_id;
                                                     ray_geometric = exit_state.geometric;
                                                     diffuse_depth = diffuse_depth + 1u;
-                                                    mis_ray_pdf = max(
-                                                        dot(exit_state.normal, direction),
-                                                        0.0,
-                                                    ) / PI;
-                                                    prev_point = exit_state.point;
-                                                    prev_normal = exit_state.normal;
-                                                    mis_has_transmission = false;
+                                                    vertex = GatherVertex(
+                                                        exit_state.point,
+                                                        exit_state.normal,
+                                                        max(
+                                                            dot(exit_state.normal, direction),
+                                                            0.0,
+                                                        ) / PI,
+                                                        false,
+                                                    );
 // #if MIP_FILTERING
                                                     if uniforms.texture_mip_filtering != 0u {
                                                         // The exit samples a cosine hemisphere,
@@ -7910,14 +7855,16 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                                                 view,
                                                 direction,
                                             );
-                                            if !(densities.x > 0.0) {
-                                                mis_ray_pdf = GENERAL_DELTA_MIS_PDF;
-                                            } else {
-                                                mis_ray_pdf = select(0.0, densities.y, densities.y > 0.0);
+                                            var ray_pdf = GENERAL_DELTA_MIS_PDF;
+                                            if densities.x > 0.0 {
+                                                ray_pdf = select(0.0, densities.y, densities.y > 0.0);
                                             }
-                                            prev_point = hit_point;
-                                            prev_normal = light_normal;
-                                            mis_has_transmission = has_transmission;
+                                            vertex = GatherVertex(
+                                                hit_point,
+                                                light_normal,
+                                                ray_pdf,
+                                                has_transmission,
+                                            );
                                             if lobe.kind == 3u || lobe.kind == 4u {
                                                 specular_depth = specular_depth + 1u;
                                                 taken_specular = true;
@@ -8031,7 +7978,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                             value = value * shadow_transmission(
                                 hit_point,
                                 triangle,
-                                vec3f(h0, h1, h2),
+                                geometry.weights,
                                 hit_normal,
                                 face_normal,
                                 hit.triangle,
@@ -8089,16 +8036,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                             }
                         }
                         // #endif
-                        // #if BATCHED
-                        if uniforms.batched != 0u {
-                            batch_sums[batch_slot] = batch_sums[batch_slot] + vec4f(sampled, 0.0);
-                        } else {
-                        // #else
-                        {
-                        // #endif
-
-                            total_sum = total_sum + sampled;
-                        }
+                        total_sum = total_sum + sampled;
                     }
                 }
 
@@ -8107,6 +8045,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                 // the pre-hit throughput, so it does not depend on this split.
                 let bsdf_rand = path_rng_3d(rng.index, rng.offset + PRNG_SURFACE_BSDF);
                 let lobe_pick = bsdf_rand.z;
+                var ray_pdf = 0.0;
                 if specular_pick > 0.0 && lobe_pick < specular_pick {
                     if specular_depth >= uniforms.glossy_bounces {
                         if uniforms.finite_light_count == 0u && uniforms.has_emissive == 0u {
@@ -8188,7 +8127,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                                     * specular
                                     * (next_cosine / (specular_pick * pdf));
                                 direction = normalize(next_direction);
-                                mis_ray_pdf = specular_pick * pdf;
+                                ray_pdf = specular_pick * pdf;
                                 carried = true;
                                 taken_specular = true;
                             }
@@ -8217,7 +8156,7 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                             if dot(face_normal, direction) <= 0.0 {
                                 ended = true;
                             } else {
-                                mis_ray_pdf = diffuse_pick * max(dot(hit_normal, direction), 0.0) / PI;
+                                ray_pdf = diffuse_pick * max(dot(hit_normal, direction), 0.0) / PI;
                             }
                         }
                     } else {
@@ -8228,38 +8167,36 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, batch_index: u32) -> vec3
                 origin = hit_point;
                 source_triangle = hit.triangle;
                 ray_geometric = face_normal;
-                prev_point = hit_point;
-                prev_normal = hit_normal;
-                mis_has_transmission = false;
+                vertex = GatherVertex(hit_point, hit_normal, ray_pdf, false);
                 rng.offset = rng.offset + PRNG_BOUNCE_NUM;
                 break;
+                }
+
+                continuing {
+                    // The cap bounds the crossings of one leg, not its
+                    // surfaces: a surface at the cap was still shaded when
+                    // chosen, and only the pass beyond it drops the path.
+                    ended = transparent_hits >= TRANSPARENT_HIT_LIMIT;
+                    transparent_hits = transparent_hits + 1u;
+                    rng.offset = rng.offset + PRNG_BOUNCE_NUM;
+                    // #if MIP_FILTERING
+                    if uniforms.texture_mip_filtering != 0u {
+                        ray_dP = transferred_dP;
+                    }
+                    // #endif
+                    source_triangle = hit.triangle;
+                    ray_origin = geometry.point + direction * 1e-4;
+                    span_start = span_end;
+                    break if ended;
                 }
             }
             if ended {
                 break;
             }
         }
-        // #if BATCHED
-        if uniforms.batched != 0u {
-            batch_counts[batch_slot] = batch_counts[batch_slot] + 1u;
-        } else {
-        // #else
-        {
-        // #endif
-
-            accepted_paths = accepted_paths + 1u;
-        }
+        accepted_paths = accepted_paths + 1u;
     }
-
-    // #if BATCHED
-    if uniforms.batched != 0u {
-        return vec3f(0.0);
-    }
-    // #endif
-    if accepted_paths > 0u {
-        return total_sum / f32(accepted_paths);
-    }
-    return vec3f(0.0);
+    return SampleSum(total_sum, accepted_paths);
 }
 
 /// The representative surface point and normal of one valid texel.
@@ -8287,19 +8224,29 @@ fn texel_surface(texel: Texel) -> Surface {
     return surface_from_weights(triangle, weights);
 }
 
-/// Shade one valid texel and store its radiance.
-fn shade(index: u32, batch_index: u32) {
-    let texel = texels[index];
-    let triangle = triangles[texel.triangle];
-    let surface = texel_surface(texel);
+/// The mean of a pass's accepted samples, or zero without any.
+fn sample_mean(samples: SampleSum) -> vec3f {
+    if samples.count == 0u {
+        return vec3f(0.0);
+    }
+    return samples.sum / f32(samples.count);
+}
 
+/// The share of its incident light that a texel stores.
+///
+/// The DIFFUSE pass stores the primary surface's diffuse presence. A full metal
+/// has no diffuse closure, so its texel is exactly zero; a partial metal keeps
+/// the incident field, because the consumer applies its own diffuse colour and
+/// the metalness down-weight live. Principled's alpha mixes the surface with a
+/// transparent BSDF, so the pass stores alpha times the opaque result; an
+/// opaque surface multiplies by exactly one. Near-zero alpha texels are stored
+/// raw; a consumer's post-process may zero-fill them, so a downstream
+/// comparison applies that post-process first.
+fn stored_share(texel: Texel, triangle: Triangle) -> f32 {
+    let surface = texel_surface(texel);
     let material = materials[triangle.info.x];
     let material_uv =
         triangle.uv0.zw * surface.weights.x + triangle.uv1.zw * surface.weights.y + triangle.uv2.zw * surface.weights.z;
-    // The DIFFUSE pass stores the primary surface's diffuse presence. A full
-    // metal has no diffuse closure, so its texel is exactly zero; a partial
-    // metal keeps the incident field, because the consumer applies its own
-    // diffuse colour and the metalness down-weight live.
     let primary = material_surface(
         material,
         material_uv,
@@ -8315,64 +8262,43 @@ fn shade(index: u32, batch_index: u32) {
     let alpha = 1.0;
     // #endif
     let presence = select(1.0, 0.0, primary.metallic >= 1.0);
-
-    // The direct light is the page's, not the batch's: it is computed once,
-    // with the total sample count, and only the first batch stores it.
-    var direct = vec3f(0.0);
-    // #if BATCHED
-    if uniforms.batched == 0u || uniforms.sample_start == 0u {
-        direct = direct_lighting(texel, triangle);
-    }
-    // #else
-    direct = direct_lighting(texel, triangle);
-    // #endif
-    var indirect = vec3f(0.0);
-    if uniforms.bounces > 0u {
-        indirect = indirect_lighting(texel, triangle, batch_index);
-    }
-
-    // Principled's alpha mixes the surface with a transparent BSDF, so the
-    // DIFFUSE pass stores alpha times the opaque result; an opaque surface
-    // multiplies by exactly one. Near-zero alpha texels are stored raw; a
-    // consumer's post-process may zero-fill them, so a downstream comparison
-    // applies that post-process first. A zero alpha stores zero but still
-    // traces the light; an early return there is a possible later optimisation,
-    // not a correctness change.
-    // #if BATCHED
-    if uniforms.batched == 0u {
-        out[texel.page] = vec4f((direct + indirect) * (alpha * presence), 1.0);
-    } else if uniforms.sample_start == 0u {
-        // The single dispatch writes the radiance once. A batched page adds
-        // every path to the batch buffers in global sample order; the last
-        // batch then divides once and writes the same expression.
-        batch_head[batch_index] = vec4f(direct, alpha * presence);
-    }
-    // #else
-    out[texel.page] = vec4f((direct + indirect) * (alpha * presence), 1.0);
-    // #endif
+    return alpha * presence;
 }
 
-// #if BATCHED
-/// Write one batched texel's radiance from its accumulated paths.
+/// Trace one valid texel's samples and store its radiance.
 ///
-/// The last batch of a chunk calls this for every texel after all paths of the
-/// chunk are added, so the page needs no separate finalize dispatch. The
-/// stored alpha of one is the coverage mark: the host reads the page and
-/// requires it on every shaded texel.
-fn finalize_texel(index: u32, batch_index: u32) {
+/// A batched page takes the batch's samples from the accumulators and returns
+/// them; the chunk's last batch also stores the radiance, so the page needs no
+/// separate finalize dispatch. The stored alpha of one is the coverage mark:
+/// the host reads the page and requires it on every shaded texel.
+fn shade(index: u32, batch_index: u32) {
     let texel = texels[index];
-    var total = vec3f(0.0);
-    for (var kind = 0u; kind < 4u; kind = kind + 1u) {
-        let slot = batch_index * 4u + kind;
-        let count = batch_counts[slot];
-        if count > 0u {
-            total = total + batch_sums[slot].xyz / f32(count);
+    let triangle = triangles[texel.triangle];
+    var direct = SampleSum(vec3f(0.0), 0u);
+    var indirect = SampleSum(vec3f(0.0), 0u);
+    // #if BATCHED
+    let slot = batch_index * 2u;
+    if uniforms.batched != 0u {
+        direct = batch_sums[slot];
+        indirect = batch_sums[slot + 1u];
+    }
+    // #endif
+    direct = direct_lighting(texel, triangle, direct);
+    if uniforms.bounces > 0u {
+        indirect = indirect_lighting(texel, triangle, indirect);
+    }
+    // #if BATCHED
+    if uniforms.batched != 0u {
+        batch_sums[slot] = direct;
+        batch_sums[slot + 1u] = indirect;
+        if uniforms.finalize == 0.0 {
+            return;
         }
     }
-    let head = batch_head[batch_index];
-    out[texel.page] = vec4f((head.xyz + total) * head.w, 1.0);
+    // #endif
+    let radiance = sample_mean(direct) + sample_mean(indirect);
+    out[texel.page] = vec4f(radiance * stored_share(texel, triangle), 1.0);
 }
-// #endif
 
 /// A vector at unit length, or the fallback below the reference's floor.
 fn unit_or(value: vec3f, fallback: vec3f) -> vec3f {
@@ -8502,7 +8428,7 @@ fn direction_light_sum(point: vec3f, normal: vec3f, index: u32) -> vec3f {
         if !(weight > 0.0) {
             continue;
         }
-        var transmission = 1.0;
+        var transmission = vec3f(1.0);
         if casts_shadows {
             transmission = direction_transmission(
                 point,
@@ -8513,10 +8439,13 @@ fn direction_light_sum(point: vec3f, normal: vec3f, index: u32) -> vec3f {
                 kind == 0u,
             );
         }
-        if !(transmission > 0.0) {
+        if all(transmission <= vec3f(0.0)) {
             continue;
         }
-        sum = sum + unit * (weight * transmission);
+        // A tinted pane passes each channel by its own share, so the weight
+        // follows the luminance that arrives.
+        let arriving = dot(light.color.rgb * transmission, vec3f(0.2126, 0.7152, 0.0722));
+        sum = sum + unit * (weight * (arriving / luminance));
     }
     return sum;
 }
@@ -8545,16 +8474,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     atomicAdd(&shaded_texels, 1u);
-    let batch_index = id.x;
-    shade(index, batch_index);
-    // #if BATCHED
-    if uniforms.batched != 0u && uniforms.finalize != 0.0 {
-        // This invocation has added the chunk's last paths to its texel's
-        // accumulators and owns them, so the divide and store are safe here.
-        // Batch accumulators cover one chunk and are cleared before the chunk.
-        finalize_texel(index, batch_index);
-    }
-    // #endif
+    // The accumulators cover one chunk, so they follow the invocation.
+    shade(index, id.x);
 }
 
 @compute @workgroup_size(64)
