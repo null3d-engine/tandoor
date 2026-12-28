@@ -80,11 +80,6 @@ fn devices_lists_the_adapters_or_says_there_are_none() {
     );
 }
 
-/// True when the run requires a GPU adapter.
-fn gpu_required() -> bool {
-    std::env::var("TANDOOR_GPU_REQUIRED").is_ok_and(|value| value == "1")
-}
-
 /// True when the error names an environment that has no usable device.
 fn no_device(stderr: &str) -> bool {
     [
@@ -117,16 +112,10 @@ fn probe() -> (ExitStatus, String, String) {
 fn probe_traces_the_analytic_fixture() {
     let (status, stdout, stderr) = probe();
     if !status.success() {
-        // CI without a device skips the GPU tests; name that rather than fail.
         assert!(
-            no_device(&stderr),
+            skipped_for_no_device(&stderr, "the probe"),
             "the probe failed for another reason: {stderr}"
         );
-        assert!(
-            !gpu_required(),
-            "TANDOOR_GPU_REQUIRED=1 but the probe has no adapter: {stderr}"
-        );
-        eprintln!("skipping the probe: no usable GPU adapter is available");
         return;
     }
     assert_eq!(status.code(), Some(0));
@@ -159,14 +148,9 @@ fn probe_writes_the_radiance_and_the_manifest() {
     );
     if !status.success() {
         assert!(
-            no_device(&stderr),
+            skipped_for_no_device(&stderr, "the written output"),
             "the probe failed for another reason: {stderr}"
         );
-        assert!(
-            !gpu_required(),
-            "TANDOOR_GPU_REQUIRED=1 but the probe has no adapter: {stderr}"
-        );
-        eprintln!("skipping the written output: no usable GPU adapter is available");
         return;
     }
 
@@ -189,14 +173,9 @@ fn probe_writes_the_footprint_distance_table() {
         output(probe_command().arg("--footprint-distance").arg(&distance));
     if !status.success() {
         assert!(
-            no_device(&stderr),
+            skipped_for_no_device(&stderr, "the footprint distance"),
             "the probe failed for another reason: {stderr}"
         );
-        assert!(
-            !gpu_required(),
-            "TANDOOR_GPU_REQUIRED=1 but the probe has no adapter: {stderr}"
-        );
-        eprintln!("skipping the footprint distance: no usable GPU adapter is available");
         return;
     }
 
@@ -224,18 +203,9 @@ fn smoke_reports_a_hit_or_skips_without_ray_queries() {
         assert!(stdout.contains("hit="), "the report is {stdout:?}");
     } else {
         assert!(
-            no_device(&stderr) || stderr.contains("ray queries"),
+            skipped_for_no_device(&stderr, "the smoke test"),
             "the smoke test failed for another reason: {stderr}"
         );
-        // A runner may have an adapter without ray tracing. That skip stands
-        // even when a GPU is required; the software path is enforced above.
-        let ray_query_missing =
-            stderr.contains("EXPERIMENTAL_RAY_QUERY") || stderr.contains("ray queries");
-        assert!(
-            ray_query_missing || !gpu_required(),
-            "TANDOOR_GPU_REQUIRED=1 but the smoke test has no device: {stderr}"
-        );
-        eprintln!("skipping the smoke test: no adapter with ray queries");
     }
 }
 
@@ -320,17 +290,23 @@ fn analytic() -> PathBuf {
     fixtures().join("analytic")
 }
 
-/// True when the run failed only because the machine has no usable GPU.
+/// True when the run failed only because the machine lacks the device it needs.
+///
+/// An adapter without ray queries and a machine without an adapter are separate
+/// skips, so each fails under its own requirement.
 fn skipped_for_no_device(stderr: &str, test: &str) -> bool {
-    if !no_device(stderr) {
-        return false;
+    if ["ray queries", "EXPERIMENTAL_RAY_QUERY"]
+        .iter()
+        .any(|needle| stderr.contains(needle))
+    {
+        tandoor_gpu::skip_without_ray_query_device(format!("{test}: {stderr}"));
+        return true;
     }
-    assert!(
-        !gpu_required(),
-        "TANDOOR_GPU_REQUIRED=1 but {test} has no adapter: {stderr}"
-    );
-    eprintln!("skipping {test}: no usable GPU adapter is available");
-    true
+    if no_device(stderr) {
+        tandoor_gpu::skip_without_adapter(format!("{test}: {stderr}"));
+        return true;
+    }
+    false
 }
 
 /// A bake command for the analytic fixture.
@@ -583,12 +559,7 @@ fn probe_stops_on_sigint_without_output() {
     reader.join().expect("the stdout reader");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    if no_device(&stderr) {
-        assert!(
-            !gpu_required(),
-            "TANDOOR_GPU_REQUIRED=1 but the SIGINT probe has no adapter: {stderr}"
-        );
-        eprintln!("skipping the SIGINT probe: no usable GPU adapter is available");
+    if skipped_for_no_device(&stderr, "the SIGINT probe") {
         return;
     }
     assert_eq!(output.status.code(), Some(1), "the error is {stderr:?}");
@@ -629,12 +600,7 @@ fn bake_stops_on_sigint_without_output() {
     reader.join().expect("the stdout reader");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    if no_device(&stderr) {
-        assert!(
-            !gpu_required(),
-            "TANDOOR_GPU_REQUIRED=1 but the SIGINT bake has no adapter: {stderr}"
-        );
-        eprintln!("skipping the SIGINT bake: no usable GPU adapter is available");
+    if skipped_for_no_device(&stderr, "the SIGINT bake") {
         return;
     }
     assert_eq!(output.status.code(), Some(1), "the error is {stderr:?}");
@@ -986,15 +952,9 @@ fn probe_reports_the_hardware_structures_when_available() {
     );
     if !status.success() {
         assert!(
-            no_device(&stderr) || stderr.contains("ray queries"),
+            skipped_for_no_device(&stderr, "the hardware probe"),
             "the hardware probe failed for another reason: {stderr}"
         );
-        let ray_query_missing = stderr.contains("ray queries");
-        assert!(
-            ray_query_missing || !gpu_required(),
-            "TANDOOR_GPU_REQUIRED=1 but the hardware probe has no device: {stderr}"
-        );
-        eprintln!("skipping the hardware probe: no adapter with ray queries");
         return;
     }
 

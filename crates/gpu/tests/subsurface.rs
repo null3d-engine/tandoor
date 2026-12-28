@@ -18,7 +18,10 @@ use tandoor_core::closure::{
 };
 use tandoor_core::raster::rasterise;
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
-use tandoor_gpu::{TraceInputs, open_device, shader_source, skip_without_adapter, trace_page};
+use tandoor_gpu::{
+    TraceInputs, open_device, open_ray_query_device, shader_source, skip_without_adapter,
+    trace_page,
+};
 use wgpu::{
     BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
     BindingType, BufferBindingType, BufferDescriptor, BufferUsages, CommandEncoderDescriptor,
@@ -1024,7 +1027,7 @@ fn the_general_closure_runs_in_a_full_gpu_bake() {
             .any(|pixel| pixel[0] > 0.0 || pixel[1] > 0.0 || pixel[2] > 0.0),
         "the general closure bounce reached the target"
     );
-    if let Ok((_adapter, device, queue)) = open_device(true) {
+    if let Some((_adapter, device, queue)) = open_ray_query_device("the general bake") {
         let scene = general_scene();
         let uploaded = tandoor_gpu::upload_scene(&device, &queue, &scene).expect("upload");
         let hardware = trace_general_bake(&device, &queue, false, Some(&uploaded));

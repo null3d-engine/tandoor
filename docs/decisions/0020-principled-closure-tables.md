@@ -7,9 +7,9 @@
 
 The CPU closure model and the GPU shader read the same Cycles 5.3.0 lookup
 tables from one contiguous float storage buffer. The table values come from the
-Blender 5.3 Cycles source (`intern/cycles/kernel/tables.h` and the generated
-tables in `kernel/tables/`), which the repository treats as Apache-2.0 with its
-notices, matching D-0002. The generator is recorded in the table comments. The
+Blender 5.3 Cycles source (`intern/cycles/kernel/tables.h` and
+`intern/cycles/scene/shader.tables`), which the repository treats as Apache-2.0
+with its notices, matching D-0002. The generator is recorded in the table comments. The
 shader reads bare `f32` values at fixed offsets built by
 `tandoor_core::closure::closure_table_values`; the Rust and WGSL constants must
 agree and a GPU test checks both the values and the offsets.

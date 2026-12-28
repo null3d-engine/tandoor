@@ -3,9 +3,9 @@
 Positioning note for replacing Blender as the light-map baker. It records the
 comparison with Bob and the case for tandoor against the other options. The
 public claim lives in the [README](../README.md) and in the docs; this note
-holds the reasoning behind it. Facts about Bob were checked on 2026-12-20 at
-Bob's `main` commit `e2f321e` and its 19 December update, with the repository
-at `main` commit `38c5000`.
+holds the reasoning behind it. Facts about Bob were checked on 2026-12-28 at
+Bob 1.3.3, `main` commit `7534cf7`, with this repository at `main` commit
+`3574fda`.
 
 ## What replacing Blender means
 
@@ -27,53 +27,62 @@ faster baker that changes the light is a different picture, not a replacement.
 ## Bob, in short
 
 [Bob](https://github.com/Bndrwe/bob) is a modeling, lighting and rendering
-engine for AI agents. It is MIT-licensed, written in Rattle, and ships as one
-1.02 MB static binary with no dependencies. It is a 64-bit Linux program; Bob's
-docs say macOS runs it through Docker and Windows through WSL, and that those
-installers have not yet been tried on a real Mac or Windows PC. It works from
-the shell and as an MCP server.
+engine for AI agents. It is MIT-licensed and written in Rattle. The Linux program
+is one static binary of 1,249,792 bytes with no dependencies. Rendering on a
+graphics card and FBX files each have their own program, `bob-gpu` and `bob-fbx`.
+Windows and macOS have native programs, which Bob calls experimental and which
+its release workflow builds and tests; WSL and Docker are the fallbacks. It works
+from the shell and as an MCP server.
 
 Main features:
 
 | Area | What Bob does |
 | --- | --- |
-| Modeling | Boxes, cylinders, spheres, tori, revolve, extrude, tubes and terrain; booleans, bevel, shell, solidify, subdivision, mirror, array and radial copies |
-| Geometry checks | Watertight, non-manifold, genus, volume, almost-touching warnings; kernel contracts proved in Rattle |
-| Rendering | CPU path tracer on all cores, BVH, Principled-style BSDF (diffuse, GGX, metal, clearcoat, sheen, subsurface scattering, rough glass, emission), procedural shaders, sky and HDRI, point, spot, area and sun lights; the 19 December update adds a Sobol sampler |
+| Modeling | Primitives, revolve, extrude, lofts, sketches, gears, threads, tubes and terrain; booleans, smooth blends, bevel, shell, solidify, subdivision, mirror, array and radial copies; rigs, fur and weather |
+| Geometry checks | Watertight, non-manifold, genus, volume, almost-touching warnings |
+| Rendering | CPU path tracer on all cores by default, with a GPU program for NVIDIA and AMD cards (AMD experimental) and Metal and OptiX builds; Principled-style BSDF (diffuse, GGX, metal, clearcoat, sheen, subsurface scattering, glass, emission), procedural shaders, sky and HDRI, point, spot, area and sun lights |
 | Look | Depth of field, bloom, lens effects, AgX and ACES tone mapping, edge-aware denoiser |
-| Output | GLB, STL, OBJ, PNG frames, GIF and Y4M animation; a Blender add-on imports Bob scenes with editable node materials |
-| Agent surface | `bob spec` one-screen language summary, MCP server, shell CLI |
+| Output | GLB, STL, OBJ, 3MF, STEP, USDZ, USDA, PLY, OFF, AMF, DAE, X3D, WRL, SVG and FBX; PNG frames, GIF and Y4M animation |
+| Agent surface | `bob spec` one-screen language summary, MCP server, shell CLI, live preview |
 
-Bob's own comparison material states its choices. At the revision first
-checked, its renderer sampled every light at every vertex with plain random
-numbers and no light tree; the 19 December update adds a scrambled Sobol
-sampler for the first dimensions and keeps random numbers deeper on the path.
-`src/render.rt` notes that single-scatter GGX loses energy, so it includes the
-Turquin multi-scatter term. It applies Cycles-style Filter Glossy roughness blur
-after diffuse bounces, clamps indirect light (default 10), and runs an
-edge-aware denoiser below 4096 samples per pixel. The project's render
-comparison says Bob is still somewhat noisier than Cycles at equal samples, and
-that the comparison measures noise only, not bias. Its speed headline, up to
-497 times faster than Blender and 220 times on average, comes from a modeling
-benchmark: start, build a part and save a GLB, at 2.89 ms versus Blender
-4.0.2's 637 ms in geometric mean, where Blender's start-up dominates. A
-separate render timing in the same comparison gave Bob 2.4 s and Cycles 8.1 s
-at 640 x 480 and 16 samples per pixel, without denoising, Blender on CPU with
-four threads and six bounces, on a loaded shared four-core machine; the 64
-sample run was stopped before it finished.
+How its renderer trades accuracy for a clean frame:
 
-The 19 December 2026 update adds translucency through subsurface scattering,
-a Sobol sampler and a Blender add-on that imports Bob scenes as editable node
-materials. The post reports up to 30% less render noise from the sampler, raw
-renders up to 36% less noisy than Cycles at equal render time, a 1.02 MB
-binary and up to 497 times faster than Blender. The Sobol commit reports 22 to
-30% lower error at equal samples with about 20% more time in a light scene.
-The same repository on 20 December, after its 0.1.7 benchmark rerun, lists a
-1.11 MB binary and 407 times faster on its 31-part modeling benchmark, so the
-headline numbers follow the build and rerun of the day. The noise comparison
-measures noise at equal render time, not bias or parity at equal samples
-against a converged reference. The add-on brings Bob scenes into Blender to
-finish by hand, which keeps Blender in the pipeline.
+- **Light selection.** It samples every light up to four. Above that it picks up
+  to six lights at the first hit and one at later hits, weighted by an estimate
+  of each light's contribution. It has no light tree.
+- **Sampling.** A scrambled Sobol sequence covers the first 24 dimensions and
+  random numbers the rest. The commit that added it reports 22 to 30 per cent
+  lower error at equal samples for about 20 per cent more time.
+- **Energy.** Metals carry the Turquin multi-scatter term, and rough glass
+  scatters repeatedly. Metals keep their energy in a white furnace. Glossy
+  non-metals and sheen create energy: a white surface of roughness 0.1 gains 2 to
+  4 per cent over a sphere and up to 36 per cent at grazing angles, and sheen
+  gains 18 per cent.
+- **Bias by default.** It clamps indirect light at 10, by one factor from the
+  largest channel, so the colour stays. It blurs roughness after diffuse bounces,
+  stores light between paths and runs an edge-aware denoiser below 4096 samples.
+  The default of six bounces makes a pale closed room darker than the full
+  solution.
+- **What a user can switch off.** `denoise=false`, `clamp=0` and a high `bounces`
+  value leave almost no bias in a matte scene. The roughness blur, a cap on path
+  weights and the straight light through glass have no switch.
+
+What it proves and checks:
+
+- **Proofs.** The geometry kernel's contracts are proved in Rattle. A
+  `bob_proved` target covers memory and arithmetic safety of the whole program.
+  The maintainer records passing proof builds; no verdict is recorded for 1.3.3,
+  and the shipped file is a separate build with proofs off.
+- **Repeatability.** Bob claims byte-equal models and CPU pictures between its
+  Linux file and its other CPU builds, at any thread count, and its release
+  workflow compares them. GPU pictures are outside the claim.
+- **Input.** Its mesh readers are tested with seeded damaged files, and each must
+  end with a clean result or a proper error.
+
+Its speed headline is up to 654 times faster than Blender and 249 times on
+average. That is a modeling benchmark: start, build a part and save a GLB, at
+2.46 ms against 613 ms in geometric mean. Blender 4.0.2's start-up dominates the
+second figure. It does not measure rendering.
 
 What to learn from Bob:
 
@@ -83,26 +92,26 @@ What to learn from Bob:
   a manual.
 - **A benchmark page that names its limits.** It states the scene, the machine,
   the settings and what the number does and does not cover.
-- **Reach.** A single binary, an MCP server and a plain CLI meet agents where
-  they work.
+- **Reach.** Checked programs for three systems, an MCP server and a plain CLI
+  meet agents where they work. tandoor is built from source.
+- **A repeatability claim that its release checks.** The comparison runs across
+  builds, not only across two runs of one binary.
 
 Where Bob is not a light-map baker:
 
-- **It writes images and meshes, not a light-map atlas.** It has no page
-  rasteriser, chart packing, manifest, direction map or linear EXR hand-off to
-  an engine. Its outputs are PNG, GIF and Y4M frames and GLB, STL and OBJ.
-- **Its look controls change the expected value.** The denoiser, clamps and
-  roughness blur are aimed at a clean frame; its comparison tracks noise, not
-  bias.
-- **Determinism is not a stated guarantee.** Nothing in the repository claims a
-  repeatable bit pattern across builds or devices.
-- **The speed figures are a different job.** Modeling a part and saving a GLB
-  is not tracing millions of rays at a page's sample count, and the 16-sample
-  preview timing is not a light-map bake. A noise win at equal render time is
-  not an accuracy or parity result.
-- **The Blender add-on keeps Blender.** Importing a Bob scene into Blender for
-  hand editing and final frames is a bridge to Blender, not a replacement for
-  its bake; tandoor writes the light map the engine loads without Blender.
+- **It writes images and meshes, not a light map.** `unwrap()` cuts a part into
+  charts and packs them into the unit square with a margin. Each part gets that
+  same square, so the charts of several parts overlap on one page. It has no
+  light-map page raster, manifest, direction map or linear EXR output.
+- **Its look controls change the expected value.** The denoiser, clamp and
+  roughness blur are aimed at a clean frame, and its comparisons with Cycles
+  measure noise, not bias.
+- **The speed figure is a different job.** Modeling a part and saving a GLB is not
+  tracing billions of rays at a page's sample count.
+- **Its bake uses Blender.** The add-on `tools/blender/bob_import.py` runs
+  without a window, restores lamp sizes, sun angles, the sky and HDRI, and with
+  `--bake` it bakes colour, roughness and normals through Blender. It does not
+  bake light. The add-on also makes Bob scenes a possible source for this baker.
 
 ## The field by what a baker must prove
 
@@ -110,7 +119,7 @@ Where Bob is not a light-map baker:
 | --- | --- | --- |
 | Blender Cycles bake | The reference: Cycles closures, light tree and sampling | Runs inside Blender; no light-map contract, manifest or provenance; bake settings live in Blender; no engine-independent hand-off |
 | Engine lightmappers (Unity, Unreal, Godot, Bakery) | A bake inside one engine | Tied to that engine's formats and pipeline; built for that engine's runtime budget; not measured here against a converged Cycles reference |
-| Agent and preview renderers (Bob and similar) | Fast images and modeling for agents | Image and mesh outputs; ray denoisers, clamps and roughness blur for a clean frame; no light-map contract |
+| Agent and preview renderers (Bob and similar) | Fast images and modeling for agents | Image and mesh outputs; denoisers, clamps and roughness blur for a clean frame; no light-map contract |
 | Research samplers | The algorithms: light trees, multiple importance sampling, multi-scatter | A sampler is not a pipeline; it carries no manifest, engine hand-off or validation program by itself |
 
 The rows for tools other than Bob describe those tools' public positioning as
@@ -133,20 +142,26 @@ The hard rules in [AGENTS.md](../AGENTS.md) shape the product:
   physics and records the difference. The [fidelity
   page](../docs/concepts/fidelity-limits.md) lists the scene features the bake
   carries today.
-- **Parity is measured, not asserted.** Exactness has a definition (rule 9): no
+- **Parity has a definition and a measurement.** Exactness is defined (rule 9): no
   systematic bias, the same encoded file through a pinned encoder, and the
-  reference frames. CPU oracles pin the closures and estimators. Bounded
-  statistics and equal-sample reference probes compare the tracer with Cycles,
-  and the analysis separates heavy firefly tails from systematic bias.
+  reference frames. On one private scene the aggregate result agrees with Cycles
+  5.3 within the reference's measured error, and that is not a pass of every bar;
+  the [implementation plan](implementation-plan.md) lists the open ones. That
+  evidence is private, so a reader cannot check it. The public tests hold the
+  parts: CPU oracles pin the closures, the light tree and the path sampler to
+  Cycles 5.3 values, and a closed room follows a separate CPU calculation of its
+  bounces.
 - **Reproducibility is designed in.** The bake is deterministic (rule 10), and
   hit ties are resolved by a rule that does not depend on how the GPU built the
-  acceleration structure. The output can be hashed and compared across runs.
+  acceleration structure. The guarantee holds for the same inputs, seed, GPU and
+  build. A different shader variant or driver can round differently, so it does
+  not cover builds, as Bob's claim for CPU pictures does.
 - **The output belongs to no engine.** Rule 8 keeps the baker engine- and
   game-agnostic: glTF in; linear EXR radiance, a direction map and a manifest
   out. The consumer's encoder builds its engine's light-map file (rule 8).
 - **The pipeline surface is the product.** A headless CLI, a versioned JSON
-  description, a manifest with hashes and provenance, and machine-readable
-  failures are built for scripted and agent-driven work.
+  description, a manifest with hashes and provenance, and named errors with exit
+  codes are built for scripted and agent-driven work.
 - **Speed comes from architecture.** Hardware ray queries, one run per lighting
   state that builds the direct light, the diffuse bounces and the direction map
   with no bake per light. The public demo records the measured speed against
@@ -154,13 +169,17 @@ The hard rules in [AGENTS.md](../AGENTS.md) shape the product:
   on the GPU and the machine load stated, in the [performance
   reference](../docs/reference/performance.md).
 - **The process is accountable.** Every change gets an adversarial review
-  (rule 2), fixes are never deferred (rule 3), and the suite carries coverage
-  floors, property tests, mutation checking and GPU tests. The parity, unit
-  and GPU tests state what the code does today.
+  (rule 2), and a known fault has to be fixed in the change that finds it
+  (rule 3). The suite carries coverage floors, property tests, mutation checking
+  and GPU tests, and CI requires the hardware ray-query tests to run.
 
 ## Sources
 
-- Bob: repository README, `kernel/README.md`, `docs/render_compare/README.md`,
-  `src/render.rt` and `LICENSE` at `main` commit `e2f321e`; checked 2026-12-20.
+- Bob: repository README, `BUILD.bazel`, `dist/`, `kernel/README.md`,
+  `docs/render_compare/README.md`, `tools/blender/README.md`,
+  `tools/gpu/README.md`, `tools/native/README.md`, `bench/`, `src/render.rt`,
+  `src/unwrap.rt`, `.github/workflows/release.yml` and `LICENSE` at `main` commit
+  `7534cf7`; checked 2026-12-28. The energy figures and the effect of the
+  switches come from renders with the shipped Linux program.
 - tandoor: `AGENTS.md`, D-0011, the performance reference, the fidelity page,
   the crates and tests in this repository.

@@ -18,6 +18,7 @@ only executes a line does not count.
 | Unit and integration tests | `cargo test --workspace` | Every push and pull request |
 | Format and lints | `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` | Every push and pull request |
 | GPU tests with an adapter required | `TANDOOR_GPU_REQUIRED=1 cargo test --workspace` | Every push and pull request, on macOS |
+| GPU tests with ray queries required | `TANDOOR_GPU_REQUIRED=1 TANDOOR_RAY_QUERY_REQUIRED=1 cargo test --workspace` | Every push and pull request, on Ubuntu with lavapipe |
 | Coverage floors | `cargo llvm-cov ...` then `scripts/check_coverage.py` | Every push and pull request |
 | Mutation score | `cargo mutants --package tandoor-core` | Monday at 03:17 UTC, or manually |
 
@@ -25,10 +26,10 @@ only executes a line does not count.
 
 CI measures line coverage with `cargo-llvm-cov` on stable Rust, on macOS with
 Metal. The job sets `TANDOOR_GPU_REQUIRED=1` so a missing adapter fails instead
-of skipping the GPU path. Coverage first ran on Ubuntu with Mesa's lavapipe
-device, but lavapipe segfaulted (signal 11) under instrumentation at the first
-device test. The Metal software path instruments cleanly, so the numbers come
-from a real adapter running the software trace path.
+of skipping the GPU path. The job runs on macOS because Mesa's lavapipe device on
+Ubuntu segfaulted (signal 11) under instrumentation at the first device test. The
+Metal software path instruments cleanly, so the numbers come from a real adapter
+running the software trace path.
 
 These are the floors:
 
@@ -73,9 +74,9 @@ for a figure that is harder to read. Use the line floors.
 - The driver-failure branches (`NoAdapter`, `NoRayQuery`, `NoStructures`) need
   a device that cannot satisfy the request. Unit tests cover the facade's error
   mapping; the branches themselves stay uncovered.
-- The hardware ray-query path runs on a macOS runner only when its adapter
-  supports ray queries. On Linux, lavapipe supplies the software path and the
-  hardware path skips.
+- The coverage job runs the hardware ray-query path only when the macOS runner's
+  adapter supports ray queries. The ray-query job on Ubuntu tests that path
+  without measuring its coverage.
 - `#[cfg(test)]` modules live in the measured files and count as covered. The
   figures are therefore a little above the whole-run numbers.
 
@@ -88,16 +89,37 @@ python3 scripts/check_coverage.py --self-test
 
 ### GPU tests
 
-A GPU test that finds no adapter prints a skip and passes, so a broken GPU path
-could hide in a green run. CI prevents that with an enforcing mode. The macOS
-job sets `TANDOOR_GPU_REQUIRED=1`; a missing adapter or a failed device creation
-is then a failure with the reason printed. `tandoor_gpu::skip_without_adapter`
-owns that rule.
+A GPU test that finds no device prints a skip and passes, so a broken GPU path
+could hide in a green run. Two variables turn such a skip into a failure that
+prints its reason:
 
-A hardware ray-query test may still skip when the runner's Metal device lacks
-ray tracing. That skip is named in the output, because the runner may have a
-working adapter without the feature. The software trace path must run, and the
-Ubuntu coverage job installs lavapipe for it.
+| Variable | What must exist |
+| --- | --- |
+| `TANDOOR_GPU_REQUIRED=1` | An adapter and a device. A hardware ray-query test may still skip. |
+| `TANDOOR_RAY_QUERY_REQUIRED=1` | An adapter with ray queries. It requires the adapter as well. |
+
+The macOS job sets the first one, because a hosted Metal device may lack ray
+tracing. The Ubuntu ray-query job sets both. It installs `mesa-vulkan-drivers`,
+whose lavapipe device runs Vulkan ray queries on the CPU, so the hardware path is
+tested without a graphics card. It tests one driver; it does not measure speed.
+
+The skip functions in `tandoor_gpu` own these rules, and
+`tandoor_gpu::open_ray_query_device` opens the device for the hardware half of a
+test or skips that half. Each skip writes a line that starts with `skipping` and
+names the test. The line goes past the test harness's capture, so it is in the CI
+log of a passing run.
+
+On Ubuntu 24.04, run the same tests with:
+
+```sh
+sudo apt-get install --no-install-recommends libvulkan1 mesa-vulkan-drivers
+TANDOOR_GPU_REQUIRED=1 TANDOOR_RAY_QUERY_REQUIRED=1 cargo test --workspace --no-fail-fast
+```
+
+A ray-query test must not depend on a ray that grazes the silhouette of a mesh.
+A watertight ray query hits a surface at an edge between two triangles that
+continue across it. Where both triangles lie on one side of the edge, a ray within
+float rounding of it may hit both or neither, on any driver.
 
 ### Run coverage locally
 

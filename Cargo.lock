@@ -1498,6 +1498,7 @@ dependencies = [
  "exr",
  "serde_json",
  "tandoor",
+ "tandoor-gpu",
 ]
 
 [[package]]

@@ -50,8 +50,8 @@ use tandoor_core::bake::{
 use tandoor_core::raster::{Rasterised, rasterise};
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_gpu::{
-    TraceInputs, UploadedScene, open_device, skip_without_adapter, trace_page,
-    trace_page_with_batch, trace_page_with_batch_unfinalized, upload_scene,
+    TraceInputs, UploadedScene, open_device, open_ray_query_device, skip_without_adapter,
+    trace_page, trace_page_with_batch, trace_page_with_batch_unfinalized, upload_scene,
 };
 
 /// Half the interior side, in metres: the cube spans -1 to 1 on every axis.
@@ -332,23 +332,18 @@ fn the_closed_box_follows_the_truncated_bounce_series() {
 
     // The hardware path needs ray queries. A runner without them still checks
     // the software path above.
-    match open_device(true) {
-        Ok((_adapter, device, queue)) => {
-            let uploaded = upload_scene(&device, &queue, &scene).expect("structures");
-            assert_series(
-                &device,
-                &queue,
-                &scene,
-                &raster,
-                false,
-                Some(&uploaded),
-                &EXPECTED,
-                TOLERANCE,
-            );
-        }
-        Err(error) => {
-            eprintln!("skipping the hardware ray-query half of the closed-box series: {error}");
-        }
+    if let Some((_adapter, device, queue)) = open_ray_query_device("the closed-box series") {
+        let uploaded = upload_scene(&device, &queue, &scene).expect("structures");
+        assert_series(
+            &device,
+            &queue,
+            &scene,
+            &raster,
+            false,
+            Some(&uploaded),
+            &EXPECTED,
+            TOLERANCE,
+        );
     }
 }
 
@@ -377,23 +372,19 @@ fn the_specular_closed_box_follows_the_total_reflectance_series() {
         &SPECULAR_EXPECTED,
         TOLERANCE,
     );
-    match open_device(true) {
-        Ok((_adapter, device, queue)) => {
-            let uploaded = upload_scene(&device, &queue, &scene).expect("structures");
-            assert_series(
-                &device,
-                &queue,
-                &scene,
-                &raster,
-                false,
-                Some(&uploaded),
-                &SPECULAR_EXPECTED,
-                TOLERANCE,
-            );
-        }
-        Err(error) => {
-            eprintln!("skipping the hardware half of the specular closed-box series: {error}");
-        }
+    if let Some((_adapter, device, queue)) = open_ray_query_device("the specular closed-box series")
+    {
+        let uploaded = upload_scene(&device, &queue, &scene).expect("structures");
+        assert_series(
+            &device,
+            &queue,
+            &scene,
+            &raster,
+            false,
+            Some(&uploaded),
+            &SPECULAR_EXPECTED,
+            TOLERANCE,
+        );
     }
 }
 
