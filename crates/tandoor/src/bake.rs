@@ -1,7 +1,6 @@
 //! One page bake: load, build, rasterise, trace and write.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::path::Path;
 use std::time::Instant;
 
 use tandoor_core::RowRange;
@@ -24,17 +23,20 @@ use tandoor_core::raster::{
 use tandoor_core::scene::Scene;
 use tandoor_gpu::{TraceInputs, TraceReport};
 
-use crate::claims::{MANIFEST_SUFFIX, ensure_unclaimed};
-use crate::diagnostics::ensure_free;
-use crate::prepare::{open_scene, page_lights, page_scene, resolve_scene};
-use crate::warning::{crossing_limit, page_warnings, row_band};
+use crate::claims::left_behind;
+use crate::diagnostics::{check_diagnostic_paths, manifest_diagnostics, stage_diagnostics};
+use crate::outputs::{
+    Owner, PlannedOutput, ensure_writable, plan_output, planned_output_paths, publish,
+};
+use crate::prepare::{load_description, open_scene, page_lights, page_scene, resolve_scene};
+use crate::warning::{crossing_limit, page_warnings, row_band, stale_output};
 use crate::{
     AdapterInfo, BakeError, BakeOptions, BakeReport, BandProgress, CancellationToken,
     DiagnosticOptions, DiagnosticsSummary, DirectionOutput, DirectionSummary,
     FootprintStatus as ReportFootprintStatus, FootprintSummary, NEAR_BLACK_RADIANCE, OutputPaths,
-    OutputTarget, PageCheck, PageSelection, PageSummary, Progress, RadianceStats, RasterProgress,
-    SceneSummary, StructureSummary, TargetFootprintSummary, TexelCounts, Timings, TraceMode,
-    TraceSummary, Warning, write_file,
+    PageCheck, PageSelection, PageSummary, Progress, RadianceStats, RasterProgress, SceneSummary,
+    StructureSummary, TargetFootprintSummary, TexelCounts, Timings, TraceMode, TraceSummary,
+    Warning, ensure_running,
 };
 
 /// Bake one page and return what it measured.
@@ -43,13 +45,14 @@ pub fn bake(
     cancel: &CancellationToken,
     mut progress: impl FnMut(Progress),
 ) -> Result<BakeReport, BakeError> {
-    if cancel.is_cancelled() {
-        return Err(BakeError::Cancelled);
-    }
+    ensure_running(cancel)?;
 
     let started = Instant::now();
     let load_started = Instant::now();
-    let description = BakeDescription::load(&options.bake).map_err(BakeError::description)?;
+    let (description, mut warnings) = load_description(&options.bake)?;
+    for warning in &warnings {
+        progress(Progress::Warning(warning.clone()));
+    }
     let page_index = select_page(&description, &options.page)?;
     let page = description.pages[page_index].clone();
     if let Some(rows) = options.rows {
@@ -102,7 +105,7 @@ pub fn bake(
         .map(|target| plan_output(target, &page, direction_size, &options.direction))
         .transpose()?;
     let histogram = options.footprint_distance.as_deref();
-    crate::diagnostics::check_diagnostic_paths(
+    check_diagnostic_paths(
         options.diagnostics.as_ref(),
         &planned_output_paths(planned.as_ref(), histogram),
     )?;
@@ -116,11 +119,11 @@ pub fn bake(
             .iter()
             .flat_map(DiagnosticOptions::paths),
     );
-    // A claimed file is refused whatever `force` says, so it is named first.
-    let mut claimable = files.clone();
-    claimable.extend(histogram);
-    ensure_unclaimed(&claimable, &page.name)?;
-    ensure_free(&files, options.force)?;
+    if let Some(histogram) = histogram {
+        // The caller replaces its own earlier table without asking.
+        ensure_writable(&[histogram], &page.name, true)?;
+    }
+    ensure_writable(&files, &page.name, options.force)?;
 
     let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
     let scene_hash = hash(&scene_path)?;
@@ -131,15 +134,13 @@ pub fn bake(
     let load_seconds = load_started.elapsed().as_secs_f64();
     let scene_summary = SceneSummary::of(&scene);
     progress(Progress::Scene(scene_summary.clone()));
-    let mut warnings = page_warnings(&source, &scene, &description, &page, &page_lights);
-    drop(source);
-    for warning in &warnings {
+    for warning in page_warnings(&source, &scene, &description, &page, &page_lights) {
         progress(Progress::Warning(warning.clone()));
+        warnings.push(warning);
     }
+    drop(source);
 
-    if cancel.is_cancelled() {
-        return Err(BakeError::Cancelled);
-    }
+    ensure_running(cancel)?;
 
     let adapters = tandoor_gpu::adapters();
     if adapters.is_empty() {
@@ -191,9 +192,7 @@ pub fn bake(
         progress(Progress::Structures(structures.clone()));
     }
 
-    if cancel.is_cancelled() {
-        return Err(BakeError::Cancelled);
-    }
+    ensure_running(cancel)?;
 
     let prepared = rasterise_page(
         &scene,
@@ -202,6 +201,7 @@ pub fn bake(
         shipped_size,
         direction_size,
         options.rows.is_some(),
+        cancel,
     )?;
     let texels = prepared.texel_counts(shipped_size);
     let islands = prepared.islands;
@@ -220,11 +220,7 @@ pub fn bake(
         seconds: raster_seconds,
     }));
 
-    if cancel.is_cancelled() {
-        return Err(BakeError::Cancelled);
-    }
-    let diagnostics =
-        crate::diagnostics::write_page_diagnostics(&raster, options.diagnostics.as_ref())?;
+    ensure_running(cancel)?;
     if !options.software && uploaded.is_none() {
         return Err(BakeError::NoStructures {
             detail: "the scene has no acceleration structures".to_owned(),
@@ -398,72 +394,96 @@ pub fn bake(
         _ => None,
     };
 
-    let mut write_seconds = 0.0;
-    let output = match &planned {
-        Some(planned) => {
-            if cancel.is_cancelled() {
-                return Err(BakeError::Cancelled);
-            }
-            let write_started = Instant::now();
-            std::fs::create_dir_all(&planned.folder).map_err(|source| BakeError::Write {
-                path: planned.folder.display().to_string(),
-                source,
-            })?;
-
-            let direction_record = match (&planned.direction_name, &direction_summary) {
-                (Some(file), Some(summary)) => Some((file.as_str(), summary)),
-                _ => None,
-            };
-            let manifest = build_manifest(ManifestInputs {
-                adapter: &adapter_info,
-                description: &description,
-                page: &page,
-                lights: &page_lights,
-                shipped_size,
-                mode,
-                samples: traced.samples,
-                scene_hash: &scene_hash,
-                bake_hash: &bake_hash,
-                load_seconds,
-                setup_seconds,
-                raster_seconds,
-                structures: structures.as_ref(),
-                raster: &raster,
-                traced: &traced,
-                footprint: &footprint,
-                audit: &audit,
-                radiance: &radiance,
-                radiance_file: &planned.radiance_name,
-                direction: direction_record,
-                diagnostics: diagnostics.as_ref(),
-                rows: options.rows,
-                warnings: &warnings,
-            })?;
-            let direction_data = match (&traced.direction, &planned.direction) {
-                (Some(pass), Some(_)) => Some((
-                    pass.directions.as_slice(),
-                    pass.width as usize,
-                    pass.height as usize,
-                )),
-                _ => None,
-            };
-            write_outputs(
-                planned,
-                &manifest,
-                &traced.radiance,
+    ensure_running(cancel)?;
+    if let Some(planned) = &planned {
+        if let Some(warning) = stale_output(&page, &left_behind(&planned.manifest, &files)?) {
+            progress(Progress::Warning(warning.clone()));
+            warnings.push(warning);
+        }
+        std::fs::create_dir_all(&planned.folder).map_err(|source| BakeError::Write {
+            path: planned.folder.display().to_string(),
+            source,
+        })?;
+    }
+    let write_started = Instant::now();
+    let owner = Owner {
+        page: &page.name,
+        force: options.force,
+    };
+    let diagnostics = publish(owner, |stage| {
+        let folder = planned.as_ref().map(|planned| planned.folder.as_path());
+        let Some(planned) = &planned else {
+            return stage_diagnostics(stage, &raster, options.diagnostics.as_ref(), folder);
+        };
+        let radiance_sha256 = stage.image("the radiance file", &planned.radiance, |path| {
+            tandoor_core::exr::write_radiance(
+                path,
                 page.width as usize,
                 page.height as usize,
-                direction_data,
-            )?;
-            write_seconds = write_started.elapsed().as_secs_f64();
-            Some(OutputPaths {
-                radiance: planned.radiance.clone(),
-                manifest: planned.manifest.clone(),
-                direction: planned.direction.clone(),
-            })
+                &traced.radiance,
+            )
+        })?;
+        let mut direction_sha256 = None;
+        if let (Some(pass), Some(file)) = (&traced.direction, &planned.direction) {
+            let hash = stage.image("the direction file", file, |path| {
+                tandoor_core::exr::write_direction(
+                    path,
+                    pass.width as usize,
+                    pass.height as usize,
+                    &pass.directions,
+                )
+            })?;
+            direction_sha256 = Some(hash);
         }
-        None => None,
-    };
+        let diagnostics = stage_diagnostics(stage, &raster, options.diagnostics.as_ref(), folder)?;
+        let direction = match (
+            &planned.direction_name,
+            &direction_summary,
+            &direction_sha256,
+        ) {
+            (Some(file), Some(summary), Some(sha256)) => {
+                Some((WrittenFile { file, sha256 }, summary))
+            }
+            _ => None,
+        };
+        let manifest = build_manifest(ManifestInputs {
+            adapter: &adapter_info,
+            description: &description,
+            page: &page,
+            lights: &page_lights,
+            shipped_size,
+            mode,
+            samples: traced.samples,
+            scene_hash: &scene_hash,
+            bake_hash: &bake_hash,
+            load_seconds,
+            setup_seconds,
+            raster_seconds,
+            structures: structures.as_ref(),
+            raster: &raster,
+            traced: &traced,
+            footprint: &footprint,
+            audit: &audit,
+            radiance: &radiance,
+            radiance_file: WrittenFile {
+                file: &planned.radiance_name,
+                sha256: &radiance_sha256,
+            },
+            direction,
+            diagnostics: diagnostics.as_ref(),
+            rows: options.rows,
+            warnings: &warnings,
+        })?;
+        let text = serde_json::to_string_pretty(&manifest).map_err(BakeError::manifest)?;
+        stage.manifest(&planned.manifest, &text)?;
+        Ok(diagnostics)
+    })?;
+    let write_seconds = write_started.elapsed().as_secs_f64();
+    let output = planned.as_ref().map(|planned| OutputPaths {
+        radiance: planned.radiance.clone(),
+        manifest: planned.manifest.clone(),
+        direction: planned.direction.clone(),
+    });
 
     let timings = Timings {
         load: load_seconds,
@@ -529,26 +549,6 @@ pub(crate) fn select_page(
         PageSelection::Index(index) => crate::page::check_index(description, *index),
         PageSelection::Name(name) => crate::page::resolve_name(description, name),
     }
-}
-
-/// The output files the collision guard sees: the planned bake files and the
-/// distance histogram the caller writes.
-fn planned_output_paths<'a>(
-    planned: Option<&'a PlannedOutput>,
-    footprint_distance: Option<&'a Path>,
-) -> Vec<(&'static str, &'a Path)> {
-    let mut paths = Vec::new();
-    if let Some(planned) = planned {
-        paths.push(("the radiance file", planned.radiance.as_path()));
-        paths.push(("the manifest", planned.manifest.as_path()));
-        if let Some(direction) = &planned.direction {
-            paths.push(("the direction file", direction.as_path()));
-        }
-    }
-    if let Some(path) = footprint_distance {
-        paths.push(("the footprint distance file", path));
-    }
-    paths
 }
 
 /// The side of the direction map that the chosen output asks for.
@@ -629,7 +629,9 @@ pub(crate) fn rasterise_page(
     shipped_size: u32,
     direction_size: Option<u32>,
     diagnostic: bool,
+    cancel: &CancellationToken,
 ) -> Result<PageRaster, BakeError> {
+    ensure_running(cancel)?;
     let islands = scene_islands(scene).map_err(BakeError::raster)?;
     let raster_started = Instant::now();
     let raster = rasterise_with_islands(scene, page, &islands).map_err(BakeError::raster)?;
@@ -638,6 +640,7 @@ pub(crate) fn rasterise_page(
     let sizes_to_audit = resolve_sampled_sizes(sampled_sizes, page, shipped_size, direction_size);
     let mut sizes = Vec::with_capacity(sizes_to_audit.len());
     for &size in &sizes_to_audit {
+        ensure_running(cancel)?;
         let margin = page.chart_margin_at(size);
         let size_audit = if size == page.width && page.width == page.height {
             audit_size(scene, &raster, size, margin)
@@ -899,6 +902,9 @@ fn footprint_summary_mode(
         return Err(BakeError::FootprintTargetBand {
             page: page.name.clone(),
             target: worst.name.clone(),
+            node: scene
+                .node_name(&scene.meshes[worst.mesh as usize])
+                .to_owned(),
             checked: worst.checked_hits,
             beyond: worst.beyond_band_hits,
             share_percent: worst.beyond_band_share * 100.0,
@@ -1037,6 +1043,7 @@ fn ensure_target_charts_are_covered(
             return Err(BakeError::MissingTargetChart {
                 page: page.name.clone(),
                 target: scene.meshes[mesh].name.clone(),
+                node: scene.node_name(&scene.meshes[mesh]).to_owned(),
             });
         }
     }
@@ -1050,6 +1057,14 @@ fn ensure_page_has_texels(page: &Page, raster: &Rasterised) -> Result<(), BakeEr
         });
     }
     Ok(())
+}
+
+/// A file of the bake, as its manifest records it.
+#[derive(Clone, Copy)]
+struct WrittenFile<'a> {
+    /// The path from the manifest's folder.
+    file: &'a str,
+    sha256: &'a str,
 }
 
 struct ManifestInputs<'a> {
@@ -1071,8 +1086,8 @@ struct ManifestInputs<'a> {
     footprint: &'a FootprintSummary,
     audit: &'a PageAudit,
     radiance: &'a RadianceStats,
-    radiance_file: &'a str,
-    direction: Option<(&'a str, &'a DirectionSummary)>,
+    radiance_file: WrittenFile<'a>,
+    direction: Option<(WrittenFile<'a>, &'a DirectionSummary)>,
     diagnostics: Option<&'a DiagnosticsSummary>,
     rows: Option<RowRange>,
     warnings: &'a [Warning],
@@ -1229,13 +1244,12 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         unit_scale: inputs.description.scene.unit_scale,
     });
     manifest.outputs.push(Output {
-        file: inputs.radiance_file.to_owned(),
+        file: inputs.radiance_file.file.to_owned(),
         kind: "radiance".to_owned(),
         light_group: None,
+        sha256: Some(inputs.radiance_file.sha256.to_owned()),
     });
-    manifest.diagnostics = inputs
-        .diagnostics
-        .map(crate::diagnostics::manifest_diagnostics);
+    manifest.diagnostics = inputs.diagnostics.map(manifest_diagnostics);
     manifest.rows = inputs.rows.map(|rows| RowBandRecord {
         start: rows.start,
         end: rows.end,
@@ -1243,9 +1257,9 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         traced_end: inputs.traced.traced_rows.1,
         diagnostic: true,
     });
-    if let Some((file, direction)) = inputs.direction {
+    if let Some((written, direction)) = inputs.direction {
         manifest.direction = Some(DirectionRecord {
-            file: file.to_owned(),
+            file: written.file.to_owned(),
             size: direction.width,
             range_cut: direction.range_cut,
             lights: direction.lights.clone(),
@@ -1258,9 +1272,10 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
             placement: inputs.page.placement,
         });
         manifest.outputs.push(Output {
-            file: file.to_owned(),
+            file: written.file.to_owned(),
             kind: "direction".to_owned(),
             light_group: None,
+            sha256: Some(written.sha256.to_owned()),
         });
         manifest
             .timings
@@ -1353,291 +1368,6 @@ fn hash(path: &Path) -> Result<String, BakeError> {
         path: path.display().to_string(),
         source,
     })
-}
-
-fn output_stem(page: &str) -> String {
-    let stem: String = page
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
-                character
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if stem.trim_matches('-').is_empty() {
-        "radiance".to_owned()
-    } else {
-        stem
-    }
-}
-
-/// The output files that a bake will write.
-struct PlannedOutput {
-    folder: PathBuf,
-    radiance: PathBuf,
-    manifest: PathBuf,
-    radiance_name: String,
-    /// The direction EXR, when the bake makes one.
-    direction: Option<PathBuf>,
-    /// The direction file's name in its folder.
-    direction_name: Option<String>,
-}
-
-impl PlannedOutput {
-    fn paths(&self) -> Vec<&Path> {
-        let mut paths = vec![self.radiance.as_path(), self.manifest.as_path()];
-        paths.extend(self.direction.as_deref());
-        paths
-    }
-}
-
-/// Plan the radiance, direction and manifest paths for a target.
-fn plan_output(
-    target: &OutputTarget,
-    page: &Page,
-    direction_size: Option<u32>,
-    direction_output: &DirectionOutput,
-) -> Result<PlannedOutput, BakeError> {
-    let (folder, radiance, radiance_name) = match target {
-        OutputTarget::Folder(folder) => {
-            let radiance_name = format!("{}.exr", output_stem(&page.name));
-            let radiance = folder.join(&radiance_name);
-            (folder.clone(), radiance, radiance_name)
-        }
-        OutputTarget::File(file) => {
-            let radiance_name = file
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| BakeError::OutputName {
-                    path: file.display().to_string(),
-                })?
-                .to_owned();
-            (output_folder(file), file.clone(), radiance_name)
-        }
-    };
-    let manifest = folder.join(format!(
-        "{}{MANIFEST_SUFFIX}",
-        radiance_stem(&radiance_name)
-    ));
-    let (direction, direction_name) = match (direction_size, direction_output) {
-        (Some(_), DirectionOutput::File(file)) => {
-            let name = file
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| BakeError::OutputName {
-                    path: file.display().to_string(),
-                })?
-                .to_owned();
-            (Some(file.clone()), Some(name))
-        }
-        (Some(_), _) => {
-            let name = format!("{}-direction.exr", radiance_stem(&radiance_name));
-            (Some(folder.join(&name)), Some(name))
-        }
-        (None, _) => (None, None),
-    };
-    Ok(PlannedOutput {
-        folder,
-        radiance,
-        manifest,
-        radiance_name,
-        direction,
-        direction_name,
-    })
-}
-
-/// The stem of a radiance file's name, without its extension.
-fn radiance_stem(radiance_name: &str) -> String {
-    Path::new(radiance_name)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .filter(|stem| !stem.is_empty())
-        .unwrap_or("radiance")
-        .to_owned()
-}
-
-/// The folder that holds an output file.
-fn output_folder(file: &Path) -> PathBuf {
-    file.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf()
-}
-
-/// A unique temporary path in the final file's folder.
-fn temporary_path(final_path: &Path) -> PathBuf {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let name = final_path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let sequence = SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed);
-    final_path.with_file_name(format!(
-        ".{name}.{}.{sequence}.tandoor-tmp",
-        std::process::id()
-    ))
-}
-
-/// Remove a temporary file and record any failure other than its absence.
-fn remove_temporary(path: &Path, problems: &mut Vec<String>) {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) => {}
-        Err(error) => problems.push(format!(
-            "could not remove the temporary {}: {error}",
-            path.display()
-        )),
-    }
-}
-
-/// Keep the original failure and add the cleanup failures to its message.
-fn with_cleanup(error: BakeError, problems: Vec<String>) -> BakeError {
-    if problems.is_empty() {
-        error
-    } else {
-        BakeError::OutputCleanup {
-            original: Box::new(error),
-            cleanup: problems.join("; "),
-        }
-    }
-}
-
-/// Write the radiance, the direction and the manifest as one set.
-///
-/// Every file is written under a temporary name in the destination folder and
-/// renamed into place, radiance first, direction next and manifest last. A
-/// failure before the renames removes the temporaries and leaves the previous
-/// files unchanged. A failure between the renames removes the remaining
-/// temporaries and reports the files that survived, so a mixed set is never
-/// reported as success. A temporary that cannot be removed is named in the
-/// returned error.
-///
-/// Unix rename replaces an existing destination atomically. A platform that
-/// refuses to rename over an existing file fails here instead of removing the
-/// old file first, so the error names the files that survived.
-fn write_outputs(
-    planned: &PlannedOutput,
-    manifest: &Manifest,
-    radiance: &[[f32; 4]],
-    width: usize,
-    height: usize,
-    direction: Option<(&[[f32; 4]], usize, usize)>,
-) -> Result<(), BakeError> {
-    let radiance_temp = temporary_path(&planned.radiance);
-    let manifest_temp = temporary_path(&planned.manifest);
-    let direction_temp = match (&planned.direction, direction) {
-        (Some(path), Some((data, direction_width, direction_height))) => Some((
-            temporary_path(path),
-            path,
-            data,
-            direction_width,
-            direction_height,
-        )),
-        _ => None,
-    };
-    let mut temps = vec![radiance_temp.as_path(), manifest_temp.as_path()];
-    if let Some((temp, ..)) = &direction_temp {
-        temps.push(temp.as_path());
-    }
-
-    if let Err(error) = tandoor_core::exr::write_radiance(&radiance_temp, width, height, radiance) {
-        let mut problems = Vec::new();
-        for temp in &temps {
-            remove_temporary(temp, &mut problems);
-        }
-        return Err(with_cleanup(BakeError::exr(error), problems));
-    }
-    if let Some((temp, _, data, direction_width, direction_height)) = &direction_temp
-        && let Err(error) =
-            tandoor_core::exr::write_direction(temp, *direction_width, *direction_height, data)
-    {
-        let mut problems = Vec::new();
-        for temp in &temps {
-            remove_temporary(temp, &mut problems);
-        }
-        return Err(with_cleanup(BakeError::exr(error), problems));
-    }
-    let manifest_json = match serde_json::to_string_pretty(manifest) {
-        Ok(json) => json,
-        Err(error) => {
-            let mut problems = Vec::new();
-            for temp in &temps {
-                remove_temporary(temp, &mut problems);
-            }
-            return Err(with_cleanup(BakeError::manifest(error), problems));
-        }
-    };
-    if let Err(error) = write_file(&manifest_temp, manifest_json) {
-        let mut problems = Vec::new();
-        for temp in &temps {
-            remove_temporary(temp, &mut problems);
-        }
-        return Err(with_cleanup(error, problems));
-    }
-    if let Err(source) = std::fs::rename(&radiance_temp, &planned.radiance) {
-        let mut problems = Vec::new();
-        for temp in &temps {
-            remove_temporary(temp, &mut problems);
-        }
-        return Err(with_cleanup(
-            BakeError::Write {
-                path: planned.radiance.display().to_string(),
-                source,
-            },
-            problems,
-        ));
-    }
-    if let Some((temp, path, ..)) = &direction_temp
-        && let Err(source) = std::fs::rename(temp, path)
-    {
-        let mut problems = Vec::new();
-        for candidate in &temps {
-            remove_temporary(candidate, &mut problems);
-        }
-        return Err(with_cleanup(
-            BakeError::OutputPartial {
-                message: format!(
-                    "the radiance file {} was written, but the direction file {} was not replaced; the previous manifest, if any, is unchanged: {source}",
-                    planned.radiance.display(),
-                    path.display()
-                ),
-            },
-            problems,
-        ));
-    }
-    if let Err(source) = std::fs::rename(&manifest_temp, &planned.manifest) {
-        let mut problems = Vec::new();
-        for temp in &temps {
-            remove_temporary(temp, &mut problems);
-        }
-        let written = match &planned.direction {
-            Some(direction) => format!(
-                "the radiance file {} and the direction file {} were written",
-                planned.radiance.display(),
-                direction.display()
-            ),
-            None => format!(
-                "the radiance file {} was written",
-                planned.radiance.display()
-            ),
-        };
-        return Err(with_cleanup(
-            BakeError::OutputPartial {
-                message: format!(
-                    "{written}, but the manifest {} was not replaced; the previous manifest, if any, is unchanged: {source}",
-                    planned.manifest.display()
-                ),
-            },
-            problems,
-        ));
-    }
-    Ok(())
 }
 
 fn radiance_stats(radiance: &[[f32; 4]]) -> RadianceStats {
@@ -2684,7 +2414,10 @@ mod report_tests {
             footprint: &footprint,
             audit: &audit,
             radiance: &stats,
-            radiance_file: "demo.exr",
+            radiance_file: WrittenFile {
+                file: "demo.exr",
+                sha256: "abc",
+            },
             direction: None,
             diagnostics,
             rows,
@@ -2710,9 +2443,15 @@ mod report_tests {
             mask: Some(mask_path.clone()),
             raster_record: Some(record_path.clone()),
         };
-        let summary = crate::diagnostics::write_page_diagnostics(&raster(), Some(&requested))
-            .expect("write the diagnostics")
-            .expect("the run asked for them");
+        let owner = Owner {
+            page: "demo",
+            force: false,
+        };
+        let summary = publish(owner, |stage| {
+            stage_diagnostics(stage, &raster(), Some(&requested), Some(&folder))
+        })
+        .expect("write the diagnostics")
+        .expect("the run asked for them");
         let value = serde_json::to_value(manifest_with(
             &description(),
             TraceMode::Hardware,
@@ -2756,41 +2495,6 @@ mod report_tests {
             "a default manifest must not name a diagnostic file"
         );
         let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[test]
-    fn the_collision_guard_sees_the_footprint_distance_file() {
-        let page = description().pages[0].clone();
-        let folder = std::env::temp_dir().join(format!(
-            "tandoor-collision-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("a clock")
-                .as_nanos()
-        ));
-        let planned = plan_output(
-            &OutputTarget::Folder(folder),
-            &page,
-            None,
-            &DirectionOutput::Description,
-        )
-        .expect("plan the output");
-        let histogram = std::env::temp_dir().join("page-footprint.txt");
-        let paths = planned_output_paths(Some(&planned), Some(histogram.as_path()));
-        assert!(
-            paths
-                .iter()
-                .any(|(role, path)| *role == "the footprint distance file" && *path == histogram),
-            "the histogram path is missing from {paths:?}"
-        );
-        let diagnostics = crate::DiagnosticOptions {
-            mask: Some(histogram.clone()),
-            raster_record: None,
-        };
-        let error = crate::diagnostics::check_diagnostic_paths(Some(&diagnostics), &paths)
-            .expect_err("the mask names the histogram");
-        assert!(error.to_string().contains("footprint distance"), "{error}");
     }
 
     #[test]
@@ -3163,7 +2867,10 @@ mod report_tests {
             footprint: &footprint,
             audit: &empty,
             radiance: &stats,
-            radiance_file: "demo.exr",
+            radiance_file: WrittenFile {
+                file: "demo.exr",
+                sha256: "abc",
+            },
             direction: None,
             diagnostics: None,
             rows: None,
@@ -3201,345 +2908,6 @@ mod report_tests {
         assert_eq!(empty.max_luminance, 0.0);
         assert_eq!(empty.non_finite_texels, 0);
         assert_eq!(empty.near_black_texels, 0);
-    }
-
-    #[test]
-    fn the_page_name_becomes_a_safe_file_stem() {
-        assert_eq!(output_stem("room"), "room");
-        assert_eq!(output_stem("wall east/1"), "wall-east-1");
-        assert_eq!(output_stem("a_b-c"), "a_b-c");
-        assert_eq!(output_stem("  "), "radiance");
-        assert_eq!(output_stem("///"), "radiance");
-    }
-
-    #[test]
-    fn a_folder_target_plans_the_page_file_and_manifest() {
-        let page = description().pages[0].clone();
-        let planned = plan_output(
-            &OutputTarget::Folder(PathBuf::from("out")),
-            &page,
-            None,
-            &DirectionOutput::Description,
-        )
-        .expect("the folder plan");
-        assert_eq!(planned.folder, PathBuf::from("out"));
-        assert_eq!(planned.radiance, PathBuf::from("out/demo.exr"));
-        assert_eq!(planned.manifest, PathBuf::from("out/demo.manifest.json"));
-        assert_eq!(planned.radiance_name, "demo.exr");
-    }
-
-    #[test]
-    fn a_file_target_keeps_the_requested_name() {
-        let page = description().pages[0].clone();
-        let planned = plan_output(
-            &OutputTarget::File(PathBuf::from("out/room.exr")),
-            &page,
-            None,
-            &DirectionOutput::Description,
-        )
-        .expect("the file plan");
-        assert_eq!(planned.folder, PathBuf::from("out"));
-        assert_eq!(planned.radiance, PathBuf::from("out/room.exr"));
-        assert_eq!(planned.manifest, PathBuf::from("out/room.manifest.json"));
-        assert_eq!(planned.radiance_name, "room.exr");
-    }
-
-    #[test]
-    fn a_file_without_a_folder_plans_the_working_folder() {
-        let page = description().pages[0].clone();
-        let planned = plan_output(
-            &OutputTarget::File(PathBuf::from("room.exr")),
-            &page,
-            None,
-            &DirectionOutput::Description,
-        )
-        .expect("the file plan");
-        assert_eq!(planned.folder, PathBuf::from("."));
-        assert_eq!(planned.manifest, PathBuf::from("./room.manifest.json"));
-    }
-
-    #[test]
-    fn existing_outputs_are_refused_without_force() {
-        let folder = temp_path("output-refusal");
-        std::fs::create_dir_all(&folder).expect("the temp folder");
-        let page = description().pages[0].clone();
-        let planned = plan_output(
-            &OutputTarget::Folder(folder.clone()),
-            &page,
-            None,
-            &DirectionOutput::Description,
-        )
-        .expect("the plan");
-        let radiance = folder.join("demo.exr");
-        let manifest = folder.join("demo.manifest.json");
-        std::fs::write(&radiance, b"keep the radiance").expect("write the radiance");
-        std::fs::write(&manifest, b"keep the manifest").expect("write the manifest");
-
-        let error = ensure_free(&planned.paths(), false).expect_err("existing outputs");
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "refusing to overwrite {}, {}",
-                radiance.display(),
-                manifest.display()
-            )
-        );
-        ensure_free(&planned.paths(), true).expect("force replaces");
-        assert_eq!(
-            std::fs::read(&radiance).expect("read the radiance"),
-            b"keep the radiance"
-        );
-        assert_eq!(
-            std::fs::read(&manifest).expect("read the manifest"),
-            b"keep the manifest"
-        );
-
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[test]
-    fn an_existing_file_target_is_refused() {
-        let folder = temp_path("file-refusal");
-        std::fs::create_dir_all(&folder).expect("the temp folder");
-        let file = folder.join("room.exr");
-        std::fs::write(&file, b"keep").expect("write the file");
-        let page = description().pages[0].clone();
-        let planned = plan_output(
-            &OutputTarget::File(file.clone()),
-            &page,
-            None,
-            &DirectionOutput::Description,
-        )
-        .expect("the plan");
-
-        let error = ensure_free(&planned.paths(), false).expect_err("an existing file");
-        assert_eq!(
-            error.to_string(),
-            format!("refusing to overwrite {}", file.display())
-        );
-
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    fn leftovers(folder: &Path) -> Vec<String> {
-        std::fs::read_dir(folder)
-            .expect("read the folder")
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains("tandoor-tmp"))
-            .collect()
-    }
-
-    #[test]
-    fn the_output_pair_is_written_without_temporaries() {
-        let folder = temp_path("pair");
-        std::fs::create_dir_all(&folder).expect("the temp folder");
-        let planned = plan_output(
-            &OutputTarget::Folder(folder.clone()),
-            &description().pages[0],
-            None,
-            &DirectionOutput::Description,
-        )
-        .expect("the plan");
-        let manifest = Manifest::new(tandoor_core::VERSION);
-
-        write_outputs(&planned, &manifest, &[[0.5, 0.25, 0.0, 1.0]; 4], 2, 2, None)
-            .expect("the pair is written");
-
-        assert!(planned.radiance.is_file(), "the radiance is written");
-        assert!(planned.manifest.is_file(), "the manifest is written");
-        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
-
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[test]
-    fn a_failed_manifest_rename_reports_the_written_radiance() {
-        let folder = temp_path("partial");
-        std::fs::create_dir_all(folder.join("demo.manifest.json")).expect("the manifest directory");
-        let planned = plan_output(
-            &OutputTarget::Folder(folder.clone()),
-            &description().pages[0],
-            None,
-            &DirectionOutput::Description,
-        )
-        .expect("the plan");
-        let manifest = Manifest::new(tandoor_core::VERSION);
-
-        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2, None)
-            .expect_err("the manifest rename fails");
-
-        assert!(matches!(error, BakeError::OutputPartial { .. }), "{error}");
-        assert!(planned.radiance.is_file(), "the radiance survived");
-        assert!(
-            folder.join("demo.manifest.json").is_dir(),
-            "the manifest path was not replaced"
-        );
-        assert!(
-            error.to_string().contains("the radiance file"),
-            "the error names what survived: {error}"
-        );
-        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
-
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    fn planned_with(folder: &Path, radiance: PathBuf, manifest: PathBuf) -> PlannedOutput {
-        PlannedOutput {
-            folder: folder.to_path_buf(),
-            radiance,
-            manifest,
-            radiance_name: "demo.exr".to_owned(),
-            direction: None,
-            direction_name: None,
-        }
-    }
-
-    fn planned_with_direction(
-        folder: &Path,
-        radiance: PathBuf,
-        manifest: PathBuf,
-        direction: PathBuf,
-    ) -> PlannedOutput {
-        PlannedOutput {
-            folder: folder.to_path_buf(),
-            radiance,
-            manifest,
-            radiance_name: "demo.exr".to_owned(),
-            direction: Some(direction),
-            direction_name: Some("demo-direction.exr".to_owned()),
-        }
-    }
-
-    #[test]
-    fn a_radiance_write_failure_leaves_no_temporaries() {
-        let folder = temp_path("radiance-write-fail");
-        std::fs::create_dir_all(&folder).expect("the temp folder");
-        let blocker = folder.join("blocker");
-        std::fs::write(&blocker, b"file").expect("write the blocker");
-        let planned = planned_with(
-            &folder,
-            blocker.join("demo.exr"),
-            folder.join("demo.manifest.json"),
-        );
-        let manifest = Manifest::new(tandoor_core::VERSION);
-
-        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2, None)
-            .expect_err("the radiance write fails");
-
-        assert!(matches!(error, BakeError::Exr { .. }), "{error}");
-        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
-
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[test]
-    fn a_manifest_write_failure_leaves_no_temporaries() {
-        let folder = temp_path("manifest-write-fail");
-        std::fs::create_dir_all(&folder).expect("the temp folder");
-        let blocker = folder.join("blocker");
-        std::fs::write(&blocker, b"file").expect("write the blocker");
-        let planned = planned_with(
-            &folder,
-            folder.join("demo.exr"),
-            blocker.join("demo.manifest.json"),
-        );
-        let manifest = Manifest::new(tandoor_core::VERSION);
-
-        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2, None)
-            .expect_err("the manifest write fails");
-
-        assert!(matches!(error, BakeError::Write { .. }), "{error}");
-        assert!(
-            !planned.radiance.exists(),
-            "no radiance file is left behind"
-        );
-        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
-
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[test]
-    fn a_radiance_rename_failure_leaves_no_temporaries() {
-        let folder = temp_path("radiance-rename-fail");
-        std::fs::create_dir_all(&folder).expect("the temp folder");
-        let planned = plan_output(
-            &OutputTarget::Folder(folder.clone()),
-            &description().pages[0],
-            None,
-            &DirectionOutput::Description,
-        )
-        .expect("the plan");
-        std::fs::create_dir_all(&planned.radiance).expect("a directory at the radiance path");
-        let manifest = Manifest::new(tandoor_core::VERSION);
-
-        let error = write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2, None)
-            .expect_err("the radiance rename fails");
-
-        assert!(matches!(error, BakeError::Write { .. }), "{error}");
-        assert!(planned.radiance.is_dir(), "the blocking directory stays");
-        assert!(!planned.manifest.exists(), "no manifest is written");
-        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
-
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[test]
-    fn a_manifest_rename_replaces_an_existing_file() {
-        let folder = temp_path("manifest-replace");
-        std::fs::create_dir_all(&folder).expect("the temp folder");
-        let planned = plan_output(
-            &OutputTarget::Folder(folder.clone()),
-            &description().pages[0],
-            None,
-            &DirectionOutput::Description,
-        )
-        .expect("the plan");
-        std::fs::write(&planned.manifest, b"old").expect("write the old manifest");
-        let manifest = Manifest::new(tandoor_core::VERSION);
-
-        write_outputs(&planned, &manifest, &[[0.0; 4]; 4], 2, 2, None)
-            .expect("the pair is written over the old manifest");
-
-        let text = std::fs::read_to_string(&planned.manifest).expect("read the manifest");
-        assert!(text.contains("\"format\""), "the manifest was replaced");
-        assert!(!text.contains("old"), "the old manifest is gone");
-        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
-
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[test]
-    fn a_cleanup_failure_is_named() {
-        let folder = temp_path("cleanup-fail");
-        std::fs::create_dir_all(&folder).expect("the temp folder");
-        let blocked = folder.join("blocked");
-        std::fs::create_dir_all(&blocked).expect("a directory at the temporary path");
-
-        let mut problems = Vec::new();
-        remove_temporary(&blocked, &mut problems);
-
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(
-            problems[0].contains("could not remove the temporary"),
-            "{problems:?}"
-        );
-
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[test]
-    fn a_cleanup_failure_keeps_the_original_error() {
-        let error = with_cleanup(BakeError::ZeroSamples, vec!["cleanup detail".to_owned()]);
-
-        assert!(matches!(error, BakeError::OutputCleanup { .. }), "{error}");
-        assert!(
-            error
-                .to_string()
-                .contains("the sample count must be above 0"),
-            "{error}"
-        );
-        assert!(error.to_string().contains("cleanup detail"), "{error}");
     }
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -3607,235 +2975,6 @@ mod report_tests {
             .insert("second".to_owned(), "second-hash".to_owned());
         let value = manifest(&description, TraceMode::Software, None, 0.0);
         assert_eq!(value.inputs["second"], "second-hash");
-    }
-    #[test]
-    fn a_folder_target_plans_the_direction_name() {
-        let page = description().pages[0].clone();
-        let planned = plan_output(
-            &OutputTarget::Folder(PathBuf::from("out")),
-            &page,
-            Some(16),
-            &DirectionOutput::Description,
-        )
-        .expect("the folder plan");
-        assert_eq!(
-            planned.direction,
-            Some(PathBuf::from("out/demo-direction.exr"))
-        );
-        assert_eq!(
-            planned.direction_name.as_deref(),
-            Some("demo-direction.exr")
-        );
-    }
-
-    #[test]
-    fn a_file_target_plans_the_direction_beside_it() {
-        let page = description().pages[0].clone();
-        let planned = plan_output(
-            &OutputTarget::File(PathBuf::from("out/room.exr")),
-            &page,
-            Some(16),
-            &DirectionOutput::Description,
-        )
-        .expect("the file plan");
-        assert_eq!(
-            planned.direction,
-            Some(PathBuf::from("out/room-direction.exr"))
-        );
-    }
-
-    #[test]
-    fn a_named_direction_path_is_kept() {
-        let page = description().pages[0].clone();
-        let planned = plan_output(
-            &OutputTarget::Folder(PathBuf::from("out")),
-            &page,
-            Some(16),
-            &DirectionOutput::File(PathBuf::from("out/custom.exr")),
-        )
-        .expect("the named plan");
-        assert_eq!(planned.direction, Some(PathBuf::from("out/custom.exr")));
-        assert_eq!(planned.direction_name.as_deref(), Some("custom.exr"));
-    }
-
-    #[test]
-    fn a_bake_without_a_direction_plans_no_direction_file() {
-        let page = description().pages[0].clone();
-        let planned = plan_output(
-            &OutputTarget::Folder(PathBuf::from("out")),
-            &page,
-            None,
-            &DirectionOutput::Description,
-        )
-        .expect("the plan");
-        assert!(planned.direction.is_none());
-        assert!(planned.direction_name.is_none());
-    }
-
-    #[test]
-    fn an_existing_direction_file_is_refused() {
-        let folder = temp_path("direction-refusal");
-        std::fs::create_dir_all(&folder).expect("the temp folder");
-        let page = description().pages[0].clone();
-        let planned = plan_output(
-            &OutputTarget::Folder(folder.clone()),
-            &page,
-            Some(16),
-            &DirectionOutput::Description,
-        )
-        .expect("the plan");
-        let direction = planned.direction.clone().expect("a direction path");
-        std::fs::write(&direction, b"keep").expect("write the direction");
-
-        let error = ensure_free(&planned.paths(), false).expect_err("an existing direction");
-        assert!(error.to_string().contains("demo-direction.exr"), "{error}");
-        assert_eq!(
-            std::fs::read(&direction).expect("read the direction"),
-            b"keep"
-        );
-
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[test]
-    fn a_direction_file_is_written_with_the_pair() {
-        let folder = temp_path("direction-pair");
-        std::fs::create_dir_all(&folder).expect("the temp folder");
-        let planned = plan_output(
-            &OutputTarget::Folder(folder.clone()),
-            &description().pages[0],
-            Some(2),
-            &DirectionOutput::Description,
-        )
-        .expect("the plan");
-        let direction_path = planned.direction.clone().expect("a direction path");
-        let manifest = Manifest::new(tandoor_core::VERSION);
-        let direction = [[0.0_f32, 1.0, 0.0, 0.0]; 4];
-
-        write_outputs(
-            &planned,
-            &manifest,
-            &[[0.5, 0.25, 0.0, 1.0]; 4],
-            2,
-            2,
-            Some((&direction, 2, 2)),
-        )
-        .expect("the set is written");
-
-        assert!(planned.radiance.is_file());
-        assert!(direction_path.is_file());
-        assert!(planned.manifest.is_file());
-        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
-
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[test]
-    fn a_direction_write_failure_leaves_no_temporaries() {
-        let folder = temp_path("direction-write-fail");
-        std::fs::create_dir_all(&folder).expect("the temp folder");
-        let blocker = folder.join("blocker");
-        std::fs::write(&blocker, b"file").expect("write the blocker");
-        let planned = planned_with_direction(
-            &folder,
-            folder.join("demo.exr"),
-            folder.join("demo.manifest.json"),
-            blocker.join("demo-direction.exr"),
-        );
-        let manifest = Manifest::new(tandoor_core::VERSION);
-        let direction = [[0.0_f32, 1.0, 0.0, 0.0]; 4];
-
-        let error = write_outputs(
-            &planned,
-            &manifest,
-            &[[0.0; 4]; 4],
-            2,
-            2,
-            Some((&direction, 2, 2)),
-        )
-        .expect_err("the direction write fails");
-
-        assert!(matches!(error, BakeError::Exr { .. }), "{error}");
-        assert!(!planned.radiance.exists(), "no radiance is left behind");
-        assert!(!planned.manifest.exists());
-        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
-
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[test]
-    fn a_direction_rename_failure_reports_the_radiance() {
-        let folder = temp_path("direction-rename-fail");
-        std::fs::create_dir_all(&folder).expect("the temp folder");
-        let planned = plan_output(
-            &OutputTarget::Folder(folder.clone()),
-            &description().pages[0],
-            Some(2),
-            &DirectionOutput::Description,
-        )
-        .expect("the plan");
-        let direction_path = planned.direction.clone().expect("a direction path");
-        std::fs::create_dir_all(&direction_path).expect("a directory at the direction path");
-        let manifest = Manifest::new(tandoor_core::VERSION);
-        let direction = [[0.0_f32, 1.0, 0.0, 0.0]; 4];
-
-        let error = write_outputs(
-            &planned,
-            &manifest,
-            &[[0.0; 4]; 4],
-            2,
-            2,
-            Some((&direction, 2, 2)),
-        )
-        .expect_err("the direction rename fails");
-
-        assert!(matches!(error, BakeError::OutputPartial { .. }), "{error}");
-        assert!(planned.radiance.is_file(), "the radiance survived");
-        assert!(!planned.manifest.exists(), "no manifest is written");
-        assert!(
-            error.to_string().contains("the direction file"),
-            "the error names the direction: {error}"
-        );
-        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
-
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[test]
-    fn a_manifest_rename_failure_reports_the_radiance_and_direction() {
-        let folder = temp_path("direction-manifest-fail");
-        std::fs::create_dir_all(&folder).expect("the temp folder");
-        let planned = plan_output(
-            &OutputTarget::Folder(folder.clone()),
-            &description().pages[0],
-            Some(2),
-            &DirectionOutput::Description,
-        )
-        .expect("the plan");
-        let direction_path = planned.direction.clone().expect("a direction path");
-        std::fs::create_dir_all(&planned.manifest).expect("a directory at the manifest path");
-        let manifest = Manifest::new(tandoor_core::VERSION);
-        let direction = [[0.0_f32, 1.0, 0.0, 0.0]; 4];
-
-        let error = write_outputs(
-            &planned,
-            &manifest,
-            &[[0.0; 4]; 4],
-            2,
-            2,
-            Some((&direction, 2, 2)),
-        )
-        .expect_err("the manifest rename fails");
-
-        assert!(matches!(error, BakeError::OutputPartial { .. }), "{error}");
-        assert!(planned.radiance.is_file(), "the radiance survived");
-        assert!(direction_path.is_file(), "the direction survived");
-        let message = error.to_string();
-        assert!(message.contains("the radiance file"), "{message}");
-        assert!(message.contains("the direction file"), "{message}");
-        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
-
-        let _ = std::fs::remove_dir_all(&folder);
     }
     #[test]
     fn the_manifest_records_the_page_texture_filter() {

@@ -1,7 +1,7 @@
 //! The machine-readable output, and the split between the two text streams.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::{Value, json};
@@ -142,13 +142,124 @@ fn a_text_error_is_printed_once_with_its_fix() {
     });
     let field = run(&["validate", &bake]);
     assert_eq!(field.code, Some(1));
-    assert_eq!(field.stderr.matches("unknown field").count(), 1);
-    assert!(field.stderr.contains("`target`"), "{}", field.stderr);
-    assert!(
-        field.stderr.contains("(did you mean targets?)"),
-        "{}",
-        field.stderr
+    assert_eq!(
+        field.stderr,
+        "error: invalid bake description: page analytic has no targets; it also holds unknown field pages[0].target (did you mean targets?)\nfix: use targets in place of target\n"
     );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn an_unknown_field_is_a_warning() {
+    let folder = temp_folder("unknown");
+    let bake = edited(&folder, |value| {
+        value["$schema"] = json!("bake-description.schema.json");
+        value["note"] = json!("kept by a pipeline");
+        value["settings"]["specularTranport"] = json!(true);
+    });
+    let text = run(&["validate", &bake]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert_eq!(
+        text.stderr,
+        "warning: unknown field note; the bake does not read it\nwarning: unknown field settings.specularTranport (did you mean specularTransport?); the bake does not read it\n"
+    );
+    for option in [None, Some("--description-only")] {
+        let mut arguments = vec!["validate", &bake];
+        arguments.extend(option);
+        let (code, value) = run_json(&arguments);
+        assert_eq!(code, Some(0), "{value}");
+        let codes: Vec<&Value> = value["warnings"]
+            .as_array()
+            .expect("the warnings")
+            .iter()
+            .map(|warning| &warning["code"])
+            .collect();
+        assert_eq!(codes, ["unknown_field", "unknown_field"], "{option:?}");
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The committed description of the site's night picture, whose generator
+/// leaves a note in it.
+#[test]
+fn the_sites_night_description_validates() {
+    let night = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../site/public/demo/site-night.bake.json")
+        .display()
+        .to_string();
+    let (code, value) = run_json(&["validate", "--description-only", &night]);
+    assert_eq!(code, Some(0), "{value}");
+    assert_eq!(value["warnings"][0]["code"], "unknown_field");
+}
+
+#[test]
+fn the_json_option_takes_a_value() {
+    let bake = fixture("analytic/analytic.bake.json");
+    for arguments in [
+        ["validate", &bake, "--json=true"],
+        ["--json=true", "validate", &bake],
+        ["--json", "validate", &bake],
+    ] {
+        let run = run(&arguments);
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""));
+        let value: Value = serde_json::from_str(&run.stdout).expect("one object");
+        assert_eq!(value["ok"], true, "{arguments:?}");
+    }
+    let text = run(&["validate", &bake, "--json=false"]);
+    assert_eq!(text.code, Some(0));
+    assert!(text.stdout.starts_with("valid: "), "{}", text.stdout);
+
+    let refused = run(&["validate", "--json=true"]);
+    assert_eq!((refused.code, refused.stderr.as_str()), (Some(2), ""));
+    let value: Value = serde_json::from_str(&refused.stdout).expect("one object");
+    assert_eq!(value["error"]["code"], "usage");
+    // After `--` the word is a file name.
+    let named = run(&["validate", "--", "--json", "extra"]);
+    assert_eq!((named.code, named.stdout.as_str()), (Some(2), ""));
+    assert!(named.stderr.contains("Usage:"), "{}", named.stderr);
+}
+
+#[test]
+fn a_broken_scene_is_an_error_object() {
+    let folder = temp_folder("broken");
+    let bake = edited(&folder, |value| {
+        value["scene"]["file"] = json!("scene.gltf")
+    });
+    let analytic = fixtures().join("analytic");
+    std::fs::copy(analytic.join("analytic.bin"), folder.join("analytic.bin")).expect("the buffer");
+    let text = std::fs::read_to_string(analytic.join("analytic.gltf")).expect("the fixture");
+    for (pointer, broken, fault) in [
+        (
+            "/accessors/4/count",
+            json!(600),
+            "the index list reaches past",
+        ),
+        (
+            "/accessors/3/count",
+            json!(1),
+            "TEXCOORD_1 has 1 value(s) for 4",
+        ),
+        (
+            "/accessors/1/count",
+            json!(1),
+            "NORMAL has 1 value(s) for 4",
+        ),
+        ("/buffers/0/uri", json!("gone.bin"), "buffer 0 (gone.bin)"),
+    ] {
+        let mut scene: Value = serde_json::from_str(&text).expect("the fixture's JSON");
+        *scene.pointer_mut(pointer).expect("the member") = broken;
+        std::fs::write(folder.join("scene.gltf"), scene.to_string()).expect("write the scene");
+        let (code, value) = run_json(&["validate", &bake]);
+        assert_eq!(code, Some(1), "{pointer}: {value}");
+        let message = value["error"]["message"].as_str().expect("a message");
+        assert!(message.contains(fault), "{pointer}: {message}");
+    }
+    let mut scene: Value = serde_json::from_str(&text).expect("the fixture's JSON");
+    scene["nodes"][0]["children"] = json!([0]);
+    std::fs::write(folder.join("scene.gltf"), scene.to_string()).expect("write the scene");
+    let (code, value) = run_json(&["validate", &bake]);
+    assert_eq!(code, Some(1), "{value}");
+    assert_eq!(value["error"]["nodes"], json!(["floor"]));
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -276,4 +387,162 @@ fn bake_and_probe_print_only_the_final_object() {
     assert_eq!(value["result"]["mode"], "software");
     assert!(Path::new(&table).is_file());
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A reader that has seen enough does not stop a bake.
+#[test]
+fn a_closed_pipe_does_not_stop_a_bake() {
+    let folder = temp_folder("pipe");
+    let scene = fixture("analytic/analytic.gltf");
+    let bake = edited(&folder, |value| value["note"] = json!("a warning"));
+    for (name, option) in [("text", None), ("json", Some("--json"))] {
+        let out = folder.join(name);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tandoor"))
+            .args(["bake", &scene, &bake, "--software", "--samples", "1"])
+            .args(option)
+            .arg("--out")
+            .arg(&out)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the bake");
+        drop(child.stdout.take());
+        drop(child.stderr.take());
+        let status = child.wait().expect("the bake");
+        if devices_are_missing() {
+            tandoor_gpu::skip_without_adapter("the closed pipe: no GPU adapter is available");
+            return;
+        }
+        assert_eq!(status.code(), Some(0), "{name}");
+        for file in ["analytic.exr", "analytic.manifest.json"] {
+            assert!(out.join(file).is_file(), "{name}: {file}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+fn devices_are_missing() -> bool {
+    run_json(&["devices"]).1["result"]
+        .as_array()
+        .is_none_or(Vec::is_empty)
+}
+
+/// A result that the disk has no room for is a failure.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_result_that_cannot_be_written_fails_the_run() {
+    let full = std::fs::File::options()
+        .write(true)
+        .open("/dev/full")
+        .expect("the full device");
+    let output = Command::new(env!("CARGO_BIN_EXE_tandoor"))
+        .args([
+            "validate",
+            "--json",
+            &fixture("analytic/analytic.bake.json"),
+        ])
+        .stdout(full)
+        .output()
+        .expect("run the command");
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        text.starts_with("error: could not write the output"),
+        "{text}"
+    );
+}
+
+/// A command that waits for its description, which a named pipe delivers.
+#[cfg(unix)]
+struct Waiting {
+    child: std::process::Child,
+    pipe: std::fs::File,
+    folder: PathBuf,
+}
+
+#[cfg(unix)]
+impl Waiting {
+    fn start(tag: &str, arguments: &[&str]) -> Self {
+        let folder = temp_folder(tag);
+        let path = folder.join("bake.json");
+        let made = Command::new("mkfifo").arg(&path).status().expect("mkfifo");
+        assert!(made.success());
+        let child = Command::new(env!("CARGO_BIN_EXE_tandoor"))
+            .arg(arguments[0])
+            .args(&arguments[1..])
+            .arg(&path)
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the command");
+        // This returns once the command reads its description, which it does
+        // after it has its Ctrl-C handler.
+        let pipe = std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("the pipe");
+        Self {
+            child,
+            pipe,
+            folder,
+        }
+    }
+
+    fn interrupt(&self) {
+        let sent = Command::new("kill")
+            .args(["-INT", &self.child.id().to_string()])
+            .status()
+            .expect("kill");
+        assert!(sent.success());
+        // The handler runs on its own thread.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+
+    /// Deliver the description, and return the exit code and the output.
+    fn finish(mut self) -> (Option<i32>, String) {
+        use std::io::Write;
+
+        let text = std::fs::read(fixtures().join("analytic/analytic.bake.json"));
+        // A command that has ended reads nothing.
+        let _ = self.pipe.write_all(&text.expect("the fixture"));
+        drop(self.pipe);
+        let output = self.child.wait_with_output().expect("the command");
+        let _ = std::fs::remove_dir_all(&self.folder);
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).expect("text"),
+        )
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_ends_a_validation_and_a_mask_with_an_error_object() {
+    let scene = fixture("analytic/analytic.gltf");
+    let folder = temp_folder("mask-interrupt");
+    let mask = folder.join("mask.bin");
+    let mask_text = mask.display().to_string();
+    let commands: [&[&str]; 2] = [&["validate"], &["mask", "--out", &mask_text, &scene]];
+    for arguments in commands {
+        let run = Waiting::start("interrupt", arguments);
+        run.interrupt();
+        let (code, text) = run.finish();
+        assert_eq!(code, Some(1), "{arguments:?}: {text}");
+        let value: Value = serde_json::from_str(&text).expect("one object");
+        assert_eq!(value["error"]["code"], "cancelled", "{arguments:?}");
+        assert_eq!(value["command"], arguments[0]);
+    }
+    assert!(!mask.exists(), "a cancelled mask writes nothing");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_ctrl_c_ends_the_program_at_once() {
+    let run = Waiting::start("second-interrupt", &["validate"]);
+    run.interrupt();
+    run.interrupt();
+    let (code, text) = run.finish();
+    assert_eq!((code, text.as_str()), (Some(130), ""));
 }

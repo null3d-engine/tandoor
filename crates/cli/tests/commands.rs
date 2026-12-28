@@ -197,6 +197,24 @@ fn probe_writes_the_footprint_distance_table() {
 }
 
 #[test]
+fn probe_keeps_another_pages_file_from_its_table() {
+    let folder = temp_folder("probe-table-owner");
+    std::fs::create_dir_all(&folder).expect("create the folder");
+    let kept = folder.join("kitchen.exr");
+    std::fs::write(&kept, b"kept").expect("the kitchen's file");
+    std::fs::write(
+        folder.join("kitchen.manifest.json"),
+        r#"{"format":"tandoor.manifest","page":{"name":"kitchen"},"outputs":[{"file":"kitchen.exr"}]}"#,
+    )
+    .expect("the kitchen's manifest");
+    let (status, _stdout, stderr) = output(probe_command().arg("--footprint-distance").arg(&kept));
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("belongs to page kitchen"), "{stderr}");
+    assert_eq!(std::fs::read(&kept).expect("the file"), b"kept");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
 fn smoke_reports_a_hit_or_skips_without_ray_queries() {
     let (status, stdout, stderr) = output(tandoor().arg("smoke"));
     if status.success() {
@@ -570,7 +588,7 @@ fn probe_stops_on_sigint_without_output() {
     }
     assert_eq!(output.status.code(), Some(1), "the error is {stderr:?}");
     assert!(
-        stderr.contains("the bake was cancelled"),
+        stderr.contains("the run was cancelled"),
         "the error is {stderr:?}"
     );
     assert!(
@@ -611,7 +629,7 @@ fn bake_stops_on_sigint_without_output() {
     }
     assert_eq!(output.status.code(), Some(1), "the error is {stderr:?}");
     assert!(
-        stderr.contains("the bake was cancelled"),
+        stderr.contains("the run was cancelled"),
         "the error is {stderr:?}"
     );
     assert!(

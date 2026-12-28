@@ -3,24 +3,61 @@
 /// The most names a message lists before it counts the rest.
 const LIST_LIMIT: usize = 8;
 
-/// The candidate closest to `name`, when one is close enough to be a typo.
+/// The shortest name that may differ from its suggestion by a letter.
 ///
-/// Letter case does not count. A name may differ by a third of its length, and
-/// always by one letter. The first of two equally close candidates wins, so
-/// the answer follows the candidates' order.
+/// Two shorter names are more often two things than one misspelt.
+const TYPO_LENGTH: usize = 4;
+
+/// The one candidate that `name` is most likely a typo of.
+///
+/// A candidate that differs only in letter case or separators is a match. Any
+/// other may differ by a third of the name's letters, and must hold the same
+/// numbers, because `wall_1` and `wall_10` are two walls. Two equally close
+/// candidates give none: the answer would be a guess.
+///
+/// A caller leaves out the candidates that the list with the name already
+/// holds.
 pub fn nearest<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    let wanted = name.to_lowercase();
-    let limit = (wanted.chars().count() / 3).max(1);
-    candidates
-        .into_iter()
-        .filter(|candidate| *candidate != name)
-        .map(|candidate| {
-            let distance = strsim::damerau_levenshtein(&wanted, &candidate.to_lowercase());
-            (distance, candidate)
-        })
-        .filter(|(distance, _)| *distance <= limit)
-        .min_by_key(|(distance, _)| *distance)
-        .map(|(_, candidate)| candidate)
+    let wanted = letters(name);
+    let length = wanted.chars().count();
+    let limit = if length < TYPO_LENGTH {
+        0
+    } else {
+        (length / 3).max(1)
+    };
+    let mut best: Option<(usize, &str)> = None;
+    let mut tied = false;
+    for candidate in candidates {
+        let other = letters(candidate);
+        let distance = strsim::damerau_levenshtein(&wanted, &other);
+        if candidate == name || distance > limit || numbers(name) != numbers(candidate) {
+            continue;
+        }
+        match best {
+            Some((closest, held)) if distance == closest => tied |= held != candidate,
+            Some((closest, _)) if distance > closest => {}
+            _ => {
+                best = Some((distance, candidate));
+                tied = false;
+            }
+        }
+    }
+    best.filter(|_| !tied).map(|(_, candidate)| candidate)
+}
+
+/// A name in lower case and without its separators.
+fn letters(name: &str) -> String {
+    name.chars()
+        .filter(|character| !matches!(character, ' ' | '_' | '-' | '.'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The runs of digits in a name.
+fn numbers(name: &str) -> Vec<&str> {
+    name.split(|character: char| !character.is_ascii_digit())
+        .filter(|run| !run.is_empty())
+        .collect()
 }
 
 /// The end of a message that names the nearest candidate, or nothing.
@@ -61,8 +98,27 @@ mod tests {
     }
 
     #[test]
-    fn a_tie_takes_the_first_candidate() {
-        assert_eq!(nearest("lamp_c", ["lamp_b", "lamp_a"]), Some("lamp_b"));
+    fn a_tie_finds_nothing() {
+        assert_eq!(nearest("lamp_c", ["lamp_b", "lamp_a"]), None);
+        assert_eq!(
+            nearest("lamp_c", ["lamp_b", "lamp_a", "lamp_C"]),
+            Some("lamp_C")
+        );
+        assert_eq!(nearest("flor", ["floor", "floor"]), Some("floor"));
+    }
+
+    #[test]
+    fn another_number_is_another_thing() {
+        assert_eq!(nearest("wall_10", ["wall_1", "wall_2"]), None);
+        assert_eq!(nearest("wal_10", ["wall_1", "wall_10"]), Some("wall_10"));
+    }
+
+    #[test]
+    fn a_short_name_matches_only_in_case_and_separators() {
+        assert_eq!(nearest("a", ["b"]), None);
+        assert_eq!(nearest("bed", ["bad"]), None);
+        assert_eq!(nearest("L-1", ["l_1"]), Some("l_1"));
+        assert_eq!(nearest("wall left", ["wall_left"]), Some("wall_left"));
     }
 
     #[test]

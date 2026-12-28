@@ -63,28 +63,52 @@ impl ErrorReport {
     }
 
     fn description(source: Option<&DescriptionError>, message: String) -> Self {
-        let code = match source {
-            Some(DescriptionError::Read { .. }) => "description_unreadable",
-            Some(DescriptionError::Parse { .. }) => "description_syntax",
-            _ => "description_invalid",
-        };
-        Self::new(code, message)
+        let report = |code| Self::new(code, message);
+        match source {
+            Some(DescriptionError::Read { .. }) => report("description_unreadable"),
+            Some(DescriptionError::Parse { misspelling, .. }) => {
+                let report = report("description_syntax");
+                match misspelling {
+                    Some(word) => report.fix(replacement(&word.nearest, &word.name)),
+                    None => report,
+                }
+            }
+            Some(DescriptionError::InvalidWithUnknown { unknown, .. }) => {
+                let mut report = report("description_invalid");
+                let mut fixes = Vec::new();
+                for field in unknown {
+                    if let Some(nearest) = &field.nearest {
+                        push_new(&mut fixes, replacement(nearest, &field.name));
+                    }
+                }
+                if !fixes.is_empty() {
+                    report.fix = Some(fixes.join("; "));
+                }
+                report
+            }
+            _ => report("description_invalid"),
+        }
     }
 
     fn scene(source: Option<&SceneError>, message: String) -> Self {
         let report = |code| Self::new(code, message.clone());
         match source {
-            Some(SceneError::Gltf { .. }) => report("scene_unreadable"),
+            Some(SceneError::Gltf { .. } | SceneError::Resource { .. }) => {
+                report("scene_unreadable")
+            }
+            Some(SceneError::Hierarchy { node, .. } | SceneError::MeshData { node, .. }) => {
+                report("scene_invalid").node(node)
+            }
             Some(SceneError::UnknownNames { names }) => Self::unknown_names(names, message),
             Some(SceneError::MissingLightUv { name, uv_set }) => {
                 report("missing_light_uv").node(name).fix(format!(
                     "add light-map coordinates to {name} as TEXCOORD_{uv_set}, or set the page's uvSet to a set it has"
                 ))
             }
-            Some(SceneError::MissingMaterialUv { mesh, name }) => report("missing_material_uv")
-                .node(mesh)
+            Some(SceneError::MissingMaterialUv { node, name, .. }) => report("missing_material_uv")
+                .node(node)
                 .material(name)
-                .fix(format!("add texture coordinates to {mesh} as TEXCOORD_0")),
+                .fix(format!("add texture coordinates to {node} as TEXCOORD_0")),
             Some(SceneError::TextureUvSet { name, nodes, .. }) => {
                 let mut report = report("material_uv_set").material(name);
                 report.nodes.clone_from(nodes);
@@ -121,10 +145,7 @@ impl ErrorReport {
         let mut fixes = Vec::new();
         for name in names {
             if let Some(nearest) = &name.nearest {
-                push_new(
-                    &mut fixes,
-                    format!("use {nearest} in place of {}", name.name),
-                );
+                push_new(&mut fixes, replacement(nearest, &name.name));
             }
         }
         if !fixes.is_empty() {
@@ -156,6 +177,10 @@ impl ErrorReport {
         }
         report.fix(fixes.join("; "))
     }
+}
+
+fn replacement(right: &str, wrong: &str) -> String {
+    format!("use {right} in place of {wrong}")
 }
 
 fn push_new<T: PartialEq>(list: &mut Vec<T>, value: T) {
@@ -203,7 +228,11 @@ impl From<&BakeError> for ErrorReport {
                 .fix("write this page to another folder or another file name"),
             BakeError::DiagnosticPathCollision { .. }
             | BakeError::OutputSymlinkChain { .. }
+            | BakeError::ReservedOutputName { .. }
             | BakeError::OutputName { .. } => report("invalid_output"),
+            BakeError::OutputLocked { .. } => {
+                report("output_locked").fix("wait for the other run to end, then run again")
+            }
             BakeError::OutputPartial { .. } => report("output_partial"),
             BakeError::OutputCleanup { original, .. } => Self {
                 message: error.to_string(),
@@ -224,9 +253,9 @@ impl From<&BakeError> for ErrorReport {
             BakeError::EmptyPage { page } => report("empty_page")
                 .page(page)
                 .fix("check the page's targets and its uvSet"),
-            BakeError::MissingTargetChart { page, target } => report("missing_chart")
+            BakeError::MissingTargetChart { page, target, node } => report("missing_chart")
                 .page(page)
-                .node(target)
+                .node(node)
                 .fix(format!("give {target} a larger chart, or bake a larger page")),
             BakeError::Audit { page, faults } => {
                 Self::audit(faults, error.to_string()).page(page)
@@ -234,9 +263,9 @@ impl From<&BakeError> for ErrorReport {
             BakeError::FootprintBand { page, .. } => {
                 report("footprint_failed").page(page).fix(FOOTPRINT_FIX)
             }
-            BakeError::FootprintTargetBand { page, target, .. } => report("footprint_failed")
+            BakeError::FootprintTargetBand { page, node, .. } => report("footprint_failed")
                 .page(page)
-                .node(target)
+                .node(node)
                 .fix(FOOTPRINT_FIX),
             BakeError::MissingFootprintDistance => report("gpu_failed"),
             BakeError::NonFiniteRadiance { page, .. } => report("non_finite_radiance").page(page),
@@ -293,7 +322,8 @@ mod tests {
             },
             Some(target) => BakeError::FootprintTargetBand {
                 page: text("hall"),
-                target: text(target),
+                target: format!("{target}-1"),
+                node: text(target),
                 checked: 100,
                 beyond: 50,
                 share_percent: 50.0,
@@ -433,7 +463,8 @@ mod tests {
             (
                 BakeError::MissingTargetChart {
                     page: page(),
-                    target: text("lamp"),
+                    target: text("lamp-1"),
+                    node: text("lamp"),
                 },
                 "missing_chart",
                 Some("lamp"),
@@ -503,6 +534,38 @@ mod tests {
     }
 
     #[test]
+    fn a_misspelt_field_that_breaks_the_description_has_a_fix() {
+        let folder = crate::test_folder("failure-fields");
+        let path = folder.join("bake.json");
+        let fix = |text: &str| {
+            std::fs::write(&path, text).expect("write the file");
+            let error = BakeDescription::load(&path).expect_err("a broken description");
+            let report = ErrorReport::from(BakeError::description(error));
+            (report.code, report.fix)
+        };
+        let page = r#""name": "hall", "width": 8, "height": 8"#;
+        let invalid = format!(
+            r#"{{"schemaVersion": 0, "scene": {{"file": "a"}}, "pages": [{{{page}, "target": ["a"]}}]}}"#
+        );
+        assert_eq!(
+            fix(&invalid),
+            (
+                "description_invalid",
+                Some(text("use targets in place of target"))
+            )
+        );
+        assert_eq!(
+            fix(r#"{"schemaVersion": 0, "scen": {"file": "a"}}"#),
+            (
+                "description_syntax",
+                Some(text("use scene in place of scen"))
+            )
+        );
+        assert_eq!(fix("{}"), ("description_syntax", None));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn a_scene_failure_names_its_nodes_and_materials() {
         use tandoor_core::scene::TextureKind;
 
@@ -519,7 +582,8 @@ mod tests {
             ),
             (
                 SceneError::MissingMaterialUv {
-                    mesh: text("floor"),
+                    mesh: text("floor-1"),
+                    node: text("floor"),
                     name: text("oak"),
                 },
                 "missing_material_uv",

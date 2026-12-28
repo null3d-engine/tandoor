@@ -12,6 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::document::{self, Misspelling, UnknownField};
 use crate::names::did_you_mean;
 
 /// The schema version this crate reads and writes.
@@ -32,10 +33,10 @@ pub const MAX_FOOTPRINT_HITS_PER_TEXEL: u64 = u32::MAX as u64;
 
 /// A bake description, as JSON beside the scene.
 ///
-/// Every object in it refuses an unknown member, so a misspelt name is a named
-/// error and never a silent default.
+/// [`BakeDescription::read`] lists the members that no object here knows, so a
+/// misspelt name is never a silent default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct BakeDescription {
     /// The document's schema version. This crate reads version 0.
     pub schema_version: u32,
@@ -66,7 +67,7 @@ pub struct BakeDescription {
 
 /// The scene file and the working unit scale.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SceneRef {
     /// The glTF file, relative to the bake description.
     pub file: String,
@@ -78,7 +79,7 @@ pub struct SceneRef {
 
 /// One light-map page.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Page {
     /// The page's name, such as `atlas` or `detail`.
     pub name: String,
@@ -95,8 +96,8 @@ pub struct Page {
     pub sampled_sizes: Vec<u32>,
     /// The chart margin required at each sampled page size, in that size's
     /// texel steps. A size not listed uses the audit's default margin; an empty
-    /// map uses the default at every size. A repeated size and an unknown page
-    /// field are refused when the description is read.
+    /// map uses the default at every size. A repeated size is refused when the
+    /// description is read.
     #[serde(default, deserialize_with = "deserialize_chart_margin_texels")]
     pub chart_margin_texels: BTreeMap<u32, f32>,
     /// The glTF node names that take light.
@@ -186,7 +187,7 @@ where
 
 /// A light, with Blender-equivalent values so a Cycles bake can be reproduced.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Light {
     /// The light's name, unique in the document.
     pub name: String,
@@ -277,7 +278,6 @@ pub fn spot_cosines(spot_size_deg: f32, spot_blend: f32) -> (f32, f32) {
 
 /// A group of lights that share a mode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LightGroup {
     /// The group's name.
     pub name: String,
@@ -352,7 +352,7 @@ impl PageLights<'_> {
 
 /// The lights that build the direction map.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct DirectionSpec {
     /// The light names that take part, in a stable order. An empty list uses
     /// the page's selected rig.
@@ -386,7 +386,7 @@ impl DirectionSpec {
 /// coating IOR/tint and normal overrides travel in this block. Every member is
 /// optional; omitted members keep the value loaded from the glTF.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MaterialOverride {
     #[serde(default)]
     pub base_color: Option<[f32; 3]>,
@@ -605,11 +605,8 @@ impl MaterialOverride {
 }
 
 /// The sampling and tracing settings, with Cycles-compatible values as defaults.
-///
-/// The object refuses an unknown member: a misspelled or snake_case setting is
-/// a named parse error, never a silent default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Settings {
     /// Samples for each texel.
     #[serde(default = "default_samples")]
@@ -726,34 +723,75 @@ pub enum BakeError {
         path: String,
         source: std::io::Error,
     },
-    #[error("could not parse {path}: {source}{hint}")]
+    #[error("could not parse {path}: {source}{}", spelling_hint(misspelling.as_ref()))]
     Parse {
         path: String,
         source: serde_json::Error,
-        /// The nearest accepted name, when the fault is a misspelt one.
-        hint: String,
+        /// The misspelt word that caused the fault, when there is one.
+        misspelling: Option<Misspelling>,
     },
     #[error("invalid bake description: {0}")]
     Invalid(String),
+    /// A description that breaks a rule and holds members that nothing reads.
+    /// One of them may be the reason.
+    #[error("{fault}; it also holds {}", join(unknown))]
+    InvalidWithUnknown {
+        fault: Box<BakeError>,
+        unknown: Vec<UnknownField>,
+    },
     #[error("page {page} selects no lights; check its lightGroups")]
     EmptyPageSelection { page: String },
 }
 
+fn spelling_hint(misspelling: Option<&Misspelling>) -> String {
+    misspelling
+        .map(|word| {
+            format!(
+                " (did you mean {} in place of {}?)",
+                word.nearest, word.name
+            )
+        })
+        .unwrap_or_default()
+}
+
+fn join(unknown: &[UnknownField]) -> String {
+    unknown
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 impl BakeDescription {
     /// Read and validate a bake description from a JSON file.
+    ///
+    /// A caller that reports to a person uses [`read`](Self::read), which also
+    /// lists the members that nothing reads.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, BakeError> {
+        Self::read(path).map(|(description, _)| description)
+    }
+
+    /// Read and validate a bake description, and list its unknown members.
+    pub fn read(path: impl AsRef<Path>) -> Result<(Self, Vec<UnknownField>), BakeError> {
         let path = path.as_ref();
         let text = fs::read_to_string(path).map_err(|source| BakeError::Read {
             path: path.display().to_string(),
             source,
         })?;
-        let value: Self = serde_json::from_str(&text).map_err(|source| BakeError::Parse {
-            path: path.display().to_string(),
-            hint: misspelling_hint(&source.to_string()),
-            source,
-        })?;
-        value.validate()?;
-        Ok(value)
+        let (value, unknown) =
+            document::parse(&text).map_err(|(source, misspelling)| BakeError::Parse {
+                path: path.display().to_string(),
+                source,
+                misspelling,
+            })?;
+        match value.validate() {
+            Ok(()) => Ok((value, unknown)),
+            Err(fault) if unknown.is_empty() => Err(fault),
+            Err(fault) => Err(BakeError::InvalidWithUnknown {
+                fault: Box::new(fault),
+                unknown,
+            }),
+        }
     }
 
     /// The declared mode of a named group, if the group exists.
@@ -868,7 +906,7 @@ impl BakeDescription {
                 problems.push(format!(
                     "page {} names group {name}, which is not declared{}",
                     page.name,
-                    self.group_hint(name)
+                    self.group_hint(name, &page.light_groups)
                 ));
             } else if !named.insert(name.as_str()) {
                 problems.push(format!("page {} names group {name} twice", page.name));
@@ -878,8 +916,15 @@ impl BakeDescription {
     }
 
     /// The declared group nearest to an undeclared name, as a message's end.
-    fn group_hint(&self, name: &str) -> String {
-        did_you_mean(name, self.groups.iter().map(|group| group.name.as_str()))
+    /// `listed` holds the names beside the undeclared one.
+    fn group_hint(&self, name: &str, listed: &[String]) -> String {
+        did_you_mean(
+            name,
+            self.groups
+                .iter()
+                .map(|group| group.name.as_str())
+                .filter(|group| !listed.iter().any(|name| name == group)),
+        )
     }
 
     /// Collect the problems in a light's group reference and mode.
@@ -895,7 +940,7 @@ impl BakeDescription {
             problems.push(format!(
                 "light {} names group {group}, which is not declared{}",
                 light.name,
-                self.group_hint(group)
+                self.group_hint(group, &[])
             ));
             return;
         };
@@ -1114,7 +1159,13 @@ impl BakeDescription {
                 } else if !names.contains(name.as_str()) {
                     problems.push(format!(
                         "direction names light {name}, which is not declared{}",
-                        did_you_mean(name, names.iter().copied())
+                        did_you_mean(
+                            name,
+                            names
+                                .iter()
+                                .copied()
+                                .filter(|known| !direction.lights.iter().any(|name| name == known))
+                        )
                     ));
                 } else if !direction_names.insert(name.as_str()) {
                     problems.push(format!("direction names light {name} twice"));
@@ -1194,21 +1245,6 @@ impl BakeDescription {
             Err(BakeError::Invalid(problems.join("; ")))
         }
     }
-}
-
-/// The nearest accepted name for the unknown field or variant that a JSON
-/// error names.
-///
-/// serde quotes the unknown name first and the accepted names after it.
-fn misspelling_hint(message: &str) -> String {
-    if !(message.starts_with("unknown field") || message.starts_with("unknown variant")) {
-        return String::new();
-    }
-    let mut quoted = message.split('`').skip(1).step_by(2);
-    let Some(name) = quoted.next() else {
-        return String::new();
-    };
-    did_you_mean(name, quoted)
 }
 
 fn one() -> f32 {
@@ -1623,21 +1659,6 @@ mod tests {
         .expect("page");
         assert_eq!(page.chart_margin_at(4096), 7.5);
         assert_eq!(page.chart_margin_at(2048), crate::raster::MARGIN_TEXELS);
-    }
-
-    #[test]
-    fn a_margin_map_rejects_a_typo_or_a_snake_case_name() {
-        let typo = serde_json::from_str::<Page>(
-            r#"{"name":"room","width":8,"height":8,"chartMarginsTexels":{"4096":7.5}}"#,
-        )
-        .expect_err("a misspelled field");
-        assert!(typo.to_string().contains("unknown field"), "{typo}");
-
-        let snake = serde_json::from_str::<Page>(
-            r#"{"name":"room","width":8,"height":8,"chart_margin_texels":{"4096":7.5}}"#,
-        )
-        .expect_err("a snake_case field");
-        assert!(snake.to_string().contains("unknown field"), "{snake}");
     }
 
     #[test]

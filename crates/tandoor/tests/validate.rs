@@ -4,10 +4,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::{Value, json};
-use tandoor::{BakeError, ErrorReport, validate, validate_description};
+use tandoor::{
+    BakeError, CancellationToken, ErrorReport, Progress, ValidationReport, validate,
+    validate_description,
+};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+}
+
+fn checked(bake: impl AsRef<Path>) -> Result<ValidationReport, BakeError> {
+    validate(bake, &CancellationToken::new(), |_| {})
 }
 
 /// The analytic scene and description after an edit of each. The guard's
@@ -44,7 +51,7 @@ impl Case {
     }
 
     fn error(&self) -> ErrorReport {
-        validate(self.bake()).expect_err("a fault").into()
+        checked(self.bake()).expect_err("a fault").into()
     }
 }
 
@@ -67,7 +74,7 @@ fn second_page(value: &mut Value, edit: impl FnOnce(&mut Value)) {
 #[test]
 fn a_sound_scene_reports_every_page() {
     let case = Case::new(unchanged, |bake| second_page(bake, |_| {}));
-    let report = validate(case.bake()).expect("a sound description");
+    let report = checked(case.bake()).expect("a sound description");
     assert_eq!((report.pages, report.lights, report.groups), (2, 1, 1));
     let audits = report.audits.expect("the audits");
     assert_eq!(audits.len(), 2);
@@ -89,7 +96,7 @@ fn a_scene_warning_is_reported_once_for_all_pages() {
         },
         |bake| second_page(bake, |_| {}),
     );
-    let report = validate(case.bake()).expect("a sound description");
+    let report = checked(case.bake()).expect("a sound description");
     let codes: Vec<&str> = report.warnings.iter().map(|warning| warning.code).collect();
     assert_eq!(codes, ["ignored_normal_texture"]);
 }
@@ -125,7 +132,10 @@ fn every_misspelt_name_is_reported_with_the_nearest_one() {
     let case = Case::new(unchanged, |bake| {
         bake["pages"][0]["blockers"] = json!(["flour"]);
         bake["materials"] = json!({ "whit": { "roughness": 0.5 } });
-        second_page(bake, |page| page["targets"] = json!(["flor"]));
+        second_page(bake, |page| {
+            page["targets"] = json!(["flor"]);
+            page["blockers"] = json!([]);
+        });
     });
     let report = case.error();
     assert_eq!(report.code, "unknown_name");
@@ -134,7 +144,8 @@ fn every_misspelt_name_is_reported_with_the_nearest_one() {
     assert_eq!(report.page, None, "the names are on two pages");
     assert_eq!(
         report.fix.as_deref(),
-        Some("use floor in place of flour; use floor in place of flor; use white in place of whit")
+        Some("use floor in place of flor; use white in place of whit"),
+        "the first page already has floor as a target"
     );
 
     let description = validate_description(case.bake()).expect("the description alone is sound");
@@ -199,14 +210,14 @@ fn a_page_without_lights_is_named() {
 
     let dark = Case::new(unchanged, |bake| bake["lights"] = json!([]));
     assert!(matches!(
-        validate(dark.bake()).expect_err("no lights"),
+        checked(dark.bake()).expect_err("no lights"),
         BakeError::NoLights
     ));
 }
 
 #[test]
 fn the_demo_reports_its_normal_maps() {
-    let report = validate(fixtures().join("demo/demo-room.bake.json")).expect("the demo is sound");
+    let report = checked(fixtures().join("demo/demo-room.bake.json")).expect("the demo is sound");
     let normal_maps: Vec<_> = report
         .warnings
         .iter()
@@ -214,4 +225,142 @@ fn the_demo_reports_its_normal_maps() {
         .collect();
     assert_eq!(normal_maps.len(), 3, "{:?}", report.warnings);
     assert!(normal_maps.iter().all(|warning| !warning.nodes.is_empty()));
+}
+
+#[test]
+fn a_misspelt_target_beside_its_own_name_has_no_fix() {
+    let case = Case::new(
+        |scene| {
+            scene["nodes"] = json!([
+                { "name": "wall_1", "mesh": 0 },
+                { "name": "a", "mesh": 0, "translation": [0.0, 1.0, 0.0] }
+            ]);
+            scene["scenes"][0]["nodes"] = json!([0, 1]);
+        },
+        |bake| bake["pages"][0]["targets"] = json!(["wall_1", "wall_10", "b"]),
+    );
+    let report = case.error();
+    assert_eq!(report.nodes, ["wall_10", "b"]);
+    assert_eq!(report.fix, None, "{}", report.message);
+    assert!(
+        !report.message.contains("did you mean"),
+        "{}",
+        report.message
+    );
+}
+
+#[test]
+fn an_unknown_field_is_a_warning_even_when_the_run_then_fails() {
+    let case = Case::new(unchanged, |bake| {
+        bake["note"] = json!("kept by a pipeline");
+        bake["settings"]["denoise"] = json!(true);
+    });
+    let codes = |report: &ValidationReport| {
+        report
+            .warnings
+            .iter()
+            .map(|warning| warning.code)
+            .collect::<Vec<_>>()
+    };
+    let expected = ["unknown_field", "ignored_denoise"];
+    assert_eq!(
+        codes(&checked(case.bake()).expect("a sound bake")),
+        expected
+    );
+    let alone = validate_description(case.bake()).expect("a sound description");
+    assert_eq!(codes(&alone), expected);
+
+    let broken = Case::new(unchanged, |bake| {
+        bake["note"] = json!("kept by a pipeline");
+        bake["pages"][0]["targets"] = json!(["roof"]);
+    });
+    let mut shown = Vec::new();
+    validate(broken.bake(), &CancellationToken::new(), |progress| {
+        if let Progress::Warning(warning) = progress {
+            shown.push(warning.code);
+        }
+    })
+    .expect_err("an unknown target");
+    assert_eq!(shown, ["unknown_field"]);
+}
+
+#[test]
+fn a_cancelled_validation_stops() {
+    let cancel = CancellationToken::new();
+    let case = Case::new(unchanged, |bake| {
+        bake["note"] = json!(1);
+        second_page(bake, |_| {});
+    });
+    // The first warning comes before the scene is read.
+    let error = validate(case.bake(), &cancel, |_| cancel.cancel()).expect_err("a cancelled run");
+    assert!(matches!(error, BakeError::Cancelled), "{error}");
+    let error = validate(case.bake(), &cancel, |_| {}).expect_err("a cancelled run");
+    assert!(matches!(error, BakeError::Cancelled), "{error}");
+}
+
+#[test]
+fn a_broken_scene_is_an_error_that_names_its_node() {
+    type Edit = fn(&mut Value);
+    let cases: [(Edit, &str, &[&str]); 5] = [
+        (
+            |scene| scene["accessors"][0]["count"] = json!(3),
+            "scene_invalid",
+            &["floor"],
+        ),
+        (
+            |scene| scene["accessors"][3]["count"] = json!(2),
+            "scene_invalid",
+            &["floor"],
+        ),
+        (
+            |scene| scene["nodes"][0]["children"] = json!([0]),
+            "scene_invalid",
+            &["floor"],
+        ),
+        (
+            |scene| scene["buffers"][0]["uri"] = json!("gone.bin"),
+            "scene_unreadable",
+            &[],
+        ),
+        (
+            |scene| {
+                let mut second = scene["meshes"][0]["primitives"][0].clone();
+                second["material"] = json!(1);
+                second["attributes"]
+                    .as_object_mut()
+                    .expect("the attributes")
+                    .remove("TEXCOORD_0");
+                scene["meshes"][0]["primitives"]
+                    .as_array_mut()
+                    .expect("the primitives")
+                    .push(second);
+                let mut cloth = scene["materials"][0].clone();
+                cloth["name"] = json!("cloth");
+                cloth["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": 0 });
+                scene["materials"]
+                    .as_array_mut()
+                    .expect("the materials")
+                    .push(cloth);
+                scene["textures"] = json!([{ "source": 0 }]);
+                scene["images"] = json!([{ "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" }]);
+            },
+            "missing_material_uv",
+            &["floor"],
+        ),
+    ];
+    for (edit, code, nodes) in cases {
+        let report = Case::new(edit, unchanged).error();
+        assert_eq!(
+            (report.code, &report.nodes[..]),
+            (
+                code,
+                &nodes
+                    .iter()
+                    .map(|node| (*node).to_owned())
+                    .collect::<Vec<_>>()[..]
+            ),
+            "{}",
+            report.message
+        );
+    }
 }

@@ -19,7 +19,9 @@ output; warnings and errors go to standard error. A warning starts with
 
 Every command takes `--json`. The run then prints one JSON object to standard
 output when it ends, and nothing to standard error. The exit code does not
-change.
+change. `--json=true` is the same option and `--json=false` turns it off.
+`--help` and `--version` print their plain text with `--json` too. A second
+Ctrl-C ends the program at once and prints no object.
 
 | Member | Value |
 | --- | --- |
@@ -68,11 +70,11 @@ The error codes are:
 | `unknown_name` | A target, blocker, no-shadow-cast entry or material is not in the scene. |
 | `unknown_page` | The description has no such page. |
 | `missing_light_uv`, `missing_material_uv`, `material_uv_set` | A node has no light-map or material coordinates, or a material reads the wrong set. |
-| `scene_invalid`, `raster_failed` | The scene has another fault that stops a bake. |
+| `scene_invalid`, `raster_failed` | The scene has another fault that stops a bake, such as an index past its vertices or a node inside itself. |
 | `no_lights`, `empty_page`, `missing_chart`, `audit_failed` | The page has no light, no texel, a target without texels, or a chart fault. |
 | `footprint_failed`, `non_finite_radiance` | The traced page failed its own check. |
 | `invalid_option`, `no_direction` | An option is out of range, or asks for a direction map that the description does not define. |
-| `output_exists`, `output_of_another_page`, `invalid_output`, `output_partial`, `write_failed` | An output exists, belongs to another page, has an unusable path, was partly written, or could not be written. |
+| `output_exists`, `output_of_another_page`, `invalid_output`, `output_locked`, `output_partial`, `write_failed` | An output exists, belongs to another page, has an unusable path, is in a folder that another run holds, was partly written, or could not be written. |
 | `no_adapter`, `no_ray_query`, `gpu_failed`, `smoke_missed` | The machine has no usable GPU path, or the GPU failed. |
 | `cancelled`, `signal_handler` | Ctrl-C stopped the run, or its handler could not be installed. |
 
@@ -96,11 +98,13 @@ a zero scale, or a value that the description replaces.
 | `ignored_skin`, `ignored_morph_weights`, `ignored_instances`, `ignored_visibility` | Skins, morph weights, `EXT_mesh_gpu_instancing` and `KHR_node_visibility`. |
 | `ignored_scene_light` | A glTF light that the description does not list. |
 | `ignored_denoise` | `settings.denoise`; there is no denoiser. |
+| `unknown_field` | A field of the bake description that has no meaning. The message names the nearest known field, because it may be misspelt. |
 
-Four more warnings describe what the bake does: `full_metal_target` names a
+Five more warnings describe what the bake does: `full_metal_target` names a
 target whose texels store zero, `ungrouped_lights` names the lights that a page
-with `lightGroups` leaves out, `row_band` marks a `--rows` run, and
-`crossing_limit` counts the rays that lost light at the [limit of 16 transparent
+with `lightGroups` leaves out, `row_band` marks a `--rows` run, `stale_output`
+names the files of the page's earlier bake that this one neither replaces nor
+deletes, and `crossing_limit` counts the rays that lost light at the [limit of 16 transparent
 crossings](concepts/fidelity-limits.md#sixteen-transparent-crossings-on-a-shadow-ray).
 
 ## `devices`
@@ -122,8 +126,8 @@ the page, light and group counts, and one line for each page.
 It makes every check that `bake` makes before it opens the device, for every
 page:
 
-- the description's fields, references and ranges. An unknown field is an error
-  that names the field and the nearest known one;
+- the description's fields, references and ranges. An unknown field is a
+  [warning](#warnings);
 - the scene file, resolved beside the description;
 - each target, blocker, no-shadow-cast entry and material name. One error lists
   every name that the scene does not hold, and suggests the nearest one;
@@ -254,7 +258,7 @@ probe's tracing options. It adds a page name and a file target:
   names the exact file.
 - `--mask <file>` writes the page's chart mask, and `--raster-record <file>`
   writes the per-texel raster record, as `probe` does. The manifest records their
-  names, byte counts, SHA-256 values and the record digest.
+  paths from its own folder, byte counts, SHA-256 values and the record digest.
 - `--rows START:END` runs a diagnostic row-band probe. `START` and `END` are
   zero-based page row indices with `END` excluded; the range must be non-empty
   and fit inside the page. The tracer runs only the fixed full-width bands that
@@ -277,7 +281,8 @@ probe's tracing options. It adds a page name and a file target:
 - `--force` replaces the page's existing files. Without it, the command refuses
   to overwrite the EXR or the manifest, and names every file it would have
   replaced. A file that another page's manifest names is refused even with
-  `--force`: two page names can share one stem, such as `a/b` and `a-b`.
+  `--force`, in any folder: two page names can share one stem, such as `a/b` and
+  `a-b`.
 
 Each trace band prints its completed percentage and the seconds since the bake
 started. The summary prints the mode, samples, diffuse bounces, the page's name,
@@ -290,21 +295,27 @@ lights, a zero sample count and an out-of-range index name their own value; the
 audit, footprint and non-finite errors name the page. The audit and footprint
 errors stop a full-page bake; in row-band diagnostic mode they are diagnostics
 and the bake exits 0. Ctrl-C cancels the token between bands. The facade checks
-the token before it writes, so a cancel before the write writes no radiance,
-direction or manifest files and exits with `the bake was cancelled`; files from
-an earlier bake stay in place. A chart mask or raster record requested in the
-same run was written before tracing and remains. A cancel that arrives while
+the token before it writes, so a cancel before the write writes no file and
+exits with `the run was cancelled`; files from an earlier bake stay in place. A
+second Ctrl-C ends the program at once. A cancel that arrives while
 the files are written cannot be undone: the command exits non-zero with a
 generic message that points to the output folder for a complete radiance and
 manifest pair and names no individual files.
 
-The two files are written to temporary names in the destination folder and
-renamed into place, radiance first and manifest last. If a write or rename
+The files, with any direction map, chart mask and raster record, are written to
+temporary names in their folders and renamed into place, radiance first and
+manifest last. The run locks each of these folders for the renames and checks
+the owner of each file again, so of two runs that write one name the later one
+is refused. The lock is a hidden file, `.tandoor.lock`, that stays in the folder.
+It ends with its run, even after a crash. It also lists the manifests in other
+folders that name files here, so do not delete it while you keep those files. An
+output path that is a symbolic link is replaced by a file. If a write or rename
 fails, the temporary files are removed and the command exits non-zero; the
 message names any file that survived. On a platform whose rename cannot replace
 an existing file, the rename fails and the old file stays; the command reports
-it, so a partial pair is never reported as success. With `--force`, a completed
-bake replaces both the radiance file and the manifest.
+it, so a partial set is never reported as success. With `--force`, a completed
+bake replaces the page's files. A run that fails its footprint check writes no
+chart mask; [`mask`](#mask-scene-bake) gives it.
 
 ## `mask <scene> <bake>`
 
@@ -343,7 +354,9 @@ line names the restriction when one applies.
 0 for success. 1 for a bad input, a failed device, a failed validation or a
 failed or refused bake or probe. The message names the file and the fault. 2 for
 a command-line usage error from the argument parser. `--json` does not change
-the exit code. Ctrl-C during a probe or a
-bake exits non-zero: a cancel before the write reports `the bake was cancelled`,
-and a cancel during the write reports the late-cancel message that points to
-the output folder.
+the exit code. Ctrl-C exits with 1: a cancel before the write reports `the run was
+cancelled`, and a cancel while a probe or a bake writes reports the late-cancel
+message that points to the output folder. A second Ctrl-C exits with 130. A
+reader that closes the output's pipe does not stop a run or change its exit code;
+an output that cannot be written for another reason, such as a full disk, exits
+with 1.
