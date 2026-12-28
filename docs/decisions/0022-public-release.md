@@ -18,18 +18,29 @@ The release uses two distribution channels:
 - **GitHub release archives.** One archive is built for each of
   `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and
   `x86_64-pc-windows-msvc`. Each archive contains the `tandoor` binary,
-  `LICENSE-APACHE`, `LICENSE-MIT`, `README.md` and `CHANGELOG.md`. A
-  `SHA256SUMS` file lists every archive.
+  `LICENSE-APACHE`, `LICENSE-MIT`, `THIRD-PARTY-NOTICES.md`, `README.md` and
+  `CHANGELOG.md`. A `SHA256SUMS` file lists every archive.
 
 There are no npm packages. The repository's only npm manifests are the private
 documentation and demo-site build.
 
 The release workflow is `.github/workflows/release.yml`. A push of a tag that
-matches `v*` builds the three archives, creates the GitHub release and publishes
-the crates. A manual dispatch is a dry run by default: it builds and checks the
-archives and checksums on the three runners and keeps them as workflow
+matches `v*` builds the three archives, publishes the crates and then creates the
+GitHub release. A manual dispatch is a dry run by default: it builds and checks
+the archives and checksums on the three runners and keeps them as workflow
 artifacts, with no release and no crate publish. A dispatch from a tag with the
 dry-run switch off publishes that tag.
+
+Nothing is published before two gates pass on the tagged commit:
+
+- **Every CI job.** The workflow calls `.github/workflows/ci.yml` on the same
+  commit: tests, lints, coverage, the encode round trip, the privacy check and
+  the documentation check.
+- **The release text.** `scripts/check_release.py` refuses a tag that differs
+  from the workspace version, a changelog without a dated entry for that version,
+  a public page that still marks a value as open, and a crate without its licence
+  files or the notices that name it. A version on crates.io cannot be replaced,
+  so an unfinished page must not reach it.
 
 ## Versioning
 
@@ -62,10 +73,11 @@ The publish order is `tandoor-core`, `tandoor-gpu`, `tandoor`, `tandoor-cli`;
 `cargo publish` waits for each package to appear in the index before the next
 one starts.
 
-If the first-publish token is not available when the tag is pushed, the release
-job still creates the GitHub release with the archives, and the crates job
-fails until the crates are published and their trusted publishers are
-configured. The archives remain the fallback channel.
+The GitHub release waits for the crates, so the two channels cannot show
+different versions. If the first-publish token is not available when the tag is
+pushed, the crates job fails and no release is created. Add the token or publish
+the crates by hand, then run the failed jobs again: the publish loop skips what
+is already there.
 
 ## Reason
 
@@ -80,8 +92,9 @@ long-lived registry credentials after the unavoidable manual first publish.
 The release preparation lands before the code head is frozen so that the
 benchmark and the release archives come from the same 0.1.0 tree. The dry run
 proves the archive layout and checksums on the three runner platforms before a
-tag exists. The tag, the GitHub release and the crates are outward-facing
-steps, so they run after the owner or lead gives the go-ahead.
+tag exists. It runs the CI jobs too, and lists what is still open in the release
+text without failing. The tag, the GitHub release and the crates are
+outward-facing steps, so they run after the owner or lead gives the go-ahead.
 
 The install page links the release archive URLs for `v0.1.0`. Verify those
 links, the checksum file and `cargo install tandoor-cli --version 0.1.0` after

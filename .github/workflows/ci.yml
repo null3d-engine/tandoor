@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The release workflow runs every job here on the tagged commit.
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   rust:
@@ -155,11 +160,17 @@ jobs:
       - name: Build the live demo
         run: npm run site:build
       - name: Prove the checks catch faults
-        run: python3 scripts/check_docs.py --self-test
-      - name: Self-test the scene and Cycles comparison scripts
+        run: |
+          python3 scripts/check_docs.py --self-test
+          python3 scripts/check_release.py --self-test
+      - name: Self-test the scene, benchmark and Cycles comparison scripts
         run: |
           python3 scripts/scenes/demo_room.py --self-test
           python3 scripts/visuals/bake_cycles.py --self-test
+          python3 scripts/visuals/quiet_gate.py --self-test
+          python3 scripts/visuals/benchmark_common.py --self-test
+          python3 scripts/visuals/benchmark_demo.py --self-test
+          python3 scripts/visuals/benchmark_chart.py --self-test
           python3 scripts/visuals/tandoor_vs_cycles.py --self-test
       - name: Check links, images and privacy
         run: python3 scripts/check_docs.py

@@ -6,8 +6,8 @@ summary: "Install the tandoor command from a release archive or cargo, and check
 
 # Install
 
-tandoor 0.1.0 is published as release archives for three platforms, four crates
-on crates.io, and the source in this repository.
+tandoor 0.1.0 comes as release archives for three platforms, four crates on
+crates.io, and the source in this repository.
 
 ## Release archives
 
@@ -21,8 +21,8 @@ Download the archive for your platform from the
 | Windows (x86_64) | [tandoor-0.1.0-x86_64-pc-windows-msvc.zip](https://github.com/null3d-engine/tandoor/releases/download/v0.1.0/tandoor-0.1.0-x86_64-pc-windows-msvc.zip) | A DirectX 12 GPU. Hardware ray queries need DirectX 12 ray tracing support. |
 
 Each archive holds a folder named after the archive. The folder contains the
-`tandoor` binary, `LICENSE-APACHE`, `LICENSE-MIT`, `README.md` and
-`CHANGELOG.md`.
+`tandoor` binary, `LICENSE-APACHE`, `LICENSE-MIT`, `THIRD-PARTY-NOTICES.md`,
+`README.md` and `CHANGELOG.md`.
 
 Unpack an archive and list the devices:
 
