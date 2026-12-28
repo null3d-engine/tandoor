@@ -23,8 +23,9 @@ command](install.md), then check the pair from the repository's root:
 ```
 
 It reads the scene, checks each page as the bake will, and prints the page, light
-and group counts. It needs no GPU. A `warning:` line names a part of the scene
-that the bake does not read; the demo's normal maps give three.
+and group counts. It needs no GPU. A `warning:` line names something that the
+light map lacks. The demo gives six: three for normal maps, which the bake does
+not read, and three for full metals, whose texels store zero.
 
 ## The commands
 

@@ -116,15 +116,16 @@ Validation rejects:
   group's mode;
 - a direction set with an undeclared or repeated light, an unknown weighting,
   or a size outside 1 to 4096;
-- a material override with an unknown field or out-of-range value;
+- a material override with an out-of-range value;
 - a sample count of zero, `diffuseBounces` or `glossyBounces` above `bounces`,
   an invalid clamp, gain or footprint setting;
 - a sample and diffuse-bounce combination whose footprint counter would
   overflow one 32-bit word (`samples * (diffuseBounces + 1) * 17` above
   `u32::MAX`).
 
-Every object in the description refuses unknown members, including misspelled or
-snake_case names. A misspelled setting is a parse error, never a silent default.
+An unknown member of any object, including a misspelled or snake_case name, is a
+warning that names it and the nearest known one, never a silent default. The
+warning is on standard error, in the JSON output and in the manifest.
 
 ### Source hashes
 
@@ -491,8 +492,8 @@ The eight-bit store keeps each level-zero texture texel at four bytes.
 
 ### Settings
 
-All settings are optional and live under `settings`. The settings object
-refuses unknown fields.
+All settings are optional and live under `settings`. An unknown field is a
+warning.
 
 | Setting | Default | Range or rule | Effect |
 | --- | --- | --- | --- |
@@ -834,10 +835,8 @@ mask or raster record is refused and named.
 Each trace band prints its row range, texel count, seconds and completed
 percentage. Ctrl-C sets a shared cancellation token. The tracer checks the
 token between bands and stops. The facade checks it before writing, so a
-cancel before the write writes no radiance, direction or manifest files,
-leaves earlier files in place and exits non-zero with `the bake was cancelled`.
-A chart mask or raster record requested in the same run was written before
-tracing and remains. A cancel that arrives while the outputs are being written
+cancel before the write writes no file, leaves earlier files in place and exits
+non-zero with `the run was cancelled`. A cancel that arrives while the outputs are being written
 cannot be undone; the command prints a generic late-cancel message that points
 to the output folder for a complete radiance and manifest pair and exits
 non-zero. It names no individual files.
@@ -947,7 +946,7 @@ With `--out <folder>`, the radiance file is named after the sanitised page
 name: ASCII letters, digits, `-` and `_` stay; every other character becomes
 `-`; a stem that is empty after trimming hyphens becomes `radiance`. Two page
 names can therefore share one stem, such as `a/b` and `a-b`; the second bake is
-refused, with or without `--force`. The manifest, `<stem>.manifest.json`, sits in
+refused, with or without `--force`, even when the two run at the same time. The manifest, `<stem>.manifest.json`, sits in
 the same folder.
 
 With `--out <path>.exr` (any letter case), that exact path is the radiance
@@ -958,10 +957,12 @@ is the default name.
 
 Without `--force`, the command refuses to overwrite any planned radiance,
 direction or manifest file that exists and names every file it would replace.
-The chart-mask and raster-record files have the same overwrite rule.
+The chart-mask and raster-record files have the same overwrite rule. A file that
+another page's manifest names is refused in every folder.
 
-The output set is written to temporary names in the destination folder and
-renamed into place, radiance first, direction next and manifest last. A failure
+The output set is written to temporary names in the destination folders and
+renamed into place under a lock on each folder, radiance first, direction next
+and manifest last. A failure
 before the renames removes the temporaries and leaves earlier files unchanged.
 A failure between renames removes the remaining temporaries and reports the
 files that survived, so a mixed set is never reported as success. A platform

@@ -26,7 +26,7 @@ Schema version 0 is a draft.
 | `audit` | The input audit's counts, density-report size and per-model densities, below. |
 | `calibration` | The radiance convention and intensity convention, below. |
 | `direction` | The direction map's record, when one was written, below. |
-| `outputs` | The files written, with each output's kind (`radiance` or `direction`). |
+| `outputs` | The files written, with each output's kind (`radiance` or `direction`) and `sha256`. An EXR with another SHA-256 is not from this bake. Each `file` in the manifest is a path from the manifest's folder: a bare name beside it, or one such as `../maps/demo-direction.exr`. |
 | `diagnostics` | Present when `--mask` or `--raster-record` wrote a chart mask or raster record, below. |
 | `rows` | Present only for a diagnostic row-band run: the requested and traced page row spans and `diagnostic: true`, below. A manifest with `rows` is not a gate product. |
 | `timings` | `load`, `setup`, `structures` (hardware only), `bvh` (software only), `raster` and `trace`, in seconds. |
@@ -226,7 +226,7 @@ When a bake writes a direction map, `direction` holds:
 
 | Member | Value |
 | --- | --- |
-| `file` | The direction EXR's name. |
+| `file` | The direction EXR's path from the manifest's folder. |
 | `size` | The map's side in texels. |
 | `rangeCut` | True when each light's range cut its effect off. |
 | `lights` | The resolved light names, in request order. |
