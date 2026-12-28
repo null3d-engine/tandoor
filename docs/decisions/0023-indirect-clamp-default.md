@@ -28,14 +28,17 @@ A clamp removes light. It trades energy for less noise, so it is a systematic
 bias, and a default must not carry one (D-0011).
 
 The measurements use the public demo room at 512 x 512, 32 samples and the
-description's bounce depths, on the page's inner non-metal texels. The reference
-is Cycles 5.3.1 with the same description.
+description's bounce depths, on the page's inner non-metal texels. tandoor ran on
+the software path with two seeds. The reference is Cycles 5.3.1 with the same
+description, three seeds at clamp 0 and two at 1.0.
 
-| Clamp 1.0 | tandoor | Cycles |
+| | tandoor | Cycles |
 | --- | ---: | ---: |
-| Change of the page mean from the program's own clamp 0 | -60.0% | -46.0% |
-| tandoor against Cycles, page mean | -26.9% | |
-| tandoor against Cycles, oak | -43.8% | |
+| Page mean at clamp 1.0, against the program's own clamp 0 | -59.6% | -46.1% |
+| Oak at clamp 1.0, against the program's own clamp 0 | -50.5% | -14.0% |
+| tandoor against Cycles at clamp 1.0, page mean | -25.7% | |
+| tandoor against Cycles at clamp 1.0, oak | -43.1% | |
+| tandoor against Cycles at clamp 0, page mean | -0.9% | |
 
 The gap comes from the receiving surface's colour. Cycles starts the path at the
 baked surface, limits a value that includes that surface's colour, and divides
@@ -54,8 +57,8 @@ different light on two surfaces that receive the same light. That is a sampling
 artefact, and the baker does not copy one.
 
 Emission that a texel sees directly is a visible light source, not a noisy
-bounce. Under a clamp of 1.0 that also covered the first leg, an emissive panel
-of strength 5 lit a floor no more than a panel of strength 1.
+bounce. If a clamp of 1.0 covered the first leg too, a white emissive panel of
+strength 5 would light a floor no more than a panel of strength 1.
 
 ## Consequence
 
