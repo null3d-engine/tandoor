@@ -34,9 +34,9 @@ description, three seeds at clamp 0 and two at 1.0.
 
 | | tandoor | Cycles |
 | --- | ---: | ---: |
-| Page mean at clamp 1.0, against the program's own clamp 0 | -59.6% | -46.1% |
+| Page mean at clamp 1.0, against the program's own clamp 0 | -59.7% | -46.1% |
 | Oak at clamp 1.0, against the program's own clamp 0 | -50.8% | -14.0% |
-| tandoor against Cycles at clamp 1.0, page mean | -25.0% | |
+| tandoor against Cycles at clamp 1.0, page mean | -25.1% | |
 | tandoor against Cycles at clamp 1.0, oak | -42.6% | |
 | tandoor against Cycles at clamp 0, page mean | +0.1% | |
 
