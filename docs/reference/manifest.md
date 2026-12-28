@@ -6,7 +6,8 @@ summary: "The JSON that records a bake's inputs, page identity, audit, calibrati
 
 # Manifest
 
-Every probe with `--out` writes `manifest.json` beside the radiance EXR. It is
+Every probe or bake with `--out` writes `<stem>.manifest.json` beside the
+radiance EXR `<stem>.exr`, so each page in a folder keeps its own record. It is
 the baker's own record; the encoder reads the EXR and the glTF, not this file.
 Schema version 0 is a draft.
 
@@ -31,7 +32,7 @@ Schema version 0 is a draft.
 | `timings` | `load`, `setup`, `structures` (hardware only), `bvh` (software only), `raster` and `trace`, in seconds. |
 | `texels` | `pageTexels`, `validTexels`, `mirroredTriangles` and `degenerateTriangles`. `backFacing` is 0 until that measurement lands. |
 | `footprint` | The secondary-hit test: the padding ring, the page and target epsilons, the checked, outside-chart and beyond-band counts and shares, the six distance bands, the chart-mask bytes and one record per target, below. |
-| `warnings` | Anything the bake wants the reader to know. |
+| `warnings` | The text of each [warning](../cli.md#warnings) that the bake printed, and a note that the bake has no denoiser and does not measure the back-facing count. |
 
 The light rig records what the page actually baked after its `lightGroups`
 filter. `groups` lists each resolved group and its mode, in declaration order; a

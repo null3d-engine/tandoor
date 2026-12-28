@@ -101,7 +101,7 @@ Validate and bake the demo scene:
   fixtures/demo/demo-room.bake.json --out out/demo
 ```
 
-The bake writes a linear EXR and `manifest.json`. [Your first
+The bake writes `demo.exr` and `demo.manifest.json`. [Your first
 bake](docs/getting-started/first-bake.md) shows the encode step for one
 consumer.
 
