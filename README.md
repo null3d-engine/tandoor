@@ -50,14 +50,13 @@ where the adapter supports them.
   That was not a pass of every accuracy bar. The run recorded two limits: a
   small difference in diffuse light that remained, and glowing materials that
   the bake lit and the reference had switched off. The code that carries light
-  past lamps and thin panes, and the default clamp, changed on 28 December, and
-  the gate has not been repeated since. The scene and its measurements are not
+  past lamps and through glass, and the default clamp, changed on 28 December,
+  and the gate has not been repeated since. The scene and its measurements are not
   public.
-- **The public demo room is about 0.9 per cent darker than Cycles.** That is the
-  page mean against Cycles 5.3.1 with the indirect clamp off, at 512 x 512 and 32
-  samples, for two seeds on the software path. It leaves out metals and chart
-  edges.
-  The cause is under investigation.
+- **The public demo room is about 0.1 per cent brighter than Cycles.** That is
+  the page mean against Cycles 5.3.1 with the indirect clamp off, at 512 x 512 and 32
+  samples, for two seeds on the software path. Three Cycles seeds spread by 0.4
+  per cent. The mean leaves out metals and chart edges.
 - **Checks you can repeat.** The public tests hold the closures, lookup tables,
   light tree and random sequence against Cycles 5.3 values, and a closed room
   against a separate CPU calculation of its bounces.

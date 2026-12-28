@@ -149,11 +149,11 @@ The hard rules in [AGENTS.md](../AGENTS.md) shape the product:
   error. That is not a pass of every bar; the [implementation
   plan](implementation-plan.md) lists the open ones. The light code has changed
   since, and the gate has not been repeated. That evidence is private, so a
-  reader cannot check it. On the public demo room the bake is about 0.9 per cent
-  darker than Cycles 5.3.1, and the cause is under investigation. The public tests hold the
-  parts: CPU oracles pin the closures, the light tree and the path sampler to
-  Cycles 5.3 values, and a closed room follows a separate CPU calculation of its
-  bounces.
+  reader cannot check it. On the public demo room the page mean is
+  about 0.1 per cent above Cycles 5.3.1 with the clamp off; three Cycles seeds
+  spread by 0.4 per cent. The public tests hold the parts: CPU oracles pin the
+  closures, the light tree and the path sampler to Cycles 5.3 values, and a
+  closed room follows a separate CPU calculation of its bounces.
 - **Reproducibility is designed in.** The bake is deterministic (rule 10), and
   hit ties are resolved by a rule that does not depend on how the GPU built the
   acceleration structure. The guarantee holds for the same inputs, seed, GPU and
