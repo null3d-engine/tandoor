@@ -51,8 +51,8 @@ the adapter supports them.
   bar: some bars are finer than the reference's own error, and some blocks of
   the page still differ. The scene and its measurements are not public.
 - **Checks you can repeat.** The public tests hold the closures, lookup tables,
-  light tree and random sequence against Cycles 5.3 values, and closed rooms
-  against their exact bounce series. `scripts/visuals/bake_cycles.py` bakes the
+  light tree and random sequence against Cycles 5.3 values, and a closed room
+  against a separate CPU calculation of its bounces. `scripts/visuals/bake_cycles.py` bakes the
   demo room in Cycles and writes its linear pixels. No parity figure for a
   public scene is published. The [fidelity
   page](docs/concepts/fidelity-limits.md) lists the scene features the bake
@@ -209,6 +209,6 @@ The night bake removes the sun and keeps all twelve lamps.
 
 ## Licence
 
-MIT OR Apache-2.0. The licence files are at the repository root. [Third-party
-notices](THIRD-PARTY-NOTICES.md) names the files that derive from Blender Cycles
+MIT OR Apache-2.0. The licence files are at the repository root. The [third-party
+notices](THIRD-PARTY-NOTICES.md) name the files that derive from Blender Cycles
 and other sources.
