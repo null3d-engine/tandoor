@@ -13,10 +13,10 @@ on:
         default: true
 
 # A tag push builds and publishes the release. Nothing is published before every
-# CI job and the check of the release text pass on the tagged commit, and the
-# GitHub release waits for the crates. A manual dispatch is a dry run
-# by default: it builds the archives and checksums on all three runners and
-# keeps them as workflow artifacts. A dispatch from a tag with dry_run set to
+# CI job and the check of the release text pass on the tagged commit, which must
+# be on main, and the GitHub release waits for the crates. A manual dispatch is a
+# dry run by default: it builds the archives and checksums on all three runners
+# and keeps them as workflow artifacts. A dispatch from a tag with dry_run set to
 # false publishes that tag.
 
 permissions:
@@ -38,6 +38,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The check compares the released commit with the history of main.
+          fetch-depth: 0
       - name: List what is open
         run: python3 scripts/check_release.py --report
       - name: Refuse an unfinished release

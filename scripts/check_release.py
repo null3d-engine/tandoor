@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Refuse a release whose tag, changelog, public pages or crates are not ready.
+"""Refuse a release whose commit, tag, changelog, pages or crates are not ready.
 
   python3 scripts/check_release.py --tag v0.1.0   # refuse to release this tag
   python3 scripts/check_release.py --report       # list what is open, exit 0
   python3 scripts/check_release.py --self-test
 
 A version on crates.io cannot be replaced, so the release workflow runs this
-check on the tagged commit before it publishes. It needs Python's standard
-library only.
+check on the tagged commit before it publishes. The checkout must hold the
+history of origin/main, because a release comes from main only. The check needs
+git and Python's standard library.
 """
 
 from __future__ import annotations
 
 import argparse
 import re
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -37,6 +39,21 @@ def tag_faults(root: Path, tag: str) -> list[str]:
     if tag != f"v{version}":
         return [f"the tag {tag} is not v{version}, the workspace version"]
     return []
+
+
+def history_faults(root: Path) -> list[str]:
+    """The released commit must be part of main."""
+    result = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main"],
+        cwd=root,
+        check=False,
+        capture_output=True,
+    )
+    if result.returncode == 0:
+        return []
+    if result.returncode == 1:
+        return ["the commit is not on origin/main"]
+    return ["cannot compare the commit with origin/main"]
 
 
 def changelog_faults(root: Path) -> list[str]:
@@ -95,7 +112,32 @@ def crate_faults(root: Path) -> list[str]:
 
 def release_faults(root: Path, tag: str | None) -> list[str]:
     faults = [] if tag is None else tag_faults(root, tag)
-    return faults + changelog_faults(root) + open_marks(root) + crate_faults(root)
+    return [
+        *faults,
+        *history_faults(root),
+        *changelog_faults(root),
+        *open_marks(root),
+        *crate_faults(root),
+    ]
+
+
+def git(root: Path, *args: str) -> None:
+    """Run git in a test repository with an identity of its own."""
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
 
 
 def write_ready_tree(root: Path) -> None:
@@ -135,6 +177,20 @@ def self_test() -> None:
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         write_ready_tree(root)
+        git(root, "init", "-q")
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", "ready")
+        faults = release_faults(root, "v1.2.3")
+        assert faults == ["cannot compare the commit with origin/main"], faults
+        git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+        assert release_faults(root, "v1.2.3") == []
+        git(root, "checkout", "-q", "-b", "side")
+        git(root, "commit", "-q", "--allow-empty", "-m", "side work")
+        faults = release_faults(root, "v1.2.3")
+        assert faults == ["the commit is not on origin/main"], faults
+        # main moves on, and the released commit stays in its history.
+        git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(root, "checkout", "-q", "HEAD~1")
         assert release_faults(root, "v1.2.3") == []
         assert release_faults(root, "v1.2.4") == [
             "the tag v1.2.4 is not v1.2.3, the workspace version"

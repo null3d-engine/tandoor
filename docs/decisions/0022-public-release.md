@@ -36,11 +36,12 @@ Nothing is published before two gates pass on the tagged commit:
 - **Every CI job.** The workflow calls `.github/workflows/ci.yml` on the same
   commit: tests, lints, coverage, the encode round trip, the privacy check and
   the documentation check.
-- **The release text.** `scripts/check_release.py` refuses a tag that differs
-  from the workspace version, a changelog without a dated entry for that version,
-  a public page that still marks a value as open, and a crate without its licence
-  files or the notices that name it. A version on crates.io cannot be replaced,
-  so an unfinished page must not reach it.
+- **The release text.** `scripts/check_release.py` refuses a commit that is not
+  part of `main`, a tag that differs from the workspace version, a changelog
+  without a dated entry for that version, a public page that still marks a value
+  as open, and a crate without its licence files or the notices that name it. A
+  version on crates.io cannot be replaced, so an unfinished page or a commit
+  outside `main` must not reach it.
 
 ## Versioning
 
