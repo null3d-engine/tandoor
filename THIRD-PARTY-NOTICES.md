@@ -18,23 +18,26 @@ no NOTICE file.
 | File here | What it derives from in Cycles | Notice there |
 | --- | --- | --- |
 | `crates/core/src/closure_tables.rs` | `scene/shader.tables` (GGX, glass and sheen tables), the thin-film table of the shader manager, and the CIE and D65 tables of `kernel/tables.h` | Apache-2.0, Blender Foundation |
-| `crates/core/src/closure/mod.rs`, `principled.rs` | `kernel/svm/closure.h`, `kernel/closure/bsdf.h`, `kernel/util/lookup_table.h` | Apache-2.0, 2011-2022 Blender Foundation |
-| `crates/core/src/closure/fresnel.rs` | `kernel/closure/bsdf_util.h` | BSD-3-Clause, notice A |
-| | `kernel/util/colorspace.h` | Apache-2.0, 2011-2022 Blender Foundation |
+| `crates/core/src/closure/mod.rs`, `principled.rs` | `kernel/svm/closure.h`, `kernel/closure/bsdf.h`, `kernel/integrator/surface_shader.h`, `kernel/util/lookup_table.h` | Apache-2.0, 2011-2022 Blender Foundation |
+| | `kernel/closure/bsdf_transparent.h`, `emissive.h` | BSD-3-Clause, notice A |
+| `crates/core/src/closure/fresnel.rs` | `kernel/closure/bsdf_util.h`, `bsdf_microfacet.h` | BSD-3-Clause, notice A |
+| | `kernel/util/colorspace.h`, `kernel/integrator/path_state.h` | Apache-2.0, 2011-2022 Blender Foundation |
 | `crates/core/src/closure/lobes.rs` | `kernel/closure/bsdf_microfacet.h`, `bsdf_diffuse.h` | BSD-3-Clause, notice A |
 | | `kernel/closure/bsdf_oren_nayar.h`, `bsdf_sheen.h`, `bssrdf.h` | Apache-2.0, 2011-2022 Blender Foundation |
 | `crates/core/src/closure/math.rs` | `kernel/sample/mapping.h`, `kernel/closure/bsdf_util.h` | BSD-3-Clause, notice A |
 | | `util/math_float3.h`, `util/math_base.h` | Apache-2.0, 2011-2022 Blender Foundation; `math_float3.h` also 2011-2013 Intel Corporation |
-| `crates/core/src/closure/subsurface.rs` | `kernel/integrator/subsurface.h`, `subsurface_random_walk.h`, `subsurface_disk.h`, `kernel/closure/bssrdf.h`, `volume_henyey_greenstein.h` | Apache-2.0, 2011-2024 Blender Foundation |
+| `crates/core/src/closure/subsurface.rs` | `kernel/integrator/subsurface.h`, `subsurface_random_walk.h`, `subsurface_disk.h`, `kernel/closure/bssrdf.h`, `volume.h`, `volume_util.h`, `volume_henyey_greenstein.h` | Apache-2.0, 2011-2024 Blender Foundation |
 | `crates/core/src/closure/tests.rs` | The same closure headers, restated as test oracles | As above |
-| `crates/core/src/light_tree.rs` | `scene/light_tree.cpp`, `kernel/light/tree.h` | Apache-2.0, 2011-2022 Blender Foundation |
-| `crates/core/src/light.rs` | `kernel/light/point.h`, `spot.h`, `area.h`, `kernel/film/light_passes.h` | Apache-2.0, 2011-2022 Blender Foundation |
+| `crates/core/src/light_tree.rs` | `scene/light_tree.cpp`, `kernel/light/tree.h`, `util/math_base.h` | Apache-2.0, 2011-2022 Blender Foundation |
+| `crates/core/src/light.rs` | `kernel/light/point.h`, `spot.h`, `area.h`, `kernel/film/light_passes.h`, `util/math_base.h` | Apache-2.0, 2011-2022 Blender Foundation |
 | | `kernel/sample/mapping.h`, `kernel/sample/mis.h` | BSD-3-Clause, notice A |
-| `crates/core/src/path_rng.rs` | `kernel/sample/pattern.h`, `sobol_burley.h`, `util.h`, `kernel/tables.h` (Sobol-Burley vectors), `util/hash.h` | Apache-2.0, 2011-2022 Blender Foundation |
-| `crates/core/src/differential.rs` | `kernel/util/differential.h` | Apache-2.0, 2011-2022 Blender Foundation |
+| `crates/core/src/path_rng.rs` | `kernel/sample/pattern.h`, `sobol_burley.h`, `util.h`, `kernel/tables.h` (Sobol-Burley vectors), `kernel/integrator/init_from_bake.h`, `util/hash.h`, `util/math_base.h` | Apache-2.0, 2011-2022 Blender Foundation |
+| `crates/core/src/differential.rs` | `kernel/util/differential.h`, `util/math_float3.h` | Apache-2.0, 2011-2022 Blender Foundation; `math_float3.h` also 2011-2013 Intel Corporation |
 | `crates/core/src/texture.rs` | `kernel/util/image_2d.h` (mip level selection) | Apache-2.0, 2011-2026 Blender Foundation |
-| `crates/gpu/src/trace.wgsl` | Every source above, and `kernel/light/sample.h`, `kernel/bvh/util.h`, `kernel/geom/triangle_intersect.h`, `util/math_intersect.h` | As above; the four added files are Apache-2.0, 2011-2022 Blender Foundation (`triangle_intersect.h`: 2014-2022) |
-| `scripts/closed_box_reference.py` | `scene/shader.tables` rows and the closure headers | As above |
+| `crates/gpu/src/trace.wgsl` | Every source above, and `kernel/integrator/shade_surface.h`, `kernel/light/sample.h`, `kernel/bvh/util.h`, `kernel/geom/triangle_intersect.h`, `util/math_intersect.h` | As above; the five added files are Apache-2.0, 2011-2022 Blender Foundation (`triangle_intersect.h`: 2014-2022) |
+| `crates/gpu/tests/estimator.rs`, `textures.rs` | `kernel/light/sample.h`, `kernel/light/tree.h`, `kernel/bvh/util.h`, `kernel/geom/triangle_intersect.h`, `util/math_intersect.h`, restated as test oracles | Apache-2.0, 2011-2022 Blender Foundation (`triangle_intersect.h`: 2014-2022) |
+| | `kernel/closure/bsdf_util.h`, `bsdf_microfacet.h`, restated as test oracles | BSD-3-Clause, notice A |
+| `scripts/closed_box_reference.py` | `scene/shader.tables` rows, `kernel/closure/bsdf_util.h`, `bsdf_microfacet.h`, `kernel/util/lookup_table.h` | As above |
 
 ### Notice A
 
