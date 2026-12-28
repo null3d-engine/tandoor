@@ -14,4 +14,4 @@ tandoor-core.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
-naga = { version = "=30.0.2", features = ["wgsl-in"] }
+naga = { version = "=30.0.2", features = ["msl-out", "wgsl-in"] }

@@ -7344,6 +7344,8 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> Sa
             // surface: the continuing block then moves the ray behind it.
             loop {
                 let hit = trace_path(ray_origin, direction, 1e30, GATHER_CULL, source_triangle);
+                // The next ray starts at this surface, reflected or passed on.
+                source_triangle = hit.triangle;
                 let triangle = triangles[select(hit.triangle, 0u, hit.hit == 0u)];
                 var geometry: HitGeometry;
                 var span_end = 1e30;
@@ -7861,7 +7863,6 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> Sa
                                             throughput = path_throughput * sample.eval / (pick_probability * sample.pdf);
                                             direction = normalize(sample.wo);
                                             origin = hit_point;
-                                            source_triangle = hit.triangle;
                                             ray_geometric = select(-face_normal, face_normal, dot(face_normal, direction) >= 0.0);
                                             let densities = general_closure_direction_pdf_pair(
                                                 closure,
@@ -8173,7 +8174,6 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> Sa
                 }
 
                 origin = hit_point;
-                source_triangle = hit.triangle;
                 ray_geometric = face_normal;
                 // Either lobe can send a ray along this direction, so the lamp
                 // weight reads the density of both, as at the light sample.
@@ -8192,6 +8192,8 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> Sa
                 break;
                 }
 
+                // This block reads variables only. The Metal writer puts it
+                // ahead of the body, where a `let` of the body has no value.
                 continuing {
                     // The cap bounds the crossings of one leg, not its
                     // surfaces: a surface at the cap was still shaded when
@@ -8207,7 +8209,6 @@ fn indirect_lighting(texel: Texel, triangle: Triangle, earlier: SampleSum) -> Sa
                         ray_dP = transferred_dP;
                     }
                     // #endif
-                    source_triangle = hit.triangle;
                     ray_origin = geometry.point + direction * 1e-4;
                     span_start = span_end;
                     break if ended;

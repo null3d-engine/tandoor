@@ -5590,7 +5590,7 @@ mod tests {
     }
 
     #[test]
-    fn every_feature_selection_validates() {
+    fn every_feature_selection_validates_and_translates_to_metal() {
         let mut profiles = vec![ShaderFeatures::default(), ShaderFeatures::all()];
         for field in [
             "general",
@@ -5734,9 +5734,28 @@ mod tests {
                     naga::valid::ValidationFlags::all(),
                     naga::valid::Capabilities::all(),
                 );
-                validator.validate(&module).unwrap_or_else(|error| {
+                let info = validator.validate(&module).unwrap_or_else(|error| {
                     panic!(
                         "a {} shader feature selection does not validate: {error:?}",
+                        if software { "software" } else { "hardware" }
+                    )
+                });
+                // A Mac's device writes the kernel as Metal source. The writer
+                // stops on some code that the validator takes.
+                let options = naga::back::msl::Options {
+                    lang_version: (3, 1),
+                    fake_missing_bindings: true,
+                    ..Default::default()
+                };
+                naga::back::msl::write_string(
+                    &module,
+                    &info,
+                    &options,
+                    &naga::back::msl::PipelineOptions::default(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "a {} shader feature selection has no Metal source: {error}",
                         if software { "software" } else { "hardware" }
                     )
                 });
