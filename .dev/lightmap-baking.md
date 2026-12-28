@@ -4,8 +4,8 @@ Positioning note for replacing Blender as the light-map baker. It records the
 comparison with Bob and the case for tandoor against the other options. The
 public claim lives in the [README](../README.md) and in the docs; this note
 holds the reasoning behind it. Facts about Bob were checked on 2026-12-28 at
-Bob 1.3.3, `main` commit `7534cf7`, with this repository at `main` commit
-`3574fda`.
+Bob 1.3.3, `main` commit `7534cf7`. The statements about tandoor describe the
+commit that holds this page.
 
 ## What replacing Blender means
 
@@ -144,10 +144,13 @@ The hard rules in [AGENTS.md](../AGENTS.md) shape the product:
   carries today.
 - **Parity has a definition and a measurement.** Exactness is defined (rule 9): no
   systematic bias, the same encoded file through a pinned encoder, and the
-  reference frames. On one private scene the aggregate result agrees with Cycles
-  5.3 within the reference's measured error, and that is not a pass of every bar;
-  the [implementation plan](implementation-plan.md) lists the open ones. That
-  evidence is private, so a reader cannot check it. The public tests hold the
+  reference frames. In the parity gate of 23 December 2026, the aggregate result
+  on one private scene agreed with Cycles 5.3 within the reference's measured
+  error. That is not a pass of every bar; the [implementation
+  plan](implementation-plan.md) lists the open ones. The light code has changed
+  since, and the gate has not been repeated. That evidence is private, so a
+  reader cannot check it. On the public demo room the bake is about 0.9 per cent
+  darker than Cycles 5.3.1, and the cause is under investigation. The public tests hold the
   parts: CPU oracles pin the closures, the light tree and the path sampler to
   Cycles 5.3 values, and a closed room follows a separate CPU calculation of its
   bounces.

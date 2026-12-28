@@ -11,12 +11,11 @@
 
 tandoor is a light-map baker that takes over the bake from Blender. It follows
 Blender Cycles' light-mapping model: the same Principled closures, light-tree
-sampling with MIS, multi-scatter GGX and bounce depth. On one private scene its
-aggregate result agrees with Cycles 5.3 within the reference's measured error,
-without a denoiser in the comparison. It bakes the same scene in a fraction of
-the time, headless and engine-agnostic. The output is linear OpenEXR radiance
-plus a JSON manifest for your engine's encoder. It uses GPU ray queries where
-the adapter supports them.
+sampling with MIS, multi-scatter GGX and bounce depth. Its result is
+[measured against Cycles](#why) without a denoiser. It bakes the same scene in a
+fraction of the time, headless and engine-agnostic. The output is linear OpenEXR
+radiance plus a JSON manifest for your engine's encoder. It uses GPU ray queries
+where the adapter supports them.
 
 <div align="center">
 
@@ -45,16 +44,25 @@ the adapter supports them.
 
 ## Why
 
-- **Measured against Blender Cycles.** On one private scene the aggregate
-  result is within the measured error of the Cycles 5.3 reference, with no
-  denoiser, calibration or compensation. That is not a pass of every accuracy
-  bar: some bars are finer than the reference's own error, and some blocks of
-  the page still differ. The scene and its measurements are not public.
+- **Measured against Blender Cycles.** The parity gate passed on 23 December
+  2026: on one private scene the aggregate result was within the measured error
+  of the Cycles 5.3 reference, with no denoiser, calibration or compensation.
+  That was not a pass of every accuracy bar. The run recorded two limits: a
+  small difference in diffuse light that remained, and glowing materials that
+  the bake lit and the reference had switched off. The code that carries light
+  past lamps and thin panes, and the default clamp, changed on 28 December, and
+  the gate has not been repeated since. The scene and its measurements are not
+  public.
+- **The public demo room is about 0.9 per cent darker than Cycles.** That is the
+  page mean against Cycles 5.3.1 with the indirect clamp off, at 512 x 512 and 32
+  samples, for two seeds on the software path. It leaves out metals and chart
+  edges.
+  The cause is under investigation.
 - **Checks you can repeat.** The public tests hold the closures, lookup tables,
   light tree and random sequence against Cycles 5.3 values, and a closed room
-  against a separate CPU calculation of its bounces. `scripts/visuals/bake_cycles.py` bakes the
-  demo room in Cycles and writes its linear pixels. No parity figure for a
-  public scene is published. The [fidelity
+  against a separate CPU calculation of its bounces.
+  `scripts/visuals/bake_cycles.py` bakes the demo room in Cycles and writes its
+  linear pixels. The [fidelity
   page](docs/concepts/fidelity-limits.md) lists the scene features the bake
   carries today.
 - **33.7 times faster than Blender.** On the earlier demo scene (fixture
