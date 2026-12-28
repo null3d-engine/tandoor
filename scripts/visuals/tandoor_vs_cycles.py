@@ -770,7 +770,7 @@ def self_test() -> None:
 
 
 def self_test_binary() -> None:
-    """`--build` makes the binary that the runs use."""
+    """`--build` makes the binary, and only a release binary reaches the runs."""
     import tempfile
     from unittest import mock
 
@@ -814,6 +814,12 @@ def self_test_binary() -> None:
                 raise AssertionError(f"{folder} {options} was refused") from None
             else:
                 raise AssertionError(f"{folder} {options} did not reach the runs")
+        for folder in ("elsewhere/release", "target/debug"):
+            try:
+                status = measure(root / folder / "tandoor")
+            except RunsStarted:
+                raise AssertionError(f"runs started with a {folder} binary") from None
+            assert status == 1, status
 
 
 def run(args) -> int:
@@ -909,6 +915,7 @@ def run(args) -> int:
     binary = args.tandoor.resolve()
     if not binary.is_file():
         fail(f"no tandoor binary at {binary}; build it with --build")
+    build = build_info(binary)
 
     thresholds = GateThresholds(
         max_load1=args.max_load, max_gpu_util=args.max_gpu
@@ -1012,7 +1019,7 @@ def run(args) -> int:
             generated_at=generated_at,
             machine=machine_info(),
             inputs=inputs,
-            build=build_info(binary),
+            build=build,
             tooling=tooling,
             device=runner.device,
             trace_mode=runner.trace_mode,
@@ -1089,7 +1096,7 @@ def run(args) -> int:
         generated_at=generated_at,
         machine=machine_info(),
         inputs=inputs,
-        build=build_info(binary),
+        build=build,
         tooling=tooling,
         device=runner.device,
         trace_mode=runner.trace_mode,

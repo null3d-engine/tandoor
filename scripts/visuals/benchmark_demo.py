@@ -348,7 +348,40 @@ def self_test() -> None:
     else:
         raise AssertionError("accepted counts without timed runs passed")
 
+    self_test_binary()
     print("benchmark_demo self-test passed")
+
+
+def self_test_binary() -> None:
+    """Only a release binary reaches the runs."""
+    import tempfile
+    from unittest import mock
+
+    class RunsStarted(Exception):
+        pass
+
+    def measure(binary: Path) -> int:
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\necho tandoor 0.1.0\n", encoding="utf-8")
+        binary.chmod(0o755)
+        with mock.patch.object(
+            common, "GatedBakeRunner", side_effect=RunsStarted
+        ), mock.patch.object(sys, "stderr"):
+            return main(["--tandoor", str(binary)])
+
+    with tempfile.TemporaryDirectory() as temporary:
+        for folder in ("elsewhere/release", "target/debug"):
+            try:
+                status = measure(Path(temporary) / folder / "tandoor")
+            except RunsStarted:
+                raise AssertionError(f"runs started with a {folder} binary") from None
+            assert status == 1, status
+        try:
+            measure(Path(temporary) / "target" / "release" / "tandoor")
+        except RunsStarted:
+            pass
+        else:
+            raise AssertionError("a release binary was refused")
 
 
 def run(args) -> int:

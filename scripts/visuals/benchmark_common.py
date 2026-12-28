@@ -257,22 +257,22 @@ def resolve_commits(
 
 
 def build_info(binary: Path) -> Dict[str, object]:
-    """Read the binary identity and build profile."""
+    """Read the identity of a release binary, and refuse any other build.
+
+    A record describes the release build only, so the refusal comes before a run.
+    """
     resolved = binary.resolve()
     if not resolved.is_file():
         raise MeasureError(f"no tandoor binary at {binary}")
+    if f"{os.sep}target{os.sep}release{os.sep}" not in str(resolved):
+        raise MeasureError(
+            f"{binary} is not a release build; name one under target/release"
+        )
     version = command_output([str(resolved), "--version"])
     if not version:
         raise MeasureError(f"cannot read the version of {binary}")
-    text = str(resolved)
-    if f"{os.sep}target{os.sep}release{os.sep}" in text:
-        profile = "release"
-    elif f"{os.sep}target{os.sep}debug{os.sep}" in text:
-        profile = "debug"
-    else:
-        profile = "custom"
     return {
-        "profile": profile,
+        "profile": "release",
         "version": version,
         "binary": display_path(resolved),
         "binarySha256": sha256_file(resolved),
