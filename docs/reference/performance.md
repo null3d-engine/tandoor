@@ -102,9 +102,24 @@ commit the description's clamp value was itself the limit on a contribution's
 channel sum. Blender's limit is three times its scene value, so the script gave
 Blender one third of the description's value and both programs stopped at 1.0.
 A description now carries the Blender scene value: the baker applies the same
-three-times conversion, and the script passes the value on unchanged. Blender
-took 33.7 times the median tandoor wall time
-(1,047.0 / 31.058).
+three-times conversion, and the script passes the value on unchanged.
+
+The two programs did not trace exactly the same light in this run. Blender had:
+
+- no transmission bounces, so a path ended where it would refract; tandoor at
+  the measured commit did not trace refraction either, and shaded glass as an
+  opaque surface;
+- at most eight transparent bounces, where tandoor passed 16 surfaces;
+- its default glossy filter (`blur_glossy` 1), which tandoor did not have;
+- its default soft falloff on point and spot lamps, where tandoor used spheres;
+- the glTF's normal maps, which tandoor did not read;
+- colour and data textures sampled with the light-map UV set, not their own.
+
+The effect of these differences on the time was not measured. The script now
+sets each one to follow today's baker; its header lists the differences that
+remain.
+
+Blender took 33.7 times the median tandoor wall time (1,047.0 / 31.058).
 
 Every timed run checked 7,019,399,323 rays and 2,640,884 valid texels; the chart
 audit and footprint check passed.
