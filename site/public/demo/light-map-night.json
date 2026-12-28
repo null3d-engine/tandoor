@@ -13,7 +13,7 @@
 		"sources": {
 			"radiance": {
 				"file": "bake-night/demo.exr",
-				"sha256": "a23cb3c44e709c1acd741b18916c4b569a0500d6c2a48424a2c69c044bec3532"
+				"sha256": "2211783ef0c67fe57339ade040be128f5b0234f2e746390fa3894d2816255974"
 			},
 			"gltf": {
 				"file": "home-room.glb",
