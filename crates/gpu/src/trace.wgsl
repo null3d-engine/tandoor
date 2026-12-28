@@ -3306,6 +3306,22 @@ fn ggx_dist_g(alpha2: f32, cos_nh: f32) -> f32 {
     let denominator = (1.0 - cos2) + alpha2 * cos2;
     return alpha2 / (PI * denominator * denominator);
 }
+/// The facet density at a half vector, and the Smith terms of the view and the
+/// light.
+struct GFacets { distribution: f32, lambda_i: f32, lambda_o: f32 }
+fn ggx_facets(alpha2: f32, cos_nh: f32, cos_ni: f32, cos_no: f32) -> GFacets {
+    return GFacets(
+        ggx_dist_g(alpha2, cos_nh), ggx_lambda_g(alpha2, cos_ni), ggx_lambda_g(alpha2, cos_no),
+    );
+}
+/// The same for two roughnesses, from directions in the lobe's own frame.
+fn ggx_aniso_facets(ax: f32, ay: f32, half: vec3f, view: vec3f, light: vec3f) -> GFacets {
+    return GFacets(
+        ggx_aniso_dist_g(ax, ay, half),
+        ggx_aniso_lambda_g(ax, ay, view),
+        ggx_aniso_lambda_g(ax, ay, light),
+    );
+}
 /// The Smith term of one direction, on either side of the surface: a refracted
 /// ray leaves below it, and the squared cosine gives both sides one value.
 fn ggx_lambda_g(alpha2: f32, cos_n: f32) -> f32 {
@@ -3376,42 +3392,28 @@ fn micro_eval(bsdf: GMicroBsdf, wi: vec3f, wo: vec3f) -> GMicroEval {
     if gfresnel_is_zero(fres.coeff) {
         return GMicroEval(vec3f(0.0), 0.0);
     }
-    var distribution: f32;
-    var lambda_i: f32;
-    var lambda_o: f32;
+    var facets = ggx_facets(bsdf.alpha_x * bsdf.alpha_y, cos_nh, cos_ni, cos_no);
     // #if ANISOTROPY
-    if bsdf.alpha_x == bsdf.alpha_y {
-        let alpha2 = bsdf.alpha_x * bsdf.alpha_y;
-        distribution = ggx_dist_g(alpha2, cos_nh);
-        lambda_i = ggx_lambda_g(alpha2, cos_ni);
-        lambda_o = ggx_lambda_g(alpha2, cos_no);
-    } else {
+    if bsdf.alpha_x != bsdf.alpha_y {
         let basis = gmake_orthonormals_tangent(n, select(gmake_orthonormals(n)[0], bsdf.tangent, bsdf.has_tangent));
         let local_h = vec3f(dot(basis[0], h), dot(basis[1], h), cos_nh);
         let local_i = vec3f(dot(basis[0], wi), dot(basis[1], wi), cos_ni);
         let local_o = vec3f(dot(basis[0], wo), dot(basis[1], wo), cos_no);
-        distribution = ggx_aniso_dist_g(bsdf.alpha_x, bsdf.alpha_y, local_h);
-        lambda_i = ggx_aniso_lambda_g(bsdf.alpha_x, bsdf.alpha_y, local_i);
-        lambda_o = ggx_aniso_lambda_g(bsdf.alpha_x, bsdf.alpha_y, local_o);
+        facets = ggx_aniso_facets(bsdf.alpha_x, bsdf.alpha_y, local_h, local_i, local_o);
     }
-    // #else
-    let alpha2 = bsdf.alpha_x * bsdf.alpha_y;
-    distribution = ggx_dist_g(alpha2, cos_nh);
-    lambda_i = ggx_lambda_g(alpha2, cos_ni);
-    lambda_o = ggx_lambda_g(alpha2, cos_no);
     // #endif
     var common_factor: f32;
     if is_trans {
         let eta_factor = bsdf.ior * inv_len_h;
-        common_factor = (distribution / cos_ni) * (eta_factor * eta_factor * abs(cos_hi * cos_ho));
+        common_factor = (facets.distribution / cos_ni) * (eta_factor * eta_factor * abs(cos_hi * cos_ho));
     } else {
-        common_factor = distribution / cos_ni * 0.25;
+        common_factor = facets.distribution / cos_ni * 0.25;
     }
     let pdf_reflect = gsafe_divide(average3(fres.coeff.reflectance), average3(gfresnel_sum(fres.coeff)));
     let lobe_pdf = select(pdf_reflect, 1.0 - pdf_reflect, is_trans);
-    let pdf = gsafe_divide(common_factor * lobe_pdf, 1.0 + lambda_i);
+    let pdf = gsafe_divide(common_factor * lobe_pdf, 1.0 + facets.lambda_i);
     let base = select(fres.coeff.reflectance, fres.coeff.transmittance, is_trans);
-    let val = common_factor / (1.0 + lambda_o + lambda_i);
+    let val = common_factor / (1.0 + facets.lambda_o + facets.lambda_i);
     return GMicroEval(base * val * bsdf.energy_scale, pdf);
 }
 struct GMicroSample {
@@ -3484,38 +3486,22 @@ fn micro_sample(bsdf: GMicroBsdf, ng: vec3f, wi: vec3f, rand: vec3f) -> GMicroSa
         eval = eval * 1.0e6;
         pdf = pdf * 1.0e6;
     } else {
-        var distribution: f32;
-        var lambda_i: f32;
-        var lambda_o: f32;
+        var facets = ggx_facets(ax * ay, local_h.z, cos_ni, cos_no);
         // #if ANISOTROPY
-        if ax == ay {
-            let alpha2 = ax * ay;
-            let cos_nh = local_h.z;
-            distribution = ggx_dist_g(alpha2, cos_nh);
-            lambda_i = ggx_lambda_g(alpha2, cos_ni);
-            lambda_o = ggx_lambda_g(alpha2, cos_no);
-        } else {
+        if ax != ay {
             let local_o = vec3f(dot(x_axis, wo), dot(y_axis, wo), cos_no);
-            distribution = ggx_aniso_dist_g(ax, ay, local_h);
-            lambda_i = ggx_aniso_lambda_g(ax, ay, local_i);
-            lambda_o = ggx_aniso_lambda_g(ax, ay, local_o);
+            facets = ggx_aniso_facets(ax, ay, local_h, local_i, local_o);
         }
-        // #else
-        let alpha2 = ax * ay;
-        let cos_nh = local_h.z;
-        distribution = ggx_dist_g(alpha2, cos_nh);
-        lambda_i = ggx_lambda_g(alpha2, cos_ni);
-        lambda_o = ggx_lambda_g(alpha2, cos_no);
         // #endif
         var common_factor: f32;
         if do_refract {
             let cos_ho = select(0.0, fres.cos_t, fres.has_cos_t);
-            common_factor = (distribution / cos_ni) * abs(cos_hi * cos_ho) / ((cos_ho + cos_hi * inv_eta) * (cos_ho + cos_hi * inv_eta));
+            common_factor = (facets.distribution / cos_ni) * abs(cos_hi * cos_ho) / ((cos_ho + cos_hi * inv_eta) * (cos_ho + cos_hi * inv_eta));
         } else {
-            common_factor = distribution / cos_ni * 0.25;
+            common_factor = facets.distribution / cos_ni * 0.25;
         }
-        pdf = pdf * gsafe_divide(common_factor, 1.0 + lambda_i);
-        eval = eval * (common_factor / (1.0 + lambda_i + lambda_o));
+        pdf = pdf * gsafe_divide(common_factor, 1.0 + facets.lambda_i);
+        eval = eval * (common_factor / (1.0 + facets.lambda_i + facets.lambda_o));
     }
     eval = eval * bsdf.energy_scale;
     return GMicroSample(wo, eval, pdf, select(1.0, m_eta, do_refract), do_refract, singular, true);

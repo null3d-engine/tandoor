@@ -6,7 +6,8 @@
 
 use bytemuck::cast_slice;
 use tandoor_core::closure::{
-    PrincipledClosure, PrincipledGeometry, PrincipledMaterial, SubsurfaceMethod,
+    FresnelModel, FresnelThinFilm, MicrofacetBsdf, MicrofacetKind, PrincipledClosure,
+    PrincipledGeometry, PrincipledMaterial, SubsurfaceMethod,
 };
 use tandoor_gpu::{open_device, shader_source, skip_without_adapter};
 use wgpu::{
@@ -17,7 +18,7 @@ use wgpu::{
 };
 
 const PROBE: &str = r#"
-@group(0) @binding(50) var<storage, read> probe_params: vec4f;
+@group(0) @binding(50) var<storage, read> probe_params: array<vec4f, 4>;
 
 fn probe_principled_sample(mode: u32) -> PrincipledSample {
     var s: PrincipledSample;
@@ -109,9 +110,9 @@ fn probe_principled_sample(mode: u32) -> PrincipledSample {
 
 @compute @workgroup_size(1)
 fn probe_closure() {
-    let mode = u32(probe_params.x);
-    let alpha = probe_params.y;
-    let backfacing = probe_params.z > 0.5;
+    let mode = u32(probe_params[0].x);
+    let alpha = probe_params[0].y;
+    let backfacing = probe_params[0].z > 0.5;
     var material: Material;
     material.alpha = vec4f(0.0, 0.0, 1.0, 1.5);
     let sample = probe_principled_sample(mode);
@@ -120,7 +121,7 @@ fn probe_closure() {
     let tangent = vec3f(1.0, 0.0, 0.0);
     let closure = general_closure(
         material, sample, alpha, normal, normal, view, tangent, true, backfacing, true,
-        probe_params.w, false,
+        probe_params[0].w, false,
     );
     let light_dir = normalize(vec3f(-0.3, 0.5, 1.0));
     var eval_sum = vec3f(0.0);
@@ -148,7 +149,33 @@ fn probe_closure() {
     out[8] = vec4f(sampled.wo, sampled.pdf);
     out[9] = vec4f(sampled.eval, select(1.0, sampled.eta, sampled.valid));
 }
+
+@compute @workgroup_size(1)
+fn probe_facets() {
+    let alpha = probe_params[0].xy;
+    let glass = probe_params[0].z > 0.5;
+    let view = probe_params[1].xyz;
+    let light = probe_params[2].xyz;
+    let normal = vec3f(0.0, 0.0, 1.0);
+    let tangent = vec3f(1.0, 0.0, 0.0);
+    let lobe = micro_make(normal, tangent, true, alpha.x, alpha.y, 1.5, glass, 1u);
+    let value = micro_eval(lobe, view, light);
+    let sampled = micro_sample(lobe, normal, view, probe_params[3].xyz);
+    out[0] = vec4f(value.eval.x, value.pdf, sampled.eval.x, sampled.pdf);
+    out[1] = vec4f(sampled.wo, 0.0);
+    // The dielectric path that needs no lobe stack keeps its own terms.
+    let alpha_sq = alpha.x * alpha.x;
+    out[2] = vec4f(
+        smith_g2(view.z, light.z, alpha_sq),
+        smith_g1(view.z, alpha_sq),
+        ggx_visible_pdf(normal, view, half_vector(view, light), sqrt(alpha.x)),
+        0.0,
+    );
+}
 "#;
+
+/// The words that one probe reads: four vectors.
+const PARAMS: usize = 16;
 
 fn read_words(device: &wgpu::Device, buffer: &wgpu::Buffer, bytes: u64) -> Vec<f32> {
     let slice = buffer.slice(..bytes);
@@ -179,7 +206,7 @@ struct Probe {
 }
 
 impl Probe {
-    fn new() -> Option<Self> {
+    fn new(entry: &str) -> Option<Self> {
         let (_adapter, device, queue) = open_device(false).ok()?;
         let source = format!("{}{}", shader_source(true), PROBE);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
@@ -213,7 +240,7 @@ impl Probe {
             label: Some("closure probe"),
             layout: Some(&pipeline_layout),
             module: &shader,
-            entry_point: Some("probe_closure"),
+            entry_point: Some(entry),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -232,7 +259,7 @@ impl Probe {
         });
         let params = device.create_buffer(&BufferDescriptor {
             label: Some("closure probe params"),
-            size: 16,
+            size: PARAMS as u64 * 4,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -257,16 +284,18 @@ impl Probe {
     }
 
     fn run(&self, mode: u32, alpha: f32, backfacing: bool, wavelength: f32) -> [f32; 40] {
-        self.queue.write_buffer(
-            &self.params,
-            0,
-            cast_slice(&[
-                mode as f32,
-                alpha,
-                f32::from(u8::from(backfacing)),
-                wavelength,
-            ]),
-        );
+        let mut params = [0.0; PARAMS];
+        params[..4].copy_from_slice(&[
+            mode as f32,
+            alpha,
+            f32::from(u8::from(backfacing)),
+            wavelength,
+        ]);
+        self.dispatch(&params)
+    }
+
+    fn dispatch(&self, params: &[f32; PARAMS]) -> [f32; 40] {
+        self.queue.write_buffer(&self.params, 0, cast_slice(params));
         let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
             label: Some("closure probe"),
             layout: &self.layout,
@@ -417,7 +446,7 @@ fn assert_close(label: &str, gpu: f32, cpu: f32) {
 
 #[test]
 fn the_general_closure_matches_the_cpu_stack() {
-    let Some(probe) = Probe::new() else {
+    let Some(probe) = Probe::new("probe_closure") else {
         skip_without_adapter("no GPU adapter for the closure parity probe");
         return;
     };
@@ -564,6 +593,80 @@ fn the_general_closure_matches_the_cpu_stack() {
             }
             assert_close(&format!("{label} sample pdf"), out[35], sample.pdf);
             assert_close(&format!("{label} sample eta"), out[39], sample.eta);
+        }
+    }
+}
+
+/// The shader's microfacet lobes against the core crate's, whose masking the
+/// core tests take from the facets themselves. The limit is relative and tight
+/// enough to show an error of five parts in a hundred in one direction's term.
+#[test]
+fn the_facet_masking_matches_the_cpu() {
+    let Some(probe) = Probe::new("probe_facets") else {
+        skip_without_adapter("no GPU adapter for the facet probe");
+        return;
+    };
+    let assert_same = |label: &str, gpu: f32, cpu: f32| {
+        assert!(
+            (gpu / cpu - 1.0).abs() < 1e-3,
+            "{label}: GPU {gpu} against CPU {cpu}"
+        );
+    };
+    let normal = [0.0, 0.0, 1.0];
+    let view = normalize([0.7, 0.5, 0.4]);
+    let lights = [[-0.3, 0.6, 0.35], [-0.8, -0.3, 0.6], [-0.85, -0.2, -0.45]].map(normalize);
+    for alpha in [[0.3, 0.3], [0.8, 0.8], [0.25, 0.7], [1.0, 0.4]] {
+        for glass in [false, true] {
+            let kind = if glass {
+                MicrofacetKind::Glass
+            } else {
+                MicrofacetKind::Reflective
+            };
+            let fresnel = FresnelModel::Dielectric {
+                thin_film: FresnelThinFilm::default(),
+            };
+            let tangent = Some([1.0, 0.0, 0.0]);
+            let cpu = MicrofacetBsdf::new(normal, tangent, alpha[0], alpha[1], 1.5, kind, fresnel);
+            for (light, rand) in lights.into_iter().zip([0.02, 0.01, 0.9]) {
+                if light[2] < 0.0 && !glass {
+                    continue;
+                }
+                let label = format!("alpha {alpha:?} glass {glass} toward {light:?}");
+                let rand = [0.3, 0.6, rand];
+                let mut params = [0.0; PARAMS];
+                params[..3].copy_from_slice(&[alpha[0], alpha[1], f32::from(u8::from(glass))]);
+                params[4..7].copy_from_slice(&view);
+                params[8..11].copy_from_slice(&light);
+                params[12..15].copy_from_slice(&rand);
+                let out = probe.dispatch(&params);
+
+                let (eval, pdf) = cpu.eval(view, light);
+                assert!(pdf > 0.0, "{label}: the lobe gives this pair no light");
+                assert_same(&format!("{label} eval"), out[0], eval[0]);
+                assert_same(&format!("{label} density"), out[1], pdf);
+                let sample = cpu.sample(normal, view, rand).expect("a sample");
+                assert_same(&format!("{label} sample eval"), out[2], sample.eval[0]);
+                assert_same(&format!("{label} sample density"), out[3], sample.pdf);
+                for axis in 0..3 {
+                    assert_close(
+                        &format!("{label} sample {axis}"),
+                        out[4 + axis],
+                        sample.wo[axis],
+                    );
+                }
+                if alpha[0] == alpha[1] && !glass {
+                    // The Fresnel share is the density's own factor in glass
+                    // alone, so a mirror's density has none.
+                    assert_same(&format!("{label} plain density"), out[10], pdf);
+                    let share = MicrofacetBsdf {
+                        fresnel: FresnelModel::None,
+                        ..cpu
+                    };
+                    let (whole, density) = share.eval(view, light);
+                    let label = format!("{label} plain masking");
+                    assert_same(&label, out[8] / out[9], whole[0] / density);
+                }
+            }
         }
     }
 }

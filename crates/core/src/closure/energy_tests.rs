@@ -1,6 +1,7 @@
 //! Each lobe against what it must do on its own: return all the light that
-//! falls on a white surface, sample the function that it evaluates, and give
-//! two directions the same value either way round.
+//! falls on a white surface, sample the function that it evaluates, give two
+//! directions the same value either way round, and hide its facets behind each
+//! other by as much as their slopes say.
 //!
 //! These checks read no second copy of a formula, so they also find a fault
 //! that the shader and this crate share.
@@ -293,4 +294,92 @@ fn a_lobe_has_one_value_for_a_path_and_its_reverse() {
         }
     }
     assert!(refracted > 10, "{refracted} pairs refract");
+}
+
+/// The facets that a direction sees for each one that shows, by quadrature.
+///
+/// The facets on the side of a direction cover `sum(D(h) max(v.h, 0))` of its
+/// view, and the surface itself covers `|v.n|`. Their ratio is one plus the
+/// Smith term. The distribution is written out for slopes along x and y.
+fn facets_per_view(alpha: [f32; 2], direction: [f32; 3]) -> f64 {
+    const RINGS: u32 = 800;
+    const TURNS: u32 = 800;
+    let [ax, ay] = alpha.map(f64::from);
+    // The facets look out of the surface, and see both sides alike.
+    let [x, y, z] = direction.map(f64::from);
+    let z = z.abs();
+    let mut covered = 0.0;
+    for ring in 0..RINGS {
+        let polar = std::f64::consts::FRAC_PI_2 * (f64::from(ring) + 0.5) / f64::from(RINGS);
+        let (sine, cosine) = polar.sin_cos();
+        for turn in 0..TURNS {
+            let turn = std::f64::consts::TAU * (f64::from(turn) + 0.5) / f64::from(TURNS);
+            let (hx, hy) = (sine * turn.cos(), sine * turn.sin());
+            let stretched = (hx / ax).powi(2) + (hy / ay).powi(2) + cosine * cosine;
+            let facets = 1.0 / (std::f64::consts::PI * ax * ay * stretched * stretched);
+            covered += facets * (x * hx + y * hy + z * cosine).max(0.0) * sine;
+        }
+    }
+    let step = std::f64::consts::FRAC_PI_2 * std::f64::consts::TAU / f64::from(RINGS * TURNS);
+    covered * step / z
+}
+
+/// The masking of the facets follows from their distribution, for a light above
+/// the surface and for one below it. The Fresnel share cancels between a lobe's
+/// value and its density and leaves the masking of the pair over the masking of
+/// the view alone. An error of five parts in a hundred in either term fails.
+#[test]
+fn the_facets_hide_each_other_as_their_slopes_say() {
+    let unit = |v: [f32; 3]| normalize(v);
+    let lights = [
+        [0.1, 0.9, 0.35],
+        [-0.8, -0.3, 0.6],
+        [-0.85, -0.2, -0.45],
+        [-0.3, -0.5, -0.9],
+    ]
+    .map(unit);
+    for alpha in [[0.3, 0.3], [0.8, 0.8], [0.25, 0.7], [1.0, 0.4]] {
+        let lobe = MicrofacetBsdf::new(
+            NORMAL,
+            Some([1.0, 0.0, 0.0]),
+            alpha[0],
+            alpha[1],
+            1.5,
+            MicrofacetKind::Glass,
+            FresnelModel::Dielectric {
+                thin_film: FresnelThinFilm::default(),
+            },
+        );
+        for cosine in [0.9, 0.35] {
+            let view = view(cosine);
+            let seen = facets_per_view(alpha, view);
+            let mut checked = 0;
+            let mut check = |light: [f32; 3], eval: Color, pdf: f32, label: &str| {
+                let expected = seen / (seen + facets_per_view(alpha, light) - 1.0);
+                let ratio = f64::from(eval[1] / pdf);
+                assert!(
+                    (ratio / expected - 1.0).abs() < 2e-3,
+                    "{label} {alpha:?} at {cosine} toward {light:?}: {ratio} against {expected}"
+                );
+                checked += 1;
+            };
+            for light in lights {
+                let (eval, pdf) = lobe.eval(view, light);
+                if pdf > 0.0 {
+                    check(light, eval, pdf, "eval");
+                }
+            }
+            for rand in [
+                [0.2, 0.7, 0.01],
+                [0.6, 0.3, 0.02],
+                [0.3, 0.4, 0.9],
+                [0.8, 0.9, 0.8],
+            ] {
+                if let Some(sample) = lobe.sample(NORMAL, view, rand) {
+                    check(sample.wo, sample.eval, sample.pdf, "sample");
+                }
+            }
+            assert!(checked >= 6, "{alpha:?} at {cosine}: only {checked} pairs");
+        }
+    }
 }

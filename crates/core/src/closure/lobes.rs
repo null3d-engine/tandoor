@@ -912,9 +912,7 @@ fn ggx_aniso_lambda(alpha_x: f32, alpha_y: f32, view: [f32; 3]) -> f32 {
 
 fn ggx_aniso_distribution(alpha_x: f32, alpha_y: f32, local_h: [f32; 3]) -> f32 {
     let h = [local_h[0] / alpha_x, local_h[1] / alpha_y, local_h[2]];
-    let cos2 = h[2] * h[2];
     let len_sq = h[0] * h[0] + h[1] * h[1] + h[2] * h[2];
-    let _ = cos2;
     M_1_PI / (alpha_x * alpha_y * len_sq * len_sq)
 }
 
