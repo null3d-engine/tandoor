@@ -55,7 +55,6 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import benchmark_common as common
-from bake_cycles import cycles_settings
 from benchmark_common import (
     COMPARE_FORMAT,
     COMPARE_SCHEMA_VERSION,
@@ -93,9 +92,6 @@ CYCLES_SCRIPT = ROOT / "scripts" / "visuals" / "bake_cycles.py"
 OUTPUT = ROOT / "out" / "visuals"
 MEASUREMENTS = ROOT / "scripts" / "visuals" / "tandoor-vs-cycles.measurements.json"
 GENERATED_BY = "scripts/visuals/tandoor_vs_cycles.py"
-
-# Tandoor and Cycles both multiply the clamp by this to get the channel-sum limit.
-CLAMP_L1_PER_SCENE_VALUE = 3.0
 
 
 def fail(message: str) -> None:
@@ -141,12 +137,12 @@ def clamp_record(scene_value: float, cycles_value: Optional[float]) -> dict:
             f"not the description's {scene_value}"
         )
     return {
-        "tandoorL1": round(scene_value * CLAMP_L1_PER_SCENE_VALUE, 6),
+        "tandoorL1": round(scene_value * common.CLAMP_L1_PER_SCENE_VALUE, 6),
         "cyclesUi": cycles_value,
         "cyclesStoredL1": (
             None
             if cycles_value is None
-            else round(cycles_value * CLAMP_L1_PER_SCENE_VALUE, 6)
+            else round(cycles_value * common.CLAMP_L1_PER_SCENE_VALUE, 6)
         ),
         "note": (
             "Both programs limit a contribution's channel sum to three times the "
@@ -168,19 +164,12 @@ def build_compare_settings(
     """Build the comparison settings block from the stamped and Cycles data."""
     settings = dict(base_settings)
     settings["sampleOverride"] = None
-    planned = cycles_settings(base_settings)
     settings["clamp"] = clamp_record(
         description_clamp,
         None if cycles_report is None else cycles_report["indirectClampCycles"],
     )
     settings["cycles"] = {
-        "device": planned["device"],
-        "maxBounces": planned["max_bounces"],
-        "diffuseBounces": planned["diffuse_bounces"],
-        "glossyBounces": planned["glossy_bounces"],
-        "transmissionBounces": planned["transmission_bounces"],
-        "adaptiveSampling": planned["use_adaptive_sampling"],
-        "clampIndirect": planned["sample_clamp_indirect"],
+        **common.cycles_config(base_settings),
         "passes": [
             "indirect: every light, no direct",
             "direct: the direct-indirect group only",
@@ -367,6 +356,11 @@ def verify_cycles_against_inputs(
         raise MeasureError("Cycles used a different seed")
     if not common._close(cycles.get("indirectClamp"), expected["indirectClamp"]):
         raise MeasureError("Cycles used a different indirect clamp")
+    if cycles.get("premultiplyAlpha") is not expected["premultiplyAlpha"]:
+        raise MeasureError("Cycles used a different premultiplyAlpha")
+    fault = common.cycles_settings_fault(cycles.get("cyclesSettings"), expected)
+    if fault is not None:
+        raise MeasureError(fault)
     if cycles.get("pageSize") != page[0]:
         raise MeasureError(
             f"Cycles used page side {cycles.get('pageSize')}, not {page[0]}"
@@ -503,20 +497,7 @@ def finalize_compare(
 ) -> dict:
     """Merge the Cycles stage into a partial tandoor record."""
     expected = {
-        key: partial["settings"][key]
-        for key in (
-            "page",
-            "samples",
-            "bounces",
-            "diffuseBounces",
-            "glossyBounces",
-            "specularTransport",
-            "indirectClamp",
-            "seed",
-            "gain",
-            "denoise",
-            "sampleOverride",
-        )
+        key: partial["settings"][key] for key in common.SETTINGS_BLOCK_KEYS
     }
     verify_cycles_against_inputs(
         cycles,
@@ -557,9 +538,11 @@ def self_test() -> None:
     """Prove the comparison builders, path cleaning and validators."""
     import tempfile
 
+    from bake_cycles import cycles_settings
+
     sample = common.sample_benchmark_measurements()
     runs = sample["rows"][0]["runs"]
-    base_settings = dict(sample["rows"][0]["settings"])
+    base_settings = dict(sample["rows"][0]["settings"], indirectClamp=1.0)
     device = sample["measurement"]["device"]
     reading = runs[0]["gate"]["before"]
     cycles_report = {
@@ -581,7 +564,13 @@ def self_test() -> None:
         "seed": 1,
         "indirectClamp": 1.0,
         "indirectClampCycles": 1.0,
+        "premultiplyAlpha": False,
+        "cyclesSettings": cycles_settings(base_settings),
         "uvSets": ["UVMap.001"],
+        "textureUvSets": ["UVMap"],
+        "normalMapsDetached": ["oak"],
+        "volumesDetached": [],
+        "notes": ["Normal maps are detached."],
         "targets": 36,
         "materials": 11,
         "lights": 14,
@@ -589,6 +578,7 @@ def self_test() -> None:
         "passes": {
             "indirectSeconds": 20.0,
             "directSeconds": 10.0,
+            "alphaSeconds": 0.0,
             "bakeSeconds": 30.0,
             "indirectMean": 0.4,
             "directMean": 0.02,
@@ -732,6 +722,24 @@ def self_test() -> None:
         assert "samples" in str(error), error
     else:
         raise AssertionError("mismatched Cycles samples were accepted")
+
+    for key, value, text in (
+        ("cyclesSettings", {**cleaned["cyclesSettings"], "blur_glossy": 1.0}, "blur_glossy"),
+        ("cyclesSettings", None, "settings are missing"),
+        ("premultiplyAlpha", True, "premultiplyAlpha"),
+    ):
+        try:
+            verify_cycles_against_inputs(
+                {**cleaned, key: value},
+                scene_sha=inputs["sceneSha256"],
+                description_sha=inputs["descriptionSha256"],
+                expected=base_settings,
+                page=base_settings["page"],
+            )
+        except MeasureError as error:
+            assert text in str(error), error
+        else:
+            raise AssertionError(f"a Cycles run with another {key} was accepted")
 
     broken_cycles = json.loads(json.dumps(cleaned))
     broken_cycles["sceneSha256"] = "0" * 64

@@ -522,12 +522,11 @@ def bake_and_encode(
             keep_radiance.mkdir(parents=True, exist_ok=True)
             for source, name in (
                 (day_radiance, "day.exr"),
-                (scratch / "bake" / "manifest.json", "day-manifest.json"),
+                (scratch / "bake" / "demo.manifest.json", "day-manifest.json"),
                 (night_radiance, "night.exr"),
-                (scratch / "bake-night" / "manifest.json", "night-manifest.json"),
+                (scratch / "bake-night" / "demo.manifest.json", "night-manifest.json"),
             ):
-                if source.is_file():
-                    shutil.copy2(source, keep_radiance / name)
+                shutil.copy2(source, keep_radiance / name)
 
         PUBLIC.mkdir(parents=True, exist_ok=True)
         shutil.copy2(day_metadata, PUBLIC / "light-map.json")

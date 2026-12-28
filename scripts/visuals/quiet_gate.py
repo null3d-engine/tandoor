@@ -597,8 +597,8 @@ def self_test() -> None:
 
     ps_text = "\n".join(
         [
-            "501 10 1 12.5 /usr/local/bin/node worker.js",
-            "501 11 1 3.0 /usr/local/bin/node idle.js",
+            "501 10 1 12.5 /opt/node/bin/node worker.js",
+            "501 11 1 3.0 /opt/node/bin/node idle.js",
             "501 12 1 25.0 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             "501 13 1 55.0 /bin/bash -c build",
             "501 14 1 0.0 /opt/tandoor/target/release/tandoor bake room.glb",
@@ -606,7 +606,7 @@ def self_test() -> None:
             "0 20 1 45.0 /System/Library/PrivateFrameworks/SkyLight/WindowServer",
             "0 21 1 30.0 /System/Library/Frameworks/CoreServices.framework/mds_stores",
             "0 22 21 35.0 /usr/bin/find /Users",
-            "501 23 1 22.0 /usr/bin/find /Users/ram/dev",
+            "501 23 1 22.0 /usr/bin/find /Users/someone/dev",
             "501 24 1 0.0 /Applications/Blender.app/Contents/MacOS/Blender --background",
             "0 25 1 9.0 /usr/sbin/bluetoothd",
         ]

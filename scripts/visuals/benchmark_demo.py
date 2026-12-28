@@ -229,7 +229,7 @@ def self_test() -> None:
                         "bounces": 10,
                         "diffuseBounces": 8,
                         "glossyBounces": 8,
-                        "indirectClamp": 1.0,
+                        "indirectClamp": 0.0,
                         "seed": 1,
                     },
                 }
@@ -258,6 +258,8 @@ def self_test() -> None:
         assert defaults["diffuseBounces"] == 8
         assert defaults["glossyBounces"] == 0
         assert defaults["seed"] == 0
+        assert defaults["indirectClamp"] == 0
+        assert defaults["premultiplyAlpha"] is False
 
     sample = common.sample_benchmark_measurements()
     measurement = sample["measurement"]
