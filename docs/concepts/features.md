@@ -29,7 +29,7 @@ and links to the detailed page.
 | Direction map | One unit vector per covered texel toward the aggregate light, with luminance weights, range cut, visibility and optional placement | [Direction maps](direction-maps.md) |
 | Diagnostics | Chart mask, per-texel raster record, footprint distance histogram, row-band tracing and parity comparison | [Command line](../cli.md) |
 | Determinism | Same inputs, seed and GPU give the same EXR bit for bit | [Manifest](../reference/manifest.md) |
-| Speed | One run per lighting state, not one bake per light; measured 33.7 times faster than Blender on the public demo bake | [Performance](../reference/performance.md) |
+| Speed | One run per lighting state, not one bake per light; measured 33.7 times faster than Blender on the earlier public demo scene | [Performance](../reference/performance.md) |
 
 ## Smallest example
 
@@ -501,7 +501,7 @@ refuses unknown fields.
 | `diffuseBounces` | `8` | 0 to `bounces` | Maximum diffuse surfaces a path shades. The primary receiver's cosine continuation counts as the first diffuse bounce. |
 | `glossyBounces` | `0` | 0 to `bounces` | Maximum specular continuations a path may take. The direct light at each indirect hit still carries one specular reflection. |
 | `specularTransport` | `true` | boolean | True carries the specular reflection and layers; false traces diffuse transport only. |
-| `indirectClamp` | `1.0` | finite, 0 or more | Blender scene value for the indirect clamp. The effective L1 limit is three times this value; zero disables the clamp. |
+| `indirectClamp` | `0` | finite, 0 or more | Zero leaves the light unclamped. A value above zero limits each indirect contribution to three times that value and makes the map darker. |
 | `seed` | `0` | integer, 0 or more | Sampling seed. |
 | `gain` | `1.0` | finite, 0 or more | Multiplies every light's power for radiance. |
 | `denoise` | `false` | boolean | Accepted but no denoiser runs; see [Denoise](#denoise). |
@@ -512,9 +512,18 @@ refuses unknown fields.
 | `footprintTargetEpsilon` | `1e-3` | 0 to 1 | Share of one target's checked hits allowed beyond the ring once it passes the hit floor. |
 
 The indirect clamp scales a contribution's RGB as a whole so the sum of its
-channel magnitudes stays at or below the limit, keeping its hue. It applies to
-each indirect path contribution, including secondary next-event light, forward
-emitter hits and emission, and not to the primary direct pass.
+channel magnitudes stays at or below the limit, keeping its hue. The limit is
+three times the setting, the conversion that Blender applies to its own scene
+value. From the second leg of a path on, next-event light, forward emitter hits
+and emission are clamped as separate contributions. The primary direct pass is
+not clamped, and neither is emission that the texel sees directly on the first
+leg.
+
+The contribution that tandoor limits is incident light over pi, without the
+receiving surface's colour, so the light stored on a surface does not depend on
+that surface's colour. Cycles includes the colour in the value it limits. The
+same value above zero therefore cuts more light here than in Blender, most on
+dark surfaces. D-0023 records the measurements and the default.
 
 ### Direct pass
 
@@ -544,9 +553,8 @@ LTC distribution, microfacet lobes with visible-normal GGX sampling for
 reflection or refraction, and thin transmission with a mirrored direction.
 `diffuseBounces` and `glossyBounces` cap the two kinds of continuation within
 the total `bounces` loop. After the last surface bounce, one extra pass along
-the continuation ray looks only for a forward hit on a finite emitter; a lamp
-hit ends the path without adding a surface bounce. A path that hits no surface
-ends.
+the continuation ray looks only for light that the ray meets, and adds no
+surface bounce. A path that hits no surface ends.
 
 ### Light tree and multiple importance sampling
 
@@ -561,7 +569,9 @@ Finite emitters, meaning sphere lights with positive radius and area lights,
 take part in multiple importance sampling. A next-event sample is weighted by
 the power heuristic against the BSDF density, and a gather ray that hits a
 finite emitter forward adds its emitted radiance weighted by the power
-heuristic against the emitter's solid-angle density. Delta emitters (point and
+heuristic against the emitter's solid-angle density. An emitter does not block
+the ray, as it does not block a shadow ray: the path goes on to what lies
+behind, and every finite emitter on the ray adds its light. Delta emitters (point and
 spot lights with zero radius, and suns) are not intersected forward and carry
 weight one.
 
@@ -574,8 +584,9 @@ point and spot lights. A sun keeps its direction.
 
 The shadow march composes transmission through transparent surfaces:
 
-- at each transparent hit it multiplies transmission by one minus alpha and
-  continues;
+- at each transparent hit it multiplies transmission by the share of light the
+  surface passes straight on, and continues. That is one minus alpha, plus the
+  transparent weight of the closure on a smooth `thinWall` surface;
 - it stops at the first opaque hit;
 - it crosses at most 16 transparent surfaces; the 17th transparent hit blocks
   the light;
@@ -609,12 +620,10 @@ are resolved independently of how the acceleration structure was built:
 The hardware path compares every candidate in a tie window around the
 committed hit using a watertight triangle test, then keeps the nearest
 distance and, on an exact tie, the lowest flat triangle index. The software
-traversal walks the deterministic hierarchy in a fixed order and keeps a hit
-only when its recomputed distance is strictly less than the current best, so
-an exact tie keeps the first triangle in traversal order. Both paths are
-deterministic across structure builds and agree on the hit point and distance,
-but an unflagged exact tie can select a different triangle, and so a different
-material, on the two paths.
+traversal walks the deterministic hierarchy and applies the same rule: the
+nearest recomputed distance, then the lowest flat triangle index. Both paths are
+deterministic across structure builds and select the same triangle, and so the
+same material, on an exact tie.
 
 ### GPU paths
 

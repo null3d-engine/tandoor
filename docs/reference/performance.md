@@ -97,9 +97,13 @@ Blender ran once, because its bake takes minutes. Its process wall time
 was 1,047.0 s, which includes Blender's import and export. The two bake passes
 sum to 1,038.853 s: 521.657 s indirect and 517.196 s direct. The passes match the
 description's light groups. The Blender script rebuilds every light from the
-description, because glTF cannot carry an area light. Blender's indirect clamp is
-one third of the description's L1 limit, because Blender stores three times the
-UI value. Blender took 33.7 times the median tandoor wall time
+description, because glTF cannot carry an area light. At the measured
+commit the description's clamp value was itself the limit on a contribution's
+channel sum. Blender's limit is three times its scene value, so the script gave
+Blender one third of the description's value and both programs stopped at 1.0.
+A description now carries the Blender scene value: the baker applies the same
+three-times conversion, and the script passes the value on unchanged. Blender
+took 33.7 times the median tandoor wall time
 (1,047.0 / 31.058).
 
 Every timed run checked 7,019,399,323 rays and 2,640,884 valid texels; the chart
