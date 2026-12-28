@@ -202,7 +202,7 @@ and stopped after 474 mutants when `raster.rs` changed under a concurrent edit.
 It caught 363 of 464 viable mutants (78.2%). The 100 survivors were 87 in the
 hierarchy, 10 in the description checks and 3 in the area basis. The description
 boundaries now have tests. The split-axis, barycentric and shared-edge tests pin
-the hierarchy; the area-basis test pins the normal branch and the zero fallback.
+the hierarchy; the width-axis tests pin the sides of an area light.
 
 The leaf flag and the first index share no bit, so an OR/XOR change gives the
 same word. Two triangles at exactly the same distance are both the nearest, so
@@ -289,8 +289,8 @@ the whole file runs in a fraction of a second.
 
 Deterministic checks sit beside the properties. They pin the empty hierarchy,
 the split axis for x, y and z, the shared-edge and vertex hits, the
-zero-direction and slab-boundary rays, the face winding, and the exact area
-basis for an x-facing, a general and a zero normal.
+zero-direction and slab-boundary rays, the face winding, and the width side of an
+area light for each way that it can point.
 
 Two real faults came from these tests. The raster property first found that a
 texel whose centre was inside a chart could be missed when all four sub-samples

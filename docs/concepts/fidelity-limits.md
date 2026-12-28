@@ -158,14 +158,34 @@ A light sample asks a surface for its value between two given directions. For
 rough glass some pairs have a half vector by Snell's law and still no facet that
 can refract the light from one to the other. tandoor gives those pairs no light,
 so a light sample and a bounced ray read one function. Blender 5.3 gives them a
-value that its own bounced rays never sample, and so adds light where a lamp or
-an importance-sampled world lights rough glass. The table shows what a white
-glass sphere returns of an even light of 1 in Blender. The exact answer is 1.
+value that its own bounced rays never sample. It so adds light wherever a light
+sample reaches rough glass: from a lamp, from an importance-sampled world, and
+from an emissive mesh, which Blender samples as a light unless the material's
+emission sampling is off.
 
-| Roughness | Bounced rays alone | With light samples |
-|---:|---:|---:|
-| 0.5 | 0.997 | 1.046 |
-| 1.0 | 0.994 | 1.125 |
+The first table is Blender's value for a white glass sphere in an even light of
+1. The sphere must not show, so every value is 1 in the exact answer. The sphere
+is seen by a camera, as the mean over its disc at one seed. The floor is a small
+dark patch under the sphere, baked over four seeds.
+
+| Roughness | Blender, sphere, bounced rays alone | Blender, sphere, light samples | Blender, floor, light samples |
+|---:|---:|---:|---:|
+| 0.5 | 1.001 | 1.030 | 1.022 to 1.052 |
+| 1.0 | 0.999 | 1.122 | 1.125 to 1.167 |
+
+The second table is a closed grey room of 4 by 4 by 3 m with a rough glass box
+of 1.2 m and one light of 2 by 2 m at the ceiling. The value is the mean of the
+room's faces against Blender with the light as an emissive mesh and its emission
+sampling off, which takes no light sample at all. The two programs then agree,
+and Blender's own light samples move it away from that value.
+
+| Light | tandoor, no box | tandoor, roughness 0.5 | tandoor, roughness 1 | Blender, no box | Blender, roughness 0.5 | Blender, roughness 1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Area lamp | +0.03 % | +0.05 % | +0.09 % | -0.01 % | +0.62 % | +3.21 % |
+| Emissive mesh | -0.05 % | -0.01 % | -0.01 % | +0.01 % | +0.64 % | +3.19 % |
+
+Compare a scene with rough glass against Blender with emissive meshes in place
+of the lamps and with their emission sampling off.
 
 The test `each_lobe_evaluates_what_it_samples` in
 `crates/core/src/closure/energy_tests.rs` checks every lobe for this, and
