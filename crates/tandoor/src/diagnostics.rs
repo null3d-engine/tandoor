@@ -15,6 +15,7 @@ use crate::bake::{check_sizes, direction_size, page_summary, rasterise_page, sel
 use crate::outputs::{Owner, Stage, ensure_writable, publish};
 use crate::paths::{folder_of, relative_name, same_path};
 use crate::prepare::{load_description, open_scene, page_scene, resolve_scene};
+use crate::warning::folder_not_locked;
 use crate::{
     BakeError, CancellationToken, DiagnosticOptions, DirectionOutput, PageSelection, PageSummary,
     Progress, TexelCounts, Warning, ensure_running, path_text,
@@ -226,7 +227,7 @@ pub fn mask(
     mut progress: impl FnMut(Progress),
 ) -> Result<MaskReport, BakeError> {
     ensure_running(cancel)?;
-    let (description, warnings) = load_description(&options.bake)?;
+    let (description, mut warnings) = load_description(&options.bake)?;
     for warning in &warnings {
         progress(Progress::Warning(warning.clone()));
     }
@@ -249,7 +250,11 @@ pub fn mask(
         page: &page.name,
         force: options.force,
     };
-    ensure_writable(&requested.paths(), owner, cancel)?;
+    let unlocked = ensure_writable(&requested.paths(), owner, cancel)?;
+    if let Some(warning) = folder_not_locked(&unlocked) {
+        progress(Progress::Warning(warning.clone()));
+        warnings.push(warning);
+    }
     let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
     let source = open_scene(&scene_path, &description, std::slice::from_ref(page))?;
     let scene = page_scene(&source, &description, page)?;

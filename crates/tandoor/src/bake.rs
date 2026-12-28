@@ -29,7 +29,7 @@ use crate::outputs::{
     Owner, PlannedOutput, ensure_writable, plan_output, planned_output_paths, publish,
 };
 use crate::prepare::{load_description, open_scene, page_lights, page_scene, resolve_scene};
-use crate::warning::{crossing_limit, page_warnings, row_band, stale_output};
+use crate::warning::{crossing_limit, folder_not_locked, page_warnings, row_band, stale_output};
 use crate::{
     AdapterInfo, BakeError, BakeOptions, BakeReport, BandProgress, CancellationToken,
     DiagnosticOptions, DiagnosticsSummary, DirectionOutput, DirectionSummary,
@@ -123,15 +123,24 @@ pub fn bake(
         page: &page.name,
         force: options.force,
     };
+    let mut unlocked = Vec::new();
     if let Some(histogram) = histogram {
         // The caller replaces its own earlier table without asking.
         let owner = Owner {
             force: true,
             ..owner
         };
-        ensure_writable(&[histogram], owner, cancel)?;
+        unlocked = ensure_writable(&[histogram], owner, cancel)?;
     }
-    ensure_writable(&files, owner, cancel)?;
+    for folder in ensure_writable(&files, owner, cancel)? {
+        if !unlocked.contains(&folder) {
+            unlocked.push(folder);
+        }
+    }
+    if let Some(warning) = folder_not_locked(&unlocked) {
+        progress(Progress::Warning(warning.clone()));
+        warnings.push(warning);
+    }
 
     let scene_path = resolve_scene(&options.bake, &description.scene.file, &options.scene)?;
     let scene_hash = hash(&scene_path)?;

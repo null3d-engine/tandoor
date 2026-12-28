@@ -74,7 +74,7 @@ The error codes are:
 | `no_lights`, `empty_page`, `missing_chart`, `audit_failed` | The page has no light, no texel, a target without texels, or a chart fault. |
 | `footprint_failed`, `non_finite_radiance` | The traced page failed its own check. |
 | `invalid_option`, `no_direction` | An option is out of range, or asks for a direction map that the description does not define. |
-| `output_exists`, `output_of_another_page`, `invalid_output`, `output_locked`, `output_not_lockable`, `output_partial`, `write_failed` | An output exists, belongs to another page, has an unusable path, is in a folder that another run holds, is in a folder that cannot be written to or locked, was partly written, or could not be written. |
+| `output_exists`, `output_of_another_page`, `invalid_output`, `output_locked`, `output_partial`, `write_failed` | An output exists, belongs to another page, has an unusable path, is in a folder that another run holds, was partly written, or could not be written. |
 | `no_adapter`, `no_ray_query`, `gpu_failed`, `smoke_missed` | The machine has no usable GPU path, or the GPU failed. |
 | `cancelled`, `signal_handler` | Ctrl-C stopped the run, or its handler could not be installed. |
 
@@ -100,11 +100,12 @@ a zero scale, or a value that the description replaces.
 | `ignored_denoise` | `settings.denoise`; there is no denoiser. |
 | `unknown_field` | A field that has no meaning, at the top of the bake description or in a light, a group or the direction block. The message names the nearest known field, because it may be misspelt. |
 
-Five more warnings describe what the bake does: `full_metal_target` names a
+Six more warnings describe what the bake does: `full_metal_target` names a
 target whose texels store zero, `ungrouped_lights` names the lights that a page
 with `lightGroups` leaves out, `row_band` marks a `--rows` run, `stale_output`
 names the files of the page's earlier bake that this one neither replaces nor
-deletes, and `crossing_limit` counts the rays that lost light at the [limit of 16 transparent
+deletes, `folder_not_locked` names an output folder whose disk has no file locks,
+and `crossing_limit` counts the rays that lost light at the [limit of 16 transparent
 crossings](concepts/fidelity-limits.md#sixteen-transparent-crossings-on-a-shadow-ray).
 
 ## `devices`
@@ -307,10 +308,12 @@ The files, with any direction map, chart mask and raster record, are written to
 temporary names in their folders and renamed into place, radiance first and
 manifest last. The run locks each of these folders for the renames and checks
 the owner of each file again, so of two runs that write one name the later one
-is refused. The run also tests before it traces that it can write to each folder
-and lock it. If the lock at the end fails all the same, the finished files stay
-under their temporary names and the error names them. Ctrl-C ends a wait for
-another run's lock. The lock is a hidden file, `.tandoor.lock`, that stays in the
+is refused. The run also tests before it traces that it can write to each folder.
+A disk without file locks gives a warning and takes the files after the same
+check; two runs that write there at the same time can overwrite each other. A run
+waits a minute for another run's lock, and Ctrl-C ends the wait. If the run at its
+end does not get the lock, the finished files stay under their temporary names and
+the error names them. The lock is a hidden file, `.tandoor.lock`, that stays in the
 folder. It ends with its run, even after a crash. It also lists the manifests in
 other folders that name files here, so do not delete it while you keep those
 files.

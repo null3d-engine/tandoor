@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use tandoor_core::bake::Page;
 use tandoor_core::hash::{sha256_bytes, sha256_file};
 
-use crate::claims::{LOCK_NAME, MANIFEST_SUFFIX, OutputFolders};
+use crate::claims::{LOCK_NAME, Locking, MANIFEST_SUFFIX, OutputFolders};
 use crate::paths::{
     folder_of, is_stream, relative_name, temporary_path, write_stream, written_file,
 };
@@ -139,11 +139,13 @@ fn radiance_stem(radiance_name: &str) -> String {
 /// first. This is the early answer, before the work: [`publish`] asks again
 /// when it holds the locks. A stream belongs to its reader, so nothing here
 /// concerns it.
+///
+/// The answer is the folders on a disk without file locks, for a warning.
 pub(crate) fn ensure_writable(
     outputs: &[&Path],
     owner: Owner<'_>,
     cancel: &CancellationToken,
-) -> Result<(), BakeError> {
+) -> Result<Vec<PathBuf>, BakeError> {
     let outputs: Vec<&Path> = outputs
         .iter()
         .copied()
@@ -159,8 +161,10 @@ pub(crate) fn ensure_writable(
             });
         }
     }
-    OutputFolders::existing(&outputs, cancel)?.ensure_unclaimed(&outputs, owner.page)?;
-    ensure_free(&outputs, owner.force)
+    let folders = OutputFolders::existing(&outputs, cancel, Locking::SYSTEM)?;
+    folders.ensure_unclaimed(&outputs, owner.page)?;
+    ensure_free(&outputs, owner.force)?;
+    Ok(folders.into_unlocked())
 }
 
 /// Refuse to replace existing files unless the caller asked.
@@ -196,8 +200,8 @@ pub(crate) struct Owner<'a> {
 /// leaves the earlier files unchanged. A failure after it reports the files
 /// that are in place, so a mixed set is never reported as success. Every
 /// failure removes the temporary files, and names one that it cannot remove.
-/// The exception is a folder that cannot be locked: the files are finished, so
-/// they stay under the temporary names that the error gives.
+/// The exception is a lock that the run does not get: the files are finished,
+/// so they stay under the temporary names that the error gives.
 ///
 /// Unix rename replaces an existing destination atomically. A platform that
 /// refuses to rename over an existing file fails here instead of removing the
@@ -207,14 +211,20 @@ pub(crate) fn publish<T>(
     cancel: &CancellationToken,
     fill: impl FnOnce(&mut Stage) -> Result<T, BakeError>,
 ) -> Result<T, BakeError> {
+    publish_with(owner, cancel, Locking::SYSTEM, fill)
+}
+
+fn publish_with<T>(
+    owner: Owner<'_>,
+    cancel: &CancellationToken,
+    locking: Locking,
+    fill: impl FnOnce(&mut Stage) -> Result<T, BakeError>,
+) -> Result<T, BakeError> {
     let mut stage = Stage::default();
-    let result = fill(&mut stage).and_then(|value| stage.commit(owner, cancel).map(|()| value));
+    let result =
+        fill(&mut stage).and_then(|value| stage.commit(owner, cancel, locking).map(|()| value));
     result.map_err(|error| match error {
-        BakeError::OutputNotLockable { .. } | BakeError::OutputLocked { .. }
-            if !stage.files.is_empty() =>
-        {
-            stage.kept(error)
-        }
+        BakeError::OutputKept { .. } => error,
         error => with_cleanup(error, stage.remove_temporaries()),
     })
 }
@@ -317,14 +327,25 @@ impl Stage {
         Ok(temporary)
     }
 
-    fn commit(&self, owner: Owner<'_>, cancel: &CancellationToken) -> Result<(), BakeError> {
+    fn commit(
+        &self,
+        owner: Owner<'_>,
+        cancel: &CancellationToken,
+        locking: Locking,
+    ) -> Result<(), BakeError> {
         let outputs: Vec<&Path> = self.files.iter().map(|file| file.path.as_path()).collect();
         // The locks last until the end of this function.
-        let mut folders = OutputFolders::for_writing(&outputs, cancel)?;
+        let mut folders =
+            OutputFolders::for_writing(&outputs, cancel, locking).map_err(|error| match error {
+                BakeError::Cancelled => error,
+                error => self.kept(error),
+            })?;
         folders.ensure_unclaimed(&outputs, owner.page)?;
         ensure_free(&outputs, owner.force)?;
         if let Some(manifest) = &self.manifest {
-            folders.list_manifest(manifest)?;
+            folders
+                .list_manifest(manifest)
+                .map_err(|error| self.kept(error))?;
         }
         for (index, file) in self.files.iter().enumerate() {
             if let Err(source) = std::fs::rename(&file.temporary, &file.file) {
@@ -1227,6 +1248,62 @@ mod tests {
             b"hall"
         );
         assert!(!folder.join("hall.exr").exists());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_set_is_published_on_a_disk_without_locks() {
+        let folder = test_folder("no-locks");
+        let write = |page: &str, force: bool| {
+            let owner = Owner { page, force };
+            let cancel = CancellationToken::new();
+            publish_with(owner, &cancel, crate::NO_LOCKS, |stage| {
+                stage.bytes("the radiance file", &folder.join("a.exr"), page.as_bytes())?;
+                let text = serde_json::json!({
+                    "format": tandoor_core::manifest::FORMAT,
+                    "page": { "name": page },
+                    "outputs": [{ "file": "a.exr" }]
+                });
+                stage.manifest(&folder.join("a.manifest.json"), &text.to_string())
+            })
+        };
+        write("hall", false).expect("the files");
+        write("hall", true).expect("the page's own files again");
+        let error = write("attic", true).expect_err("the hall's files");
+        assert!(
+            matches!(error, BakeError::OutputOfAnotherPage { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(folder.join("a.exr")).expect("the file"),
+            b"hall"
+        );
+        assert!(leftovers(&folder).is_empty(), "{:?}", leftovers(&folder));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Another run holds the lock for longer than the wait.
+    #[test]
+    fn a_set_keeps_its_finished_files_when_another_run_holds_the_lock() {
+        let folder = test_folder("held");
+        let held = Locking {
+            try_lock: |_| Err(std::fs::TryLockError::WouldBlock),
+            wait: std::time::Duration::from_millis(20),
+        };
+        let owner = Owner {
+            page: "hall",
+            force: false,
+        };
+        let error = publish_with(owner, &CancellationToken::new(), held, |stage| {
+            stage.bytes("the chart mask", &folder.join("m.bin"), b"mask")
+        })
+        .expect_err("the lock is held");
+        assert!(
+            matches!(&error, BakeError::OutputKept { original, .. }
+                if matches!(**original, BakeError::OutputLocked { .. })),
+            "{error}"
+        );
+        assert_eq!(leftovers(&folder).len(), 1);
         let _ = std::fs::remove_dir_all(&folder);
     }
 

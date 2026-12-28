@@ -126,12 +126,6 @@ pub enum BakeError {
     ReservedOutputName { path: String },
     #[error("another run has held the outputs of {folder} for a minute")]
     OutputLocked { folder: String },
-    #[error("could not lock the output folder {folder}: {source}")]
-    OutputNotLockable {
-        folder: String,
-        #[source]
-        source: std::io::Error,
-    },
     #[error("{original}; the finished files are kept: {files}")]
     OutputKept {
         #[source]
@@ -871,6 +865,17 @@ pub(crate) fn write_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), 
         source,
     })
 }
+
+/// The locks of a disk that has none.
+#[cfg(test)]
+pub(crate) const NO_LOCKS: claims::Locking = claims::Locking {
+    try_lock: |_| {
+        Err(std::fs::TryLockError::Error(
+            std::io::ErrorKind::Unsupported.into(),
+        ))
+    },
+    ..claims::Locking::SYSTEM
+};
 
 /// A new, empty folder for one test.
 #[cfg(test)]

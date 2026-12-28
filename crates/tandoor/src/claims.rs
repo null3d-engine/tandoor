@@ -10,6 +10,9 @@
 //! the operating system's: it ends with the run, however the run ends. The lock
 //! file stays, because it also lists the manifests in other folders that name
 //! files in this one.
+//!
+//! A disk without file locks takes the files all the same. The run says so, and
+//! two runs at one time can then replace each other's files.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -35,6 +38,21 @@ pub(crate) const LOCK_NAME: &str = ".tandoor.lock";
 /// renames its files.
 const LOCK_WAIT: Duration = Duration::from_secs(60);
 
+/// How a run takes a lock, and how long it waits for another run's.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Locking {
+    pub(crate) try_lock: fn(&File) -> Result<(), TryLockError>,
+    pub(crate) wait: Duration,
+}
+
+impl Locking {
+    /// The operating system's lock.
+    pub(crate) const SYSTEM: Self = Self {
+        try_lock: File::try_lock,
+        wait: LOCK_WAIT,
+    };
+}
+
 /// The time between two tries for a lock.
 const LOCK_RETRY: Duration = Duration::from_millis(10);
 
@@ -45,6 +63,8 @@ pub(crate) struct OutputFolders {
     /// The folders of links to outputs. A run writes to the link's target, and
     /// a manifest beside the link can name the link.
     link_folders: Vec<PathBuf>,
+    /// The folders on a disk without file locks, as the early check found them.
+    unlocked: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -59,31 +79,38 @@ impl OutputFolders {
     /// Lock the output folders before the run's work, without leaving a file
     /// in them.
     ///
-    /// A folder that the run could not write to and lock at its end is an
-    /// error now. A folder that does not exist yet stands for the one that will
-    /// hold it.
+    /// A folder that the run could not write to at its end is an error now. The
+    /// nearest folder above one that does not exist yet stands for it.
     pub(crate) fn existing(
         outputs: &[&Path],
         cancel: &CancellationToken,
+        locking: Locking,
     ) -> Result<Self, BakeError> {
-        Self::lock(outputs, cancel, false, LOCK_WAIT)
+        Self::lock(outputs, cancel, false, locking)
     }
 
     /// Lock every output folder. Each must exist.
     pub(crate) fn for_writing(
         outputs: &[&Path],
         cancel: &CancellationToken,
+        locking: Locking,
     ) -> Result<Self, BakeError> {
-        Self::lock(outputs, cancel, true, LOCK_WAIT)
+        Self::lock(outputs, cancel, true, locking)
+    }
+
+    /// The folders that the early check found on a disk without file locks.
+    pub(crate) fn into_unlocked(self) -> Vec<PathBuf> {
+        self.unlocked
     }
 
     fn lock(
         outputs: &[&Path],
         cancel: &CancellationToken,
         create: bool,
-        wait: Duration,
+        locking: Locking,
     ) -> Result<Self, BakeError> {
         let mut paths = Vec::new();
+        let mut unlocked = Vec::new();
         let mut link_folders = Vec::new();
         for output in outputs.iter().filter(|output| !is_stream(output)) {
             let file = written_file(output)?;
@@ -93,8 +120,12 @@ impl OutputFolders {
             let folder = folder_of(&file);
             match std::fs::canonicalize(folder) {
                 Ok(path) => paths.push(path),
-                Err(_) if !create => ensure_lockable(nearest_folder(folder))?,
-                Err(source) => return Err(lock_error(folder, source)),
+                Err(_) if !create => {
+                    if !takes_locks(nearest_folder(folder), locking)? {
+                        unlocked.push(folder.to_path_buf());
+                    }
+                }
+                Err(source) => return Err(write_error(folder, source)),
             }
         }
         // Every run takes the locks in one order, so no two runs wait for each
@@ -104,16 +135,19 @@ impl OutputFolders {
         let folders = paths
             .into_iter()
             .map(|path| {
-                if !create {
-                    ensure_lockable(&path)?;
+                if !create && !takes_locks(&path, locking)? {
+                    unlocked.push(path.clone());
                 }
-                let lock = lock_folder(&path, cancel, create, wait)?;
+                let lock = lock_folder(&path, cancel, create, locking)?;
                 Ok(OutputFolder { path, lock })
             })
             .collect::<Result<_, BakeError>>()?;
+        unlocked.sort();
+        unlocked.dedup();
         Ok(Self {
             folders,
             link_folders,
+            unlocked,
         })
     }
 
@@ -143,7 +177,7 @@ impl OutputFolders {
     /// next run finds what it names there.
     pub(crate) fn list_manifest(&mut self, manifest: &Path) -> Result<(), BakeError> {
         let home = std::fs::canonicalize(folder_of(manifest))
-            .map_err(|source| lock_error(folder_of(manifest), source))?;
+            .map_err(|source| write_error(manifest, source))?;
         for folder in self.folders.iter_mut().filter(|folder| folder.path != home) {
             folder.list(&relative_name(&folder.path, manifest)?)?;
         }
@@ -210,7 +244,7 @@ impl OutputFolder {
                 file.write_all(line.as_bytes())?;
                 file.sync_data()
             })
-            .map_err(|source| lock_error(&self.path, source))
+            .map_err(|source| write_error(&path, source))
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -218,11 +252,27 @@ impl OutputFolder {
     }
 }
 
-fn lock_error(folder: &Path, source: std::io::Error) -> BakeError {
-    BakeError::OutputNotLockable {
-        folder: folder.display().to_string(),
+fn write_error(path: &Path, source: std::io::Error) -> BakeError {
+    BakeError::Write {
+        path: path.display().to_string(),
         source,
     }
+}
+
+/// True for the answer of a disk or a system that has no file locks.
+fn is_unsupported(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::ENOLCK, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP];
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED and
+    // ERROR_CALL_NOT_IMPLEMENTED.
+    #[cfg(windows)]
+    let codes = [1, 50, 120];
+    #[cfg(not(any(unix, windows)))]
+    let codes: [i32; 0] = [];
+    error.kind() == ErrorKind::Unsupported
+        || error
+            .raw_os_error()
+            .is_some_and(|code| codes.contains(&code))
 }
 
 /// The folder itself, or the nearest one above it that exists.
@@ -233,29 +283,33 @@ fn nearest_folder(folder: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-/// Refuse a folder that takes no new file or no lock, such as one of a network
-/// disk without file locks. The test's own file is gone when this returns.
-fn ensure_lockable(folder: &Path) -> Result<(), BakeError> {
+/// Whether the folder's disk has file locks. A folder that takes no new file is
+/// an error. The test's own file is gone when this returns.
+fn takes_locks(folder: &Path, locking: Locking) -> Result<bool, BakeError> {
     let path = temporary_path(&folder.join(LOCK_NAME));
     let tried = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
         .and_then(|file| {
-            let locked = file.try_lock();
+            let locked = (locking.try_lock)(&file);
             drop(file);
             std::fs::remove_file(&path)?;
-            locked.map_err(std::io::Error::from)
+            match locked {
+                Err(TryLockError::Error(error)) if is_unsupported(&error) => Ok(false),
+                locked => locked.map(|()| true).map_err(std::io::Error::from),
+            }
         });
-    tried.map_err(|source| lock_error(folder, source))
+    tried.map_err(|source| write_error(folder, source))
 }
 
-/// Lock one folder, and wait for a run that holds it.
+/// Lock one folder, and wait for a run that holds it. The file of a disk without
+/// locks is open and not locked.
 fn lock_folder(
     folder: &Path,
     cancel: &CancellationToken,
     create: bool,
-    wait: Duration,
+    locking: Locking,
 ) -> Result<Option<File>, BakeError> {
     let path = folder.join(LOCK_NAME);
     let opened = OpenOptions::new()
@@ -269,15 +323,15 @@ fn lock_folder(
         // Another user's lock file can be locked without writing to it.
         Err(error) if error.kind() == ErrorKind::PermissionDenied => match File::open(&path) {
             Ok(file) => file,
-            Err(_) => return Err(lock_error(folder, error)),
+            Err(_) => return Err(write_error(&path, error)),
         },
-        Err(error) => return Err(lock_error(folder, error)),
+        Err(error) => return Err(write_error(&path, error)),
     };
     let started = Instant::now();
     loop {
-        match file.try_lock() {
+        match (locking.try_lock)(&file) {
             Ok(()) => return Ok(Some(file)),
-            Err(TryLockError::WouldBlock) if started.elapsed() < wait => {
+            Err(TryLockError::WouldBlock) if started.elapsed() < locking.wait => {
                 ensure_running(cancel)?;
                 std::thread::sleep(LOCK_RETRY);
             }
@@ -286,7 +340,8 @@ fn lock_folder(
                     folder: folder.display().to_string(),
                 });
             }
-            Err(TryLockError::Error(source)) => return Err(lock_error(folder, source)),
+            Err(TryLockError::Error(error)) if is_unsupported(&error) => return Ok(Some(file)),
+            Err(TryLockError::Error(source)) => return Err(write_error(&path, source)),
         }
     }
 }
@@ -373,7 +428,8 @@ mod tests {
 
     /// The early check of a run's outputs.
     fn ensure_unclaimed(outputs: &[&Path], page: &str) -> Result<(), BakeError> {
-        OutputFolders::existing(outputs, &CancellationToken::new())?.ensure_unclaimed(outputs, page)
+        OutputFolders::existing(outputs, &CancellationToken::new(), Locking::SYSTEM)?
+            .ensure_unclaimed(outputs, page)
     }
 
     /// A folder with the files of a baked page `kitchen`.
@@ -484,9 +540,13 @@ mod tests {
         let manifest = pages.join("kitchen.manifest.json");
         ensure_unclaimed(&[&mask], "hall").expect("nothing points to the manifest yet");
         for _ in 0..2 {
-            OutputFolders::for_writing(&[&manifest, &mask], &CancellationToken::new())
-                .and_then(|mut folders| folders.list_manifest(&manifest))
-                .expect("list the manifest");
+            OutputFolders::for_writing(
+                &[&manifest, &mask],
+                &CancellationToken::new(),
+                Locking::SYSTEM,
+            )
+            .and_then(|mut folders| folders.list_manifest(&manifest))
+            .expect("list the manifest");
         }
         ensure_unclaimed(&[&mask], "hall").expect_err("the kitchen's file");
         ensure_unclaimed(&[&mask], "kitchen").expect("its own file");
@@ -497,9 +557,13 @@ mod tests {
         // A run that was cut short leaves half a line. The next entry is whole.
         std::fs::write(diagnostics.join(LOCK_NAME), "\n\"../pages/kit").expect("half a line");
         ensure_unclaimed(&[&mask], "hall").expect("half a line names nothing");
-        OutputFolders::for_writing(&[&manifest, &mask], &CancellationToken::new())
-            .and_then(|mut folders| folders.list_manifest(&manifest))
-            .expect("list the manifest");
+        OutputFolders::for_writing(
+            &[&manifest, &mask],
+            &CancellationToken::new(),
+            Locking::SYSTEM,
+        )
+        .and_then(|mut folders| folders.list_manifest(&manifest))
+        .expect("list the manifest");
         ensure_unclaimed(&[&mask], "hall").expect_err("the kitchen's file");
 
         std::fs::remove_file(&manifest).expect("remove the manifest");
@@ -512,26 +576,32 @@ mod tests {
         let folder = crate::test_folder("claims-lock");
         let output = folder.join("hall.exr");
         let outputs = [output.as_path()];
-        let (running, wait) = (CancellationToken::new(), Duration::from_millis(30));
-        let early = OutputFolders::existing(&outputs, &running).expect("no lock");
+        let running = CancellationToken::new();
+        let brief = Locking {
+            wait: Duration::from_millis(30),
+            ..Locking::SYSTEM
+        };
+        let early = OutputFolders::existing(&outputs, &running, Locking::SYSTEM).expect("no lock");
         assert!(early.folders[0].lock.is_none());
         let files = std::fs::read_dir(&folder).expect("the folder").count();
         assert_eq!(files, 0, "a check leaves no file");
 
-        let held = OutputFolders::for_writing(&outputs, &running).expect("the lock");
+        let held =
+            OutputFolders::for_writing(&outputs, &running, Locking::SYSTEM).expect("the lock");
         for create in [false, true] {
-            let error = OutputFolders::lock(&outputs, &running, create, wait)
+            let error = OutputFolders::lock(&outputs, &running, create, brief)
                 .expect_err("the lock is held");
             assert!(matches!(error, BakeError::OutputLocked { .. }), "{error:?}");
         }
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let error = OutputFolders::for_writing(&outputs, &cancel).expect_err("the lock is held");
+        let error = OutputFolders::for_writing(&outputs, &cancel, Locking::SYSTEM)
+            .expect_err("the lock is held");
         assert!(matches!(error, BakeError::Cancelled), "{error:?}");
         drop(held);
         // The file stays, as it does after a crash, and holds nobody up.
         assert!(folder.join(LOCK_NAME).exists());
-        OutputFolders::lock(&outputs, &running, true, wait).expect("a free lock");
+        OutputFolders::lock(&outputs, &running, true, brief).expect("a free lock");
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -546,7 +616,8 @@ mod tests {
         for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
             let outputs = order.map(|index| outputs[index].as_path());
             let locked =
-                OutputFolders::for_writing(&outputs, &CancellationToken::new()).expect("the locks");
+                OutputFolders::for_writing(&outputs, &CancellationToken::new(), Locking::SYSTEM)
+                    .expect("the locks");
             let paths: Vec<&Path> = locked
                 .folders
                 .iter()
@@ -558,14 +629,14 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_that_cannot_be_locked_is_refused_before_the_work() {
+    fn a_folder_that_takes_no_file_is_refused_before_the_work() {
         let root = crate::test_folder("claims-unlockable");
         std::fs::write(root.join("file"), b"").expect("a file");
         for folder in ["file", "file/deep/er"] {
             let output = root.join(folder).join("x.exr");
             let error = ensure_unclaimed(&[&output], "hall").expect_err("no folder can be there");
             assert!(
-                matches!(&error, BakeError::OutputNotLockable { folder, .. } if folder.ends_with("file")),
+                matches!(&error, BakeError::Write { path, .. } if path.ends_with("file")),
                 "{error:?}"
             );
         }
@@ -573,16 +644,55 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(matches!(
             ensure_unclaimed(&[Path::new("/proc/x.exr")], "hall"),
-            Err(BakeError::OutputNotLockable { .. })
+            Err(BakeError::Write { .. })
         ));
         // A lock file that cannot be opened.
         std::fs::create_dir(root.join(LOCK_NAME)).expect("a folder in its place");
         let error = ensure_unclaimed(&[&root.join("x.exr")], "hall").expect_err("no lock");
-        assert!(
-            matches!(error, BakeError::OutputNotLockable { .. }),
-            "{error:?}"
-        );
+        assert!(matches!(error, BakeError::Write { .. }), "{error:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_disk_without_locks_takes_the_files_and_is_named() {
+        let folder = kitchen("no-locks");
+        let running = CancellationToken::new();
+        #[cfg(unix)]
+        let codes = [libc::ENOLCK, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP];
+        #[cfg(unix)]
+        for code in codes {
+            assert!(is_unsupported(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(!is_unsupported(&std::io::Error::other("a broken disk")));
+
+        let (kept, free) = (folder.join("kitchen.exr"), folder.join("hall.exr"));
+        let missing = folder.join("new/hall.exr");
+        let early = OutputFolders::existing(&[&free, &missing], &running, crate::NO_LOCKS)
+            .expect("the folder takes files");
+        assert_eq!(
+            early.into_unlocked(),
+            [
+                std::fs::canonicalize(&folder).expect("the folder"),
+                folder.join("new")
+            ]
+        );
+        let folders = OutputFolders::for_writing(&[&kept], &running, crate::NO_LOCKS)
+            .expect("the folder takes files");
+        let error = folders
+            .ensure_unclaimed(&[&kept], "hall")
+            .expect_err("the kitchen's file");
+        assert!(matches!(error, BakeError::OutputOfAnotherPage { .. }));
+
+        let broken = Locking {
+            try_lock: |_| Err(TryLockError::Error(std::io::Error::other("a broken disk"))),
+            ..Locking::SYSTEM
+        };
+        for create in [false, true] {
+            let error = OutputFolders::lock(&[&free], &running, create, broken)
+                .expect_err("another fault of the lock");
+            assert!(matches!(error, BakeError::Write { .. }), "{error:?}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// The manifest beside a link names the link, and the file is elsewhere.
@@ -605,8 +715,12 @@ mod tests {
         let folder = crate::test_folder("claims-twice");
         std::fs::create_dir(folder.join("deep")).expect("the folder");
         let (first, second) = (folder.join("a.exr"), folder.join("deep/../b.exr"));
-        let folders = OutputFolders::for_writing(&[&first, &second], &CancellationToken::new())
-            .expect("the lock");
+        let folders = OutputFolders::for_writing(
+            &[&first, &second],
+            &CancellationToken::new(),
+            Locking::SYSTEM,
+        )
+        .expect("the lock");
         assert_eq!(folders.folders.len(), 1);
         let _ = std::fs::remove_dir_all(&folder);
     }

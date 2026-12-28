@@ -158,6 +158,26 @@ pub(crate) fn crossing_limit(page: &Page, radiance: u64, direction: u64) -> Opti
     })
 }
 
+/// The output folders whose disk has no file locks.
+pub(crate) fn folder_not_locked(folders: &[PathBuf]) -> Option<Warning> {
+    (!folders.is_empty()).then(|| {
+        let names: Vec<String> = folders
+            .iter()
+            .map(|folder| folder.display().to_string())
+            .collect();
+        Warning {
+            code: "folder_not_locked",
+            message: format!(
+                "the disk of {} has no file locks, so two runs that write there at the same time can overwrite each other's files",
+                names.join(", ")
+            ),
+            page: None,
+            nodes: Vec::new(),
+            materials: Vec::new(),
+        }
+    })
+}
+
 /// The files of an earlier bake of a page that its new files do not replace.
 pub(crate) fn stale_output(page: &Page, files: &[PathBuf]) -> Option<Warning> {
     (!files.is_empty()).then(|| {
@@ -291,6 +311,17 @@ mod tests {
         assert_eq!(
             found[1].message,
             "unknown field lights[0].note; the bake does not read it"
+        );
+    }
+
+    #[test]
+    fn folders_without_locks_are_in_one_warning() {
+        assert_eq!(folder_not_locked(&[]), None);
+        let found = folder_not_locked(&["out".into(), "diag".into()]).expect("a warning");
+        assert_eq!(found.code, "folder_not_locked");
+        assert_eq!(
+            found.message,
+            "the disk of out, diag has no file locks, so two runs that write there at the same time can overwrite each other's files"
         );
     }
 
