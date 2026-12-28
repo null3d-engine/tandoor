@@ -160,6 +160,12 @@ pub(crate) fn ensure_writable(
                 path: path.display().to_string(),
             });
         }
+        if path.is_dir() {
+            return Err(BakeError::Write {
+                path: path.display().to_string(),
+                source: std::io::ErrorKind::IsADirectory.into(),
+            });
+        }
     }
     let folders = OutputFolders::existing(&outputs, cancel, Locking::SYSTEM)?;
     folders.ensure_unclaimed(&outputs, owner.page)?;
@@ -1304,6 +1310,77 @@ mod tests {
             "{error}"
         );
         assert_eq!(leftovers(&folder).len(), 1);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The lock file of the mask's folder stops taking lines after its lock.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_set_keeps_its_finished_files_when_its_manifest_cannot_be_listed() {
+        use std::os::fd::AsRawFd;
+
+        let (folder, masks) = (test_folder("unlisted"), test_folder("unlisted-masks"));
+        let replaced = Locking {
+            try_lock: |file| {
+                let opened = format!("/proc/self/fd/{}", file.as_raw_fd());
+                let path = std::fs::read_link(opened).expect("the lock's path");
+                std::fs::remove_file(&path).expect("remove the lock file");
+                std::fs::create_dir(&path).expect("a folder in its place");
+                Ok(())
+            },
+            ..Locking::SYSTEM
+        };
+        let owner = Owner {
+            page: "hall",
+            force: false,
+        };
+        let error = publish_with(owner, &CancellationToken::new(), replaced, |stage| {
+            stage.bytes("the chart mask", &masks.join("m.bin"), b"mask")?;
+            stage.manifest(&folder.join("hall.manifest.json"), "{}")
+        })
+        .expect_err("the lock file is a folder");
+        assert!(matches!(error, BakeError::OutputKept { .. }), "{error}");
+        assert_eq!((leftovers(&folder).len(), leftovers(&masks).len()), (1, 1));
+        let _ = std::fs::remove_dir_all(&folder);
+        let _ = std::fs::remove_dir_all(&masks);
+    }
+
+    /// A folder in a file's place would stop the set halfway through its
+    /// renames, so it is refused before the work.
+    #[test]
+    fn a_folder_is_not_an_output_file() {
+        let folder = test_folder("folder-as-file");
+        let mask = folder.join("masks");
+        std::fs::create_dir(&mask).expect("the folder");
+        let owner = Owner {
+            page: "hall",
+            force: true,
+        };
+        let error = ensure_writable(&[&mask], owner, &CancellationToken::new())
+            .expect_err("a folder in the file's place");
+        assert!(
+            matches!(&error, BakeError::Write { source, .. }
+                if source.kind() == std::io::ErrorKind::IsADirectory),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// No folder can be made in the place of a link, even a dangling one.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_folder_link_is_refused_before_the_work() {
+        let folder = test_folder("dangling-folder");
+        std::os::unix::fs::symlink("gone", folder.join("out")).expect("the link");
+        let owner = Owner {
+            page: "hall",
+            force: false,
+        };
+        for output in ["out/x.exr", "out/deep/x.exr"] {
+            let error = ensure_writable(&[&folder.join(output)], owner, &CancellationToken::new())
+                .expect_err("the folder cannot be made");
+            assert!(matches!(error, BakeError::Write { .. }), "{error}");
+        }
         let _ = std::fs::remove_dir_all(&folder);
     }
 

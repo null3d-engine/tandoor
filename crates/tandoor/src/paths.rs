@@ -149,6 +149,9 @@ fn open_file(path: &Path) -> Option<u32> {
 }
 
 /// A unique temporary path in the final file's folder.
+///
+/// A file can stay under this name after its run, and a container gives the
+/// same process number to each run. So the name holds the time as well.
 pub(crate) fn temporary_path(final_path: &Path) -> PathBuf {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let name = final_path
@@ -156,8 +159,11 @@ pub(crate) fn temporary_path(final_path: &Path) -> PathBuf {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
     final_path.with_file_name(format!(
-        ".{name}.{}.{sequence}.tandoor-tmp",
+        ".{name}.{}.{time}.{sequence}.tandoor-tmp",
         std::process::id()
     ))
 }
@@ -208,6 +214,19 @@ fn resolved(folder: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::test_folder;
+
+    /// Only the time tells apart two runs with one process number.
+    #[test]
+    fn a_temporary_name_holds_the_time() {
+        let field = |path: PathBuf| -> u128 {
+            let name = path.file_name().expect("a name").to_string_lossy();
+            let fields: Vec<&str> = name.rsplit('.').collect();
+            fields[2].parse().expect("the time")
+        };
+        let first = field(temporary_path(Path::new("a.exr")));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(field(temporary_path(Path::new("a.exr"))) > first);
+    }
 
     #[test]
     fn a_file_is_named_from_a_folder() {

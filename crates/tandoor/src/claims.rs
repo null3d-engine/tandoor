@@ -275,11 +275,12 @@ fn is_unsupported(error: &std::io::Error) -> bool {
             .is_some_and(|code| codes.contains(&code))
 }
 
-/// The folder itself, or the nearest one above it that exists.
+/// The folder itself, or the nearest one above it that exists. A dangling link
+/// counts, because no folder can be made in its place.
 fn nearest_folder(folder: &Path) -> &Path {
     folder
         .ancestors()
-        .find(|ancestor| ancestor.exists())
+        .find(|ancestor| ancestor.exists() || ancestor.is_symlink())
         .unwrap_or_else(|| Path::new("."))
 }
 
