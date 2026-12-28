@@ -679,6 +679,13 @@ pub struct Settings {
     /// depth above zero is the full-look mode. The default is true.
     #[serde(default = "truth")]
     pub specular_transport: bool,
+    /// True to store a target's light times its own alpha.
+    ///
+    /// False, the default, stores the light that arrives at the target, whatever
+    /// its alpha is, so a consumer applies the alpha once. The setting changes
+    /// only what a texel stores. Every path keeps alpha as coverage.
+    #[serde(default)]
+    pub premultiply_alpha: bool,
     /// The indirect clamp, a third of the largest channel sum that one
     /// contribution to a texel's incident light over pi keeps.
     ///
@@ -746,6 +753,7 @@ impl Default for Settings {
             diffuse_bounces: default_diffuse_bounces(),
             glossy_bounces: default_glossy_bounces(),
             specular_transport: truth(),
+            premultiply_alpha: false,
             indirect_clamp: 0.0,
             seed: default_seed(),
             gain: one(),

@@ -165,6 +165,7 @@ def run_tandoor(
             "samples": manifest["settings"]["samples"],
             "diffuseBounces": manifest["settings"]["diffuseBounces"],
             "glossyBounces": manifest["settings"]["glossyBounces"],
+            "premultiplyAlpha": manifest["settings"]["premultiplyAlpha"],
             "indirectClamp": manifest["settings"]["indirectClamp"],
             "seed": manifest["settings"]["seed"],
             "audit": manifest["audit"]["chartOverlaps"] == 0
@@ -424,6 +425,7 @@ def main():
             "bounces": settings["bounces"],
             "diffuseBounces": settings["diffuseBounces"],
             "glossyBounces": settings["glossyBounces"],
+            "premultiplyAlpha": settings["premultiplyAlpha"],
             "indirectClamp": settings["indirectClamp"],
             "seed": settings["seed"],
             "clamp": clamp_record(

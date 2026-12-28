@@ -194,13 +194,20 @@ the bake to the exact answer.
 
 ## A bake target that lets light through
 
-A target with an alpha below 1 stores its light times its alpha, because alpha is
-the share of the texel that the surface covers
-([D-0016](../decisions/0016-alpha-transport.md)). A Cycles `DIFFUSE` bake with
-the colour pass off stores the light without that factor. The same target at an
-alpha of 0.4 reads 0.193 here and 0.481 there: the ratio is the alpha. Multiply
-the Cycles page by the alpha before you compare such a target. Surfaces that only
-stand in the light's way are not affected.
+A target's texel stores the light that arrives there, whatever the target's own
+alpha is ([D-0024](../decisions/0024-target-alpha.md)). A Cycles `DIFFUSE` bake
+with the colour pass off stores the same: a block at an alpha of 0.4 reads 0.481
+in both programs.
+
+The two differ where the alpha is exactly zero, on a fully clear surface or on
+the part that a mask cuts. Cycles writes zero there. Tandoor writes the light, so
+that filtering at a mask's edge does not pull in black. Leave those texels out
+when you compare the two pages.
+
+`settings.premultiplyAlpha` true stores the light times the alpha. The same block
+then reads 0.192. `scripts/visuals/bake_cycles.py` multiplies the Cycles page by
+the target's alpha in that case. The setting does not change how the target's
+alpha affects the light on other surfaces.
 
 ## Not yet implemented
 

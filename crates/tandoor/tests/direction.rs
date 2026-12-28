@@ -968,6 +968,36 @@ fn a_shadowless_light_behind_a_blocker_still_contributes() {
     }
 }
 
+/// The direction map holds where a target's light comes from, so the target's
+/// own alpha and the setting that stores it leave the map alone.
+#[test]
+fn a_targets_own_alpha_leaves_its_directions_alone() {
+    if skip() {
+        return;
+    }
+    let lights = vec![
+        blocked_light("behind", [0.0, 3.0, 0.0], true),
+        blocked_light("clear", [3.0, 2.0, 0.0], true),
+    ];
+    let mut scene = blocked_scene(0.5, lights, "own-alpha");
+    let expected = bake_blocked(&scene, "own-alpha-opaque-out");
+    assert!(expected.iter().any(|value| *value != [0.0; 3]));
+
+    let text = std::fs::read_to_string(&scene.gltf).expect("the glTF");
+    let mut document: serde_json::Value = serde_json::from_str(&text).expect("glTF JSON");
+    let floor = &mut document["materials"][0];
+    floor["alphaMode"] = "BLEND".into();
+    floor["pbrMetallicRoughness"]["baseColorFactor"][3] = 0.4.into();
+    std::fs::write(&scene.gltf, document.to_string()).expect("write the glTF");
+    for premultiply in [false, true] {
+        scene.description.settings.premultiply_alpha = premultiply;
+        let text = serde_json::to_string(&scene.description).expect("json");
+        std::fs::write(&scene.bake, text).expect("write");
+        let stored = bake_blocked(&scene, &format!("own-alpha-{premultiply}-out"));
+        assert_eq!(stored, expected, "premultiplyAlpha {premultiply}");
+    }
+}
+
 #[test]
 fn a_half_alpha_blocker_keeps_half_the_light() {
     if skip() {

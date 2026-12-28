@@ -580,6 +580,21 @@ fn the_specular_transport_switch_round_trips() {
 }
 
 #[test]
+fn a_target_stores_its_light_without_its_alpha_by_default() {
+    let settings: Settings =
+        serde_json::from_value(serde_json::json!({})).expect("the omitted setting defaults");
+    assert!(!settings.premultiply_alpha);
+    assert!(!Settings::default().premultiply_alpha);
+
+    let settings: Settings =
+        serde_json::from_value(serde_json::json!({ "premultiplyAlpha": true }))
+            .expect("the camel-case setting");
+    assert!(settings.premultiply_alpha);
+    let written = serde_json::to_value(&settings).expect("the settings serialize");
+    assert_eq!(written["premultiplyAlpha"], true);
+}
+
+#[test]
 fn an_unknown_setting_is_refused() {
     let document = serde_json::json!({
         "schemaVersion": 0,

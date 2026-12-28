@@ -190,6 +190,8 @@ struct Uniforms {
     texture_mip_filtering: u32,
     // One when any scene material has a nonzero emissive colour and strength.
     has_emissive: u32,
+    // One when a texel stores its light times its own alpha.
+    premultiply_alpha: u32,
 };
 
 /// The running sum of one texel's samples of one light pass.
@@ -8258,11 +8260,10 @@ fn sample_mean(samples: SampleSum) -> vec3f {
 /// The DIFFUSE pass stores the primary surface's diffuse presence. A full metal
 /// has no diffuse closure, so its texel is exactly zero; a partial metal keeps
 /// the incident field, because the consumer applies its own diffuse colour and
-/// the metalness down-weight live. Principled's alpha mixes the surface with a
-/// transparent BSDF, so the pass stores alpha times the opaque result; an
-/// opaque surface multiplies by exactly one. Near-zero alpha texels are stored
-/// raw; a consumer's post-process may zero-fill them, so a downstream
-/// comparison applies that post-process first.
+/// the metalness down-weight live. The surface's alpha leaves the light alone,
+/// at any value and on both sides of a mask's cutoff, because the consumer
+/// applies it when it draws the surface. A bake that asks for it stores alpha
+/// times the light instead.
 fn stored_share(texel: Texel, triangle: Triangle) -> f32 {
     let surface = texel_surface(texel);
     let material = materials[triangle.info.x];
@@ -8277,13 +8278,13 @@ fn stored_share(texel: Texel, triangle: Triangle) -> f32 {
         zero_derivatives()
         // #endif
     );
-    // #if ALPHA
-    let alpha = material_alpha_from(material, primary.base_alpha);
-    // #else
-    let alpha = 1.0;
-    // #endif
     let presence = select(1.0, 0.0, primary.metallic >= 1.0);
-    return alpha * presence;
+    // #if ALPHA
+    if uniforms.premultiply_alpha != 0u {
+        return material_alpha_from(material, primary.base_alpha) * presence;
+    }
+    // #endif
+    return presence;
 }
 
 /// Trace one valid texel's samples and store its radiance.

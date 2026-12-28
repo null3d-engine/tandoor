@@ -1133,6 +1133,7 @@ fn build_manifest(inputs: ManifestInputs<'_>) -> Result<Manifest, BakeError> {
         "diffuseBounces": inputs.traced.bounces,
         "glossyBounces": inputs.description.settings.glossy_bounces,
         "specularTransport": inputs.description.settings.specular_transport,
+        "premultiplyAlpha": inputs.description.settings.premultiply_alpha,
         "seed": inputs.description.settings.seed,
         "indirectClamp": inputs.description.settings.indirect_clamp,
         "gain": inputs.description.settings.gain,
@@ -2540,6 +2541,7 @@ mod report_tests {
     fn a_software_manifest_records_the_trace_and_audit() {
         let mut description = description();
         description.settings.indirect_clamp = 1.0;
+        description.settings.premultiply_alpha = true;
         let value = manifest(&description, TraceMode::Software, None, 0.5);
 
         assert_eq!(value.format, tandoor_core::manifest::FORMAT);
@@ -2557,6 +2559,7 @@ mod report_tests {
             value.settings["specularTransport"],
             description.settings.specular_transport
         );
+        assert_eq!(value.settings["premultiplyAlpha"], true);
         assert_eq!(
             value.settings["indirectClamp"], description.settings.indirect_clamp,
             "the manifest keeps the stored description value, not the effective limit"

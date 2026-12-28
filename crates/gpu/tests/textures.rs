@@ -635,6 +635,7 @@ struct Mirror<'a> {
     set: LightSet,
     seed: u32,
     specular_transport: bool,
+    premultiply_alpha: bool,
     mip_filtering: bool,
 }
 
@@ -687,6 +688,7 @@ impl<'a> Mirror<'a> {
             set,
             seed: bake.settings.seed,
             specular_transport: bake.settings.specular_transport,
+            premultiply_alpha: bake.settings.premultiply_alpha,
             mip_filtering: scene.materials.iter().any(|material| {
                 material
                     .base_color_texture
@@ -710,11 +712,11 @@ impl<'a> Mirror<'a> {
             raster.width,
             raster.height,
         );
-        let primary_alpha = primary_material.alpha_at_with(
-            primary_uv,
-            &self.scene.images,
-            &primary_differential.uv,
-        );
+        let stored_alpha = if self.premultiply_alpha {
+            primary_material.alpha_at_with(primary_uv, &self.scene.images, &primary_differential.uv)
+        } else {
+            1.0
+        };
         let page_x = texel.page % raster.width;
         let page_y = texel.page / raster.width;
         let rng_pixel = page_rng_pixel(page_x, page_y, raster.height, self.seed);
@@ -1056,7 +1058,7 @@ impl<'a> Mirror<'a> {
         } else {
             [0.0_f32; 3]
         };
-        mul(total, primary_alpha)
+        mul(total, stored_alpha)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2749,7 +2751,8 @@ fn a_transparent_target_stores_its_alpha_share() {
     let Some((_adapter, device, queue)) = open() else {
         return;
     };
-    let bake = direct_bake();
+    let mut bake = direct_bake();
+    bake.settings.premultiply_alpha = true;
     let opaque = floor_with_planes(
         vec![alpha_material("floor", AlphaMode::Opaque, 1.0, None)],
         Vec::new(),
@@ -2798,12 +2801,82 @@ fn a_transparent_target_stores_its_alpha_share() {
     }
 }
 
+/// A target's own alpha leaves its map alone by default: the map holds the
+/// light that arrives, direct, bounced and seen on an emissive surface. The
+/// ceiling is half clear too, so the rays still take alpha as coverage.
+#[test]
+fn a_target_stores_its_light_whatever_its_alpha() {
+    let Some((_adapter, device, queue)) = open() else {
+        return;
+    };
+    // The left texel is below the mask's cutoff and the right texel above it.
+    let image = TextureImage {
+        name: "mask".to_owned(),
+        width: 2,
+        height: 1,
+        rgba: vec![255, 255, 255, 64, 255, 255, 255, 191],
+    };
+    let ceiling = Material {
+        base_color: [0.6, 0.5, 0.4],
+        emissive: [0.3, 0.2, 0.1],
+        emission_strength: 1.0,
+        ..alpha_material("ceiling", AlphaMode::Blend, 0.5, None)
+    };
+    let scene = |floor: Material| Scene {
+        meshes: vec![floor_mesh(), ceiling_mesh(1)],
+        materials: vec![floor, ceiling.clone()],
+        images: vec![image.clone()],
+        triangle_count: 3,
+    };
+    // One bounce, so no path meets the floor again and takes its alpha there.
+    let mut bake = furnace_bake(16, 1);
+    bake.lights.extend(direct_bake().lights);
+    bake.groups[0].mode = LightMode::DirectIndirect;
+    let opaque = scene(alpha_material("floor", AlphaMode::Opaque, 1.0, None));
+    let (base, raster) = software_report(&device, &queue, &opaque, &bake, 16);
+    let hardware_base = hardware_report(&opaque, &bake, 16, &raster);
+    for (label, mode, alpha, texture) in [
+        ("blend 0.4", AlphaMode::Blend, 0.4, None),
+        ("blend 0", AlphaMode::Blend, 0.0, None),
+        ("mask", AlphaMode::Mask, 1.0, Some(0)),
+    ] {
+        let target = scene(alpha_material("floor", mode, alpha, texture));
+        let software = trace(&device, &queue, &bake, &target, &raster, 16, true, None);
+        let hardware = hardware_report(&target, &bake, 16, &raster);
+        let mut pairs = vec![("software", &base, &software)];
+        if let (Some(base), Some(hardware)) = (&hardware_base, &hardware) {
+            pairs.push(("hardware", base, hardware));
+        }
+        for (path, base, report) in pairs {
+            for texel in &raster.texels {
+                let page = texel.page as usize;
+                assert!(base.radiance[page][0] > 0.0, "an unlit texel shows nothing");
+                assert_eq!(
+                    report.radiance[page], base.radiance[page],
+                    "{label} {path} texel {page}"
+                );
+            }
+        }
+    }
+
+    // A full metal keeps no light, whatever its alpha.
+    let metal = scene(Material {
+        metallic: 1.0,
+        ..alpha_material("floor", AlphaMode::Blend, 0.4, None)
+    });
+    let report = trace(&device, &queue, &bake, &metal, &raster, 16, true, None);
+    for texel in &raster.texels {
+        assert_eq!(report.radiance[texel.page as usize][..3], [0.0; 3]);
+    }
+}
+
 #[test]
 fn a_mask_cuts_at_its_threshold() {
     let Some((_adapter, device, queue)) = open() else {
         return;
     };
-    let bake = direct_bake();
+    let mut bake = direct_bake();
+    bake.settings.premultiply_alpha = true;
     let opaque = floor_with_planes(
         vec![alpha_material("floor", AlphaMode::Opaque, 1.0, None)],
         Vec::new(),
@@ -3373,7 +3446,9 @@ fn the_texture_rectangle_edges_sample_exactly() {
     let Some((_adapter, device, queue)) = open() else {
         return;
     };
-    let bake = probe_bake();
+    // The stored alpha shows the texture value that the kernel sampled.
+    let mut bake = probe_bake();
+    bake.settings.premultiply_alpha = true;
     let set = LightSet::build(&bake, [0.0; 3]);
     let contribution =
         set.lights[0].contribution_over_pi([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]);

@@ -42,6 +42,10 @@ Cycles is set to the light transport that tandoor traces:
   page's light-map set;
 * normal maps and volume absorption are detached, because tandoor reads neither.
 
+The DIFFUSE pass without colour leaves a surface's alpha out, as tandoor does by
+default, but it writes zero where the alpha is exactly zero. When ``premultiplyAlpha`` is true, a third pass bakes the targets' own
+alpha and the script multiplies the light by it.
+
 ``--self-test`` checks these rules without Blender.
 
 A page side below the committed 2048 side needs a matching
@@ -363,6 +367,44 @@ def add_bake_image(materials, image):
         nodes.active = node
 
 
+def principled_node(material):
+    """The Principled node that the glTF importer builds for a material."""
+
+    if material.use_nodes:
+        for node in material.node_tree.nodes:
+            if node.type == "BSDF_PRINCIPLED":
+                return node
+    raise SystemExit(f"material {material.name} has no Principled shader")
+
+
+def show_alpha(material):
+    """Make a material emit its own alpha, after the glTF alpha mode."""
+
+    alpha = principled_node(material).inputs["Alpha"]
+    tree = material.node_tree
+    emission = tree.nodes.new("ShaderNodeEmission")
+    if alpha.links:
+        tree.links.new(alpha.links[0].from_socket, emission.inputs["Color"])
+    else:
+        emission.inputs["Color"].default_value = (alpha.default_value,) * 3 + (1.0,)
+    for node in tree.nodes:
+        if node.type == "OUTPUT_MATERIAL":
+            tree.links.new(emission.outputs["Emission"], node.inputs["Surface"])
+
+
+def bake_alpha(materials):
+    """Bake the materials' own alpha to the active images.
+
+    The materials emit their alpha afterwards, so this is the last bake.
+    """
+
+    for material in materials:
+        show_alpha(material)
+    start = time.perf_counter()
+    bpy.ops.object.bake(type="EMIT")
+    return time.perf_counter() - start
+
+
 def pixels_of(image, width: int, height: int):
     pixels = np.empty(width * height * 4, dtype=np.float32)
     image.pixels.foreach_get(pixels)
@@ -440,6 +482,7 @@ def self_test():
     assert settings["seed"] == 3, "an absent override keeps the setting"
     assert settings["bounces"] == schema["bounces"]["default"]
     assert effective_settings(description, {"bounces": 0})["bounces"] == 0
+    assert settings["premultiplyAlpha"] is False, "the light is stored without alpha"
 
     values = cycles_settings(settings)
     assert values["sample_clamp_indirect"] == 1.5, "the clamp is passed unscaled"
@@ -513,6 +556,13 @@ def self_test():
         ),
     )
     plain = SimpleNamespace(name="plain", use_nodes=False)
+    assert principled_node(material).inputs is principled
+    try:
+        principled_node(plain)
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("an alpha that the script cannot read must be refused")
     normal_maps, volumes = detach_unread_inputs([material, plain])
     assert (normal_maps, volumes) == (["oak"], ["oak"])
     assert links == {"colour"}, "only the unread inputs lose their links"
@@ -612,6 +662,15 @@ def main():
     indirect_pixels = pixels_of(indirect_image, size, size)
     direct_pixels = pixels_of(direct_image, size, size)
     combined_pixels = indirect_pixels + direct_pixels
+    alpha_seconds = 0.0
+    if settings["premultiplyAlpha"]:
+        alpha_image = bpy.data.images.new(
+            "TandoorBakeAlpha", width=size, height=size, alpha=False, float_buffer=True
+        )
+        alpha_image.colorspace_settings.name = "Linear Rec.709"
+        add_bake_image(materials.values(), alpha_image)
+        alpha_seconds = bake_alpha(materials.values())
+        combined_pixels *= pixels_of(alpha_image, size, size)
     combined_pixels[:, :, 3] = 1.0
     image = bpy.data.images.new(
         "TandoorBake", width=size, height=size, alpha=False, float_buffer=True
@@ -648,6 +707,7 @@ def main():
         "diffuseBounces": settings["diffuseBounces"],
         "glossyBounces": settings["glossyBounces"],
         "seed": settings["seed"],
+        "premultiplyAlpha": settings["premultiplyAlpha"],
         "indirectClamp": settings["indirectClamp"],
         "indirectClampCycles": cycles_values["sample_clamp_indirect"],
         "cyclesSettings": cycles_values,
@@ -662,6 +722,7 @@ def main():
         "passes": {
             "indirectSeconds": indirect_seconds,
             "directSeconds": direct_seconds,
+            "alphaSeconds": alpha_seconds,
             "bakeSeconds": indirect_seconds + direct_seconds,
             "indirectMean": float(indirect_pixels[:, :, 0].mean()),
             "directMean": float(direct_pixels[:, :, 0].mean()),

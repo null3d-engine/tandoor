@@ -424,7 +424,9 @@ reduced by its glTF alpha mode:
 
 The transport uses that weight:
 
-- the primary diffuse light is multiplied by alpha;
+- the target's own alpha does not change the light that its texel stores, at any
+  value and on both sides of a mask's cutoff; `premultiplyAlpha` true multiplies
+  that light by the alpha instead;
 - an indirect ray takes the surface with probability alpha and passes through
   with probability one minus alpha, with no inverse weight, so the estimator is
   unbiased;
@@ -507,6 +509,7 @@ refuses unknown fields.
 | `diffuseBounces` | `8` | 0 to `bounces` | Maximum diffuse surfaces a path shades. The primary receiver's cosine continuation counts as the first diffuse bounce. |
 | `glossyBounces` | `0` | 0 to `bounces` | Maximum specular continuations a path may take. The direct light at each indirect hit still carries one specular reflection. |
 | `specularTransport` | `true` | boolean | True carries the specular reflection and layers; false traces diffuse transport only. |
+| `premultiplyAlpha` | `false` | boolean | False stores the light that arrives at the target, whatever its own alpha. True stores that light times the alpha. |
 | `indirectClamp` | `0` | finite, 0 or more | Zero leaves the light unclamped. A value above zero limits each indirect contribution to three times that value and makes the map darker. |
 | `seed` | `0` | integer, 0 or more | Sampling seed. |
 | `gain` | `1.0` | finite, 0 or more | Multiplies every light's power for radiance. |
@@ -537,8 +540,8 @@ The direct pass computes the light at the primary surface. It samples a light
 tree of the selected `direct-indirect` lights with positive power using the
 page's texel samples, casts a shadow ray at each emitter sample and averages
 the accepted samples. The stored direct value is the incident light divided by
-pi, multiplied by the surface alpha and by zero when the primary surface is a
-full metal. A light marked `indirect` does not contribute to this pass; it
+pi, multiplied by zero when the primary surface is a full metal and by the
+surface alpha when `premultiplyAlpha` is true. A light marked `indirect` does not contribute to this pass; it
 reaches the map through the bounces.
 
 ### Indirect pass
@@ -912,7 +915,7 @@ reference](../reference/manifest.md).
 | `format`, `schemaVersion`, `baker` | `tandoor.manifest`, version 0, and the baker's name and version. |
 | `adapter` | GPU name, backend, driver, driver info and device type. |
 | `inputs` | SHA-256 of the scene and bake description, plus the description's `sources` entries. |
-| `settings` | Mode, samples, diffuse and glossy bounces, `specularTransport`, seed, indirect clamp, gain, footprint fields, page filter, largest allocated mip level, `maxOutsideChartShare` and `denoise: false`. |
+| `settings` | Mode, samples, diffuse and glossy bounces, `specularTransport`, `premultiplyAlpha`, seed, indirect clamp, gain, footprint fields, page filter, largest allocated mip level, `maxOutsideChartShare` and `denoise: false`. |
 | `trace` | Actual path (`hardware` or `software`), diffuse bounces, samples and software hierarchy node count (0 for hardware). |
 | `page` | Name, width, height, UV set, resolved filter, maximum mip level and the resolved light rig (`groups`, `lights`, counts, `excludedUngrouped`). |
 | `audit` | Shipped, bake, sampled and coarsest sizes, overlaps, sub-texel shares, zero-area count, UV conflicts, margins, per-size records and per-model density and margin. |

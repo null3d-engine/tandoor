@@ -143,10 +143,10 @@ Any future evaluation compares these candidates against the decision criteria:
 - An edge-aware filter, such as À-Trous, wavelet or cross-bilateral filtering,
   guided by the page's texel geometry: chart or island identity, world
   position and local footprint, geometric and shading normals, the material
-  and the map's own primary modulation, alpha times full-metal presence. The
-  map stores incident E/pi with no primary surface albedo, so albedo
-  demodulation does not apply: divide by alpha times presence before filtering
-  and reapply it after. Material and roughness guides are not primary
+  and the map's own primary modulation, full-metal presence, times alpha when
+  `premultiplyAlpha` is true. The map stores incident E/pi with no primary
+  surface albedo, so albedo demodulation does not apply: divide by that
+  modulation before filtering and reapply it after. Material and roughness guides are not primary
   modulations of E/pi.
 - Any other spatial filter that meets the constraints below.
 
