@@ -122,6 +122,36 @@ reference renderer's rule, not a cost bound: a lamp's size changes how soft its
 shadows are and not how much light the room keeps. A lamp that must block light
 needs a mesh.
 
+A lamp's sphere may touch or cross a surface. A point inside the sphere sees the
+whole emission in every direction, also from a spot, whose cone limits only the
+light that leaves the sphere. Light from the part of the sphere behind the
+surface does not arrive. Blender 5.3 defines the inside of a spot in the same
+way, but a bounced ray that starts there finds the lamp only when it runs toward
+the sphere's centre, so its texels inside a spot read 1 to 4 % low.
+
+## A coat over a smooth pane
+
+A shadow ray through a smooth thin wall keeps the closure's exact share, and a
+`coatWeight` above zero lowers that share by the light that the coat reflects. A
+bounced ray through the same pane loses the same light. Blender 5.3 takes the
+coat off its bounced rays only: its shadow rays pass a coated pane as if it had
+no coat.
+
+The two programs therefore differ on direct light through a coated pane. For a
+clear pane with an index of 1.5 and a full coat at its default index, the share
+of a lamp's light that arrives is:
+
+| Angle to the pane | tandoor | Blender 5.3 | Without a coat, both |
+| --- | --- | --- | --- |
+| About 0 degrees | 0.886 | 0.923 | 0.923 |
+| 49 degrees | 0.845 | 0.895 | 0.895 |
+
+In a room lit through such a pane, tinted by its base colour, the whole page is
+1.8 to 2.9 % darker than Blender's. The two agree without the coat. The test
+`a_coated_pane_passes_both_kinds_of_ray_alike` in
+`crates/gpu/tests/light_paths.rs` holds the shadow ray and the bounced ray to one
+share.
+
 ## Not yet implemented
 
 The table lists unfinished work. The scene feature in the first column is what

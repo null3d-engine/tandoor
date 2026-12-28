@@ -1029,6 +1029,47 @@ fn a_lamps_direct_light_passes_thin_panes() {
     }
 }
 
+/// A coated pane passes a shadow ray and a bounced ray the same share, below the
+/// share of a bare pane.
+///
+/// A lamp's sphere around the floor and a wall that emits both light the floor
+/// evenly from every direction, one through shadow rays and one through bounced
+/// rays, so what the panes keep is one mean over the hemisphere.
+#[test]
+fn a_coated_pane_passes_both_kinds_of_ray_alike() {
+    const EMISSION: f32 = 1.0;
+    const RADIUS: f32 = 0.5;
+    let watts = EMISSION * 4.0 * PI * PI * RADIUS * RADIUS;
+    let share = |coat_weight: f32| {
+        let pane = Material {
+            coat_weight,
+            ..pane_material(1.5, [0.9, 0.7, 0.4])
+        };
+        let lit = floor_under_panes(0.0, pane.clone(), &PANE_HEIGHTS[..1]);
+        let around = sphere_lamp("lamp", [0.0; 3], RADIUS, watts);
+        let direct = bake(&lit, vec![around], LightMode::DirectIndirect, 0);
+        let emissive = floor_under_panes(EMISSION, pane, &PANE_HEIGHTS[..1]);
+        let bounced = bake(&emissive, vec![spent_lamp()], LightMode::Indirect, 1);
+        let direct = page_means(&lit, &direct, SAMPLES);
+        let bounced = page_means(&emissive, &bounced, SAMPLES);
+        for ((path, direct), (_, bounced)) in direct.iter().zip(&bounced) {
+            assert_near(
+                *direct,
+                *bounced,
+                TOLERANCE,
+                &format!("coat {coat_weight} {path}"),
+            );
+        }
+        direct[0].1
+    };
+    let (bare, coated) = (share(0.0), share(1.0));
+    // The coat reflects 4 % at normal incidence and more at an angle.
+    assert!(
+        coated[0] < 0.96 * bare[0],
+        "coated {coated:?}, bare {bare:?}"
+    );
+}
+
 /// The diffuse-only mode has no transmission, so a pane passes light to
 /// neither kind of ray.
 #[test]
