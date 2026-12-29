@@ -46,7 +46,8 @@ A runner can be half as fast as the next one, so a single long test can bring a
 part near the limit. `.config/nextest.toml` names the slowest tests, and they
 start first. Add a test there when it needs 90 seconds or more in the ray-query
 job, and cut it in two when it needs more than about five minutes.
-`scripts/check_ci.py` fails when a name in that file has no test.
+`scripts/check_ci.py` fails when an exact name there, `test(=name)`, has no test
+in its test program.
 
 ## Coverage
 
@@ -187,11 +188,11 @@ of one value, and one test pins every value of all twelve tables by its digest.
 The run uses the `mutants` build profile of the workspace, which optimises the
 tests lightly. It cuts the time of one test run by about five. The workflow also
 turns incremental builds on, because the CI toolchain step turns them off and one
-tree builds again for each mutant. It also limits the address space of each process to 6 GiB: a mutant can
-allocate without end, and without the limit it stops the whole runner. Set the
-same limit before a local run on Linux with `ulimit -v 6291456`. A compiler that
-meets the limit makes its mutant unviable, so look for the cause when the number
-of unviable mutants rises.
+tree builds again for each mutant. It also limits the address space of each
+process to 6 GiB: a mutant can allocate without end, and without the limit it
+stops the whole runner. Set the same limit before a local run on Linux with
+`ulimit -v 6291456`. A compiler that meets the limit makes its mutant unviable,
+so look for the cause when the number of unviable mutants rises.
 
 The run tests the core package only. A facade bake takes seconds and adds
 nothing to the verdict on a core mutant.
@@ -298,7 +299,7 @@ The targeted set above covers the hierarchy only. The full set is 4,771 mutants.
 The run of 2026-12-29 finished 59 of its 60 parts, which hold 4,691 of them. It
 caught 3,386 of 4,582 viable mutants (73.9%), which is below the floor; 1,185 were
 missed, 11 timed out and 109 were unviable. Most of the missed ones are in
-`light_tree.rs` (289), `texture.rs` (246), `raster.rs` (184), `light.rs` (134) and
+`light_tree.rs` (286), `texture.rs` (246), `raster.rs` (180), `light.rs` (134) and
 `differential.rs` (111). The last part gave no result, because one of its mutants
 used all the memory of the runner before the limit above existed.
 

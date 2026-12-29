@@ -189,8 +189,9 @@ of the lamps and with their emission sampling off.
 
 The test `each_lobe_evaluates_what_it_samples` in
 `crates/core/src/closure/energy_tests.rs` checks every lobe for this, and
-`a_white_body_vanishes_inside_a_lamp` in `crates/gpu/tests/light_paths.rs` holds
-the bake to the exact answer.
+`a_white_body_vanishes_inside_a_lamp` and
+`the_other_white_bodies_vanish_inside_a_lamp` in
+`crates/gpu/tests/light_paths.rs` hold the bake to the exact answer.
 
 ## A bake target that lets light through
 

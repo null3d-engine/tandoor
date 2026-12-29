@@ -74,10 +74,37 @@ def problems(text):
     return errors
 
 
-def missing_tests(config, sources):
-    """Return each test that the nextest settings name exactly but no source has."""
-    names = re.findall(r"\btest\(=(\w+)\)", config)
-    return [name for name in names if not re.search(rf"\bfn {name}\(", sources)]
+def missing_tests(config, programs):
+    """Return a line for each exact test name in the nextest settings that has no test.
+
+    `programs` maps a test program's nextest name to its source. A name belongs to
+    the `binary_id(...)` before it. Only the plain form `test(=name)` is known, and
+    every other form with an equals sign is a fault.
+    """
+    errors = []
+    program = None
+    for match in re.finditer(r"binary_id\(([^)]*)\)|test\(([^)]*=[^)]*)\)", config):
+        if match[1] is not None:
+            program = match[1]
+            continue
+        name = re.fullmatch(r"=(\w+)", match[2])
+        if not name:
+            errors.append(f"write test(=name): {match[0]}")
+        elif not re.search(
+            rf"^#\[test\]\nfn {name[1]}\(", programs.get(program, ""), re.MULTILINE
+        ):
+            errors.append(f"{program} has no test {name[1]}")
+    return errors
+
+
+def test_programs():
+    """Return the source of each integration test program by its nextest name."""
+    found = {}
+    for manifest in (ROOT / "crates").glob("*/Cargo.toml"):
+        package = re.search(r'^name = "([^"]+)"', manifest.read_text(encoding="utf-8"), re.MULTILINE)
+        for file in (manifest.parent / "tests").glob("*.rs"):
+            found[f"{package[1]}::{file.stem}"] = file.read_text(encoding="utf-8")
+    return found
 
 
 def main():
@@ -90,11 +117,8 @@ def main():
         for problem in problems(file.read_text(encoding="utf-8")):
             print(f"{file.name}: {problem}", file=sys.stderr)
             failed = True
-    sources = "\n".join(
-        file.read_text(encoding="utf-8") for file in sorted((ROOT / "crates").rglob("*.rs"))
-    )
-    for name in missing_tests(NEXTEST.read_text(encoding="utf-8"), sources):
-        print(f"{NEXTEST.name}: no test has the name {name}", file=sys.stderr)
+    for problem in missing_tests(NEXTEST.read_text(encoding="utf-8"), test_programs()):
+        print(f"{NEXTEST.name}: {problem}", file=sys.stderr)
         failed = True
     if not failed:
         print(f"every job in {len(files)} workflows ends within {LIMIT_MINUTES} minutes")
@@ -136,10 +160,22 @@ def self_test():
         if actual != expected:
             print(f"self-test failed: expected {expected}, got {actual} for\n{text}", file=sys.stderr)
             return 1
-    config = "test(=here) or test(=her) or test(_part_)"
-    if missing_tests(config, "fn here() {}") != ["her"]:
-        print("self-test failed: a missing test name was not reported", file=sys.stderr)
-        return 1
+    programs = {"a::x": "#[test]\nfn here() {}\n// fn note()\n", "a::y": "#[test]\nfn there() {}\n"}
+    names = [
+        ("binary_id(a::x) and (test(=here) or test(_part_))", 0),
+        ("binary_id(a::x) and test(=here) or binary_id(a::y) and test(=there)", 0),
+        ("binary_id(a::x) and test(=her)", 1),
+        ("binary_id(a::x) and test(=note)", 1),
+        ("binary_id(a::x) and test(=there)", 1),
+        ("binary_id(a::z) and test(=here)", 1),
+        ("test(=here)", 1),
+        ("binary_id(a::x) and (test(= here) or test(=m::here))", 2),
+    ]
+    for config, expected in names:
+        actual = len(missing_tests(config, programs))
+        if actual != expected:
+            print(f"self-test failed: expected {expected}, got {actual} for {config}", file=sys.stderr)
+            return 1
     print("self-test passed")
     return 0
 
