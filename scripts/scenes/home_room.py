@@ -29,6 +29,9 @@ if HERE not in sys.path:
 import demo_room as demo
 
 PAGE_SIZE = 2048
+# Without a limit, rare indirect paths that carry the sun's light show as specks
+# at the sample count of these descriptions.
+INDIRECT_CLAMP = 30.0
 # The north wall's glazed opening, in metres from the room's centre line.
 WINDOW_HALF_WIDTH = 1.8
 WINDOW_SILL = 0.35
@@ -371,7 +374,7 @@ def description(scene_file, size, targets, blockers, records, groups):
             "diffuseBounces": 8,
             "specularTransport": True,
             "glossyBounces": 8,
-            "indirectClamp": 1.0,
+            "indirectClamp": INDIRECT_CLAMP,
             "seed": 1,
             "gain": 1.0,
             "denoise": False,
@@ -462,7 +465,10 @@ def main():
             f"- Geometry: {len(targets)} targets and {len(blockers)} blockers, {triangles} triangles.\n"
             f"- Window: {2.0 * WINDOW_HALF_WIDTH:.1f} m wide and "
             f"{WINDOW_HEAD - WINDOW_SILL:.2f} m tall, with mullions.\n"
-            f"- Page: {PAGE_SIZE} texels a side.\n\n"
+            f"- Page: {PAGE_SIZE} texels a side.\n"
+            f"- Indirect clamp: {INDIRECT_CLAMP:g}. It limits the bright specks that "
+            "rare paths from the sun leave at 256 samples, and it makes the page "
+            "slightly darker. The baker's own default is no clamp.\n\n"
             "Regenerate it with:\n\n"
             "```sh\n"
             "blender --background --python scripts/scenes/home_room.py -- fixtures/home\n"
