@@ -6,10 +6,17 @@
 # rather than tandoor's own logic. They stay out of the mutation gate and are
 # covered by the fixture tests instead.
 examine_globs = ["crates/core/src/*.rs"]
+#
+# The closure tables are copied numbers, not logic. Their mutants only flip a
+# sign in one value, and a digest test pins every value at once.
 exclude_globs = [
     "crates/core/src/scene.rs",
     "crates/core/src/hash.rs",
+    "crates/core/src/closure_tables.rs",
 ]
+
+# Lightly optimised tests, so that one shard ends inside the CI job limit.
+profile = "mutants"
 
 # Test only the core package. The facade's software bake takes seconds to run
 # and is not needed to judge a core mutant.

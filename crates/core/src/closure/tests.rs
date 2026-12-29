@@ -12,6 +12,35 @@ fn assert_close(actual: f32, expected: f32, tolerance: f32, label: &str) {
     );
 }
 
+/// Every value of the copied tables keeps its bits. The digest covers the tables
+/// in the order below, as little-endian floats.
+#[test]
+fn the_copied_tables_keep_every_value() {
+    use crate::closure_tables::*;
+    let tables: [&[f32]; 12] = [
+        &TABLE_GGX_E,
+        &TABLE_GGX_E_AVG,
+        &TABLE_GGX_GEN_SCHLICK_IOR_S,
+        &TABLE_GGX_GEN_SCHLICK_S_Z15_Z16,
+        &TABLE_GGX_GLASS_E,
+        &TABLE_GGX_GLASS_E_AVG,
+        &TABLE_GGX_GLASS_INV_E,
+        &TABLE_GGX_GLASS_INV_E_AVG,
+        &TABLE_SHEEN_LTC,
+        &TABLE_THIN_FILM_CMF,
+        &TABLE_CIE_COLOR_MATCH,
+        &TABLE_CIE_D65_SPD,
+    ];
+    let bytes = tables
+        .iter()
+        .flat_map(|table| table.iter())
+        .map(|value| value.to_le_bytes());
+    assert_eq!(
+        crate::hash::sha256_chunks(bytes),
+        "be84fdb886eed2b7c108b80002408bc941af9973efdcf22d2633df001fd50e20"
+    );
+}
+
 /// The lookup helpers read the Cycles tables at the same nodes as the
 /// Cycles 5.3.0 tables.
 #[test]

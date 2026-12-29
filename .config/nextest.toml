@@ -1,0 +1,9 @@
+# nextest starts each test in its own process, so a lock inside the test program
+# cannot keep two tests apart. This group does it for the Ctrl-C tests, as
+# `SIGINT_TESTS` in crates/cli/tests/commands.rs does for `cargo test`.
+[test-groups]
+sigint = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "binary_id(tandoor-cli::commands) and test(_stops_on_sigint_)"
+test-group = "sigint"

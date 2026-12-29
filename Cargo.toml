@@ -35,3 +35,10 @@ wgpu = "=30.0.2"
 tandoor = { version = "0.1.0", path = "crates/tandoor" }
 tandoor-core = { version = "0.1.0", path = "crates/core" }
 tandoor-gpu = { version = "0.1.0", path = "crates/gpu" }
+
+# The mutation run builds the core tests thousands of times. Light optimisation
+# cuts the time of one test run by about five; debug assertions stay on.
+[profile.mutants]
+inherits = "test"
+opt-level = 1
+debug = false

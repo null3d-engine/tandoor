@@ -15,12 +15,31 @@ only executes a line does not count.
 
 | Check | Command | When |
 | --- | --- | --- |
-| Unit and integration tests | `cargo test --workspace` | Every push and pull request |
+| Unit and integration tests | `cargo test --workspace` | Every push and pull request, on Ubuntu |
 | Format and lints | `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` | Every push and pull request |
 | GPU tests with an adapter required | `TANDOOR_GPU_REQUIRED=1 cargo test --workspace` | Every push and pull request, on macOS |
 | GPU tests with ray queries required | `TANDOOR_GPU_REQUIRED=1 TANDOOR_RAY_QUERY_REQUIRED=1 cargo test --workspace` | Every push and pull request, on Ubuntu with lavapipe |
 | Coverage floors | `cargo llvm-cov ...` then `scripts/check_coverage.py` | Every push and pull request |
 | Mutation score | `cargo mutants --package tandoor-core` | Monday at 03:17 UTC, or manually |
+
+## The time limit of a CI job
+
+No CI job may run for more than 20 minutes. Every job sets `timeout-minutes` to
+20 or less, and the Docs job runs `scripts/check_ci.py`, which fails when a job
+has no limit or a higher one.
+
+The GPU, ray-query, coverage and mutation runs need more time than that, so CI
+splits each of them into parts that run side by side:
+
+| Run | Parts | How the parts share the work |
+| --- | --- | --- |
+| GPU tests, ray-query tests, coverage | 4 each | `cargo nextest run --partition slice:N/4`. N runs from 1 to 4, and each part takes every fourth test. |
+| Mutation | 60 | `cargo mutants --shard N/60 --sharding round-robin`, where N runs from 0 to 59. Each part takes every 60th mutant. |
+
+The parts of one run cover every test or mutant once. When a part comes near the
+limit, add a number to the `part` list of its job; the mutation workflow also
+states the number of parts in its last step. Do not raise the limit, and do not
+drop a test to stay below it.
 
 ## Coverage
 
@@ -30,6 +49,10 @@ of skipping the GPU path. The job runs on macOS because Mesa's lavapipe device o
 Ubuntu segfaulted (signal 11) under instrumentation at the first device test. The
 Metal software path instruments cleanly, so the numbers come from a real adapter
 running the software trace path.
+
+Four parts measure the tests and keep their raw profiles. The coverage job then
+builds the same programs, joins the profiles and checks the floors. It needs all
+four parts, because a missing one would show tested lines as untested.
 
 These are the floors:
 
@@ -106,8 +129,8 @@ tested without a graphics card. It tests one driver; it does not measure speed.
 The skip functions in `tandoor_gpu` own these rules, and
 `tandoor_gpu::open_ray_query_device` opens the device for the hardware half of a
 test or skips that half. Each skip writes a line that starts with `skipping` and
-names the test. The line goes past the test harness's capture, so it is in the CI
-log of a passing run.
+names the test. The line goes past the test harness's capture, and CI prints the
+output of passing tests too, so it is in the CI log of a passing run.
 
 On Ubuntu 24.04, run the same tests with:
 
@@ -150,7 +173,14 @@ asks whether the tests notice. A mutant that survives marks a test gap.
 `.cargo/mutants.toml` scopes the run to `crates/core/src`. The glTF loader and
 the file hasher are excluded: their mutants are slow, need a fixture on every
 build, and mostly exercise `gltf-rs` and the filesystem rather than tandoor's
-own logic. The fixture tests still cover them.
+own logic. The fixture tests still cover them. The closure tables are excluded
+because they hold copied numbers and no logic. A mutant there only flips the sign
+of one value, and one test pins every value of all twelve tables by its digest.
+
+The run uses the `mutants` build profile of the workspace, which optimises the
+tests lightly. It cuts the time of one test run by about five. The workflow also
+turns incremental builds on, because the CI toolchain step turns them off and one
+tree builds again for each mutant.
 
 The run tests the core package only. A facade bake takes seconds and adds
 nothing to the verdict on a core mutant.
@@ -163,8 +193,10 @@ score = caught / (total mutants - unviable mutants)
 
 An unviable mutant does not build, so it says nothing about the tests and leaves
 the denominator. A timed-out mutant stays in the denominator and is not a catch.
-The workflow fails when the score is below 90 and prints each survivor with its
-file, line and the change it makes. Do not lower the floor without a recorded
+The last job of the workflow joins the outcomes of all parts into one score. It
+fails when the score is below 90, when a part is missing or when a part did not
+reach its end, and it prints each survivor with its file, line and the change it
+makes. Do not lower the floor without a recorded
 reason in this guide.
 
 The checker also fails on an empty report, a report with no viable mutants, and
@@ -181,7 +213,7 @@ Run it locally:
 ```sh
 cargo install cargo-mutants --locked
 cargo mutants --package tandoor-core --no-times --jobs 4
-python3 scripts/check_mutation.py mutants.out/outcomes.json 90
+python3 scripts/check_mutation.py mutants.out/outcomes.json
 ```
 
 A quick check of one file:
@@ -233,7 +265,7 @@ The current measured evidence is a targeted run, not the full core:
 cargo mutants --package tandoor-core --no-times --jobs 6 \
   --re 'in (centroid|centroid_bounds|longest_axis|intersect_triangle|box_hit|front_face|cross|dot|area_axes)' \
   --output target/mutants-targeted7
-python3 scripts/check_mutation.py target/mutants-targeted7/mutants.out/outcomes.json 90
+python3 scripts/check_mutation.py target/mutants-targeted7/mutants.out/outcomes.json
 ```
 
 The outcome file has 202 mutants, 194 caught, 8 missed, 0 timed out and 0
@@ -251,16 +283,14 @@ The face-sign test hits three triangles from the front and from behind and
 checks all three cross components. A re-run of the `*` to `+` cross mutants
 caught all 13, including the two that survived the previous measurement.
 
-The full-core score cannot be measured cleanly on this shared, loaded machine.
-The targeted set above is the measured evidence. The full set is about 1370
-mutants; the 28 gated equivalents and the boundary survivors leave the expected
-full score well above 90, and the weekly full run prints the gated
-caught-over-viable figure.
+The targeted set above covers the hierarchy only. The full set is 4,771 mutants.
+The weekly runs of December 2026 used one job, and each was stopped at its limit
+of five hours, so no full score exists from them. A random sample of 38 mutants
+on 2026-12-29 caught 31 of 37 viable ones (84%), which is below the floor.
 
 A re-run of the description checks caught all 47 viable mutants it reached, with
 no survivors. The four boundary survivors at `bake.rs:301` and `:311` are gone
-because the page and sampled-size limits now have tests at 4096 and above. The
-full-core score still waits for a quiet machine; the weekly job produces it.
+because the page and sampled-size limits now have tests at 4096 and above.
 
 The timed-out and unviable builds are reported separately. A timed-out mutant
 stays in the denominator and is not a catch, so a hanging traversal lowers the

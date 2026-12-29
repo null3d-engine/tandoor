@@ -13,7 +13,10 @@ cargo run -p tandoor-cli -- validate fixtures/demo/demo-room.bake.json
 Check the scripts, the pages and the privacy rule:
 
 ```sh
+python3 scripts/check_ci.py --self-test
+python3 scripts/check_ci.py
 python3 scripts/check_coverage.py --self-test
+python3 scripts/check_mutation.py --self-test
 python3 scripts/check_docs.py --self-test
 python3 scripts/check_release.py --self-test
 python3 scripts/scenes/demo_room.py --self-test
