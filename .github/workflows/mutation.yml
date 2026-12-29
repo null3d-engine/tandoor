@@ -43,6 +43,9 @@ jobs:
           CARGO_INCREMENTAL: "1"
         run: |
           set +e
+          # A mutant can allocate without end, which would stop the runner and
+          # lose the part. With 6 GiB for each process it fails its test instead.
+          ulimit -v 6291456
           cargo mutants --package tandoor-core --no-times --jobs 2 \
             --shard ${{ strategy.job-index }}/${{ strategy.job-total }} \
             --sharding round-robin

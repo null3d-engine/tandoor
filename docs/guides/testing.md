@@ -34,7 +34,7 @@ splits each of them into parts that run side by side:
 | Run | Parts | How the parts share the work |
 | --- | --- | --- |
 | GPU tests, coverage | 4 each | `cargo nextest run --partition slice:N/4`. N runs from 1 to 4, and each part takes every fourth test. |
-| Ray-query tests | 6 | The same, with `slice:N/6`. Every sixth test goes to one part. |
+| Ray-query tests | 8 | The same, with `slice:N/8`. Every eighth test goes to one part. |
 | Mutation | 60 | `cargo mutants --shard N/60 --sharding round-robin`, where N runs from 0 to 59. Each part takes every 60th mutant. |
 
 The parts of one run cover every test or mutant once. When a part comes near the
@@ -181,7 +181,9 @@ of one value, and one test pins every value of all twelve tables by its digest.
 The run uses the `mutants` build profile of the workspace, which optimises the
 tests lightly. It cuts the time of one test run by about five. The workflow also
 turns incremental builds on, because the CI toolchain step turns them off and one
-tree builds again for each mutant.
+tree builds again for each mutant. It also limits each process to 6 GiB of
+memory: a mutant can allocate without end, and without the limit it stops the
+whole runner. Set the same limit before a local run with `ulimit -v 6291456`.
 
 The run tests the core package only. A facade bake takes seconds and adds
 nothing to the verdict on a core mutant.

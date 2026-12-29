@@ -75,8 +75,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The slow tests do not spread evenly, so this run has more parts.
-        part: [1, 2, 3, 4, 5, 6]
+        # One test can need ten minutes on a slow runner, so few slow tests may
+        # share a part.
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -85,10 +86,20 @@ jobs:
           tool: nextest
       - name: Install the software Vulkan driver
         # Mesa's lavapipe implements Vulkan ray queries on the CPU, so the
-        # hardware trace path runs without a graphics card.
+        # hardware trace path runs without a graphics card. The runner's package
+        # mirror takes seconds as a rule but can take ten minutes, so the second
+        # try leaves it out and uses Ubuntu's own servers.
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          packages="libvulkan1 mesa-vulkan-drivers"
+          fetch() {
+            sudo timeout 90 apt-get update &&
+              sudo timeout 90 apt-get install --yes --no-install-recommends --download-only $packages
+          }
+          if ! fetch; then
+            sudo sed -i '/azure/d' /etc/apt/apt-mirrors.txt
+            fetch
+          fi
+          sudo apt-get install --yes --no-install-recommends $packages
           dpkg-query --show mesa-vulkan-drivers
       - name: Trace one hardware ray
         if: matrix.part == 1
