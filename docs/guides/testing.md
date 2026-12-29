@@ -42,6 +42,12 @@ limit, add a number to the `part` list of its job; the mutation workflow also
 states the number of parts in its last step. Do not raise the limit, and do not
 drop a test to stay below it.
 
+A runner can be half as fast as the next one, so a single long test can bring a
+part near the limit. `.config/nextest.toml` names the slowest tests, and they
+start first. Add a test there when it needs 90 seconds or more in the ray-query
+job, and cut it in two when it needs more than about five minutes.
+`scripts/check_ci.py` fails when a name in that file has no test.
+
 ## Coverage
 
 CI measures line coverage with `cargo-llvm-cov` on stable Rust, on macOS with
@@ -181,9 +187,11 @@ of one value, and one test pins every value of all twelve tables by its digest.
 The run uses the `mutants` build profile of the workspace, which optimises the
 tests lightly. It cuts the time of one test run by about five. The workflow also
 turns incremental builds on, because the CI toolchain step turns them off and one
-tree builds again for each mutant. It also limits each process to 6 GiB of
-memory: a mutant can allocate without end, and without the limit it stops the
-whole runner. Set the same limit before a local run with `ulimit -v 6291456`.
+tree builds again for each mutant. It also limits the address space of each process to 6 GiB: a mutant can
+allocate without end, and without the limit it stops the whole runner. Set the
+same limit before a local run on Linux with `ulimit -v 6291456`. A compiler that
+meets the limit makes its mutant unviable, so look for the cause when the number
+of unviable mutants rises.
 
 The run tests the core package only. A facade bake takes seconds and adds
 nothing to the verdict on a core mutant.
@@ -287,9 +295,12 @@ checks all three cross components. A re-run of the `*` to `+` cross mutants
 caught all 13, including the two that survived the previous measurement.
 
 The targeted set above covers the hierarchy only. The full set is 4,771 mutants.
-The weekly runs of December 2026 used one job, and each was stopped at its limit
-of five hours, so no full score exists from them. A random sample of 38 mutants
-on 2026-12-29 caught 31 of 37 viable ones (84%), which is below the floor.
+The run of 2026-12-29 finished 59 of its 60 parts, which hold 4,691 of them. It
+caught 3,386 of 4,582 viable mutants (73.9%), which is below the floor; 1,185 were
+missed, 11 timed out and 109 were unviable. Most of the missed ones are in
+`light_tree.rs` (289), `texture.rs` (246), `raster.rs` (184), `light.rs` (134) and
+`differential.rs` (111). The last part gave no result, because one of its mutants
+used all the memory of the runner before the limit above existed.
 
 A re-run of the description checks caught all 47 viable mutants it reached, with
 no survivors. The four boundary survivors at `bake.rs:301` and `:311` are gone

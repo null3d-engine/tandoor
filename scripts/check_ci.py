@@ -1,4 +1,5 @@
-"""Check that every CI job has a time limit of at most 20 minutes.
+"""Check that every CI job has a time limit of at most 20 minutes, and that the
+slow tests that nextest starts first exist.
 
     python3 scripts/check_ci.py
 
@@ -12,7 +13,9 @@ import sys
 from pathlib import Path
 
 LIMIT_MINUTES = 20
-WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github" / "workflows"
+NEXTEST = ROOT / ".config" / "nextest.toml"
 
 
 def jobs(text):
@@ -71,6 +74,12 @@ def problems(text):
     return errors
 
 
+def missing_tests(config, sources):
+    """Return each test that the nextest settings name exactly but no source has."""
+    names = re.findall(r"\btest\(=(\w+)\)", config)
+    return [name for name in names if not re.search(rf"\bfn {name}\(", sources)]
+
+
 def main():
     files = sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")])
     if not files:
@@ -81,6 +90,12 @@ def main():
         for problem in problems(file.read_text(encoding="utf-8")):
             print(f"{file.name}: {problem}", file=sys.stderr)
             failed = True
+    sources = "\n".join(
+        file.read_text(encoding="utf-8") for file in sorted((ROOT / "crates").rglob("*.rs"))
+    )
+    for name in missing_tests(NEXTEST.read_text(encoding="utf-8"), sources):
+        print(f"{NEXTEST.name}: no test has the name {name}", file=sys.stderr)
+        failed = True
     if not failed:
         print(f"every job in {len(files)} workflows ends within {LIMIT_MINUTES} minutes")
     return 1 if failed else 0
@@ -121,6 +136,10 @@ def self_test():
         if actual != expected:
             print(f"self-test failed: expected {expected}, got {actual} for\n{text}", file=sys.stderr)
             return 1
+    config = "test(=here) or test(=her) or test(_part_)"
+    if missing_tests(config, "fn here() {}") != ["her"]:
+        print("self-test failed: a missing test name was not reported", file=sys.stderr)
+        return 1
     print("self-test passed")
     return 0
 

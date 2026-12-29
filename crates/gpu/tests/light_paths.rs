@@ -1031,48 +1031,73 @@ fn a_lamps_direct_light_passes_thin_panes() {
     }
 }
 
-/// A coated pane passes a shadow ray and a bounced ray the same share, below the
-/// share of a bare pane.
+/// A floor's light through one pane, from the shadow rays and from the bounced
+/// rays.
 ///
 /// A lamp's sphere around the floor and a wall that emits both light the floor
 /// evenly from every direction, one through shadow rays and one through bounced
-/// rays, so what the panes keep is one mean over the hemisphere.
-#[test]
-fn a_coated_pane_passes_both_kinds_of_ray_alike() {
-    const EMISSION: f32 = 1.0;
-    const RADIUS: f32 = 0.5;
-    let watts = EMISSION * 4.0 * PI * PI * RADIUS * RADIUS;
-    let share = |coat_weight: f32| {
+/// rays, so what the pane keeps is one mean over the hemisphere.
+struct EvenlyLitPane {
+    lamp: (Scene, BakeDescription),
+    wall: (Scene, BakeDescription),
+}
+
+impl EvenlyLitPane {
+    fn new(coat_weight: f32) -> Self {
+        const EMISSION: f32 = 1.0;
+        const RADIUS: f32 = 0.5;
         let pane = Material {
             coat_weight,
             ..pane_material(1.5, [0.9, 0.7, 0.4])
         };
-        let lit = floor_under_panes(0.0, pane.clone(), &PANE_HEIGHTS[..1]);
+        let watts = EMISSION * 4.0 * PI * PI * RADIUS * RADIUS;
         let around = sphere_lamp("lamp", [0.0; 3], RADIUS, watts);
+        let lit = floor_under_panes(0.0, pane.clone(), &PANE_HEIGHTS[..1]);
         let direct = bake(&lit, vec![around], LightMode::DirectIndirect, 0);
         let emissive = floor_under_panes(EMISSION, pane, &PANE_HEIGHTS[..1]);
         let bounced = bake(&emissive, Vec::new(), LightMode::Indirect, 1);
-        let direct = page_means(&lit, &direct, SAMPLES);
-        let bounced = page_means(&emissive, &bounced, SAMPLES);
-        for ((path, direct), (_, bounced)) in direct.iter().zip(&bounced) {
-            assert_near(
-                *direct,
-                *bounced,
-                TOLERANCE,
-                &format!("coat {coat_weight} {path}"),
-            );
+        Self {
+            lamp: (lit, direct),
+            wall: (emissive, bounced),
         }
-        direct.first().map(|(_, mean)| *mean)
-    };
-    let (Some(bare), Some(coated)) = (share(0.0), share(1.0)) else {
-        // Without an adapter no path ran, and each one named its skip.
-        return;
-    };
-    // The coat reflects 4 % at normal incidence and more at an angle.
-    assert!(
-        coated[0] < 0.96 * bare[0],
-        "coated {coated:?}, bare {bare:?}"
-    );
+    }
+
+    /// The light that the shadow rays carry, on each ray path.
+    fn direct(&self) -> Vec<(&'static str, [f32; 3])> {
+        page_means(&self.lamp.0, &self.lamp.1, SAMPLES)
+    }
+
+    /// Check that the bounced rays carry the same light as the shadow rays, and
+    /// return the latter.
+    fn check_both_kinds(&self, label: &str) -> Vec<(&'static str, [f32; 3])> {
+        let direct = self.direct();
+        let bounced = page_means(&self.wall.0, &self.wall.1, SAMPLES);
+        for ((path, direct), (_, bounced)) in direct.iter().zip(&bounced) {
+            assert_near(*direct, *bounced, TOLERANCE, &format!("{label} {path}"));
+        }
+        direct
+    }
+}
+
+/// A bare pane passes a shadow ray and a bounced ray the same share.
+#[test]
+fn a_bare_pane_passes_both_kinds_of_ray_alike() {
+    EvenlyLitPane::new(0.0).check_both_kinds("bare");
+}
+
+/// A coated pane passes a shadow ray and a bounced ray the same share, below the
+/// share of a bare pane.
+#[test]
+fn a_coated_pane_passes_both_kinds_of_ray_alike() {
+    let coated = EvenlyLitPane::new(1.0).check_both_kinds("coated");
+    let bare = EvenlyLitPane::new(0.0).direct();
+    for ((path, coated), (_, bare)) in coated.iter().zip(&bare) {
+        // The coat reflects 4 % at normal incidence and more at an angle.
+        assert!(
+            coated[0] < 0.96 * bare[0],
+            "{path}: coated {coated:?}, bare {bare:?}"
+        );
+    }
 }
 
 /// The diffuse-only mode has no transmission, so a pane passes light to
@@ -1430,11 +1455,22 @@ fn white_bodies() -> Vec<(&'static str, Material)> {
 /// as it stands in front of, whatever its lobes do with the directions.
 ///
 /// The walls emit one and reflect nothing, so every texel reads one.
+///
+/// Each test takes every second body, so that the two can run at the same time.
 #[test]
 fn a_white_body_vanishes_in_an_even_room() {
+    check_bodies_in_an_even_room(white_bodies().into_iter().step_by(2));
+}
+
+#[test]
+fn the_other_white_bodies_vanish_in_an_even_room() {
+    check_bodies_in_an_even_room(white_bodies().into_iter().skip(1).step_by(2));
+}
+
+fn check_bodies_in_an_even_room(bodies: impl Iterator<Item = (&'static str, Material)>) {
     const BOUNCES: u32 = 32;
     const SAMPLES: u32 = 2_048;
-    for (label, material) in white_bodies() {
+    for (label, material) in bodies {
         let cavity = cavity(matte("wall", 0.0, 1.0), None).scene;
         let mut body = mesh("body", 1, false, 2);
         push_sphere(&mut body, [0.0; 3], 0.6);
@@ -1454,15 +1490,25 @@ fn a_white_body_vanishes_in_an_even_room() {
 /// light samples at the body carry their share of the light, so a value that no
 /// bounced ray samples would show as added light.
 ///
-/// The baked floor is black and too small to shade the body.
+/// The baked floor is black and too small to shade the body. Each test takes
+/// every second body, so that the two can run at the same time.
 #[test]
 fn a_white_body_vanishes_inside_a_lamp() {
+    check_bodies_inside_a_lamp(white_bodies().into_iter().step_by(2));
+}
+
+#[test]
+fn the_other_white_bodies_vanish_inside_a_lamp() {
+    check_bodies_inside_a_lamp(white_bodies().into_iter().skip(1).step_by(2));
+}
+
+fn check_bodies_inside_a_lamp(bodies: impl Iterator<Item = (&'static str, Material)>) {
     const BOUNCES: u32 = 32;
     const SAMPLES: u32 = 2_048;
     const RADIUS: f32 = 10.0;
     // The power of a sphere of this radius with a radiance of one.
     let watts = 4.0 * (PI * RADIUS).powi(2);
-    for (label, material) in white_bodies() {
+    for (label, material) in bodies {
         let mut body = mesh("body", 1, false, 2);
         push_sphere(&mut body, [0.0, 0.8, 0.0], 0.6);
         let scene = scene(

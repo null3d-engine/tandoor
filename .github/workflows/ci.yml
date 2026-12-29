@@ -75,8 +75,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One test can need ten minutes on a slow runner, so few slow tests may
-        # share a part.
+        # The slowest tests need minutes each, and a runner can be half as fast as
+        # the next one, so few slow tests may share a part.
         part: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
@@ -96,13 +96,14 @@ jobs:
               sudo timeout 90 apt-get install --yes --no-install-recommends --download-only $packages
           }
           if ! fetch; then
-            sudo sed -i '/azure/d' /etc/apt/apt-mirrors.txt
+            sudo sed -i '/azure/d' /etc/apt/apt-mirrors.txt || true
             fetch
           fi
           sudo apt-get install --yes --no-install-recommends $packages
           dpkg-query --show mesa-vulkan-drivers
       - name: Trace one hardware ray
-        if: matrix.part == 1
+        # One part is enough, and this one has the shortest tests.
+        if: matrix.part == 2
         run: cargo run -p tandoor-cli -- smoke
       - name: Run the tests with ray queries required
         # A missing adapter or a missing ray-query feature is a failure here,
