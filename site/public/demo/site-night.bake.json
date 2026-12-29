@@ -384,7 +384,7 @@
 		"diffuseBounces": 8,
 		"specularTransport": true,
 		"glossyBounces": 8,
-		"indirectClamp": 1.0,
+		"indirectClamp": 30.0,
 		"seed": 1,
 		"gain": 1.0,
 		"denoise": false,
