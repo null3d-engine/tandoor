@@ -33,7 +33,8 @@ splits each of them into parts that run side by side:
 
 | Run | Parts | How the parts share the work |
 | --- | --- | --- |
-| GPU tests, ray-query tests, coverage | 4 each | `cargo nextest run --partition slice:N/4`. N runs from 1 to 4, and each part takes every fourth test. |
+| GPU tests, coverage | 4 each | `cargo nextest run --partition slice:N/4`. N runs from 1 to 4, and each part takes every fourth test. |
+| Ray-query tests | 6 | The same, with `slice:N/6`. Every sixth test goes to one part. |
 | Mutation | 60 | `cargo mutants --shard N/60 --sharding round-robin`, where N runs from 0 to 59. Each part takes every 60th mutant. |
 
 The parts of one run cover every test or mutant once. When a part comes near the

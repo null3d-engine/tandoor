@@ -36,8 +36,8 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: cargo test --workspace --doc
 
-  # The three jobs below split the workspace's tests into equal parts. Each part
-  # takes every fourth test, so all parts together run each test once. A part
+  # The three jobs below split the workspace's tests into parts. Of N parts, each
+  # takes every Nth test, so all parts together run each test once. A part
   # prints the output of a passing test too: a skipped GPU test names its reason
   # there.
   gpu:
@@ -75,7 +75,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4]
+        # The slow tests do not spread evenly, so this run has more parts.
+        part: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
