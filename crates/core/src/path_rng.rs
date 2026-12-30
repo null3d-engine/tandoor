@@ -791,4 +791,183 @@ mod tests {
         );
         assert!(single.iter().any(|entry| entry.0.1 == 147));
     }
+
+    /// The values come from `hash_hp_uint` and `hash_hp_seeded_uint` of the
+    /// Cycles source (`intern/cycles/util/hash.h`, Blender 4.5), compiled as C.
+    #[test]
+    fn the_hash_prospector_hashes_match_the_cycles_source() {
+        for (word, expected) in [
+            (0x0000_0001, 0xe02d_c198),
+            (0x0000_0011, 0x043b_329f),
+            (0x1234_5678, 0x1018_8d56),
+            (0xdead_beef, 0x6cd5_b119),
+            (0xffff_ffff, 0x3f4b_5d68),
+        ] {
+            assert_eq!(hash_hp_uint(word), expected, "{word:#x}");
+        }
+        for (word, seed, expected) in [
+            (0x0000_0000, 0x0000_0001, 0x3d9e_4e87),
+            (0x0000_0001, 0xdead_beef, 0x2769_b876),
+            (0x0000_0021, 0xdead_beef, 0x20f2_7d27),
+            (0x1234_5678, 0xa771_f873, 0x8b4c_c7a4),
+        ] {
+            assert_eq!(hash_hp_seeded_uint(word, seed), expected, "{word:#x}");
+        }
+    }
+
+    /// Cycles hashes the offset with the seed `0xdeadbeef` and clears the two
+    /// low bits. The hashes are those of the Cycles source, as above.
+    #[test]
+    fn a_subsurface_walk_starts_on_a_block_of_four() {
+        for (offset, hash) in [(1, 0x2769_b876), (16, 0xaff2_4fc2), (33, 0x20f2_7d27)] {
+            assert_eq!(subsurface_walk_offset(offset), hash / 4 * 4);
+        }
+    }
+
+    /// The samplers read their seed and their dimension only as `seed ^
+    /// hash(dimension)`. So a seed that swaps one dimension's hash for
+    /// another's gives the other dimension's samples.
+    #[test]
+    fn a_seed_can_stand_in_for_another_dimension() {
+        let index = blue_noise_index(path_rng_pixel(5, 7, 1), 42, 1024);
+        let mask = u32::MAX;
+        for (dimension, other) in [(3, 17), (19, 0), (33, 35)] {
+            let seed = hash_hp_uint(dimension) ^ hash_hp_uint(other);
+            assert_eq!(
+                sobol_burley_sample_1d(index, dimension, seed, mask),
+                path_rng_1d(index, other)
+            );
+            assert_eq!(
+                sobol_burley_sample_2d(index, dimension, seed, mask),
+                path_rng_2d(index, other)
+            );
+            assert_eq!(
+                sobol_burley_sample_3d(index, dimension, seed, mask),
+                path_rng_3d(index, other)
+            );
+            assert_eq!(
+                sobol_burley_sample_4d(index, dimension, seed, mask),
+                path_rng_4d(index, other)
+            );
+        }
+    }
+
+    /// Barycentric weights sum to one and put the triangle's corners back
+    /// together at the point, inside the triangle and outside it.
+    #[test]
+    fn chart_weights_rebuild_their_point() {
+        let uvs = [[0.2_f32, 0.1], [0.9, 0.3], [0.4, 0.8]];
+        for point in [[0.45_f32, 0.4], [0.7, 0.35], [0.1, 0.9]] {
+            let weights = chart_weights_raw(point, uvs).expect("a chart with an area");
+            assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+            for axis in 0..2 {
+                let rebuilt: f32 = (0..3)
+                    .map(|corner| weights[corner] * uvs[corner][axis])
+                    .sum();
+                assert!(
+                    (rebuilt - point[axis]).abs() < 1e-6,
+                    "{point:?}: {weights:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_chart_without_an_area_has_no_weights() {
+        let line = [[0.25_f32, 0.25], [0.5, 0.5], [0.75, 0.75]];
+        assert_eq!(chart_weights_raw([0.5, 0.5], line), None);
+        // Twice the area is the product of the two legs, here the limit itself.
+        let sliver = |leg: f32| [[0.0, 0.0], [leg, 0.0], [0.0, 1.0]];
+        assert_eq!(
+            chart_weights_raw([0.0, 0.25], sliver(1e-20)),
+            Some([0.75, 0.0, 0.25])
+        );
+        assert_eq!(chart_weights_raw([0.0, 0.25], sliver(9e-21)), None);
+    }
+
+    /// One sample of the texel (5, 2) on a page of 16 by 8 texels, for a chart
+    /// whose corners are given in texels.
+    fn footprint(corners: [[f32; 2]; 3], sample: u32) -> Option<[f32; 3]> {
+        let uvs = corners.map(|[x, y]| [x / 16.0, y / 8.0]);
+        primary_footprint_weights(uvs, [5, 2], [16, 8], sample, 64, 0)
+    }
+
+    /// A chart that covers a whole texel takes each sample where the pixel
+    /// filter puts it, so the weights rebuild that place.
+    #[test]
+    fn a_covered_texel_takes_every_sample_at_its_filter_point() {
+        let corners = [[4.0_f32, 1.0], [9.0, 1.5], [4.5, 6.0]];
+        for sample in 0..16 {
+            let index = blue_noise_index(page_rng_pixel(5, 2, 8, 0), sample, 64);
+            let offset = page_footprint_offset(index, sample);
+            let weights = footprint(corners, sample).expect("a covered texel");
+            for (axis, texel) in [5.0, 2.0].into_iter().enumerate() {
+                let rebuilt: f32 = (0..3)
+                    .map(|corner| weights[corner] * corners[corner][axis])
+                    .sum();
+                assert!(
+                    (rebuilt - texel - offset[axis]).abs() < 1e-5,
+                    "sample {sample}: {rebuilt} against {offset:?}"
+                );
+            }
+        }
+    }
+
+    /// Cycles takes a point only when it is strictly inside the triangle, so a
+    /// centre on an edge moves inside.
+    #[test]
+    fn a_centre_on_a_chart_edge_moves_inside() {
+        let corners = [[5.5_f32, 2.0], [5.5, 3.0], [7.0, 2.5]];
+        let weights = footprint(corners, 0).expect("half the texel is covered");
+        assert!(weights.iter().all(|weight| *weight > 0.0), "{weights:?}");
+    }
+
+    /// The weights at a corner are one for the corner and zero for the others.
+    #[test]
+    fn a_sample_at_a_chart_corner_takes_that_corner() {
+        // Every retry misses this chart, whose corner is the texel's centre.
+        let tiny = [[5.5_f32, 2.5], [5.503, 2.5], [5.5, 2.503]];
+        assert_eq!(footprint(tiny, 7), Some([1.0, 0.0, 0.0]));
+
+        // On a page this wide the first centre lies inside the chart, at a
+        // distance from the corner that is lost beside one.
+        let side = 1 << 30;
+        let centre = 0.5 / side as f32;
+        let chart = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        assert_eq!(
+            primary_footprint_weights(chart, [0, 0], [side, side], 0, 1, 0),
+            Some([1.0, centre, centre])
+        );
+    }
+
+    /// Every retry misses a chart this small, so the sample falls back to the
+    /// centre. A centre on the chart's edge still counts, up to a weight of
+    /// one millionth below zero.
+    #[test]
+    fn a_chart_that_every_retry_misses_takes_the_centre() {
+        let around = [[5.499_f32, 2.499], [5.503, 2.499], [5.499, 2.502]];
+        let weights = footprint(around, 7).expect("the centre is inside");
+        for (weight, expected) in weights.into_iter().zip([5.0, 3.0, 4.0]) {
+            // The centre lies a quarter along one leg and a third along the
+            // other: 1 - 1/4 - 1/3, 1/4 and 1/3, in twelfths.
+            assert!((weight - expected / 12.0).abs() < 1e-3, "{weights:?}");
+        }
+        let edge = [[5.5_f32, 2.499], [5.503, 2.499], [5.5, 2.502]];
+        assert!(footprint(edge, 7).is_some(), "the centre is on the edge");
+        let beside = [[5.501_f32, 2.499], [5.504, 2.499], [5.501, 2.502]];
+        assert_eq!(footprint(beside, 7), None, "the centre is outside");
+
+        // A page this wide puts its first centre close enough to zero for a
+        // weight of exactly the tolerance. The chart starts a gap above the
+        // centre and ends at one, so the weight is -gap / (1 - gap).
+        let side = 1 << 30;
+        let centre = 0.5 / side as f32;
+        let chart = |gap: f32| [[-0.5, centre + gap], [0.5, centre + gap], [-0.5, 1.0]];
+        let weights = |gap| primary_footprint_weights(chart(gap), [0, 0], [side, side], 0, 1, 0);
+        let limit = 9.99999e-7;
+        let raw = chart_weights_raw([centre; 2], chart(limit)).expect("a chart with an area");
+        assert_eq!(raw[2], -1e-6);
+        assert!(weights(limit).is_some(), "at the tolerance");
+        assert_eq!(weights(1.1e-6), None, "past the tolerance");
+    }
 }

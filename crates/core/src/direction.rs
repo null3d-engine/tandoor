@@ -795,4 +795,209 @@ mod tests {
         let error = lights_for(&bake, true).expect_err("no direction set");
         assert!(error.to_string().contains("direction light set"), "{error}");
     }
+
+    /// A unit vector that favours no axis: 2-3-6 is a Pythagorean quadruple
+    /// with length 7.
+    const AXIS: [f32; 3] = [2.0 / 7.0, 3.0 / 7.0, -6.0 / 7.0];
+
+    #[test]
+    fn every_kind_has_its_number_and_its_sample_count() {
+        let kinds = [
+            DirectionKind::Directional,
+            DirectionKind::Point,
+            DirectionKind::Spot,
+            DirectionKind::Area,
+        ];
+        assert_eq!(kinds.map(DirectionKind::code), [0, 1, 2, 3]);
+        let sides = kinds.map(|kind| light(kind, [0.0; 3], [0.0; 3]).sample_side());
+        assert_eq!(
+            sides,
+            [1, 1, 1, AREA_SAMPLES],
+            "only a surface is sampled at more than one place"
+        );
+    }
+
+    /// A light that states no direction, or one with no length, shines straight
+    /// down. Each record holds the way the light travels.
+    #[test]
+    fn a_record_reads_each_kinds_direction() {
+        const GIVEN: [f32; 3] = [4.0, 6.0, -12.0];
+        let down = [0.0, -1.0, 0.0];
+        for (kind, code) in [
+            (LightKind::Sun, DirectionKind::Directional),
+            (LightKind::Spot, DirectionKind::Spot),
+            (LightKind::Area, DirectionKind::Area),
+        ] {
+            for (given, expected) in [(None, down), (Some([0.0; 3]), down), (Some(GIVEN), AXIS)] {
+                let mut light = point_light();
+                light.kind = kind;
+                light.direction = given;
+                light.target = given.map(|given| add(given, [0.0, 2.0, 0.0]));
+                let light = record(&light, true);
+                assert_eq!(light.kind, code);
+                assert_close(light.direction, expected, 1e-6);
+            }
+        }
+    }
+
+    /// The size is the whole angle, so 120 degrees reach 60 from the axis. A
+    /// blend of a quarter leaves three quarters of that, 45 degrees, in full
+    /// light.
+    #[test]
+    fn a_record_reads_the_spots_two_cones() {
+        let mut spot = point_light();
+        spot.kind = LightKind::Spot;
+        spot.spot_size_deg = Some(120.0);
+        spot.spot_blend = Some(0.25);
+        let spot = record(&spot, true);
+        assert!((spot.outer_cos - 0.5).abs() < 1e-6, "{}", spot.outer_cos);
+        assert!(
+            (spot.inner_cos - 0.5_f32.sqrt()).abs() < 1e-6,
+            "{}",
+            spot.inner_cos
+        );
+    }
+
+    /// Rec. 709 luminance: white is one, and blue carries 7.22 per cent.
+    #[test]
+    fn white_has_a_luminance_of_one() {
+        assert!((luminance([1.0; 3]) - 1.0).abs() < 1e-6);
+        assert_eq!(luminance([0.0, 0.0, 1.0]), 0.0722);
+    }
+
+    /// A lamp of 90 watts and a luminance of one half, 1.5 metres along
+    /// [`AXIS`].
+    fn lamp(kind: DirectionKind, direction: [f32; 3]) -> DirectionLight {
+        DirectionLight {
+            color: [0.5; 3],
+            intensity: 90.0,
+            ..light(kind, scale(AXIS, 1.5), direction)
+        }
+    }
+
+    /// The weight of a point is its power times its luminance, the cosine and
+    /// the inverse square: 90 / 2 * 3/7 / 1.5² = 60/7. The surface faces y, so
+    /// the cosine is the axis's y part.
+    #[test]
+    fn a_contribution_is_the_product_of_the_stated_factors() {
+        let up = [0.0, 1.0, 0.0];
+        let whole = scale(AXIS, 60.0 / 7.0);
+        let contribution =
+            |light: &DirectionLight| light_contribution(light, [0.0; 3], up, |_, _| 1.0);
+        let point = lamp(DirectionKind::Point, [0.0; 3]);
+        assert_close(contribution(&point), whole, 1e-4);
+
+        // A sun has no distance: 90 / 2 * 3/7.
+        let sun = lamp(DirectionKind::Directional, scale(AXIS, -1.0));
+        assert_close(contribution(&sun), scale(AXIS, 135.0 / 7.0), 1e-4);
+
+        // A spot that points straight down sees the surface at a cosine of 3/7,
+        // and the smooth step is one half in the middle between its cones.
+        let mut spot = lamp(DirectionKind::Spot, [0.0, -1.0, 0.0]);
+        spot.outer_cos = 2.0 / 7.0;
+        spot.inner_cos = 4.0 / 7.0;
+        assert_close(contribution(&spot), scale(whole, 0.5), 1e-4);
+
+        // At a third of the range the fade is (1 - 1/81)².
+        let mut ranged = point.clone();
+        ranged.range = 4.5;
+        assert_close(contribution(&ranged), scale(whole, 6400.0 / 6561.0), 1e-4);
+    }
+
+    /// A panel's grid of samples weighs as much as the same number of point
+    /// lamps at the centres of its cells that share its power.
+    #[test]
+    fn an_area_light_is_the_mean_of_points_in_its_cells() {
+        let up = [0.0, 1.0, 0.0];
+        let centre = [0.4, 1.1, -0.3];
+        let mut panel = light(DirectionKind::Area, centre, [0.0, -1.0, 0.0]);
+        panel.area = [0.9, 0.6];
+        panel.width_axis = [1.0, 0.0, 0.0];
+        panel.samples = 3;
+        panel.intensity = 90.0;
+        let mut points = Vec::new();
+        for x in [-0.3, 0.0, 0.3] {
+            for z in [-0.2, 0.0, 0.2] {
+                let mut point = light(DirectionKind::Point, add(centre, [x, 0.0, z]), [0.0; 3]);
+                point.intensity = 10.0;
+                points.push(point);
+            }
+        }
+        let mut rays = 0;
+        let sum = direction_sum([0.0; 3], up, &[panel], |_, _, _| {
+            rays += 1;
+            1.0
+        });
+        assert_eq!(rays, 9);
+        let expected = direction_sum([0.0; 3], up, &points, |_, _, _| 1.0);
+        assert_close(sum, expected, 1e-4);
+    }
+
+    /// The falloff is the inverse square down to a tenth of a metre, and
+    /// (1 - (d / r)⁴)² of it under a range r.
+    #[test]
+    fn the_distance_falloff_keeps_its_floor_and_its_fade() {
+        for (distance, range, expected) in [
+            (0.5, 0.0, 4.0),
+            (4.0, 0.0, 0.0625),
+            (0.05, 0.0, 100.0),
+            (2.0, 6.0, 0.25 * 6400.0 / 6561.0),
+            (3.0, 6.0, 25.0 / 256.0),
+            (6.0, 6.0, 0.0),
+            (7.0, 6.0, 0.0),
+        ] {
+            let actual = distance_attenuation(distance, range);
+            assert!(
+                (actual - expected).abs() <= 1e-6 * expected,
+                "{distance} m with a range of {range}: {actual} against {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hard_spot_is_full_up_to_its_edge() {
+        let mut spot = light(DirectionKind::Spot, [0.0; 3], [0.0, -1.0, 0.0]);
+        let toward = [0.8, 0.6, 0.0];
+        for (edge, expected) in [(0.59, 1.0), (0.6, 1.0), (0.61, 0.0)] {
+            spot.outer_cos = edge;
+            spot.inner_cos = edge;
+            assert_eq!(spot_attenuation(&spot, toward), expected, "{edge}");
+        }
+    }
+
+    /// A micrometre is the least distance with a direction to a light, and a
+    /// thousandth of that the least length of a sum.
+    #[test]
+    fn a_direction_needs_a_length() {
+        let up = [0.0, 1.0, 0.0];
+        for (distance, apart) in [(9e-7, false), (1e-6, true)] {
+            let near = light(DirectionKind::Point, [0.0, distance, 0.0], [0.0; 3]);
+            let sum = light_contribution(&near, [0.0; 3], up, |_, _| 1.0);
+            assert_eq!(sum[1] > 0.0, apart, "{distance}");
+        }
+        assert_close(unit_or_zero([1e-9, 0.0, 0.0]), [1.0, 0.0, 0.0], 1e-6);
+        assert_eq!(unit_or_zero([9e-10, 0.0, 0.0]), [0.0; 3]);
+    }
+
+    /// A light whose weight is not a positive number sends no ray, and a share
+    /// that is not a number adds nothing.
+    #[test]
+    fn only_a_positive_finite_weight_counts() {
+        let up = [0.0, 1.0, 0.0];
+        let clear = light(DirectionKind::Point, [0.0, 2.0, 0.0], [0.0; 3]);
+        let mut out_of_range = clear.clone();
+        out_of_range.range = 1.0;
+        // The power and the luminance are finite, and their product is not.
+        let mut endless = clear.clone();
+        endless.intensity = 1e30;
+        endless.color = [1e30; 3];
+        for light in [out_of_range, endless] {
+            let sum = light_contribution(&light, [0.0; 3], up, |_, _| {
+                panic!("a light without a weight asked for its visibility")
+            });
+            assert_eq!(sum, [0.0; 3]);
+        }
+        let sum = light_contribution(&clear, [0.0; 3], up, |_, _| f32::NAN);
+        assert_eq!(sum, [0.0; 3]);
+    }
 }

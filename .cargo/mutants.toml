@@ -72,6 +72,16 @@ exclude_re = [
     # A footprint of exactly zero gives the ratio 0 / 1e-20, which the clamp
     # raises to the same one that the other branch returns.
     'replace > with >= in sample_anisotropic_chain',
+    # The two copies that each step joins overlap only in bits that the step's
+    # mask clears.
+    'replace \^ with \| in expand_bits',
+    # The two halves of the index hold even and odd bits, which never meet.
+    'replace \| with \^ in morton2d',
+    # The fallback direction only enters the length of a cross product, which is
+    # the same for a vector and its opposite.
+    'delete - in Light::width_direction_problem',
+    # White is one in every channel, so the value is the same.
+    'replace white -> \[f32; 3\] with \[1\.0; 3\]',
 ]
 
 # The sign normalisation in the watertight test and its determinant sign differ
