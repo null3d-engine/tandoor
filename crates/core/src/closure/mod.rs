@@ -25,6 +25,8 @@
 #[cfg(test)]
 mod energy_tests;
 mod fresnel;
+#[cfg(test)]
+mod fresnel_tests;
 mod lobes;
 mod math;
 mod principled;
