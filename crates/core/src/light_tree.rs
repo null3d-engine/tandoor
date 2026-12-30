@@ -933,6 +933,10 @@ impl SphereSpan {
     }
 }
 
+/// The shortest distance, in metres, that an importance divides by. The square of
+/// a shorter one is so small that the importance would be infinite.
+const SHORTEST_DISTANCE: f32 = 1e-15;
+
 /// The Cycles importance formula for one cluster or emitter.
 #[allow(clippy::too_many_arguments)]
 fn light_tree_importance(
@@ -945,12 +949,14 @@ fn light_tree_importance(
     min_distance: f32,
     energy: f32,
 ) -> (f32, f32) {
-    // Nothing with a size can be this near: this is a lamp with no size at the
-    // point itself, or a rectangle seen edge-on from its centre. It gives the
-    // point no light, and an infinite weight would hide every other lamp.
+    // This is a lamp with no size at the point itself, or a rectangle seen
+    // edge-on from its centre. It gives the point no light, and an infinite
+    // weight would hide every other lamp.
     if min_distance <= 0.0 {
         return (0.0, 0.0);
     }
+    let min_distance = min_distance.max(SHORTEST_DISTANCE);
+    let max_distance = max_distance.max(SHORTEST_DISTANCE);
     let sin_theta_u = sin_from_cos(cos_theta_u);
     let cos_theta_i = if has_transmission {
         dot(point_to_centroid, normal).abs()

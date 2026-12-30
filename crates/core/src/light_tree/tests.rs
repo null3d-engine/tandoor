@@ -1716,6 +1716,32 @@ fn a_lamp_at_the_point_itself_does_not_hide_the_others() {
 }
 
 #[test]
+fn a_lamp_almost_at_the_point_has_a_finite_weight() {
+    // Near the origin a lamp can be so near that the square of its distance
+    // divides to infinity. It still gives the point almost all of its light.
+    let point = [0.0; 3];
+    let normal = [0.0, 1.0, 0.0];
+    for distance in [1e-22, 1e-20, 1e-18, 1e-16] {
+        let position = [0.0, distance, 0.0];
+        for near in [
+            spot_light(position, [0.0, -1.0, 0.0], 60.0, 0.4, 1e6),
+            area_light(position, [0.0, -1.0, 0.0], [1.0, 2.0], 1e6),
+        ] {
+            let kind = near.kind;
+            let lights = [near, point_light([1.4, 2.0, 0.5], 20.0, [1.0; 3])];
+            let tree = LightTree::build(&lights);
+            let (upper, lower) = tree.emitter_importance(&lights, 0, point, normal, false);
+            assert!(upper.is_finite() && upper > 1e30, "{kind:?} {distance}");
+            assert!(lower.is_finite(), "{kind:?} {distance}");
+            let [first, second] =
+                [0, 1].map(|index| tree.pdf_for_light(&lights, point, normal, false, index));
+            assert!((first + second - 1.0).abs() < 1e-6, "{kind:?} {distance}");
+            assert!(first >= 0.5, "{kind:?} {distance}: {first}");
+        }
+    }
+}
+
+#[test]
 fn a_small_lamp_has_the_importance_of_the_light_it_gives() {
     // With no size there is nothing to bound: both importances are the light
     // that the light model itself gives, before the division by pi.

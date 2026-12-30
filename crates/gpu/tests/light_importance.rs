@@ -93,10 +93,17 @@ fn the_shader_gives_every_lamp_the_importance_of_the_core() {
     let mut views: Vec<[f32; 4]> = Vec::new();
     let mut expected = Vec::new();
     for case in 0..CASES {
-        let light = lamp(&mut rng, kinds[case % kinds.len()]);
+        let mut light = lamp(&mut rng, kinds[case % kinds.len()]);
         let mut any = || 2.0 * rng.uniform() - 1.0;
         let point = if case % 11 == 0 {
             light.position
+        } else if case % 7 == 0 {
+            // So near that the square of the distance divides to infinity.
+            light.position = [0.0, 1e-18, 0.0];
+            light.direction = [0.0, -1.0, 0.0];
+            light.width_axis = area_width_axis(light.direction, None);
+            light.radius = 0.0;
+            [0.0; 3]
         } else {
             [any(), any(), any()]
         };

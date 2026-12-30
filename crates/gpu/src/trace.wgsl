@@ -1196,6 +1196,10 @@ fn power_heuristic(primary: f32, secondary: f32) -> f32 {
     return 0.0;
 }
 
+/// The shortest distance, in metres, that an importance divides by. The square of
+/// a shorter one is so small that the importance would be infinite.
+const SHORTEST_DISTANCE: f32 = 1e-15;
+
 fn light_tree_importance(
     normal: vec3f,
     has_transmission: bool,
@@ -1204,16 +1208,18 @@ fn light_tree_importance(
     bcone_axis: vec3f,
     theta_o: f32,
     theta_e: f32,
-    max_distance: f32,
-    min_distance: f32,
+    distance_high: f32,
+    distance_low: f32,
     energy: f32,
 ) -> vec2f {
     // A lamp with no size at the point itself, or a rectangle seen edge-on from
     // its centre. It gives the point no light, and an infinite weight would
     // hide every other lamp.
-    if min_distance <= 0.0 {
+    if distance_low <= 0.0 {
         return vec2f(0.0);
     }
+    let min_distance = max(distance_low, SHORTEST_DISTANCE);
+    let max_distance = max(distance_high, SHORTEST_DISTANCE);
     let sin_theta_u = sin_from_cos(cos_theta_u);
     let raw_cosine = dot(point_to_centroid, normal);
     let cos_theta_i = select(raw_cosine, abs(raw_cosine), has_transmission);
