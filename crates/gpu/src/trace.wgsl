@@ -1208,6 +1208,12 @@ fn light_tree_importance(
     min_distance: f32,
     energy: f32,
 ) -> vec2f {
+    // A lamp with no size at the point itself, or a rectangle seen edge-on from
+    // its centre. It gives the point no light, and an infinite weight would
+    // hide every other lamp.
+    if min_distance <= 0.0 {
+        return vec2f(0.0);
+    }
     let sin_theta_u = sin_from_cos(cos_theta_u);
     let raw_cosine = dot(point_to_centroid, normal);
     let cos_theta_i = select(raw_cosine, abs(raw_cosine), has_transmission);

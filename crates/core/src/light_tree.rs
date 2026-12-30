@@ -947,6 +947,12 @@ fn light_tree_importance(
     min_distance: f32,
     energy: f32,
 ) -> (f32, f32) {
+    // Nothing with a size can be this near: this is a lamp with no size at the
+    // point itself, or a rectangle seen edge-on from its centre. It gives the
+    // point no light, and an infinite weight would hide every other lamp.
+    if min_distance <= 0.0 {
+        return (0.0, 0.0);
+    }
     let sin_theta_u = sin_from_cos(cos_theta_u);
     let cos_theta_i = if has_transmission {
         dot(point_to_centroid, normal).abs()
@@ -2066,6 +2072,41 @@ mod tests {
                     (empirical - pdf).abs() <= tolerance,
                     "light {index}: empirical {empirical} against PDF {pdf}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_lamp_at_the_point_itself_does_not_hide_the_others() {
+        // A lamp with no size gives no light to its own position, and a rectangle
+        // gives none to a point in its plane. Neither may weigh on the other lamps,
+        // alone in a leaf or together in a cluster with no size.
+        let point = [0.3, 0.7, -0.2];
+        let lights = [
+            point_light(point, 50.0, [1.0; 3]),
+            spot_light(point, [0.3, 0.0, -0.2], 60.0, 0.4, 70.0),
+            area_light(point, [0.0, -1.0, 0.0], [1.0, 2.0], 30.0),
+            point_light([1.4, 2.0, 0.5], 20.0, [1.0; 3]),
+            spot_light([-0.5, 2.5, 0.0], point, 60.0, 0.4, 40.0),
+        ];
+        let normal = [0.0, 1.0, 0.0];
+        for has_transmission in [false, true] {
+            for run in [
+                vec![0, 3, 4],
+                vec![1, 3, 4],
+                vec![2, 3, 4],
+                vec![0, 1, 3, 4],
+            ] {
+                let items: Vec<_> = run.iter().map(|&index| (index, &lights[index])).collect();
+                let tree = LightTree::build_subset(&items);
+                let density =
+                    |index| tree.pdf_for_light(&lights, point, normal, has_transmission, index);
+                for index in 0..3 {
+                    assert_eq!(density(index), 0.0, "light {index} of {run:?}");
+                }
+                let given = density(3) + density(4);
+                assert!((given - 1.0).abs() < 1e-6, "{run:?}: {given}");
+                assert!(density(3) > 0.0 && density(4) > 0.0, "{run:?}");
             }
         }
     }
