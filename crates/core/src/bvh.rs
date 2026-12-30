@@ -1343,4 +1343,12 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_direction_too_small_to_matter_has_an_infinite_inverse() {
+        let inverse = inverse_direction([9e-31, -9e-31, 0.0]);
+        assert_eq!(inverse, [f32::INFINITY; 3]);
+        let inverse = inverse_direction([1e-30, -1e-30, 0.5]);
+        assert_eq!(inverse, [1.0 / 1e-30, -1.0 / 1e-30, 2.0]);
+    }
 }

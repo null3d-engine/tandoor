@@ -5,7 +5,7 @@
 # slow, need a fixture on disk for every build, and mostly exercise gltf-rs
 # rather than tandoor's own logic. They stay out of the mutation gate and are
 # covered by the fixture tests instead.
-examine_globs = ["crates/core/src/*.rs"]
+examine_globs = ["crates/core/src/**/*.rs"]
 #
 # The closure tables are copied numbers, not logic. Their mutants only flip a
 # sign in one value, and a digest test pins every value at once.
@@ -79,8 +79,6 @@ exclude_re = [
     'replace > with >= in uv_overlap_area',
 ]
 
-# The sign normalisation in the watertight test and its determinant sign differ
-# only at an exactly zero component or determinant, which are not valid hits.
-# They stay as reported survivors rather than line-specific exclusions, which
-# would go stale when the file moves.
-
+# The sign tests of the watertight test stay as reported survivors. Every one of
+# them changes the winding, which the sign of the determinant then undoes, but a
+# pattern for them would also match a test that decides a hit.

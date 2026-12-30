@@ -178,7 +178,7 @@ its floor. It prints the table either way.
 The mutation run changes one operator, constant or return value at a time and
 asks whether the tests notice. A mutant that survives marks a test gap.
 
-`.cargo/mutants.toml` scopes the run to `crates/core/src`. The glTF loader and
+`.cargo/mutants.toml` scopes the run to `crates/core/src` and its folders. The glTF loader and
 the file hasher are excluded: their mutants are slow, need a fixture on every
 build, and mostly exercise `gltf-rs` and the filesystem rather than tandoor's
 own logic. The fixture tests still cover them. The closure tables are excluded
@@ -231,8 +231,11 @@ python3 scripts/check_mutation.py mutants.out/outcomes.json
 A quick check of one file:
 
 ```sh
-cargo mutants --package tandoor-core --file crates/core/src/exr.rs
+cargo mutants --package tandoor-core --re 'src/exr\.rs'
 ```
+
+The `--file` option of cargo-mutants adds to the files of the configuration, so it
+runs every file.
 
 A survivor usually means one of three things: a missing assertion, an
 equivalent mutation that changes nothing observable, or code that no test can
@@ -262,11 +265,16 @@ matter:
 | Where | Change | Why no test catches it |
 | --- | --- | --- |
 | `intersect_triangle` | The sign and zero tests of the determinant | The sign is normalised afterwards, and zero returned before. |
-| `light_tree_importance`, `differential_dudv`, `closest_barycentric` | `<` to `<=` and similar | Both branches give the same value at the limit, or the limit cannot occur. |
+| `light_tree_importance`, `differential_dudv`, `closest_barycentric`, `uv_point_segment_distance` | `<` to `<=` and similar | Both branches give the same value at the limit, or the limit cannot occur. |
+| `should_split` | The last `<` to `<=` | The least cost is only set below the cost of the whole run. |
+| `flat_scene`, `later_charts_near`, `widen_dd_scaled`, `nearest` | A limit | The equal case cannot occur, or an earlier line takes it. |
+| `light_contribution` | `\|\|` to `&&` in the first check | A later check drops the same lamp, so the light is zero either way. |
+| `clip_half_plane` | `*` to `/` with the sign | The sign is 1 or -1. |
+| `area_width_axis` | The sign of the fallback normal | A normal and its opposite have the same plane. |
+| `cluster_select_emitter` | The sign of a marker | The first lamp with a weight is always taken. |
 | The mip level functions | The sign of the bias beside `-1e30` | The bias is lost in the rounding. |
-| `sample_anisotropic_chain`, `path_rng.rs` | The order of a sum, a last factor | Only the last bit can change. |
-| `should_split`, `cluster_select_emitter` | A marker or a limit | Later code takes the same choice. |
-| `libcxx_nth_element`, `uv_islands`, `intersect_excluding` | A step of a loop | The loop never ends, so the mutant times out. |
+| `sample_anisotropic_chain`, `primary_footprint_weights` | The order of a sum, a last factor, one more unused random number | Only the last bit can change. |
+| `libcxx_nth_element`, `part_ties`, `chart_labels`, `uv_islands`, `intersect_excluding` | A step of a loop | The loop never ends, so the mutant times out. |
 
 A survivor of another kind is a test gap.
 

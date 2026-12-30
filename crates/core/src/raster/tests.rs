@@ -2618,7 +2618,8 @@ fn margins_match_the_distance_of_every_texel_pair() {
         let groups = [4, 4, 9];
         let labels = relabelled(&raster, &groups);
         let charts = labels.iter().filter(|label| **label != u32::MAX).max();
-        let margin = 5.5;
+        // Both margins hold the same whole distances, from one to five.
+        let margin = if round % 2 == 0 { 5.5 } else { 6.0 };
         let audit = audit_size(&scene, &raster, 19, margin);
         assert_eq!(audit.charts, charts.map_or(0, |last| u64::from(last + 1)));
         assert_eq!(chart_labels(&raster, &groups).1, labels);
@@ -2644,6 +2645,14 @@ fn margins_match_the_distance_of_every_texel_pair() {
         apart += usize::from(worst.is_some_and(|least| least > 5));
         let within = worst.filter(|least| *least <= 5).map(|least| least as f32);
         assert_eq!(audit.worst_margin_texels, within, "round {round}");
+
+        // The quick search over the whole page finds that pair at every margin.
+        let firsts = chart_labels(&raster, &groups).2;
+        let page = SurfaceCharts::new(&raster, &labels, &firsts, &groups);
+        for margin in 1..=12_u8 {
+            let is_near = worst.is_some_and(|least| least < usize::from(margin));
+            assert_eq!(page.come_within(margin.into()), is_near, "round {round}");
+        }
 
         // The list holds every pair within the margin, also a pair with a third
         // chart between the two.
