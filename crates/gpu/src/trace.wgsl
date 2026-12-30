@@ -1419,7 +1419,8 @@ fn light_tree_emitter_importance(
                 + abs(dot(normal, extent_u))
                 + abs(dot(normal, extent_v))
                 > 0.0;
-            if !(front_facing && above_surface) {
+            // A surface that transmits can receive the lamp from either side.
+            if !(has_transmission || (front_facing && above_surface)) {
                 return vec2f(0.0);
             }
             cos_theta_u = bound_cos;

@@ -555,6 +555,27 @@ fn a_cluster_costs_its_energy_times_its_area_times_its_cone() {
 }
 
 #[test]
+fn a_lamp_that_only_shines_through_a_surface_can_be_selected() {
+    // A window faces up from below a glass floor. The floor transmits, so the
+    // point receives the lamp from behind. Cycles rejects a lamp behind the
+    // surface or behind its own plane only for a surface that does not transmit.
+    let lights = [area_light(
+        [0.5, -2.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0],
+        50.0,
+    )];
+    let tree = LightTree::build(&lights);
+    let (point, normal) = ([0.0; 3], [0.0, 1.0, 0.0]);
+    assert_eq!(tree.pdf_for_light(&lights, point, normal, true, 0), 1.0);
+    let sample = tree.sample(&lights, point, normal, true, 0.4);
+    assert_eq!(sample.expect("the lamp").light_index, 0);
+    // An opaque floor receives nothing from it.
+    assert_eq!(tree.pdf_for_light(&lights, point, normal, false, 0), 0.0);
+    assert_eq!(tree.sample(&lights, point, normal, false, 0.4), None);
+}
+
+#[test]
 fn a_lamp_at_the_point_itself_does_not_hide_the_others() {
     // A lamp with no size gives no light to its own position, and a rectangle
     // gives none to a point in its plane. Neither may weigh on the other lamps,

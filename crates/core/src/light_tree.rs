@@ -877,7 +877,8 @@ impl LightTree {
                     + dot(normal, extent_u).abs()
                     + dot(normal, extent_v).abs()
                     > 0.0;
-                if !(front_facing && above_surface) {
+                // A surface that transmits can receive the lamp from either side.
+                if !(has_transmission || front_facing && above_surface) {
                     return (0.0, 0.0);
                 }
                 light_tree_importance(
