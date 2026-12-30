@@ -2032,3 +2032,233 @@ proptest! {
         prop_assert!(!forwards.is_empty(), "the pair must be recorded");
     }
 }
+
+/// A scene whose meshes each hold one triangle, listed with its light-map
+/// coordinates and its engine mesh.
+fn flat_panels(panels: &[([[f32; 2]; 3], u32)]) -> Scene {
+    let meshes: Vec<Mesh> = panels
+        .iter()
+        .enumerate()
+        .map(|(index, &(uvs, group))| Mesh {
+            group,
+            ..mesh("panel", index as f32, true, uvs.to_vec())
+        })
+        .collect();
+    Scene {
+        triangle_count: meshes.len() as u64,
+        meshes,
+        materials: Vec::new(),
+        images: Vec::new(),
+    }
+}
+
+/// One triangle for the pair tests, with the 3D position of each corner.
+fn uv_triangle(uvs: [[f32; 2]; 3], positions: [[f32; 3]; 3]) -> Triangle {
+    Triangle {
+        positions,
+        normals: [[0.0, 0.0, 1.0]; 3],
+        uvs,
+        material: 0,
+        mesh: 0,
+        group: 0,
+    }
+}
+
+/// A fixed sequence of pseudo-random numbers below a bound.
+fn sequence() -> impl FnMut(u32) -> u32 {
+    let mut state = 0x9e37_79b9_u32;
+    move |bound| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 16) % bound
+    }
+}
+
+fn chebyshev(first: usize, second: usize, width: usize) -> usize {
+    (first % width)
+        .abs_diff(second % width)
+        .max((first / width).abs_diff(second / width))
+}
+
+/// A 19 x 13 raster with random blocks of three meshes. The first two meshes
+/// are one engine mesh.
+fn random_blocks(next: &mut impl FnMut(u32) -> u32, blocks: u32) -> (Scene, Rasterised) {
+    let mut scene = flat_panels(&[([[0.0; 2]; 3], 4), ([[0.0; 2]; 3], 4), ([[0.0; 2]; 3], 9)]);
+    scene.meshes[1].material = 1;
+    let mut raster = chart_raster(19, 13, &[]);
+    raster.triangles = (0..3)
+        .map(|mesh| Triangle {
+            material: mesh + 5,
+            mesh,
+            ..uv_triangle([[0.0; 2]; 3], [[0.0; 3]; 3])
+        })
+        .collect();
+    raster.islands = vec![0, 1, 2];
+    for block in 0..blocks {
+        let owner = (block + next(2)) % 3;
+        let (x0, y0) = (next(17), next(11));
+        for y in y0..(y0 + 1 + next(4)).min(13) {
+            for x in x0..(x0 + 1 + next(5)).min(19) {
+                let index = (y * 19 + x) as usize;
+                raster.covered[index / 8] |= 1 << (index % 8);
+                raster.owners[index] = owner;
+            }
+        }
+    }
+    (scene, raster)
+}
+
+/// Labels by repeated passes: each texel takes the least index among itself
+/// and the texels of its engine mesh that touch it, until nothing changes.
+fn relabelled(raster: &Rasterised, groups: &[u32]) -> Vec<u32> {
+    let width = raster.width as usize;
+    let cells = raster.owners.len();
+    let group = |index: usize| groups.get(raster.owners[index] as usize);
+    let mut least: Vec<usize> = (0..cells).collect();
+    loop {
+        let before = least.clone();
+        for cell in 0..cells {
+            for other in 0..cells {
+                if chebyshev(cell, other, width) == 1
+                    && group(cell).is_some()
+                    && group(cell) == group(other)
+                {
+                    least[cell] = least[cell].min(least[other]);
+                }
+            }
+        }
+        if least == before {
+            break;
+        }
+    }
+    let mut firsts: Vec<usize> = (0..cells)
+        .filter(|&cell| group(cell).is_some() && least[cell] == cell)
+        .collect();
+    firsts.sort_unstable();
+    (0..cells)
+        .map(|cell| match group(cell) {
+            Some(_) => firsts.binary_search(&least[cell]).expect("a chart") as u32,
+            None => u32::MAX,
+        })
+        .collect()
+}
+
+/// Every audited margin against the distance between all texel pairs.
+#[test]
+fn margins_match_the_distance_of_every_texel_pair() {
+    let mut next = sequence();
+    let (mut touching, mut apart, mut near) = (0, 0, 0);
+    for round in 0..60 {
+        let (scene, raster) = random_blocks(&mut next, 2 + round % 4);
+        let groups = [4, 4, 9];
+        let labels = relabelled(&raster, &groups);
+        let charts = labels.iter().filter(|label| **label != u32::MAX).max();
+        let margin = 5.5;
+        let audit = audit_size(&scene, &raster, 19, margin);
+        assert_eq!(audit.charts, charts.map_or(0, |last| u64::from(last + 1)));
+        assert_eq!(chart_labels(&raster, &groups).1, labels);
+
+        // The least distance between two charts of different engine meshes.
+        let mut pairs: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+        for first in 0..labels.len() {
+            for second in 0..labels.len() {
+                let key = (labels[first], labels[second]);
+                if key.0 >= key.1 || key.1 == u32::MAX {
+                    continue;
+                }
+                let owners = [raster.owners[first], raster.owners[second]];
+                if groups[owners[0] as usize] != groups[owners[1] as usize] {
+                    let least = pairs.entry(key).or_insert(usize::MAX);
+                    *least = (*least).min(chebyshev(first, second, 19));
+                }
+            }
+        }
+        let worst = pairs.values().copied().min();
+        touching += usize::from(worst == Some(1));
+        near += usize::from(worst.is_some_and(|least| (2..=5).contains(&least)));
+        apart += usize::from(worst.is_some_and(|least| least > 5));
+        let within = worst.filter(|least| *least <= 5).map(|least| least as f32);
+        assert_eq!(audit.worst_margin_texels, within, "round {round}");
+
+        // A third chart between a pair can stand in for it, so the list holds
+        // the closest pair of each place and never a wrong distance.
+        assert_eq!(audit.margin_conflicts.is_empty(), within.is_none());
+        for conflict in &audit.margin_conflicts {
+            let key = (conflict.first_chart, conflict.second_chart);
+            assert_eq!(pairs.get(&key), Some(&(conflict.distance as usize)));
+            for (chart, triangle, material) in [
+                (key.0, conflict.first_triangle, conflict.first_material),
+                (key.1, conflict.second_triangle, conflict.second_material),
+            ] {
+                let first = labels.iter().position(|label| *label == chart);
+                assert_eq!(triangle, raster.owners[first.expect("the chart")]);
+                assert_eq!(material, triangle + 5);
+            }
+        }
+        for model in &audit.models {
+            let least = audit
+                .margin_conflicts
+                .iter()
+                .filter(|conflict| {
+                    [conflict.first_triangle, conflict.second_triangle].contains(&model.mesh)
+                })
+                .map(|conflict| conflict.distance as f32)
+                .min_by(f32::total_cmp);
+            assert_eq!(model.worst_margin_texels, least);
+        }
+    }
+    assert!(
+        touching > 5 && near > 5 && apart > 5,
+        "{touching} {near} {apart}"
+    );
+}
+
+#[test]
+fn a_margin_is_known_up_to_its_limit() {
+    // The second block moves right one texel at a time, from touching the
+    // first to well past the margin. Every distance below the margin is a
+    // conflict; from the margin on no pair came within it.
+    let scene = chart_scene();
+    for distance in 1..20 {
+        let raster = chart_raster(40, 16, &[(3, 5, 0), (4 + distance, 6, 1)]);
+        let audit = audit_size(&scene, &raster, 40, 6.0);
+        let conflicts: Vec<u32> = audit.margin_conflicts.iter().map(|c| c.distance).collect();
+        assert_eq!(audit.charts, 2);
+        if distance < 6 {
+            assert_eq!(conflicts, [distance]);
+            assert_eq!(audit.worst_margin_texels, Some(distance as f32));
+        } else {
+            assert!(conflicts.is_empty(), "{distance}: {conflicts:?}");
+            assert_eq!(audit.worst_margin_texels, None, "{distance}");
+        }
+    }
+}
+
+#[test]
+fn a_collapsed_chart_takes_no_part_in_the_margin() {
+    // The middle block belongs to a triangle with no island. It neither
+    // conflicts with its neighbours nor hides that they are too close.
+    let scene = chart_scene();
+    let mut raster = chart_raster(24, 8, &[(4, 3, 0), (7, 3, 2), (10, 3, 1)]);
+    raster.triangles.push(raster.triangles[1]);
+    raster.islands.push(u32::MAX);
+    let audit = audit_size(&scene, &raster, 24, MARGIN_TEXELS);
+    assert_eq!(
+        audit.margin_conflicts.len(),
+        1,
+        "{:?}",
+        audit.margin_conflicts
+    );
+    let conflict = audit.margin_conflicts[0];
+    assert_eq!((conflict.first_triangle, conflict.second_triangle), (0, 1));
+    assert_eq!(conflict.distance, 5);
+
+    // Attached to a chart with a surface, its texels extend that chart.
+    let mut raster = chart_raster(24, 8, &[(4, 3, 0), (8, 3, 2), (10, 3, 1)]);
+    raster.triangles.push(raster.triangles[1]);
+    raster.islands.push(u32::MAX);
+    let audit = audit_size(&scene, &raster, 24, MARGIN_TEXELS);
+    assert_eq!(audit.charts, 2);
+    assert_eq!(audit.margin_conflicts.len(), 1);
+    assert_eq!(audit.margin_conflicts[0].distance, 3);
+    assert_eq!(audit.margin_conflicts[0].second_triangle, 1);
+}
