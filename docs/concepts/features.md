@@ -689,8 +689,9 @@ list:
   `mirroredTriangles`; a triangle with no UV or world area increments
   `degenerateTriangles`.
 
-A chart count is the number of 8-connected components of the chart mask. The
-manifest records `pageTexels`, `validTexels`, `mirroredTriangles` and
+A chart is an 8-connected set of chart texels that one node mesh owns. Two node
+meshes that touch on the page are therefore two charts with no gutter between
+them, and the margin audit reports the pair. The manifest records `pageTexels`, `validTexels`, `mirroredTriangles` and
 `degenerateTriangles`; `backFacing` stays 0 until that measurement lands.
 
 ### Supported sizes

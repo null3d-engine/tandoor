@@ -239,73 +239,38 @@ equivalent mutation that changes nothing observable, or code that no test can
 reach. Kill the first with a test. Mark the second and third in the configuration
 or in this guide, with the reason.
 
-### First run
+### Mutants that cannot change a result
 
-The first pass ran before the validation and hierarchy tests below were added,
-and stopped after 474 mutants when `raster.rs` changed under a concurrent edit.
-It caught 363 of 464 viable mutants (78.2%). The 100 survivors were 87 in the
-hierarchy, 10 in the description checks and 3 in the area basis. The description
-boundaries now have tests. The split-axis, barycentric and shared-edge tests pin
-the hierarchy; the width-axis tests pin the sides of an area light.
+`.cargo/mutants.toml` leaves out the mutants that no test can catch, because the
+changed code gives the same result. Each pattern names the change and its
+function, and has the reason above it. Three rules hold for a new pattern:
 
-The leaf flag and the first index share no bit, so an OR/XOR change gives the
-same word. Two triangles at exactly the same distance are both the nearest, so
-the equal-distance tie is not a property. Those two remain as reported
-survivors.
+- the reason is a proof, not a guess, and it holds for every valid input;
+- `cargo mutants --list` with and without the pattern shows that it leaves out
+  only the mutants that the reason covers;
+- a change that can move a ray hit or a radiance value is never left out.
 
-`.cargo/mutants.toml` has eight exclusion patterns covering 28 gated-equivalent
-mutations. None changes a ray hit. Each entry names the mutation text and the
-function, and carries a one-line reason:
+A mutant stays in the score as a survivor when its pattern would also match one
+that matters, or when it can change the last bit of a value.
 
-| Excluded mutation | Why it cannot change a hit |
-| --- | --- |
-| `+`/`/` changes in `centroid` | The centroid only orders the median split. The alternate values still give a valid median tree and the same hits. |
-| `-` changes in `longest_axis` | The extent scale changes the chosen axis only through balance; the split-axis test pins the documented axis. |
-| `>` to `>=` in `longest_axis` | An equal-extent tie; either axis is a valid split. |
-| `>` to `>=` in `intersect_triangle` | An equal-direction-extent tie; both shear axes give the same barycentrics. |
-| `<` to `<=` in `front_face` | A valid hit needs a non-zero determinant, so the face dot is never exactly zero. |
-| `|` to `&&` and `>` to `==` in `box_hit` | A parallel slab that accepts a ray outside the box is a conservative false positive; the triangle test still rejects the hit. |
+### Known survivors
 
-Excluding a mutation that changes a ray hit is not allowed. The sign
-normalisation and determinant boundaries in `intersect_triangle` stay as
-reported survivors rather than line-specific exclusions, which would go stale
-when the file moves.
+The last job of the workflow prints the score and every survivor. These kinds
+stay in the score, because a pattern for them would also leave out mutants that
+matter:
 
-The current measured evidence is a targeted run, not the full core:
-
-```sh
-cargo mutants --package tandoor-core --no-times --jobs 6 \
-  --re 'in (centroid|centroid_bounds|longest_axis|intersect_triangle|box_hit|front_face|cross|dot|area_axes)' \
-  --output target/mutants-targeted7
-python3 scripts/check_mutation.py target/mutants-targeted7/mutants.out/outcomes.json
-```
-
-The outcome file has 202 mutants, 194 caught, 8 missed, 0 timed out and 0
-unviable: 96.0% over 202 viable mutants, above the 90 floor. The 8 survivors:
-
-| file:line | change | class |
+| Where | Change | Why no test catches it |
 | --- | --- | --- |
-| `bvh.rs:264:23` | `<` to `==`, `<` to `<=` | slab-epsilon boundary |
-| `bvh.rs:264:65` | `>` to `>=` | slab-epsilon boundary |
-| `bvh.rs:299:22` | `<` to `==`, `<` to `>`, `<` to `<=` | sign normalisation |
-| `bvh.rs:328:49` | `<` to `<=` | determinant zero boundary |
-| `light.rs:536:21` | `-` to `+` in `cross` | the axis helper leaves that term unchanged |
+| `intersect_triangle` | The sign and zero tests of the determinant | The sign is normalised afterwards, and zero returned before. |
+| `light_tree_importance`, `differential_dudv`, `closest_barycentric` | `<` to `<=` and similar | Both branches give the same value at the limit, or the limit cannot occur. |
+| The mip level functions | The sign of the bias beside `-1e30` | The bias is lost in the rounding. |
+| `sample_anisotropic_chain`, `path_rng.rs` | The order of a sum, a last factor | Only the last bit can change. |
+| `should_split`, `cluster_select_emitter` | A marker or a limit | Later code takes the same choice. |
+| `libcxx_nth_element`, `uv_islands`, `intersect_excluding` | A step of a loop | The loop never ends, so the mutant times out. |
 
-The face-sign test hits three triangles from the front and from behind and
-checks all three cross components. A re-run of the `*` to `+` cross mutants
-caught all 13, including the two that survived the previous measurement.
+A survivor of another kind is a test gap.
 
-The targeted set above covers the hierarchy only. The full set is 4,771 mutants.
-The run of 2026-12-29 finished 59 of its 60 parts, which hold 4,691 of them. It
-caught 3,386 of 4,582 viable mutants (73.9%), which is below the floor; 1,185 were
-missed, 11 timed out and 109 were unviable. Most of the missed ones are in
-`light_tree.rs` (286), `texture.rs` (246), `raster.rs` (180), `light.rs` (134) and
-`differential.rs` (111). The last part gave no result, because one of its mutants
-used all the memory of the runner before the limit above existed.
-
-A re-run of the description checks caught all 47 viable mutants it reached, with
-no survivors. The four boundary survivors at `bake.rs:301` and `:311` are gone
-because the page and sampled-size limits now have tests at 4096 and above.
+### Timeouts and a loaded machine
 
 The timed-out and unviable builds are reported separately. A timed-out mutant
 stays in the denominator and is not a catch, so a hanging traversal lowers the
