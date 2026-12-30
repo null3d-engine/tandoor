@@ -1191,43 +1191,24 @@ fn uv_point_segment_distance(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 /// smaller triangle is below one square texel and records the share; a larger
 /// weld is a fault.
 ///
-/// The UV edge uses the island graph's UV weld and the 3D edge uses its
-/// position weld, so a seam whose duplicate vertices differ only by float
-/// rounding is one edge, not a UV-only weld.
+/// The UV edge uses the island graph's UV weld and the 3D edge its position
+/// weld, so a seam whose duplicate vertices differ only by float rounding is
+/// one edge, not a UV-only weld.
 pub fn uv_only_weld(first: &Triangle, second: &Triangle) -> bool {
     const UV_WELD: f64 = 1e-5;
-    const POS_WELD: f64 = 1e-6;
-    let uv_close = |a: [f32; 2], b: [f32; 2]| {
+    let close = |a: [f32; 2], b: [f32; 2]| {
         (f64::from(a[0]) - f64::from(b[0])).abs() < UV_WELD
             && (f64::from(a[1]) - f64::from(b[1])).abs() < UV_WELD
     };
-    let pos_close = |a: [f32; 3], b: [f32; 3]| {
-        (f64::from(a[0]) - f64::from(b[0])).abs() < POS_WELD
-            && (f64::from(a[1]) - f64::from(b[1])).abs() < POS_WELD
-            && (f64::from(a[2]) - f64::from(b[2])).abs() < POS_WELD
+    let edges = |triangle: &Triangle| {
+        let [a, b, c] = triangle.uvs;
+        [[a, b], [b, c], [c, a]]
     };
-    let mut shares_uv = false;
-    for index in 0..3 {
-        let next = (index + 1) % 3;
-        for other in 0..3 {
-            let other_next = (other + 1) % 3;
-            let forward = uv_close(first.uvs[index], second.uvs[other])
-                && uv_close(first.uvs[next], second.uvs[other_next]);
-            let reversed = uv_close(first.uvs[index], second.uvs[other_next])
-                && uv_close(first.uvs[next], second.uvs[other]);
-            if !forward && !reversed {
-                continue;
-            }
-            shares_uv = true;
-            let positions_match = (pos_close(first.positions[index], second.positions[other])
-                && pos_close(first.positions[next], second.positions[other_next]))
-                || (pos_close(first.positions[index], second.positions[other_next])
-                    && pos_close(first.positions[next], second.positions[other]));
-            if positions_match {
-                return false;
-            }
-        }
-    }
+    let shares_uv = edges(first).iter().any(|[a, b]| {
+        edges(second)
+            .iter()
+            .any(|[c, d]| close(*a, *c) && close(*b, *d) || close(*a, *d) && close(*b, *c))
+    });
     shares_uv && !shared_3d_edge(first, second)
 }
 

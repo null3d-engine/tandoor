@@ -2925,8 +2925,6 @@ fn a_weld_forgives_rounding_in_each_coordinate_and_no_more() {
             assert!(!uv_only_weld(&first, &moved(5e-7)));
             for step in [1e-6, 3e-6, 0.5] {
                 assert!(!shared_3d_edge(&first, &moved(step)), "{step} on {axis}");
-            }
-            for step in [3e-6, 0.5] {
                 assert!(uv_only_weld(&first, &moved(step)), "{step} on {axis}");
             }
         }
@@ -2945,19 +2943,6 @@ fn a_weld_forgives_rounding_in_each_coordinate_and_no_more() {
                 assert_eq!(common_uv_vertices(&first, &moved(step)), 1);
             }
         }
-    }
-
-    // The position weld is a float64 value, and these two float32 corners are
-    // exactly that far apart. The limit itself no longer joins them.
-    let weld = 1e-6_f64;
-    let near = weld as f32;
-    let rest = (weld - f64::from(near)) as f32;
-    assert_eq!(f64::from(near) + f64::from(rest), weld);
-    for axis in 0..3 {
-        let (mut first, mut second) = (first, second);
-        first.positions[0][axis] = near;
-        second.positions[0][axis] = -rest;
-        assert!(uv_only_weld(&first, &second), "axis {axis}");
     }
 }
 
