@@ -8,6 +8,8 @@
 //! off the normal, and checks that the contribution stays bounded; rebuilding
 //! the half from the reflected direction instead scales it by many orders.
 
+mod common;
+
 use bytemuck::cast_slice;
 use tandoor_gpu::{open_device, shader_source, skip_without_adapter};
 use wgpu::{
@@ -287,6 +289,64 @@ fn a_half_vector_that_rounds_short_keeps_the_peak() {
                 (value / expected - 1.0).abs() < 0.05,
                 "{name} at {run:?} is {value} against {expected}"
             );
+        }
+    }
+}
+
+/// Each case is one glass lobe: its model, its film thickness, its index of
+/// refraction and the cosine of the view at the facet.
+const GLASS_PROBE: &str = r#"
+@group(0) @binding(50) var<storage, read> probe_glass: array<vec4f>;
+
+@compute @workgroup_size(1)
+fn probe_case(@builtin(global_invocation_id) id: vec3u) {
+    let glass = probe_glass[id.x];
+    let up = vec3f(0.0, 0.0, 1.0);
+    var bsdf = micro_make(up, vec3f(0.0), false, 0.04, 0.04, glass.z, true, u32(glass.x));
+    bsdf.film_thickness = glass.y;
+    bsdf.film_ior = 1.4;
+    bsdf.f0 = vec3f(0.04);
+    bsdf.tint_trans = vec3f(1.0);
+    let fresnel = micro_fresnel(bsdf, glass.w);
+    out[id.x] = vec4f(
+        fresnel.cos_t,
+        f32(fresnel.has_cos_t),
+        fresnel.coeff.transmittance.x,
+        fresnel.coeff.reflectance.x,
+    );
+}
+"#;
+
+/// Every glass lobe bends light along Snell's law, whatever decides how much of
+/// it passes, and passes none beyond the angle of total reflection.
+#[test]
+fn every_glass_lobe_refracts_along_snells_law() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        skip_without_adapter("no GPU adapter for the glass lobes");
+        return;
+    };
+    let mut cases: Vec<[f32; 4]> = Vec::new();
+    for model in [0.0, 1.0, 2.0] {
+        for film in [0.0, 350.0] {
+            for (ior, cosine) in [(1.5, 0.6), (1.5, 0.95), (0.72, 0.9), (0.72, 0.3)] {
+                cases.push([model, film, ior, cosine]);
+            }
+        }
+    }
+    let tables = tandoor_core::closure::closure_table_values();
+    let inputs: [(u32, &[u8]); 2] = [(50, cast_slice(&cases)), (51, cast_slice(&tables))];
+    let found: Vec<[f32; 4]> =
+        common::run_probe(&device, &queue, GLASS_PROBE, &inputs, cases.len());
+    for (case, [cos_t, has_cos_t, passes, reflects]) in cases.iter().zip(found) {
+        let [_, _, ior, cosine] = *case;
+        let squared = 1.0 - (1.0 - cosine * cosine) / (ior * ior);
+        assert_eq!(has_cos_t > 0.0, squared > 0.0, "{case:?}");
+        assert!(reflects > 0.0, "{case:?}: {reflects}");
+        if squared > 0.0 {
+            assert!((cos_t + squared.sqrt()).abs() < 1e-4, "{case:?}: {cos_t}");
+            assert!(passes > 0.0, "{case:?}: {passes}");
+        } else {
+            assert!(passes.abs() < 1e-4, "{case:?}: {passes}");
         }
     }
 }

@@ -28,6 +28,8 @@ mod fresnel;
 #[cfg(test)]
 mod fresnel_tests;
 mod lobes;
+#[cfg(test)]
+mod lobes_tests;
 mod math;
 mod principled;
 pub mod subsurface;

@@ -80,6 +80,12 @@ exclude_re = [
     # No float32 index of refraction reflects exactly the limit of 1e-5 at the
     # normal. A scan of every index near one finds none.
     'replace > with >= in generalized_schlick_fresnel_rgb',
+    # A light and a view at right angles give zero, and zero divided by the
+    # positive cosine is the same zero.
+    'replace > with >= in oren_nayar_intensity',
+    # Every entry of the energy tables is above 0.01, and so is every blend of
+    # them: the energy is never zero.
+    'replace > with >= in MicrofacetBsdf::preserve_energy_terms',
 ]
 
 # The sign tests of the watertight test stay as reported survivors. Every one of

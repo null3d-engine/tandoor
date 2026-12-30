@@ -3325,24 +3325,25 @@ fn micro_fresnel(bsdf: GMicroBsdf, cos_i: f32) -> GMicroFresnel {
     let flags = gfresnel_flags(true, bsdf.glass);
     if bsdf.fresnel_model == 0u {
         var coeff = flags;
-        if bsdf.glass && gfresnel_dielectric(cos_i, bsdf.ior) == 1.0 {
+        let f = gfresnel_dielectric_cos_t(cos_i, bsdf.ior);
+        if f.x == 1.0 {
             coeff.transmittance = vec3f(0.0);
         }
-        return GMicroFresnel(coeff, false, 0.0);
+        return GMicroFresnel(coeff, bsdf.glass && f.y > 0.5, f.z);
     }
     if bsdf.fresnel_model == 1u {
+        let f = gfresnel_dielectric_cos_t(cos_i, bsdf.ior);
+        var reflectance = vec3f(f.x);
         // #if THIN_FILM
         let film = GThinFilm(bsdf.film_thickness, bsdf.film_ior);
         if gthin_film_valid(film) {
-            var f = vec3f(0.0);
+            // A film changes how much light refracts, not where it goes.
             for (var c = 0u; c < 3u; c = c + 1u) {
-                f[c] = gthin_film_dielectric_channel(i32(c), 1.0, film, bsdf.ior, cos_i).value;
+                reflectance[c] = gthin_film_dielectric_channel(i32(c), 1.0, film, bsdf.ior, cos_i).value;
             }
-            return GMicroFresnel(gfresnel_split(flags, f), false, 0.0);
         }
         // #endif
-        let f = gfresnel_dielectric_cos_t(cos_i, bsdf.ior);
-        return GMicroFresnel(gfresnel_split(flags, vec3f(f.x)), bsdf.glass && f.y > 0.5, f.z);
+        return GMicroFresnel(gfresnel_split(flags, reflectance), bsdf.glass && f.y > 0.5, f.z);
     }
     if bsdf.fresnel_model == 2u {
         let film = GThinFilm(bsdf.film_thickness, bsdf.film_ior);
@@ -4364,10 +4365,6 @@ fn gfresnel_dielectric_polarized(cos_i: f32, eta: f32) -> GPolarized {
     let rs = (cosine + eta * cos_t) / (cosine - eta * cos_t);
     let rp = (cos_t + eta * cosine) / (eta * cosine - cos_t);
     return GPolarized(rs * rs, rp * rp, true, cos_t, select(-1.0, 1.0, rs >= 0.0), select(-1.0, 1.0, rp >= 0.0), false);
-}
-fn gfresnel_dielectric(cosine: f32, eta: f32) -> f32 {
-    let p = gfresnel_dielectric_polarized(cosine, eta);
-    return 0.5 * (p.r_s + p.r_p);
 }
 fn gfresnel_dielectric_cos_t(cosine: f32, eta: f32) -> vec3f {
     let p = gfresnel_dielectric_polarized(cosine, eta);
