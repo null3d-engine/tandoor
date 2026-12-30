@@ -53,6 +53,11 @@ exclude_re = [
     'replace > with >= in intersect_triangle',
     # A hit needs a non-zero determinant, so the face dot is never exactly zero.
     'replace < with <= in front_face',
+    # The four corner cases of a rectangle come in another order. The nearest
+    # cosine and the farthest corner of all four stay the same.
+    'replace != with == in LightTree::emitter_importance',
+    # The bit of a level is still clear when the builder sets it.
+    'replace \| with \^ in recursive_build',
     # A parallel slab that accepts a ray outside the box is a conservative
     # false positive; the triangle test still rejects the hit. Only the
     # maximum-edge comparison can reject a real hit, and the max-plane test
