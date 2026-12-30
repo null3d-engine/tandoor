@@ -410,4 +410,130 @@ mod tests {
         .expect_err("a tiny scale");
         assert_eq!(error, PlacementError::Degenerate);
     }
+
+    /// A row-major matrix with the given three columns.
+    fn from_columns(columns: [[f32; 3]; 3]) -> [[f32; 4]; 4] {
+        let mut matrix = [[0.0; 4]; 4];
+        for (column, values) in columns.into_iter().enumerate() {
+            for (row, value) in values.into_iter().enumerate() {
+                matrix[row][column] = value;
+            }
+        }
+        matrix[3][3] = 1.0;
+        matrix
+    }
+
+    /// Turns about slanted axes, each of which leans toward another coordinate.
+    fn slanted_turns() -> Vec<glam::Mat3> {
+        let axes = [
+            [2.0, -3.0, 6.0],
+            [-4.0, 8.0, 1.0],
+            [6.0, 2.0, -3.0],
+            [1.0, 8.0, -4.0],
+            [8.0, -4.0, 1.0],
+        ];
+        (1..12)
+            .flat_map(|step| {
+                let angle = step as f32 * 0.5;
+                axes.map(|axis| {
+                    glam::Mat3::from_axis_angle(glam::Vec3::from(axis).normalize(), angle)
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_slanted_turn_moves_a_direction_as_the_matrix_does() {
+        // A turn keeps lengths, so glam's own product of the unscaled matrix is
+        // the expected direction at every scale and for every input length.
+        let unit = glam::Vec3::new(1.0, 2.0, -2.0) / 3.0;
+        for turn in slanted_turns() {
+            for scale in [0.02, 1.0, 40.0] {
+                let matrix = from_columns((turn * scale).to_cols_array_2d());
+                let placement = Placement::from_matrix(matrix).expect("a scaled turn");
+                for length in [0.25, 1.0, 3.0] {
+                    let moved = placement.rotate((unit * length).to_array());
+                    assert_close(moved, (turn * unit).to_array());
+                }
+                assert!(!placement.is_identity());
+
+                // The same turn with one axis reversed is a mirror image.
+                for axis in 0..3 {
+                    let mut columns = (turn * scale).to_cols_array_2d();
+                    columns[axis] = columns[axis].map(|value| -value);
+                    assert_eq!(
+                        Placement::from_matrix(from_columns(columns)),
+                        Err(PlacementError::Reflection)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_scaled_identity_stores_no_turn() {
+        for scale in [0.25, 1.0, 8.0] {
+            let columns = [[scale, 0.0, 0.0], [0.0, scale, 0.0], [0.0, 0.0, scale]];
+            let placement = Placement::from_matrix(from_columns(columns)).expect("a scale");
+            assert_eq!(placement, Placement::identity());
+            assert!(placement.is_identity());
+        }
+    }
+
+    #[test]
+    fn a_lean_between_any_two_columns_is_a_shear_above_the_tolerance() {
+        // One column leans toward another by a share of its length. That share
+        // is the cosine between them, and the tolerance itself is accepted.
+        for (leaning, toward) in [(1, 0), (2, 0), (2, 1)] {
+            for scale in [0.0078125, 1.0, 128.0] {
+                let lean = |share: f32| {
+                    let mut columns = [[0.0; 3]; 3];
+                    for (axis, column) in columns.iter_mut().enumerate() {
+                        column[axis] = scale;
+                    }
+                    columns[leaning][toward] = share * scale;
+                    Placement::from_matrix(from_columns(columns))
+                };
+                for share in [TOLERANCE, -TOLERANCE, 0.5 * TOLERANCE] {
+                    assert!(lean(share).is_ok(), "{share} at scale {scale}");
+                }
+                for share in [2.0 * TOLERANCE, -2.0 * TOLERANCE, 0.4] {
+                    assert_eq!(lean(share), Err(PlacementError::Shear), "{share}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn column_lengths_are_compared_as_a_share_of_the_scale() {
+        for scale in [0.01, 1.0, 300.0] {
+            for longer in [1, 2] {
+                let stretched = |share: f32| {
+                    let mut columns = [[scale, 0.0, 0.0], [0.0, scale, 0.0], [0.0, 0.0, scale]];
+                    columns[longer][longer] *= 1.0 + share;
+                    Placement::from_matrix(from_columns(columns))
+                };
+                assert!(stretched(0.5 * TOLERANCE).is_ok(), "at scale {scale}");
+                for share in [2.0 * TOLERANCE, -2.0 * TOLERANCE] {
+                    assert_eq!(stretched(share), Err(PlacementError::NonUniformScale));
+                }
+            }
+        }
+
+        // For this scale the tolerance is an exact float32 step count, and a
+        // column longer by exactly that much is accepted.
+        let (scale, limit) = (1.182_556_2_f32, 1.182_674_4_f32);
+        assert_eq!(limit - scale, TOLERANCE * scale);
+        let columns = [[scale, 0.0, 0.0], [0.0, limit, 0.0], [0.0, 0.0, scale]];
+        assert!(Placement::from_matrix(from_columns(columns)).is_ok());
+    }
+
+    #[test]
+    fn a_direction_without_a_length_becomes_zero() {
+        let turn = slanted_turns()[3].to_cols_array_2d();
+        let placement = Placement::from_matrix(from_columns(turn)).expect("a turn");
+        assert_eq!(placement.rotate([0.0; 3]), [0.0; 3]);
+        assert_eq!(placement.rotate([f32::NAN, 0.0, 1.0]), [0.0; 3]);
+        assert_eq!(placement.rotate([f32::INFINITY, 0.5, 1.0]), [0.0; 3]);
+    }
 }
