@@ -10,7 +10,7 @@ use tandoor_core::bake::{
     BakeDescription, Light, LightGroup, LightKind, LightMode, Page, Settings,
 };
 use tandoor_core::closure::subsurface::{
-    bssrdf_pdf, bssrdf_sample, random_walk_coefficients, random_walk_remap_scalar,
+    bssrdf_pdf, bssrdf_sample, disk_eval, random_walk_coefficients, random_walk_remap_scalar,
     random_walk_remap_van_de_hulst, sample_phase_henyey_greenstein, sample_volume_channel,
 };
 use tandoor_core::closure::{
@@ -119,7 +119,10 @@ fn probe_subsurface() {
     let dispersion = gdispersion_weight(wavelength.wavelength, wavelength.probability);
     out[5] = vec4f(wavelength.wavelength, wavelength.probability, rgb.x, rgb.y);
     out[6] = vec4f(rgb.z, dispersion.x, dispersion.y, dispersion.z);
-    out[7] = vec4f(f32(sample_count), f32(valid_count), 0.0, 0.0);
+    out[7] = vec4f(
+        bssrdf_disk_eval(vec3f(0.3, 0.05, 0.12), 0.4, 0.7),
+        bssrdf_disk_eval(vec3f(0.3, 0.05, 0.12), 0.0, 0.7).x,
+    );
 }
 "#;
 
@@ -737,6 +740,18 @@ fn closed_subsurface_transport_crosses_the_box_and_matches_the_cpu_formulas() {
             (gpu - cpu).abs() <= 1.0e-3 * cpu.abs().max(1.0),
             "{label}: {gpu} vs {cpu}"
         );
+    }
+    // The disk weight reads the profile at the distance of the hit and the
+    // density at the drawn radius. Off a flat surface the two differ.
+    let disk_radius = [0.3, 0.05, 0.12];
+    let weight = disk_eval(disk_radius, 0.4, 0.7);
+    for (gpu, cpu) in [
+        (out[28], weight[0]),
+        (out[29], weight[1]),
+        (out[30], weight[2]),
+        (out[31], disk_eval(disk_radius, 0.0, 0.7)[0]),
+    ] {
+        assert!((gpu - cpu).abs() <= 1.0e-4, "disk weight: {gpu} vs {cpu}");
     }
     let (wavelength, probability) = sample_wavelength(0.37);
     let rgb = wavelength_to_rgb_d65(wavelength);
