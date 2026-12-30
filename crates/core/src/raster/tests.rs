@@ -2950,6 +2950,24 @@ fn a_weld_forgives_rounding_in_each_coordinate_and_no_more() {
 }
 
 #[test]
+fn an_overlap_of_exactly_the_limit_is_round_off() {
+    // The small triangle lies inside the large one, so they share its whole
+    // area. The slant takes away what float32 rounding adds to the height, and
+    // the area is the limit itself.
+    let twice = 2.0 * UV_OVERLAP_EPSILON;
+    let (width, slant) = (1.0_f32 / 1024.0, 2.7e-5_f32);
+    let height = (twice / f64::from(width)) as f32;
+    let lift = ((f64::from(width) * f64::from(height) - twice) / f64::from(slant)) as f32;
+    let around = uv_triangle([[-0.5, -0.5], [0.9, -0.4], [-0.4, 0.9]], CORNERS);
+    let far = CORNERS.map(|corner| corner.map(|value| value + 20.0));
+    let small = |width: f32| uv_triangle([[0.0, 0.0], [width, lift], [slant, height]], far);
+    assert_eq!(uv_overlap_area(&small(width), &around), UV_OVERLAP_EPSILON);
+    let verdict = |width| classify_overlap(&small(width), &around, false, 8);
+    assert_eq!(verdict(width), OverlapVerdict::SubTexelShare);
+    assert_eq!(verdict(width * 1.001), OverlapVerdict::Fault);
+}
+
+#[test]
 fn each_exemption_accepts_a_pair_on_its_own() {
     // Both triangles are above one square texel on a page of 8, so a pair with
     // no rule in its favour is a fault.
