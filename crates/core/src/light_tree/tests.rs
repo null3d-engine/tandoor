@@ -531,6 +531,30 @@ fn the_selection_pdf_matches_the_sampled_distribution_on_a_large_rig() {
 }
 
 #[test]
+fn a_cluster_costs_its_energy_times_its_area_times_its_cone() {
+    let cone = OrientationBounds {
+        axis: [0.0, 1.0, 0.0],
+        theta_o: PI,
+        theta_e: 1.0,
+    };
+    let cost = |max: [f32; 3]| {
+        let measure = LightTreeMeasure {
+            bbox: Bounds { min: [1.0; 3], max },
+            bcone: cone,
+            energy: 3.0,
+        };
+        // The whole sphere of directions measures four pi.
+        measure.calculate() / (3.0 * 4.0 * PI)
+    };
+    // The six faces of a box of 2 by 3 by 5, and both sides of a flat one.
+    assert!((cost([3.0, 4.0, 6.0]) - 62.0).abs() < 1e-3);
+    assert!((cost([3.0, 1.0, 6.0]) - 20.0).abs() < 1e-3);
+    // Lamps on one line have no area, so the length of the line stands for it.
+    assert!((cost([1.0, 4.0, 1.0]) - 3.0).abs() < 1e-3);
+    assert_eq!(LightTreeMeasure::EMPTY.calculate(), 0.0);
+}
+
+#[test]
 fn a_lamp_at_the_point_itself_does_not_hide_the_others() {
     // A lamp with no size gives no light to its own position, and a rectangle
     // gives none to a point in its plane. Neither may weigh on the other lamps,

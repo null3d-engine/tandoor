@@ -55,10 +55,10 @@ impl Bounds {
         subtract(self.max, self.min)
     }
 
-    /// The box's surface-area measure: the sum of its three face pairs' areas.
+    /// The area of the box's six faces.
     pub fn area(&self) -> f32 {
         let extent = self.size();
-        extent[0] * extent[1] + extent[1] * extent[2] + extent[2] * extent[0]
+        2.0 * (extent[0] * extent[1] + extent[1] * extent[2] + extent[2] * extent[0])
     }
 }
 
