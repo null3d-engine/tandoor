@@ -481,6 +481,19 @@ fn a_faint_subsurface_layer_is_kept_or_dropped_as_a_whole() {
     assert_eq!(split(1.8, 1.8), ["Bssrdf"]);
     assert_eq!(split(0.6, 3.3), ["Diffuse", "Bssrdf"]);
     assert_eq!(split(1.2, 1.2), [""; 0]);
+
+    // The input has a cutoff of its own, which it must exceed. On a white
+    // surface the whole layer is then as strong as the cutoff.
+    let white = |subsurface_weight: f32| {
+        kinds(PrincipledMaterial {
+            base_color: [1.0; 3],
+            specular_factor: 0.0,
+            subsurface_weight,
+            ..PLAIN
+        })
+    };
+    assert_eq!(white(CLOSURE_WEIGHT_CUTOFF), ["Diffuse"]);
+    assert_eq!(white(1.5 * CLOSURE_WEIGHT_CUTOFF), ["Bssrdf", "Diffuse"]);
 }
 
 /// A tint above one raises the reflectance at the normal to one and no
