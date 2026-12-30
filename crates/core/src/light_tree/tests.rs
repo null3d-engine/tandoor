@@ -530,6 +530,1111 @@ fn the_selection_pdf_matches_the_sampled_distribution_on_a_large_rig() {
     }
 }
 
+/// A direction from a height and a turn, which never lies on an axis for the
+/// values that `Random` gives.
+fn random_unit(rng: &mut Random) -> [f32; 3] {
+    let z = 2.0 * rng.uniform() - 1.0;
+    let turn = 2.0 * PI * rng.uniform();
+    let ring = (1.0 - z * z).sqrt();
+    [ring * turn.cos(), ring * turn.sin(), z]
+}
+
+fn random_between(rng: &mut Random, low: f32, high: f32) -> f32 {
+    low + (high - low) * rng.uniform()
+}
+
+fn random_point(rng: &mut Random, reach: f32) -> [f32; 3] {
+    [(); 3].map(|()| random_between(rng, -reach, reach))
+}
+
+/// The angle between two directions, from both products so that it stays exact
+/// near zero and near a half turn.
+fn angle_between(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let a = a.map(f64::from);
+    let b = b.map(f64::from);
+    let across = [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ];
+    let along: f64 = (0..3).map(|axis| a[axis] * b[axis]).sum();
+    let across: f64 = across.iter().map(|value| value * value).sum();
+    across.sqrt().atan2(along)
+}
+
+fn distance_between(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let square = |axis: usize| (f64::from(a[axis]) - f64::from(b[axis])).powi(2);
+    (square(0) + square(1) + square(2)).sqrt()
+}
+
+/// How a shading point sees a lamp or a cluster, in angles and distances.
+#[derive(Debug)]
+struct View {
+    /// Between the surface normal and the direction to the centre.
+    incidence: f64,
+    /// Between the cone axis and the direction from the centre to the point.
+    outgoing: f64,
+    /// The half angle that the whole lamp or cluster covers.
+    spread: f64,
+    /// The distances of the upper and the lower bound.
+    near: f64,
+    far: f64,
+}
+
+impl View {
+    /// The view of a centre, when only the angle to the surface needs care. A
+    /// surface that transmits takes light from both of its sides.
+    fn new(
+        toward: [f32; 3],
+        axis: [f32; 3],
+        normal: [f32; 3],
+        has_transmission: bool,
+        spread: f64,
+        (near, far): (f64, f64),
+    ) -> Self {
+        let incidence = angle_between(normal, toward);
+        Self {
+            incidence: if has_transmission {
+                incidence.min(std::f64::consts::PI - incidence)
+            } else {
+                incidence
+            },
+            outgoing: angle_between(axis, scale(toward, -1.0)),
+            spread,
+            near,
+            far,
+        }
+    }
+
+    /// The view of a sphere. From the inside it covers every direction, and
+    /// Cycles puts the scale of its radiance in the distance.
+    fn of_sphere(
+        centre: [f32; 3],
+        radius: f32,
+        axis: [f32; 3],
+        point: [f32; 3],
+        normal: [f32; 3],
+        has_transmission: bool,
+    ) -> Self {
+        let distance = distance_between(centre, point);
+        let radius = f64::from(radius);
+        let (spread, reach) = if distance > radius {
+            let spread = (radius / distance).asin();
+            (spread, (distance, distance / spread.cos()))
+        } else {
+            let scaled = radius / 2.0_f64.sqrt();
+            (std::f64::consts::PI, (scaled, scaled))
+        };
+        let toward = subtract(centre, point);
+        Self::new(toward, axis, normal, has_transmission, spread, reach)
+    }
+
+    /// The upper and lower importance bounds. This is equation 3 of Conty
+    /// Estevez and Kulla, "Importance Sampling of Many Lights with Adaptive Tree
+    /// Splitting", in its own angles, with the lower bound that Cycles adds: the
+    /// least that a member can give when it lies at the far end of every angle.
+    fn bounds(&self, theta_o: f64, theta_e: f64, energy: f64) -> (f64, f64) {
+        let right_angle = std::f64::consts::FRAC_PI_2;
+        let incidence = (self.incidence - self.spread).max(0.0);
+        let outgoing = (self.outgoing - theta_o - self.spread).max(0.0);
+        // A cone that holds the direction gives light even with no spread of
+        // its own, as a sun does.
+        if incidence > right_angle || outgoing > 0.0 && outgoing >= theta_e {
+            return (0.0, 0.0);
+        }
+        let upper = energy * incidence.cos() * outgoing.cos().abs() / self.near.powi(2);
+        let widest_incidence = self.incidence + self.spread;
+        let widest_outgoing = self.outgoing + theta_o + self.spread;
+        let guaranteed = widest_incidence < right_angle
+            && self.outgoing <= right_angle
+            && self.spread <= right_angle
+            && widest_outgoing <= theta_e;
+        let lower = if guaranteed {
+            energy * widest_incidence.cos() * widest_outgoing.cos().abs() / self.far.powi(2)
+        } else {
+            0.0
+        };
+        (upper, lower)
+    }
+
+    /// True when a bound jumps to zero so near this view that single precision
+    /// may fall on the other side.
+    fn is_at_a_jump(&self, theta_o: f64, theta_e: f64) -> bool {
+        (self.outgoing - theta_o - self.spread - theta_e).abs() < 2e-3
+            || (self.outgoing + theta_o + self.spread - theta_e).abs() < 2e-3
+    }
+}
+
+/// The importance bounds of one lamp from the lamp's own geometry.
+fn lamp_bounds(
+    light: &LightRecord,
+    point: [f32; 3],
+    normal: [f32; 3],
+    has_transmission: bool,
+) -> (f64, f64) {
+    let right_angle = std::f64::consts::FRAC_PI_2;
+    let strength: f64 = light
+        .color
+        .iter()
+        .map(|&value| f64::from(value))
+        .sum::<f64>()
+        / 3.0
+        * f64::from(light.watts);
+    let on_axis = strength / std::f64::consts::PI;
+    match light.kind {
+        // The sphere sends the same light everywhere.
+        LightKind::Point => {
+            let outward = subtract(point, light.position);
+            let (centre, radius) = (light.position, light.radius);
+            View::of_sphere(centre, radius, outward, point, normal, has_transmission).bounds(
+                0.0,
+                right_angle,
+                on_axis / 4.0,
+            )
+        }
+        LightKind::Spot => {
+            let (centre, radius, axis) = (light.position, light.radius, light.direction);
+            let view = View::of_sphere(centre, radius, axis, point, normal, has_transmission);
+            let half = f64::from(light.cos_outer).acos().min(right_angle);
+            let inside = (view.outgoing - view.spread).max(0.0).cos() - half.cos();
+            let ramp = (inside * f64::from(light.spot_smooth)).clamp(0.0, 1.0);
+            let blend = if light.spot_smooth > 0.0 {
+                ramp * ramp * (3.0 - 2.0 * ramp)
+            } else {
+                f64::from(inside >= 0.0)
+            };
+            view.bounds(0.0, half, blend * on_axis / 4.0)
+        }
+        LightKind::Area => {
+            let corners = rectangle_corners(light, 1.0);
+            let faces_point = corners.iter().all(|&corner| {
+                angle_between(light.direction, subtract(point, corner)) < right_angle
+            });
+            // Cycles asks this of a rectangle with sides twice as long, which is
+            // safe but not tight.
+            let above = rectangle_corners(light, 2.0)
+                .iter()
+                .any(|&corner| dot(normal, subtract(corner, point)) > 0.0);
+            if !has_transmission && !(faces_point && above) {
+                return (0.0, 0.0);
+            }
+            let toward = subtract(light.position, point);
+            let mut spread = 0.0_f64;
+            let mut far = 0.0_f64;
+            for corner in corners {
+                spread = spread.max(angle_between(toward, subtract(corner, point)));
+                far = far.max(distance_between(corner, point));
+            }
+            let reach = (distance_between(light.position, point), far);
+            View::new(
+                toward,
+                light.direction,
+                normal,
+                has_transmission,
+                spread,
+                reach,
+            )
+            .bounds(0.0, right_angle, on_axis)
+        }
+        // One direction from everywhere, with the irradiance as its strength.
+        LightKind::Sun => {
+            let away = scale(light.direction, -1.0);
+            let reach = (1.0, 1.0);
+            let incidence =
+                View::new(light.direction, away, normal, has_transmission, 0.0, reach).incidence;
+            let given = strength * incidence.cos().max(0.0);
+            (given, given)
+        }
+    }
+}
+
+/// The corners of a lamp's rectangle, grown around its centre.
+fn rectangle_corners(light: &LightRecord, growth: f32) -> [[f32; 3]; 4] {
+    let (width, height) = light.area_sides();
+    [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)].map(|(u, v)| {
+        let side = scale(add(scale(width, u), scale(height, v)), growth);
+        add(light.position, side)
+    })
+}
+
+/// The importance bounds of a cluster from its measure.
+fn cluster_bounds(
+    measure: &LightTreeMeasure,
+    is_distant: bool,
+    point: [f32; 3],
+    normal: [f32; 3],
+    has_transmission: bool,
+) -> (f64, f64) {
+    let axis = measure.bcone.axis;
+    let theta_o = f64::from(measure.bcone.theta_o);
+    let theta_e = f64::from(measure.bcone.theta_e);
+    let view = if is_distant {
+        let toward = scale(axis, -1.0);
+        let reach = (1.0, 1.0);
+        View::new(
+            toward,
+            axis,
+            normal,
+            has_transmission,
+            theta_o + theta_e,
+            reach,
+        )
+    } else {
+        let Bounds { min, max } = measure.bbox;
+        let above = (0..8).any(|corner| {
+            let corner: [f32; 3] = std::array::from_fn(|axis| [min, max][corner >> axis & 1][axis]);
+            dot(normal, subtract(corner, point)) > 0.0
+        });
+        if !has_transmission && !above {
+            return (0.0, 0.0);
+        }
+        let centre = scale(add(min, max), 0.5);
+        let radius = distance_between(max, centre);
+        let distance = distance_between(centre, point);
+        let spread = if distance > radius {
+            (radius / distance).asin()
+        } else {
+            std::f64::consts::PI
+        };
+        let clamped = distance.max(0.5 * radius);
+        let toward = subtract(centre, point);
+        let reach = (clamped, clamped);
+        View::new(toward, axis, normal, has_transmission, spread, reach)
+    };
+    view.bounds(theta_o, theta_e, f64::from(measure.energy))
+}
+
+/// The share of each candidate: the mean of its shares of the upper and of the
+/// lower bounds. With no lower bound at all, the candidates that can give light
+/// share that half equally.
+fn shares(bounds: &[(f64, f64)]) -> Vec<f64> {
+    let upper: f64 = bounds.iter().map(|bound| bound.0).sum();
+    let lower: f64 = bounds.iter().map(|bound| bound.1).sum();
+    let lit = bounds.iter().filter(|bound| bound.0 > 0.0).count() as f64;
+    let share = |&(own_upper, own_lower): &(f64, f64)| {
+        if own_upper == 0.0 {
+            0.0
+        } else if lower > 0.0 {
+            0.5 * (own_upper / upper + own_lower / lower)
+        } else {
+            0.5 * (own_upper / upper + 1.0 / lit)
+        }
+    };
+    bounds.iter().map(share).collect()
+}
+
+/// The selection density of every emitter, by a walk over the whole tree that
+/// takes each importance from the lamp or cluster itself.
+fn walked_densities(
+    tree: &LightTree,
+    lights: &[LightRecord],
+    point: [f32; 3],
+    normal: [f32; 3],
+    has_transmission: bool,
+) -> Vec<f64> {
+    let emitter_bounds = |emitter: usize| {
+        let light = &lights[tree.emitters[emitter].light_index];
+        lamp_bounds(light, point, normal, has_transmission)
+    };
+    let node_bounds = |index: usize| {
+        let node = &tree.nodes[index];
+        let is_distant = matches!(node.kind, TreeNodeKind::Distant { .. });
+        match node.emitter_range() {
+            Some((_, 0)) => (0.0, 0.0),
+            Some((first, 1)) => emitter_bounds(first),
+            _ => cluster_bounds(&node.measure, is_distant, point, normal, has_transmission),
+        }
+    };
+    let mut densities = vec![0.0; tree.emitters.len()];
+    let mut open = vec![(tree.root.expect("a root"), 1.0)];
+    while let Some((index, reached)) = open.pop() {
+        match tree.nodes[index].kind {
+            TreeNodeKind::Inner { left, right } => {
+                let split = shares(&[node_bounds(left), node_bounds(right)]);
+                open.push((left, reached * split[0]));
+                open.push((right, reached * split[1]));
+            }
+            TreeNodeKind::Leaf { first, count } | TreeNodeKind::Distant { first, count } => {
+                let members: Vec<_> = (first..first + count).map(emitter_bounds).collect();
+                for (offset, share) in shares(&members).into_iter().enumerate() {
+                    densities[first + offset] = reached * share;
+                }
+            }
+        }
+    }
+    densities
+}
+
+fn assert_bounds(actual: (f32, f32), expected: (f64, f64), scale: f64, label: &str) {
+    for (actual, expected) in [(actual.0, expected.0), (actual.1, expected.1)] {
+        assert!(
+            (f64::from(actual) - expected).abs() <= 1e-3 * scale,
+            "{label}: {actual} against {expected}"
+        );
+    }
+}
+
+#[test]
+fn the_importance_follows_the_angles_of_the_paper() {
+    let mut rng = Random::new(0xA11CE);
+    let mut lit = [0_u32; 2];
+    for case in 0..4000 {
+        let toward = random_unit(&mut rng);
+        // Half of the clusters are narrow and face the point, so that they have
+        // a lower bound.
+        let is_facing = case % 2 == 0;
+        let mut near_or_any = |direction: [f32; 3]| {
+            let any = random_unit(&mut rng);
+            if is_facing {
+                normalize_or(add(direction, scale(any, 0.6)), any)
+            } else {
+                any
+            }
+        };
+        let normal = near_or_any(toward);
+        let axis = near_or_any(scale(toward, -1.0));
+        let has_transmission = case % 3 == 0;
+        // Every fifth cluster holds the point, so it covers every direction.
+        let spread = if case % 5 == 0 {
+            PI
+        } else {
+            random_between(&mut rng, 0.0, if is_facing { 0.6 } else { 1.2 })
+        };
+        let theta_o = random_between(&mut rng, 0.0, if case % 4 == 3 { PI } else { 0.3 });
+        // No lamp spreads its light past a right angle. A wider cone shows that
+        // the lower bound still asks for angles below one.
+        let widest = if case % 7 == 0 { 3.0 } else { 0.5 * PI };
+        let theta_e = random_between(&mut rng, 0.2, widest);
+        let near = random_between(&mut rng, 0.3, 2.0);
+        let far = near * 1.3;
+        let energy = random_between(&mut rng, 0.5, 9.0);
+        let view = View::new(
+            toward,
+            axis,
+            normal,
+            has_transmission,
+            f64::from(spread),
+            (f64::from(near), f64::from(far)),
+        );
+        let (wide_o, wide_e) = (f64::from(theta_o), f64::from(theta_e));
+        if view.is_at_a_jump(wide_o, wide_e) {
+            continue;
+        }
+        let expected = view.bounds(wide_o, wide_e, f64::from(energy));
+        lit[0] += u32::from(expected.0 > 0.0);
+        lit[1] += u32::from(expected.1 > 0.0);
+        let cone = OrientationBounds {
+            axis,
+            theta_o,
+            theta_e,
+        };
+        let actual = light_tree_importance(
+            normal,
+            has_transmission,
+            toward,
+            spread.cos(),
+            cone,
+            far,
+            near,
+            energy,
+        );
+        let scale = f64::from(energy) / f64::from(near).powi(2);
+        assert_bounds(actual, expected, scale, &format!("case {case}, {view:?}"));
+    }
+    assert!(lit[0] > 1000 && lit[1] > 500, "too few lit cases: {lit:?}");
+}
+
+/// Lamps of every kind and size around the origin.
+fn random_lamp(rng: &mut Random, kind: LightKind) -> LightRecord {
+    let position = random_point(rng, 3.0);
+    let watts = random_between(rng, 5.0, 90.0);
+    let mut light = match kind {
+        LightKind::Point => point_light(position, watts, [1.0; 3]),
+        LightKind::Spot => {
+            let target = random_point(rng, 1.0);
+            let angle = random_between(rng, 30.0, 170.0);
+            let blend = random_between(rng, 0.1, 0.9);
+            spot_light(position, target, angle, blend, watts)
+        }
+        LightKind::Area => {
+            let size = [(); 2].map(|()| random_between(rng, 0.2, 2.5));
+            let normal = subtract(random_point(rng, 1.0), position);
+            area_light(position, normal, size, watts)
+        }
+        LightKind::Sun => sun_light(random_unit(rng), watts),
+    };
+    if matches!(kind, LightKind::Point | LightKind::Spot) && rng.uniform() > 0.3 {
+        light.radius = random_between(rng, 0.1, 2.5);
+        light.extent = Extent::Sphere;
+    }
+    light.color = [0.9, 0.4, 0.2];
+    light
+}
+
+#[test]
+fn every_lamp_has_the_importance_of_its_own_geometry() {
+    let mut rng = Random::new(0xB0B);
+    for kind in [
+        LightKind::Point,
+        LightKind::Spot,
+        LightKind::Area,
+        LightKind::Sun,
+    ] {
+        let mut lit = 0;
+        for case in 0..600 {
+            let lights = [random_lamp(&mut rng, kind)];
+            let tree = LightTree::build(&lights);
+            let point = random_point(&mut rng, 1.5);
+            let normal = random_unit(&mut rng);
+            let has_transmission = case % 3 == 0;
+            let expected = lamp_bounds(&lights[0], point, normal, has_transmission);
+            let actual = tree.emitter_importance(&lights, 0, point, normal, has_transmission);
+            let label = format!("{kind:?} {case}");
+            let light = &lights[0];
+            let emitter = &tree.emitters[0];
+            // The cone follows the light, which a sun sends away from itself. A
+            // point lamp sends it everywhere and needs no axis.
+            let travel = match kind {
+                LightKind::Point => emitter.axis,
+                LightKind::Sun => scale(light.direction, -1.0),
+                LightKind::Spot | LightKind::Area => light.direction,
+            };
+            assert!(angle_between(emitter.axis, travel) < 1e-3, "{label}");
+            // A rectangle reaches half of both sides past its centre.
+            if kind == LightKind::Area {
+                let (width, height) = light.area_sides();
+                for axis in 0..3 {
+                    let half = 0.5 * (width[axis].abs() + height[axis].abs());
+                    let centre = light.position[axis];
+                    assert!((emitter.bbox.max[axis] - centre - half).abs() < 1e-5);
+                    assert!((centre - emitter.bbox.min[axis] - half).abs() < 1e-5);
+                }
+            }
+            assert_bounds(actual, expected, expected.0.max(0.1), &label);
+            lit += u32::from(expected.0 > 0.0);
+        }
+        assert!(lit > 100, "only {lit} lit {kind:?} cases");
+    }
+}
+
+/// Every kind of lamp, on a grid that puts many centres on equal coordinates.
+fn mixed_rig() -> Vec<LightRecord> {
+    let mut lights = Vec::new();
+    for i in 0..30_u32 {
+        let position = [
+            ((i * 7) % 11) as f32 * 0.5 - 2.5,
+            1.0 + ((i * 5) % 7) as f32 * 0.25,
+            ((i * 3) % 13) as f32 * 0.5 - 3.0,
+        ];
+        let watts = (10 + (i * 37) % 50) as f32;
+        let odd = i % 2 == 1;
+        let mut light = match i % 3 {
+            0 => point_light(position, watts, [1.0; 3]),
+            1 => {
+                let angle = if odd { 60.0 } else { 40.0 };
+                spot_light(position, [0.25, 0.5, -0.75], angle, 0.3, watts)
+            }
+            // A lamp that faces along x has its width along z.
+            _ => {
+                let normal = if odd {
+                    [1.0, 0.0, 0.0]
+                } else {
+                    [0.0, -1.0, 0.0]
+                };
+                area_light(position, normal, [0.5, 0.25], watts)
+            }
+        };
+        light.radius = match i % 3 {
+            0 if odd => 0.125,
+            1 => 0.0625,
+            _ => 0.0,
+        };
+        lights.push(light);
+    }
+    lights
+}
+
+/// Lamps with no size on three straight rails, so that a group on one rail has
+/// a length but no area.
+fn rail_rig() -> Vec<LightRecord> {
+    (0..21_u32)
+        .map(|i| {
+            let rail = i % 3;
+            let position = [
+                ((i * 5) % 13) as f32 * 0.5 - 3.0,
+                if rail == 1 { 2.75 } else { 2.5 },
+                1.5 * rail as f32,
+            ];
+            point_light(position, (20 + (i * 37) % 50) as f32, [1.0; 3])
+        })
+        .collect()
+}
+
+/// Lamps with no size on one wall of constant x.
+fn wall_rig(count: u32) -> Vec<LightRecord> {
+    (0..count)
+        .map(|i| {
+            let position = [1.5, ((i * 3) % 7) as f32 * 0.5, ((i * 5) % 9) as f32 * 0.5];
+            point_light(position, (20 + (i * 37) % 50) as f32, [1.0; 3])
+        })
+        .collect()
+}
+
+/// The tree as text: a pair of brackets for an inner node and the light indices
+/// for a leaf.
+fn topology(tree: &LightTree, index: usize) -> String {
+    match tree.nodes[index].kind {
+        TreeNodeKind::Inner { left, right } => {
+            format!("({} {})", topology(tree, left), topology(tree, right))
+        }
+        TreeNodeKind::Leaf { first, count } | TreeNodeKind::Distant { first, count } => tree
+            .emitters[first..first + count]
+            .iter()
+            .map(|emitter| emitter.light_index.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    }
+}
+
+#[test]
+fn the_tree_splits_lamps_as_cycles_does() {
+    // The expected trees come from `should_split` and `merge` of Cycles'
+    // `scene/light_tree.cpp`, compiled with libc++ for the same lamps.
+    let line = |count: u32| {
+        (0..count)
+            .map(|i| {
+                let step = ((i * 5) % count) as f32;
+                let watts = (20 + (i * 37) % 50) as f32;
+                point_light([step * step * 0.125, 1.0, 0.25], watts, [1.0; 3])
+            })
+            .collect::<Vec<_>>()
+    };
+    for (name, lights, expected) in [
+        (
+            "mixed",
+            mixed_rig(),
+            "(((((0 13) (22 5)) (27 (19 10))) (((26 18) 9) (1,23 (14 6)))) \
+             ((((11 16) 8) (2,24 ((7 21) 29))) ((15 (28 20)) ((12 4) (3,25 17)))))",
+        ),
+        (
+            "rails",
+            rail_rig(),
+            "((((0 3) (6 9)) (((13 16) (19 1)) (8 (11 14)))) \
+             (((12 (15 18)) (4 (7 10))) ((17 20) (2 5))))",
+        ),
+        // Cycles compares no cost for lamps in one plane of constant x: it only
+        // halves a run of more than eight.
+        ("wall of eight", wall_rig(8), "0,1,2,3,4,5,6,7"),
+        ("wall of nine", wall_rig(9), "(0,1,2,3 4,5,6,7,8)"),
+        (
+            "wall of nineteen",
+            wall_rig(19),
+            "((0,1,2,3 4,5,6,7,8) (9,10,11,12,13 14,15,16,17,18))",
+        ),
+        (
+            "line",
+            line(14),
+            "((((((0 3) 6) 9) (12 1)) (4 (7 10))) (((13 2) 5) (8 11)))",
+        ),
+    ] {
+        let tree = LightTree::build(&lights);
+        // The root holds the local lamps on its left.
+        let TreeNodeKind::Inner { left, .. } = tree.nodes[0].kind else {
+            panic!("the root of {name} is a leaf");
+        };
+        assert_eq!(topology(&tree, left), expected, "{name}");
+    }
+}
+
+/// Emitters at the given coordinates along z, numbered in order.
+fn emitters_along_z(coordinates: impl Iterator<Item = f32>) -> Vec<BuildEmitter> {
+    coordinates
+        .enumerate()
+        .map(|(index, z)| {
+            let light = point_light([0.0, 0.0, z], 1.0, [1.0; 3]);
+            build_emitter(index, &light).expect("an emitter")
+        })
+        .collect()
+}
+
+#[test]
+fn the_split_puts_the_nearer_emitters_first() {
+    let mut rng = Random::new(0xD1CE);
+    for case in 0..2000 {
+        let count = 1 + (rng.next_u32() % 40) as usize;
+        let middle = (rng.next_u32() as usize) % count;
+        // Few distinct coordinates give many ties.
+        let distinct = 1 + rng.next_u32() % 30;
+        let coordinates: Vec<f32> = (0..count)
+            .map(|_| (rng.next_u32() % distinct) as f32)
+            .collect();
+        // The emitters outside the run keep their places.
+        let around = [-1.0, 99.0];
+        let all = [&around[..], &coordinates, &around].concat();
+        let mut emitters = emitters_along_z(all.into_iter());
+        libcxx_nth_element(&mut emitters, 2, 2 + middle, 2 + count, 2);
+        let after: Vec<f32> = emitters.iter().map(|emitter| emitter.centroid[2]).collect();
+        assert_eq!(
+            [&after[..2], &after[2 + count..]].concat(),
+            [around, around].concat()
+        );
+        let run = &after[2..2 + count];
+        let mut sorted = coordinates;
+        sorted.sort_by(f32::total_cmp);
+        assert_eq!(run[middle], sorted[middle], "case {case}");
+        assert!(run[..middle].iter().all(|&value| value <= run[middle]));
+        assert!(run[middle..].iter().all(|&value| value >= run[middle]));
+        let mut seen: Vec<usize> = emitters.iter().map(|emitter| emitter.light_index).collect();
+        seen.sort_unstable();
+        assert!(
+            seen.into_iter().eq(0..count + 4),
+            "case {case} loses an emitter"
+        );
+    }
+}
+
+#[test]
+fn the_split_orders_ties_as_libcxx_does() {
+    // Each digit is one emitter's coordinate. The expected order comes from
+    // `std::nth_element` of libc++ 18 for the same digits.
+    let cases: [(&str, usize, &[usize]); 28] = [
+        ("21", 0, &[1, 0]),
+        ("12", 1, &[0, 1]),
+        ("211", 1, &[1, 2, 0]),
+        ("121", 1, &[0, 2, 1]),
+        ("112", 0, &[0, 1, 2]),
+        ("321", 1, &[2, 1, 0]),
+        ("221", 1, &[2, 0, 1]),
+        ("231", 2, &[2, 0, 1]),
+        ("3132213", 3, &[1, 5, 3, 4, 2, 0, 6]),
+        ("55555555", 4, &[0, 1, 2, 3, 4, 5, 6, 7]),
+        ("555555556", 3, &[0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        ("1111111121", 4, &[0, 1, 2, 3, 4, 5, 6, 7, 9, 8]),
+        ("1123456789", 1, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        ("1234567890", 5, &[9, 0, 1, 2, 3, 4, 5, 7, 8, 6]),
+        ("0123456789", 7, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        ("0123456789", 2, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        // The pivot already parts this one, but only its far side is sorted.
+        ("031256789", 1, &[0, 2, 3, 1, 4, 5, 6, 7, 8]),
+        ("9876543210", 4, &[9, 8, 7, 6, 5, 4, 3, 2, 1, 0]),
+        (
+            "1213141516171",
+            3,
+            &[0, 12, 2, 10, 4, 8, 6, 7, 5, 9, 3, 11, 1],
+        ),
+        ("1191181711", 8, &[0, 1, 8, 3, 4, 9, 6, 7, 5, 2]),
+        ("22031010", 5, &[7, 5, 2, 4, 6, 1, 0, 3]),
+        ("101000011", 2, &[4, 1, 6, 3, 5, 0, 2, 7, 8]),
+        ("100022100000", 3, &[11, 1, 2, 3, 10, 9, 8, 7, 0, 5, 4, 6]),
+        (
+            "22453832364056",
+            2,
+            &[11, 1, 0, 7, 4, 8, 6, 2, 5, 9, 10, 3, 12, 13],
+        ),
+        (
+            "12022440420222321331",
+            1,
+            &[
+                10, 7, 2, 0, 4, 5, 6, 1, 8, 9, 3, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+            ],
+        ),
+        (
+            "40560865690702931375858471",
+            18,
+            &[
+                25, 1, 16, 12, 4, 10, 13, 0, 23, 17, 15, 7, 19, 21, 2, 3, 8, 6, 18, 11, 24, 5, 22,
+                14, 9, 20,
+            ],
+        ),
+        (
+            "2110100122101122012110020221102002",
+            25,
+            &[
+                17, 1, 2, 3, 4, 5, 6, 7, 32, 31, 10, 11, 12, 13, 29, 28, 16, 27, 24, 19, 20, 21,
+                22, 23, 18, 25, 26, 0, 15, 14, 30, 9, 8, 33,
+            ],
+        ),
+        (
+            "0395476200753292612652064279287757447621",
+            24,
+            &[
+                0, 22, 9, 8, 39, 1, 38, 7, 35, 34, 28, 25, 12, 13, 24, 15, 21, 17, 18, 4, 20, 11,
+                3, 32, 6, 23, 37, 19, 16, 30, 29, 31, 10, 33, 2, 27, 36, 26, 14, 5,
+            ],
+        ),
+    ];
+    for (digits, nth, expected) in cases {
+        let coordinates = digits.bytes().map(|digit| f32::from(digit - b'0'));
+        let mut emitters = emitters_along_z(coordinates);
+        let count = emitters.len();
+        libcxx_nth_element(&mut emitters, 0, nth, count, 2);
+        let order: Vec<usize> = emitters.iter().map(|emitter| emitter.light_index).collect();
+        assert_eq!(order, expected, "{digits} at {nth}");
+    }
+}
+
+/// Every lamp of the mixed rig, three suns and the lamps around one centre.
+fn full_rig() -> Vec<LightRecord> {
+    let mut lights = mixed_rig();
+    lights.extend([
+        sun_light([0.3, 0.9, 0.2], 4.0),
+        sun_light([-0.5, 0.6, 0.4], 2.5),
+        sun_light([0.1, -0.8, 0.7], 3.0),
+    ]);
+    lights.extend(nested_rig());
+    lights
+}
+
+/// Lamps on one centre, so that the tree never splits them. The spheres hold
+/// the points near the centre and then have no lower bound; the first and the
+/// fourth lamp face away from the points above the centre.
+fn nested_rig() -> Vec<LightRecord> {
+    let centre = [0.25, 0.5, -0.5];
+    [0.0, 2.0, 3.0, 0.0, 4.5]
+        .iter()
+        .enumerate()
+        .map(|(index, &radius)| {
+            let watts = 20.0 + 7.0 * index as f32;
+            if radius == 0.0 {
+                return spot_light(centre, [0.25, -1.0, -0.5], 50.0, 0.4, watts);
+            }
+            LightRecord {
+                radius,
+                extent: Extent::Sphere,
+                ..point_light(centre, watts, [1.0; 3])
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn every_node_bounds_its_emitters() {
+    let lights = full_rig();
+    let tree = LightTree::build(&lights);
+    // The emitters below each node, from the emitters' own bit trails.
+    for (index, node) in tree.nodes.iter().enumerate() {
+        let mut open = vec![index];
+        let mut members = Vec::new();
+        while let Some(index) = open.pop() {
+            match tree.nodes[index].kind {
+                TreeNodeKind::Inner { left, right } => open.extend([left, right]),
+                _ => {
+                    let (first, count) = tree.nodes[index].emitter_range().expect("a leaf");
+                    members.extend(&tree.emitters[first..first + count]);
+                    for emitter in &tree.emitters[first..first + count] {
+                        assert_eq!(emitter.bit_trail, tree.nodes[index].bit_trail);
+                    }
+                }
+            }
+        }
+        assert_eq!(node.is_leaf(), node.emitter_range().is_some());
+        assert!(!members.is_empty(), "node {index} is empty");
+        let mut bbox = Bounds::EMPTY;
+        let mut energy = 0.0;
+        for member in &members {
+            bbox.grow(&member.bbox);
+            energy += member.energy;
+            // The member's cone, widened by the slack of each merge, lies in
+            // the node's cone.
+            let cone = node.measure.bcone;
+            let reach = angle_between(member.axis, cone.axis) + f64::from(member.theta_o);
+            assert!(
+                reach.min(f64::from(PI)) <= f64::from(cone.theta_o) + 5e-3,
+                "node {index} loses light {}",
+                member.light_index
+            );
+            assert!(member.theta_e <= cone.theta_e);
+        }
+        assert_eq!(node.measure.bbox, bbox, "node {index}");
+        assert!((node.measure.energy - energy).abs() <= 1e-5 * energy);
+    }
+}
+
+#[test]
+fn every_cluster_has_the_importance_of_its_box_and_its_cone() {
+    let lights = full_rig();
+    let mut tree = LightTree::build(&lights);
+    // Suns as wide as Cycles allows them, so that their cones have both angles.
+    let wide_suns = LightTreeNode {
+        measure: LightTreeMeasure {
+            bcone: OrientationBounds {
+                axis: normalize_or([0.3, -0.8, 0.4], [0.0; 3]),
+                theta_o: 0.5,
+                theta_e: 0.2,
+            },
+            ..tree.nodes[0].measure
+        },
+        ..tree.nodes.last().expect("the distant node").clone()
+    };
+    tree.nodes.push(wide_suns);
+    let mut rng = Random::new(0xF00D);
+    for case in 0..24 {
+        let point = random_point(&mut rng, 3.0);
+        let normal = random_unit(&mut rng);
+        let has_transmission = case % 3 == 0;
+        for (index, node) in tree.nodes.iter().enumerate() {
+            let is_distant = matches!(node.kind, TreeNodeKind::Distant { .. });
+            let expected =
+                cluster_bounds(&node.measure, is_distant, point, normal, has_transmission);
+            let actual = tree.node_importance(&lights, index, point, normal, has_transmission);
+            let label = format!("case {case}, node {index}, {node:?}");
+            assert_bounds(actual, expected, expected.0.max(0.1), &label);
+        }
+    }
+}
+
+#[test]
+fn the_edges_of_a_bound_belong_to_the_dark_side() {
+    // Each of these gives exactly nothing at the edge itself. A cluster or a
+    // lamp just below the surface reaches the light that its bounding sphere or
+    // cone would allow, so only the edge test can reject it.
+    let up = [0.0, 1.0, 0.0];
+    let mut tree = LightTree::build(&wall_rig(9));
+    tree.nodes[1].measure.bbox = Bounds {
+        min: [-2.0, -1.0, -2.0],
+        max: [2.0, 0.0, 2.0],
+    };
+    let cluster = |point| tree.node_importance(&[], 1, point, up, false);
+    assert_eq!(cluster([1.0, 0.0, 0.0]), (0.0, 0.0));
+    assert!(cluster([1.0, -1e-3, 0.0]).0 > 0.0);
+    // The centre of a cluster has no direction to it, and the distance stops at
+    // half of the radius, which is three here.
+    let energy = tree.nodes[1].measure.energy;
+    let (upper, lower) = cluster([0.0, -0.5, 0.0]);
+    assert!((upper - energy / 2.0625).abs() < 1e-4 * energy, "{upper}");
+    assert_eq!(lower, 0.0);
+
+    // A wide upright lamp. The test doubles its height, so its edge touches the
+    // surface when the centre lies one height below.
+    let lamp = [area_light(
+        [1.0, -1.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [10.0, 1.0],
+        40.0,
+    )];
+    let tree = LightTree::build(&lamp);
+    let bounds = |point| tree.emitter_importance(&lamp, 0, point, up, false);
+    assert_eq!(bounds([0.0; 3]), (0.0, 0.0));
+    assert!(bounds([0.0, -1e-3, 0.0]).0 > 0.0);
+    // A point in the lamp's own plane sees its edge.
+    assert_eq!(bounds([1.0, -4.0, 0.0]), (0.0, 0.0));
+    assert!(bounds([0.999, -4.0, 0.0]).0 > 0.0);
+
+    // A direction exactly on the edge of the emission cone.
+    let theta_e = 0.75_f32;
+    let importance = |theta_e: f32| {
+        let cone = OrientationBounds {
+            axis: [0.75_f32.sin(), 0.75_f32.cos(), 0.0],
+            theta_o: 0.0,
+            theta_e,
+        };
+        light_tree_importance(
+            [0.0, -1.0, 0.0],
+            false,
+            [0.0, -1.0, 0.0],
+            1.0,
+            cone,
+            1.0,
+            1.0,
+            1.0,
+        )
+    };
+    assert_eq!(importance(theta_e), (0.0, 0.0));
+    assert!(importance(theta_e + 1e-3).0 > 0.7);
+
+    // Straight behind a cluster, the light must turn past the member axes and
+    // the emission cone together. When the two angles fill half a turn exactly,
+    // that direction is the edge. When they fill more, some member lights it.
+    let behind = |theta_o: f32, theta_e: f32| {
+        let down = [0.0, -1.0, 0.0];
+        let cone = OrientationBounds {
+            axis: down,
+            theta_o,
+            theta_e,
+        };
+        light_tree_importance(down, false, down, 1.0, cone, 1.0, 1.0, 1.0).0
+    };
+    assert_eq!(behind(0.75 * PI, 0.25 * PI), 0.0);
+    // The nearest member axis is half a turn less 2.2 away from the point.
+    let expected = (PI - 2.2).cos();
+    assert!((behind(2.2, 1.3) - expected).abs() < 1e-5);
+}
+
+#[test]
+fn one_half_of_the_random_number_selects_by_each_bound() {
+    // The numbers up to one half select by the lower bounds, and the numbers
+    // above it by the upper bounds. Each half runs over the whole leaf: its low
+    // end selects the last lamp that can give light and its high end the first.
+    let lights = wall_rig(8);
+    let tree = LightTree::build(&lights);
+    let select = |rand: f32| {
+        let mut rand = rand;
+        let (point, normal) = ([0.2, 1.0, 1.5], [1.0, 0.0, 0.0]);
+        tree.cluster_select_emitter(&lights, 0, 8, &mut rand, point, normal, false)
+            .expect("a lamp")
+            .0
+    };
+    let ends = [0.0, 0.5, 0.500_001, 1.0].map(select);
+    assert_eq!(ends, [7, 0, 7, 0]);
+}
+
+#[test]
+fn the_tree_selects_with_the_density_of_a_full_walk() {
+    // The widest leaves come from the wall, whose lamps the tree keeps together.
+    let rigs = [full_rig(), nested_rig(), wall_rig(8), rail_rig()];
+    let mut rng = Random::new(0xC0DE);
+    for (rig, lights) in rigs.iter().enumerate() {
+        let tree = LightTree::build(lights);
+        for case in 0..12 {
+            let point = random_point(&mut rng, 1.0);
+            let normal = random_unit(&mut rng);
+            let has_transmission = case % 3 == 0;
+            let label = format!("rig {rig}, case {case}");
+            let expected = walked_densities(&tree, lights, point, normal, has_transmission);
+            let reached: f64 = expected.iter().sum();
+            assert!(reached <= 1.0 + 1e-9, "{label}: the walk reaches {reached}");
+            for (emitter, &density) in expected.iter().enumerate() {
+                let actual = tree.pdf(lights, point, normal, has_transmission, emitter);
+                assert!(
+                    (f64::from(actual) - density).abs() <= 2e-3,
+                    "{label}, emitter {emitter}: {actual} against {density}"
+                );
+            }
+            // Evenly spaced random numbers select each emitter as often as its
+            // density says, up to the ends of the intervals that select it.
+            const STEPS: u32 = 2400;
+            let mut counts = vec![0_u32; expected.len()];
+            for step in 0..STEPS {
+                let u = (step as f32 + 0.5) / STEPS as f32;
+                let Some(sample) = tree.sample(lights, point, normal, has_transmission, u) else {
+                    continue;
+                };
+                let emitter = sample.emitter_index;
+                counts[emitter] += 1;
+                assert_eq!(sample.light_index, tree.emitters[emitter].light_index);
+                assert!(
+                    (f64::from(sample.pdf_selection) - expected[emitter]).abs() <= 2e-3,
+                    "{label}, emitter {emitter}: {} against {}",
+                    sample.pdf_selection,
+                    expected[emitter]
+                );
+            }
+            for (emitter, &density) in expected.iter().enumerate() {
+                let share = f64::from(counts[emitter]) / f64::from(STEPS);
+                assert!(
+                    (share - density).abs() <= 0.01,
+                    "{label}, emitter {emitter}: selected {share} against {density}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_merged_cone_is_the_narrowest_that_holds_both() {
+    let mut rng = Random::new(0x0C0E);
+    let half_turn = f64::from(PI);
+    let mut grown = 0;
+    for case in 0..500 {
+        let mut cone = |widest: f32| OrientationBounds {
+            axis: random_unit(&mut rng),
+            theta_o: random_between(&mut rng, 0.0, widest),
+            theta_e: random_between(&mut rng, 0.1, 1.5),
+        };
+        let (first, second) = (cone(2.5), cone(1.0));
+        let merged = merge_orientation(first, second);
+        let apart = angle_between(first.axis, second.axis);
+        // In the plane of both axes the two cones cover one span: from the far
+        // edge of one to the far edge of the other.
+        let (a, b) = (f64::from(first.theta_o), f64::from(second.theta_o));
+        let span = (0.5 * (apart + a + b)).max(a).max(b).min(half_turn);
+        assert!(
+            (f64::from(merged.theta_o) - span).abs() < 1e-3,
+            "case {case}: {merged:?} against {span}"
+        );
+        for member in [first, second] {
+            let reach = angle_between(member.axis, merged.axis) + f64::from(member.theta_o);
+            assert!(
+                reach.min(half_turn) <= f64::from(merged.theta_o) + 1e-3,
+                "case {case}: {merged:?} loses {member:?}"
+            );
+            assert!(member.theta_e <= merged.theta_e);
+        }
+        assert!(merged.theta_e == first.theta_e || merged.theta_e == second.theta_e);
+        assert!((length(merged.axis) - 1.0).abs() < 1e-5);
+        // The order of the cones does not matter.
+        let swapped = merge_orientation(second, first);
+        assert!((swapped.theta_o - merged.theta_o).abs() < 1e-5);
+        assert!(angle_between(swapped.axis, merged.axis) < 2e-3);
+        grown += u32::from(span > a.max(b) + 1e-3 && span < half_turn);
+    }
+    assert!(grown > 200, "only {grown} cones grew");
+}
+
+#[test]
+fn a_cone_that_sticks_out_by_rounding_alone_does_not_grow_the_other() {
+    let up = [0.0, 1.0, 0.0];
+    let tilted = |angle: f32| [angle.sin(), angle.cos(), 0.0];
+    let cone = |axis: [f32; 3], theta_o: f32| OrientationBounds {
+        axis,
+        theta_o,
+        theta_e: 0.5,
+    };
+    // Cycles allows 5e-4 radians: 3e-4 past the edge keeps the wider cone as
+    // it is, and 9e-4 past it grows the cone.
+    let wide = cone(up, 0.6);
+    assert_eq!(merge_orientation(wide, cone(tilted(0.4003), 0.2)), wide);
+    assert_eq!(merge_orientation(cone(tilted(0.4003), 0.2), wide), wide);
+    assert!(merge_orientation(wide, cone(tilted(0.4009), 0.2)).theta_o > 0.6002);
+    // Of two equal cones within that slack the first one stays.
+    let twin = cone(tilted(3e-4), 0.6);
+    assert_eq!(merge_orientation(wide, twin), wide);
+    assert_eq!(merge_orientation(twin, wide), twin);
+    // Within two degrees of opposite the two axes give no reliable plane, and
+    // Cycles takes an axis straight across the first cone.
+    let across = merge_orientation(cone(up, 0.0), cone(tilted(PI - 0.02), 0.0));
+    assert!(dot(across.axis, up).abs() < 1e-6, "{across:?}");
+    // That starts past a cosine of -0.9995. At the limit itself the cone still
+    // turns toward the second axis and holds both.
+    let limit = [(1.0_f32 - 0.9995 * 0.9995).sqrt(), -0.9995, 0.0];
+    let turned = merge_orientation(cone(up, 0.0), cone(limit, 0.0));
+    assert!(angle_between(turned.axis, limit) < f64::from(turned.theta_o) + 1e-3);
+    // Cones that together cover every direction give the whole sphere.
+    let all = merge_orientation(cone(up, 2.4), cone(tilted(2.2), 2.0));
+    assert_eq!((all.axis, all.theta_o), (up, PI));
+}
+
+#[test]
+fn the_orientation_measure_is_the_integral_over_the_cone() {
+    // Equation 1 of the paper: the solid angle of the normals' cone, and then
+    // the solid angle past it weighted by the cosine to its edge.
+    for (theta_o, theta_e) in [(0.0, 1.5), (0.4, 0.9), (1.1, 0.3), (2.2, 1.4), (PI, 0.7)] {
+        let (inner, spread) = (f64::from(theta_o), f64::from(theta_e));
+        let outer = (inner + spread).min(std::f64::consts::PI);
+        let steps = 2000;
+        let mean = |from: f64, to: f64, value: &dyn Fn(f64) -> f64| {
+            let width = (to - from) / f64::from(steps);
+            let middle = |step: i32| from + (f64::from(step) + 0.5) * width;
+            (0..steps)
+                .map(|step| value(middle(step)) * width)
+                .sum::<f64>()
+        };
+        let cap = mean(0.0, inner, &f64::sin);
+        let rim = mean(inner, outer, &|angle| (angle - inner).cos() * angle.sin());
+        let expected = std::f64::consts::TAU * (cap + rim);
+        let cone = OrientationBounds {
+            axis: [0.0, 1.0, 0.0],
+            theta_o,
+            theta_e,
+        };
+        let actual = f64::from(cone.calculate_measure());
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "{theta_o}, {theta_e}: {actual} against {expected}"
+        );
+    }
+}
+
 #[test]
 fn a_cluster_costs_its_energy_times_its_area_times_its_cone() {
     let cone = OrientationBounds {
@@ -607,6 +1712,82 @@ fn a_lamp_at_the_point_itself_does_not_hide_the_others() {
             assert!((given - 1.0).abs() < 1e-6, "{run:?}: {given}");
             assert!(density(3) > 0.0 && density(4) > 0.0, "{run:?}");
         }
+    }
+}
+
+#[test]
+fn a_small_lamp_has_the_importance_of_the_light_it_gives() {
+    // With no size there is nothing to bound: both importances are the light
+    // that the light model itself gives, before the division by pi.
+    let point = [0.2, 0.1, -0.3];
+    let normal = normalize_or([0.2, 0.9, 0.3], [0.0, 1.0, 0.0]);
+    let position = [0.9, 2.2, 0.4];
+    let color = [0.9, 0.4, 0.2];
+    let toward = subtract(point, position);
+    for mut light in [
+        point_light(position, 60.0, color),
+        spot_light(position, point, 50.0, 0.4, 60.0),
+        area_light(position, add(toward, [0.8, 0.0, 0.3]), [1e-3, 2e-3], 60.0),
+        sun_light([0.4, 0.8, -0.2], 5.0),
+    ] {
+        light.color = color;
+        let sample = light.sample(point, normal, 0.5, 0.5, false).expect("light");
+        let given = light.sampled_contribution_over_pi(point, normal, &sample);
+        let expected = PI * (given[0] + given[1] + given[2]) / 3.0;
+        let kind = light.kind;
+        let lights = [light];
+        let tree = LightTree::build(&lights);
+        let (upper, lower) = tree.emitter_importance(&lights, 0, point, normal, false);
+        for bound in [upper, lower] {
+            assert!(
+                (bound - expected).abs() < 2e-3 * expected,
+                "{kind:?}: {bound} against {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_a_lamp_that_can_give_light_enters_the_tree() {
+    assert!(LightTree::build(&[]).is_empty());
+    let rectangle = area_light([0.0, 2.0, 0.0], [0.0, -1.0, 0.0], [1.0, 1.0], 10.0);
+    assert!(!LightTree::build(std::slice::from_ref(&rectangle)).is_empty());
+    let changed = |change: fn(&mut LightRecord)| {
+        let mut light = rectangle.clone();
+        change(&mut light);
+        LightTree::build(&[light])
+    };
+    assert!(changed(|light| light.color = [0.0; 3]).is_empty());
+    assert!(changed(|light| light.watts = 0.0).is_empty());
+    assert!(changed(|light| light.area[0] = 0.0).is_empty());
+    assert!(changed(|light| light.area[1] = 0.0).is_empty());
+    assert!(changed(|light| light.extent = Extent::Delta).is_empty());
+}
+
+#[test]
+fn a_lamp_without_a_direction_faces_down() {
+    // Blender's lamps point down until something turns them.
+    let position = [0.5, 2.0, -0.4];
+    let point = [0.3, 0.0, 0.1];
+    let normal = [0.0, 1.0, 0.0];
+    for mut light in [
+        point_light(position, 30.0, [1.0; 3]),
+        spot_light(position, [0.5, 0.0, -0.4], 80.0, 0.3, 30.0),
+        area_light(position, [0.0, -1.0, 0.0], [0.5, 0.7], 30.0),
+    ] {
+        light.direction = [0.0, -1.0, 0.0];
+        let turned = [light.clone()];
+        light.direction = [0.0; 3];
+        let unset = [light];
+        let expected = LightTree::build(&turned);
+        let tree = LightTree::build(&unset);
+        assert_eq!(tree.emitters[0].axis, [0.0, -1.0, 0.0]);
+        let bounds = tree.emitter_importance(&unset, 0, point, normal, false);
+        assert_eq!(
+            bounds,
+            expected.emitter_importance(&turned, 0, point, normal, false)
+        );
+        assert!(bounds.0 > 0.0);
     }
 }
 
