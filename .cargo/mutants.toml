@@ -58,6 +58,20 @@ exclude_re = [
     # maximum-edge comparison can reject a real hit, and the max-plane test
     # pins that one.
     'replace (\|\| with &&|> with ==) in box_hit',
+    # The two halves of the word share no bit, so OR and XOR give one word.
+    'replace \| with \^ in (Bvh::build_node|packed_bary)',
+    # The comparison only puts an edge's two ends into one fixed order. The
+    # reverse order, or either order of two equal ends, matches the same edges.
+    'replace < with (>|<=) in uv_islands',
+    # A pair always holds two different charts.
+    'replace < with <= in record_conflict',
+    # An equal gap at one size writes the value and the size already there.
+    'replace < with <= in audit_size',
+    # A clip triangle with no area returns before its winding is read.
+    'replace > with >= in uv_overlap_area',
+    # The inside test refuses the same triangles by the same limit; this check
+    # only saves the search over their texels.
+    'replace < with == in rasterise_inner',
 ]
 
 # The sign normalisation in the watertight test and its determinant sign differ
