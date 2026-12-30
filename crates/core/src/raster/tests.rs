@@ -2280,6 +2280,18 @@ fn every_solver_shares_one_area_limit() {
     assert_eq!(zero_area(UV_EPSILON * 0.5), 1);
     assert_eq!(solve(UV_EPSILON * 0.5), None);
 
+    // The page's one texel centre lies on the long edge. A mesh collapsed to a
+    // point in space covers that texel by the same limit.
+    let covers = |side: f32| {
+        let chart = [[0.0, 0.0], [side, 0.0], [1.0, 1.0]];
+        let mut scene = flat_panels(&[(chart, 0)]);
+        scene.meshes[0].positions = vec![[0.0; 3]; 3];
+        let raster = rasterise(&scene, &small_page(1, 1, &["panel"])).expect("raster");
+        raster.is_covered(0, 0)
+    };
+    assert!(covers(UV_EPSILON));
+    assert!(!covers(UV_EPSILON * 0.5));
+
     // A triangle overlaps itself by its whole area.
     let overlap = |first, second| {
         uv_overlap_area(
@@ -2310,11 +2322,12 @@ fn a_triangle_at_the_world_limit_is_collapsed() {
     // Half of 2e-7 times one is the limit, 1e-7 square metres. A triangle of
     // that area has no surface: it is degenerate, and a chart without area is
     // no fault for it.
-    let flat = |side: f32, uvs: [[f32; 2]; 3]| {
+    let load = |corners: [[f32; 3]; 3], uvs: [[f32; 2]; 3]| {
         let mut scene = flat_panels(&[(uvs, 0)]);
-        scene.meshes[0].positions = vec![[0.0, 0.0, 0.0], [side, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        scene.meshes[0].positions = corners.to_vec();
         flat_scene(&scene).expect("one triangle")
     };
+    let flat = |side: f32, uvs| load([[0.0; 3], [side, 0.0, 0.0], [0.0, 1.0, 0.0]], uvs);
     let chart = [[0.2, 0.1], [0.7, 0.3], [0.4, 0.9]];
     let point = [[0.2, 0.1]; 3];
     for side in [2e-7, 1.2e-7] {
@@ -2323,6 +2336,9 @@ fn a_triangle_at_the_world_limit_is_collapsed() {
     }
     assert_eq!(flat(2.2e-7, chart).usable, [true]);
     assert_eq!(flat(2.2e-7, point).zero_area.len(), 1);
+    // Three corners on one line have no area, however far from the origin.
+    let line = [[1.0, 2.0, 3.0], [1.0, 4.0, 3.0], [1.0, 3.0, 3.0]];
+    assert_eq!(load(line, chart).usable, [false]);
 }
 
 #[test]
