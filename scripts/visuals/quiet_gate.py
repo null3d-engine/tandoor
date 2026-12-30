@@ -104,6 +104,7 @@ SYSTEM_SCAN_COMMANDS = frozenset(
 HEAVY_PROCESS_PATTERN = re.compile(
     r"^(?:tandoor.*|Blender|blender|cargo|clippy|clippy-driver|rustc|"
     r"estimator-|hit_parity-|tie_determinism-|closed_box-|closure-|lobe-|"
+    r"light_importance-|light_paths-|walks-|"
     r"sampler-|subsurface-|textures-|shader-build)$"
 )
 

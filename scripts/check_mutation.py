@@ -12,7 +12,7 @@ CI splits the run into parts. Each part checks only that its run worked, and
 the last job joins the outcomes of every part into one score:
 
     python3 scripts/check_mutation.py --step-status "$STATUS"
-    python3 scripts/check_mutation.py --parts 60 mutants/*/outcomes.json
+    python3 scripts/check_mutation.py --parts 104 mutants/*/outcomes.json
 
 The score counts caught mutants over viable mutants. An unviable mutant does
 not build and says nothing about the tests, so it leaves the denominator. A

@@ -35,7 +35,7 @@ splits each of them into parts that run side by side:
 | --- | --- | --- |
 | GPU tests, coverage | 4 each | `cargo nextest run --partition slice:N/4`. N runs from 1 to 4, and each part takes every fourth test. |
 | Ray-query tests | 8 | The same, with `slice:N/8`. Every eighth test goes to one part. |
-| Mutation | 60 | `cargo mutants --shard N/60 --sharding round-robin`, where N runs from 0 to 59. Each part takes every 60th mutant. |
+| Mutation | 104 | `cargo mutants --shard N/104 --sharding round-robin`, where N runs from 0 to 103. Each part takes every 104th mutant. |
 
 The parts of one run cover every test or mutant once. When a part comes near the
 limit, add a number to the `part` list of its job; the mutation workflow also
@@ -267,7 +267,7 @@ matter:
 | `intersect_triangle` | The sign tests of the direction and of the determinant, and the zero test | The first sign only turns the winding, which the second undoes. A zero returned before. |
 | `light_tree_importance`, `differential_dudv`, `closest_barycentric`, `uv_point_segment_distance` | `<` to `<=` and similar | Both branches give the same value at the limit, or the limit cannot occur. |
 | `should_split` | The last `<` to `<=` | The least cost is only set below the cost of the whole run. |
-| `flat_scene`, `come_within`, `later_charts_near`, `widen_dd_scaled`, `nearest` | A limit | The equal case cannot occur, or an earlier line takes it. |
+| `flat_scene`, `later_charts_near`, `widen_dd_scaled`, `nearest` | A limit | The equal case cannot occur, or an earlier line takes it. |
 | `light_contribution` | `\|\|` to `&&` in the first check | A later check drops the same lamp, so the light is zero either way. |
 | `clip_half_plane` | `*` to `/` with the sign | The sign is 1 or -1. |
 | `area_width_axis` | The sign of the fallback normal | A normal and its opposite have the same plane. |
