@@ -756,11 +756,12 @@ impl LightTree {
                 } else {
                     (1.0 - radius_sq / distance_sq).max(0.0).sqrt()
                 };
-                distance = distance.max(0.5 * length(subtract(centroid, bbox.max)));
-                if distance < SHORTEST_LENGTH {
+                let half_diagonal = length(subtract(centroid, bbox.max));
+                if distance.max(half_diagonal) < SHORTEST_LENGTH {
                     // Lamps with no size at the point itself give it no light.
                     return (0.0, 0.0);
                 }
+                distance = distance.max(0.5 * half_diagonal);
                 (direction, cos_theta_u, distance)
             };
         light_tree_importance(

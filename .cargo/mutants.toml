@@ -35,8 +35,8 @@ additional_cargo_test_args = ["--lib", "--tests"]
 # a timeout.
 timeout_multiplier = 10.0
 
-# Gated-equivalent mutations. Each one changes a tree shape or a float boundary
-# that no valid ray can reach; none changes a ray hit.
+# Mutations that give the same result for every valid input. The reason stands
+# above each one; none changes a ray hit or a radiance value.
 exclude_re = [
     # A hit needs a direction that is not in the plane of the triangle, so the
     # face dot is never exactly zero.

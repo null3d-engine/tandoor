@@ -142,6 +142,9 @@ impl Bvh {
         // does, so the tree's order never shows. No index is below the first
         // one, so a triangle exactly at the ray's end is not met.
         let mut nearest = (ray.t_max, 0_u32);
+        // The boxes are searched a little beyond the nearest hit, because
+        // rounding can put another hit at or before it in a box behind it.
+        let mut reach = ray.t_max;
         let mut stack = [0_u32; STACK_SIZE];
         let mut top = 0_usize;
         stack[top] = 0;
@@ -149,7 +152,7 @@ impl Bvh {
         while top > 0 {
             top -= 1;
             let node = &self.nodes[stack[top] as usize];
-            if !box_hit(node, ray, &inverse, nearest.0) {
+            if !box_hit(node, ray, &inverse, reach) {
                 continue;
             }
             if Self::is_leaf(node) {
@@ -164,6 +167,7 @@ impl Bvh {
                         && (t, triangle) < nearest
                     {
                         nearest = (t, triangle);
+                        reach = t + distance_rounding(ray, positions);
                         best = Some(Hit {
                             triangle,
                             bary,
@@ -243,7 +247,7 @@ fn bounds(indices: &[u32], triangles: &[[[f32; 3]; 3]]) -> ([f32; 3], [f32; 3]) 
     }
     for (low, high) in min.iter_mut().zip(max.iter_mut()) {
         let farthest = low.abs().max(high.abs());
-        let slack = 4.0 * BARYCENTRIC_EPSILON * (*high - *low) + 4.0 * f32::EPSILON * farthest;
+        let slack = 4.0 * BARYCENTRIC_EPSILON * (*high - *low) + f32::EPSILON * farthest;
         *low -= slack;
         *high += slack;
     }
@@ -325,6 +329,18 @@ fn box_hit(node: &Node, ray: &Ray, inverse: &[f32; 3], t_max: f32) -> bool {
 /// Four times the relative rounding of a box distance and a triangle distance
 /// together, for a triangle square to an axis.
 const SLAB_ROUNDING: f32 = 16.0 * f32::EPSILON;
+
+/// How far rounding can move the distance to a triangle's plane.
+///
+/// The distance is one sum over another. When the terms of the first cancel, on
+/// a plane that is not square to an axis, its error is a share of the terms and
+/// not of the result.
+fn distance_rounding(ray: &Ray, triangle: &[[f32; 3]; 3]) -> f32 {
+    let normal = face_normal(triangle);
+    let offset = subtract(triangle[0], ray.origin);
+    let terms: f32 = (0..3).map(|axis| (offset[axis] * normal[axis]).abs()).sum();
+    SLAB_ROUNDING * terms / dot(normal, ray.direction).abs()
+}
 
 /// A direction component below this moves a ray by nothing that matters, so the
 /// ray runs parallel to that slab.
@@ -1334,9 +1350,9 @@ mod tests {
             let ulp = low.abs().max(high.abs()) * f64::from(f32::EPSILON);
             for (min, max) in min.map(f64::from).into_iter().zip(max.map(f64::from)) {
                 for growth in [low - min, max - high] {
-                    let least = 3e-6 * size + 3.0 * ulp;
+                    let least = 3e-6 * size + 0.5 * ulp;
                     assert!(
-                        (least..2.0 * least).contains(&growth),
+                        (least..3.0 * least).contains(&growth),
                         "{low} to {high}: {growth}"
                     );
                 }
@@ -1350,5 +1366,49 @@ mod tests {
         assert_eq!(inverse, [f32::INFINITY; 3]);
         let inverse = inverse_direction([1e-30, -1e-30, 0.5]);
         assert_eq!(inverse, [1.0 / 1e-30, -1.0 / 1e-30, 2.0]);
+    }
+
+    #[test]
+    fn a_tilted_surface_keeps_its_first_and_nearest_triangle() {
+        // On a tilted plane the terms of a distance cancel, so it rounds by far
+        // more than the distance to a box. These rays meet edges of the roof.
+        let at = |x: f32, z: f32| [x, 0.37 * x - 0.21 * z, z];
+        // A large tile covers the small ones, as rounding allows.
+        let mut roof =
+            square([at(-6.0, -6.0), at(4.0, -6.0), at(4.0, 4.0), at(-6.0, 4.0)]).to_vec();
+        for column in 0..16_u8 {
+            for row in 0..16_u8 {
+                let [x, z] = [column, row].map(|step| [step, step + 1].map(f32::from));
+                let [x, z] = [x, z].map(|steps| steps.map(|step| step * 0.25));
+                roof.extend(square([
+                    at(x[0], z[0]),
+                    at(x[1], z[0]),
+                    at(x[1], z[1]),
+                    at(x[0], z[1]),
+                ]));
+            }
+        }
+        let bvh = Bvh::build(&roof);
+        let masks = vec![1; roof.len()];
+        for (origin, direction, expected) in [
+            // Two triangles at one distance.
+            (
+                [4.442_015, 1.207_138_5, 2.075_304_5],
+                [-0.897_323_4, -0.378_810_58, 0.226_524_44],
+                466,
+            ),
+            // A ray that nearly runs in the plane.
+            (
+                [3.305_524_8, 0.636_431_16, 2.758_918_5],
+                [-0.500_384_4, -0.000_548_540_85, -0.865_803_2],
+                228,
+            ),
+        ] {
+            let cast = ray(origin, direction);
+            let found = bvh.intersect(&roof, &masks, &cast, 1);
+            let nearest = nearest_of_all(&cast, &roof);
+            assert_eq!(nearest.map(|(_, id)| id), Some(expected), "{cast:?}");
+            assert_eq!(found.map(|hit| (hit.t, hit.triangle)), nearest, "{cast:?}");
+        }
     }
 }

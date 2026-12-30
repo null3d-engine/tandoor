@@ -914,6 +914,14 @@ fn box_hit_from(node: BvhNode, ray: SlabRay, t_max: f32, t_min: f32) -> bool {
     return near * (1.0 - SLAB_ROUNDING) <= far * (1.0 + SLAB_ROUNDING);
 }
 
+/// How far rounding can move the distance to a triangle's plane, as in the core
+/// hierarchy. A walk searches the boxes that far beyond its nearest hit.
+fn distance_rounding(origin: vec3f, direction: vec3f, triangle: Triangle) -> f32 {
+    let normal = cross(triangle.p1.xyz - triangle.p0.xyz, triangle.p2.xyz - triangle.p0.xyz);
+    let terms = dot(abs(triangle.p0.xyz - origin), abs(normal));
+    return SLAB_ROUNDING * terms / abs(dot(normal, direction));
+}
+
 fn software_trace(
     origin: vec3f,
     direction: vec3f,
@@ -930,6 +938,7 @@ fn software_trace(
     let order_base = 1u + bvh[0] * 8u;
     var best = miss();
     var best_t = t_max;
+    var reach = t_max;
     var stack: array<u32, STACK_SIZE>;
     var top = 0u;
     stack[0] = 0u;
@@ -940,7 +949,7 @@ fn software_trace(
         }
         top = top - 1u;
         let node = bvh_node(stack[top]);
-        if !box_hit_from(node, slabs, best_t, t_min) {
+        if !box_hit_from(node, slabs, reach, t_min) {
             continue;
         }
         if (node.left & LEAF_FLAG) != 0u {
@@ -975,6 +984,7 @@ fn software_trace(
                     || (result.t == best_t && best.hit != 0u && triangle_id < best.triangle)
                 {
                     best_t = result.t;
+                    reach = best_t + distance_rounding(origin, direction, triangle);
                     best = Hit(1u, triangle_id, result.bary, result.front);
                 }
             }
@@ -1332,11 +1342,12 @@ fn light_tree_node_importance(
             -1.0,
             distance_sq <= radius_sq,
         );
-        let distance = max(unit.distance, 0.5 * length(centroid - bbox_max));
-        if distance < SHORTEST_LENGTH {
+        let half_diagonal = length(centroid - bbox_max);
+        if max(unit.distance, half_diagonal) < SHORTEST_LENGTH {
             // Lamps with no size at the point itself give it no light.
             return vec2f(0.0);
         }
+        let distance = max(unit.distance, 0.5 * half_diagonal);
         max_distance = distance;
         min_distance = distance;
     }
@@ -6488,6 +6499,7 @@ fn local_trace_mesh(
     let order_base = 1u + bvh[0] * 8u;
     var best = empty_local_hit();
     var best_t = t_max;
+    var reach = t_max;
     var stack: array<u32, STACK_SIZE>;
     var top = 0u;
     stack[0] = 0u;
@@ -6498,7 +6510,7 @@ fn local_trace_mesh(
         }
         top = top - 1u;
         let node = bvh_node(stack[top]);
-        if !box_hit_from(node, slabs, best_t, t_min) {
+        if !box_hit_from(node, slabs, reach, t_min) {
             continue;
         }
         if (node.left & LEAF_FLAG) != 0u {
@@ -6520,6 +6532,7 @@ fn local_trace_mesh(
                         || (result.t == best_t && best.hit != 0u && triangle_id < best.triangle))
                 {
                     best_t = result.t;
+                    reach = best_t + distance_rounding(origin, direction, triangle);
                     best = LocalHit(1u, triangle_id, result.bary, result.front, result.t);
                 }
             }

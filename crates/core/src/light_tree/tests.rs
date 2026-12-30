@@ -1760,6 +1760,14 @@ fn a_lamp_has_a_weight_exactly_where_it_gives_light() {
                 assert!(upper.is_finite() && lower.is_finite(), "{label}");
             }
         }
+        // Lamps on both sides of the point share a cluster around it.
+        let around = [distance, -distance].map(|y| point_light([0.0, y, 0.0], 20.0, [1.0; 3]));
+        let mut lights = around.to_vec();
+        lights.push(point_light([1.4, 2.0, 0.5], 20.0, [1.0; 3]));
+        let tree = LightTree::build(&lights);
+        let share = tree.pdf_for_light(&lights, point, normal, false, 0);
+        let gives = lights[0].sample(point, normal, 0.4, 0.6, false).is_some();
+        assert_eq!(share > 0.0, gives, "a cluster around the point, {distance}");
         // A rectangle lights the point from every place but its own plane.
         let panel = area_light(position, down, [1.0, 2.0], 30.0);
         let lights = [panel, point_light([1.4, 2.0, 0.5], 20.0, [1.0; 3])];

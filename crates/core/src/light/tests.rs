@@ -1008,10 +1008,48 @@ fn the_centre_of_a_sphere_receives_its_whole_emission() {
     assert!(speck.sample(speck.position, up, 0.5, 0.5, true).is_none());
 }
 
+/// The square of a shorter radius leaves the range of f32, so the lamp is a
+/// point.
+#[test]
+fn a_lamp_with_a_radius_too_small_to_square_is_a_point() {
+    for (radius, extent) in [
+        (0.0, Extent::Delta),
+        (1e-25, Extent::Delta),
+        (9e-13, Extent::Delta),
+        (1e-12, Extent::Sphere),
+        (0.1, Extent::Sphere),
+    ] {
+        let mut light = description(LightKind::Point);
+        light.radius = radius;
+        let light = super::record(&light, 1.0, LightMode::Indirect);
+        assert_eq!(light.extent, extent, "{radius}");
+        let kept = if extent == Extent::Sphere {
+            radius
+        } else {
+            0.0
+        };
+        assert_eq!(light.radius, kept, "{radius}");
+        let below = add(light.position, [0.0, -1.0, 0.0]);
+        let sample = light
+            .sample(below, [0.0, 1.0, 0.0], 0.0, 0.0, false)
+            .expect("a sample from a metre away");
+        let given = light.sampled_contribution_over_pi(below, [0.0, 1.0, 0.0], &sample)[0];
+        let expected = light.color[0] * light.watts / (4.0 * PI * PI);
+        assert_ratio(
+            given,
+            f64::from(expected),
+            2e-2,
+            &format!("radius {radius}"),
+        );
+    }
+}
+
 #[test]
 fn a_panel_with_a_side_that_is_not_positive_emits_nothing() {
     for (area, extent) in [
         ([2.0, 3.0], Extent::Rectangle),
+        ([1e-12, 3.0], Extent::Rectangle),
+        ([9e-13, 3.0], Extent::Delta),
         ([0.0, 3.0], Extent::Delta),
         ([2.0, 0.0], Extent::Delta),
         ([-2.0, 3.0], Extent::Delta),

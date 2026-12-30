@@ -4,16 +4,13 @@
 //! compares both importance bounds and the sample with the core light model, for
 //! surfaces that transmit and surfaces that do not.
 
+mod common;
+
 use bytemuck::cast_slice;
+use common::run_probe;
 use tandoor_core::bake::{LightKind, LightMode};
 use tandoor_core::light::{Extent, LightRecord, LightTree, Random, area_width_axis, kind_index};
-use tandoor_gpu::{open_device, shader_source, skip_without_adapter};
-use wgpu::util::{BufferInitDescriptor, DeviceExt};
-use wgpu::{
-    BindGroupDescriptor, BindGroupEntry, BufferDescriptor, BufferUsages, CommandEncoderDescriptor,
-    ComputePassDescriptor, ComputePipelineDescriptor, PollType, ShaderModuleDescriptor,
-    ShaderSource,
-};
+use tandoor_gpu::{open_device, skip_without_adapter};
 
 const CASES: usize = 256;
 
@@ -27,7 +24,7 @@ const PROBE: &str = r#"
 @group(0) @binding(50) var<storage, read> probe_views: array<vec4f>;
 
 @compute @workgroup_size(1)
-fn probe_importance(@builtin(global_invocation_id) id: vec3u) {
+fn probe_case(@builtin(global_invocation_id) id: vec3u) {
     let place = probe_views[3u * id.x];
     let normal = probe_views[3u * id.x + 1u].xyz;
     let random = probe_views[3u * id.x + 2u];
@@ -155,73 +152,13 @@ fn the_shader_weighs_and_samples_every_lamp_as_the_core_does() {
         expected.push((format!("case {case}: {:?}", lights[0]), bounds, given));
     }
 
-    let source = format!("{}{PROBE}", shader_source(true));
-    let shader = device.create_shader_module(ShaderModuleDescriptor {
-        label: Some("lamp importance probe"),
-        source: ShaderSource::Wgsl(source.into()),
-    });
-    let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
-        label: Some("lamp importance probe"),
-        layout: None,
-        module: &shader,
-        entry_point: Some("probe_importance"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    let input = |contents: &[u8]| {
-        device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("lamp importance input"),
-            contents,
-            usage: BufferUsages::STORAGE,
-        })
-    };
-    let bytes = (CASES * 32) as u64;
-    let output = device.create_buffer(&BufferDescriptor {
-        label: Some("lamp importance output"),
-        size: bytes,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let readback = device.create_buffer(&BufferDescriptor {
-        label: Some("lamp importance readback"),
-        size: bytes,
-        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let buffers = [
-        (3, input(cast_slice(&records))),
-        (4, output),
-        (14, input(cast_slice(&emitters))),
-        (50, input(cast_slice(&views))),
+    let inputs: [(u32, &[u8]); 3] = [
+        (3, cast_slice(&records)),
+        (14, cast_slice(&emitters)),
+        (50, cast_slice(&views)),
     ];
-    let entries: Vec<BindGroupEntry> = buffers
-        .iter()
-        .map(|(binding, buffer)| BindGroupEntry {
-            binding: *binding,
-            resource: buffer.as_entire_binding(),
-        })
-        .collect();
-    let bind_group = device.create_bind_group(&BindGroupDescriptor {
-        label: Some("lamp importance probe"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &entries,
-    });
-    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(CASES as u32, 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&buffers[1].1, 0, &readback, 0, bytes);
-    queue.submit(Some(encoder.finish()));
-    readback.map_async(wgpu::MapMode::Read, .., |result| result.expect("map"));
-    device
-        .poll(PollType::wait_indefinitely())
-        .expect("the probe readback did not finish");
-    let data = readback.get_mapped_range(..).expect("the mapped range");
-    let found: &[[[f32; 4]; 2]] = cast_slice(&data);
-    let pairs = expected.iter().zip(found).enumerate();
+    let found: Vec<[[f32; 4]; 2]> = run_probe(&device, &queue, PROBE, &inputs, CASES);
+    let pairs = expected.iter().zip(&found).enumerate();
     for (case, ((label, (upper, lower), given), [weight, aim])) in pairs {
         for (bound, actual) in [(upper, weight[0]), (lower, weight[1])] {
             // WGSL allows an arc cosine and a sine a coarse error, which the
@@ -264,4 +201,48 @@ fn the_shader_weighs_and_samples_every_lamp_as_the_core_does() {
         (0..CASES).any(|case| case % 11 == 0 && case % 4 < 2 && expected[case].2.is_some() == lit)
     };
     assert!(at_the_lamp(true) && at_the_lamp(false));
+}
+
+/// Each case is one leaf of the light tree, seen from the origin.
+const CLUSTER_PROBE: &str = r#"
+@compute @workgroup_size(1)
+fn probe_case(@builtin(global_invocation_id) id: vec3u) {
+    let node = light_tree_nodes[id.x];
+    let bounds = light_tree_node_importance(node, vec3f(0.0), vec3f(0.0, 1.0, 0.0), false);
+    out[id.x] = vec4f(bounds, 0.0, 0.0);
+}
+"#;
+
+/// A cluster of lamps has no weight only when all its lamps are at the point.
+#[test]
+fn the_shader_drops_only_a_cluster_at_the_point_itself() {
+    let Ok((_adapter, device, queue)) = open_device(false) else {
+        skip_without_adapter("no GPU adapter for the lamp cluster probe");
+        return;
+    };
+    // The lowest and the highest lamp of each cluster on the y axis.
+    let clusters: [([f32; 2], bool); 6] = [
+        ([0.0, 0.0], false),
+        ([-9e-13, 9e-13], false),
+        ([-1.1e-12, 1.1e-12], true),
+        ([1e-9, 1e-9], true),
+        ([-1e-6, 1e-6], true),
+        ([1.0, 2.0], true),
+    ];
+    let half_turn = std::f32::consts::FRAC_PI_2;
+    let leaf = f32::from_bits(1);
+    let nodes = clusters.map(|([low, high], _)| {
+        [
+            [0.0, low, 0.0, 10.0],
+            [0.0, high, 0.0, 2.0 * half_turn],
+            [0.0, 1.0, 0.0, half_turn],
+            [leaf, 0.0, leaf, 0.0],
+        ]
+    });
+    let inputs: [(u32, &[u8]); 1] = [(13, cast_slice(&nodes))];
+    let found: Vec<[f32; 4]> = run_probe(&device, &queue, CLUSTER_PROBE, &inputs, clusters.len());
+    for ((cluster, has_weight), [upper, lower, ..]) in clusters.iter().zip(found) {
+        assert_eq!(upper > 0.0, *has_weight, "{cluster:?}: {upper}");
+        assert!(upper.is_finite() && lower.is_finite(), "{cluster:?}");
+    }
 }

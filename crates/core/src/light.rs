@@ -665,17 +665,19 @@ fn record(light: &Light, gain: f32, mode: LightMode) -> LightRecord {
         LightKind::Area => area_width_axis(direction, light.width_direction),
         LightKind::Point | LightKind::Spot | LightKind::Sun => [0.0; 3],
     };
+    // An emitter below the shortest length has no size that f32 can square.
+    let has_size = |length: f32| length >= SHORTEST_LENGTH;
     let extent = match light.kind {
         LightKind::Sun => Extent::Delta,
         LightKind::Area => {
-            if area[0] > 0.0 && area[1] > 0.0 {
+            if area.into_iter().all(has_size) {
                 Extent::Rectangle
             } else {
                 Extent::Delta
             }
         }
         LightKind::Point | LightKind::Spot => {
-            if light.radius > 0.0 {
+            if has_size(light.radius) {
                 Extent::Sphere
             } else {
                 Extent::Delta
@@ -690,7 +692,9 @@ fn record(light: &Light, gain: f32, mode: LightMode) -> LightRecord {
         direction,
         color: light.color,
         watts: light.watts * gain,
-        radius: light.radius.max(0.0),
+        radius: Some(light.radius)
+            .filter(|radius| has_size(*radius))
+            .unwrap_or(0.0),
         cos_outer,
         spot_smooth,
         range: light.range.unwrap_or(0.0).max(0.0),

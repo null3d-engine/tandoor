@@ -1330,85 +1330,88 @@ fn line_intersection(previous: [f64; 2], current: [f64; 2], a: [f64; 2], b: [f64
     [previous[0] + t * r[0], previous[1] + t * r[1]]
 }
 
-/// The chart of each texel that shows a surface, and the engine mesh of each
-/// chart. A texel that only a collapsed triangle covers has no surface, so the
-/// margin audit treats it as gutter.
-struct SurfaceCharts<'a> {
-    raster: &'a Rasterised,
+/// The chart of each texel that shows a surface, and what each chart shows. A
+/// texel that only a collapsed triangle covers has no surface, so the margin
+/// audit treats it as gutter.
+struct SurfaceCharts {
+    width: u32,
+    height: u32,
     /// The chart of each texel, or `u32::MAX`.
     charts: Vec<u32>,
-    /// The first usable triangle of each chart.
-    representatives: &'a [Option<u32>],
-    groups: &'a [u32],
+    /// The first usable triangle and the engine mesh of each chart. A chart of
+    /// collapsed triangles has none.
+    surfaces: Vec<Option<(u32, u32)>>,
 }
 
-impl<'a> SurfaceCharts<'a> {
+impl SurfaceCharts {
     fn new(
-        raster: &'a Rasterised,
+        raster: &Rasterised,
         labels: &[u32],
-        representatives: &'a [Option<u32>],
-        groups: &'a [u32],
+        representatives: &[Option<u32>],
+        groups: &[u32],
     ) -> Self {
         let charts = labels
             .iter()
             .enumerate()
             .map(|(cell, &chart)| usable_owner(raster, cell).map_or(u32::MAX, |_| chart))
             .collect();
+        let surface = |triangle: u32| {
+            let mesh = raster.triangles[triangle as usize].mesh;
+            (triangle, groups[mesh as usize])
+        };
         Self {
-            raster,
+            width: raster.width,
+            height: raster.height,
             charts,
-            representatives,
-            groups,
+            surfaces: representatives
+                .iter()
+                .map(|triangle| triangle.map(surface))
+                .collect(),
         }
     }
 
-    /// The first usable triangle of a chart and its engine mesh.
-    fn surface(&self, chart: u32) -> Option<(u32, Option<&u32>)> {
-        let triangle = self.representatives.get(chart as usize).copied()??;
-        let mesh = self.raster.triangles[triangle as usize].mesh;
-        Some((triangle, self.groups.get(mesh as usize)))
-    }
-
-    /// True when two engine meshes come closer than the margin anywhere.
+    /// For each chart, whether another engine mesh is closer than the margin.
     ///
-    /// All charts grow at once, one texel per step, until two meet, so a page
-    /// that keeps its margins costs one pass whatever the margin is. The closest
-    /// two texels of different meshes always meet: no third mesh is nearer to
-    /// the way between them.
-    fn come_within(&self, margin: f32) -> bool {
-        let mut nearest = self.charts.clone();
-        let mut distance: Vec<u32> = nearest
-            .iter()
-            .map(|&chart| if chart == u32::MAX { u32::MAX } else { 0 })
-            .collect();
-        let mut edge: Vec<usize> = (0..nearest.len())
-            .filter(|&cell| nearest[cell] != u32::MAX)
-            .collect();
-        for step in (1_u32..).take_while(|&step| (step as f32) < margin) {
-            let mut next = Vec::new();
-            let mut meet = false;
-            for &cell in &edge {
-                let mesh = self.surface(nearest[cell]).map(|(_, mesh)| mesh);
-                for_neighbours(cell, self.raster.width, self.raster.height, |neighbour| {
-                    if nearest[neighbour] == u32::MAX {
-                        nearest[neighbour] = nearest[cell];
-                        distance[neighbour] = step;
-                        next.push(neighbour);
-                    } else if ((step + distance[neighbour]) as f32) < margin {
-                        let other = self.surface(nearest[neighbour]).map(|(_, mesh)| mesh);
-                        meet |= other != mesh;
-                    }
-                });
+    /// Every mesh grows from its texels at once, one texel per step, and each
+    /// texel keeps the two meshes that reach it first. A mesh that is third at
+    /// one texel is never the nearest other mesh of a texel behind it, so the
+    /// second mesh at a chart's own texel is the nearest other one. The cost is
+    /// two passes over the page, whatever the margin is.
+    fn near_another_mesh(&self, margin: f32) -> Vec<bool> {
+        const NONE: Option<u32> = None;
+        let mut meshes = vec![[NONE; 2]; self.charts.len()];
+        let mut edge = Vec::new();
+        for (cell, &chart) in self.charts.iter().enumerate() {
+            if let Some(&Some((_, mesh))) = self.surfaces.get(chart as usize) {
+                meshes[cell][0] = Some(mesh);
+                edge.push((cell, mesh));
             }
-            if meet {
-                return true;
+        }
+        let mut near = vec![false; self.surfaces.len()];
+        for _ in (1_u32..).take_while(|&step| (step as f32) < margin) {
+            let mut next = Vec::new();
+            for &(cell, mesh) in &edge {
+                for_neighbours(cell, self.width, self.height, |neighbour| {
+                    let [first, second] = &mut meshes[neighbour];
+                    if first.is_none() {
+                        *first = Some(mesh);
+                    } else if second.is_none() && *first != Some(mesh) {
+                        *second = Some(mesh);
+                        if let Some(near) = near.get_mut(self.charts[neighbour] as usize) {
+                            *near = true;
+                        }
+                    } else {
+                        return;
+                    }
+                    next.push((neighbour, mesh));
+                });
             }
             if next.is_empty() {
                 break;
             }
             edge = next;
         }
-        false
+        near
     }
 
     /// The least distance from one chart to each later chart that is closer than
@@ -1431,7 +1434,7 @@ impl<'a> SurfaceCharts<'a> {
         for step in (1_u32..).take_while(|&step| (step as f32) < margin) {
             let mut next = Vec::new();
             for &cell in &edge {
-                for_neighbours(cell, self.raster.width, self.raster.height, |neighbour| {
+                for_neighbours(cell, self.width, self.height, |neighbour| {
                     if reached[neighbour] != first {
                         reached[neighbour] = first;
                         next.push(neighbour);
@@ -1466,27 +1469,24 @@ fn margin_conflicts(
     let mut model_margins: BTreeMap<u32, f32> = BTreeMap::new();
     let mut worst: Option<f32> = None;
     let page = SurfaceCharts::new(raster, labels, representatives, groups);
-    if !page.come_within(margin) {
-        return (results, model_margins, worst);
-    }
-
-    let mut cells: Vec<Vec<usize>> = vec![Vec::new(); representatives.len()];
+    // Only a chart near another mesh can be part of a pair.
+    let near = page.near_another_mesh(margin);
+    let mut cells: Vec<Vec<usize>> = vec![Vec::new(); near.len()];
     for (cell, &chart) in page.charts.iter().enumerate() {
-        if let Some(cells) = cells.get_mut(chart as usize) {
-            cells.push(cell);
+        if near.get(chart as usize) == Some(&true) {
+            cells[chart as usize].push(cell);
         }
     }
     let mut reached = vec![u32::MAX; labels.len()];
     for (first_chart, cells) in (0_u32..).zip(cells) {
-        let Some((first_triangle, first_mesh)) = page.surface(first_chart) else {
+        let Some((first_triangle, first_mesh)) = page.surfaces[first_chart as usize] else {
             continue;
         };
         for (second_chart, distance) in
             page.later_charts_near(first_chart, cells, margin, &mut reached)
         {
-            let Some((second_triangle, _)) = page
-                .surface(second_chart)
-                .filter(|(_, mesh)| *mesh != first_mesh)
+            let Some((second_triangle, _)) =
+                page.surfaces[second_chart as usize].filter(|(_, mesh)| *mesh != first_mesh)
             else {
                 continue;
             };
