@@ -2064,6 +2064,449 @@ fn uv_triangle(uvs: [[f32; 2]; 3], positions: [[f32; 3]; 3]) -> Triangle {
     }
 }
 
+/// The point that a texel's packed barycentrics name in its triangle.
+fn shaded_point(texel: &Texel, uvs: &[[f32; 2]; 3]) -> [f64; 2] {
+    let second = f64::from(texel.bary & 0xffff) / 65535.0;
+    let third = f64::from(texel.bary >> 16) / 65535.0;
+    let weights = [1.0 - second - third, second, third];
+    std::array::from_fn(|axis| {
+        (0..3)
+            .map(|corner| weights[corner] * f64::from(uvs[corner][axis]))
+            .sum()
+    })
+}
+
+fn uv_distance(first: [f64; 2], second: [f64; 2]) -> f64 {
+    (first[0] - second[0]).hypot(first[1] - second[1])
+}
+
+/// The least distance from a point to dense samples of a triangle's outline. No
+/// point of the triangle that is closest to the point can be farther than this.
+fn sampled_outline_distance(point: [f64; 2], uvs: &[[f32; 2]; 3]) -> f64 {
+    let mut least = f64::INFINITY;
+    for corner in 0..3 {
+        let from = uvs[corner].map(f64::from);
+        let to = uvs[(corner + 1) % 3].map(f64::from);
+        for step in 0..=400 {
+            let share = f64::from(step) / 400.0;
+            let sample = [0, 1].map(|axis| from[axis] * (1.0 - share) + to[axis] * share);
+            least = least.min(uv_distance(point, sample));
+        }
+    }
+    least
+}
+
+/// Each texel of a 13 x 9 page against an inside test in whole numbers.
+///
+/// The corners sit on a 1/64 grid, so a common denominator turns every centre,
+/// sub-sample and corner into an integer and the side of each edge is exact.
+#[test]
+fn each_texel_follows_an_exact_inside_test() {
+    const WIDTH: i64 = 13;
+    const HEIGHT: i64 = 9;
+    let charts: [[[i64; 2]; 3]; 7] = [
+        [[10, 7], [55, 19], [23, 58]],
+        [[50, 9], [12, 30], [41, 60]],
+        [[5, 5], [61, 30], [58, 32]],
+        // Charts that leave the page on every side.
+        [[40, -20], [90, 33], [20, 51]],
+        [[-30, 10], [30, -15], [25, 70]],
+        // The centroid is off the page in one direction only.
+        [[50, 21], [92, 25], [80, 50]],
+        [[20, 50], [33, 92], [50, 80]],
+    ];
+    for chart in charts {
+        let uvs = chart.map(|corner| corner.map(|value| value as f32 / 64.0));
+        let scene = flat_panels(&[(uvs, 0)]);
+        let page = small_page(WIDTH as u32, HEIGHT as u32, &["panel"]);
+        let raster = rasterise(&scene, &page).expect("raster");
+
+        // The sample at quarter steps of a texel; two quarters is the centre.
+        let inside = |x: i64, y: i64, quarters: [i64; 2]| {
+            let point = [
+                (4 * x + quarters[0]) * 64 * HEIGHT,
+                (4 * y + quarters[1]) * 64 * WIDTH,
+            ];
+            let corners = chart.map(|corner| corner.map(|value| value * 4 * WIDTH * HEIGHT));
+            let sides = [0, 1, 2].map(|index| {
+                let from = corners[index];
+                let to = corners[(index + 1) % 3];
+                (to[0] - from[0]) * (point[1] - from[1]) - (to[1] - from[1]) * (point[0] - from[0])
+            });
+            assert!(
+                sides.iter().all(|side| *side != 0),
+                "a sample of {chart:?} lies on an edge, where rounding decides"
+            );
+            sides.iter().all(|side| *side > 0) || sides.iter().all(|side| *side < 0)
+        };
+        let centroid = [0, 1].map(|axis| chart.iter().map(|corner| corner[axis]).sum::<i64>());
+        let centroid_texel = [
+            (centroid[0] * WIDTH).div_euclid(192),
+            (centroid[1] * HEIGHT).div_euclid(192),
+        ];
+
+        let mut texels = raster.texels.iter().peekable();
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let at = format!("texel ({x}, {y}) of {chart:?}");
+                let index = (y * WIDTH + x) as u32;
+                let centre_inside = inside(x, y, [2, 2]);
+                let chart_texel = centre_inside || centroid_texel == [x, y];
+                let sampled = [[1, 1], [3, 1], [1, 3], [3, 3]]
+                    .into_iter()
+                    .any(|quarters| inside(x, y, quarters));
+
+                assert_eq!(raster.is_covered(x as u32, y as u32), chart_texel, "{at}");
+                let owner = if chart_texel { 0 } else { u32::MAX };
+                assert_eq!(raster.owners[index as usize], owner, "{at}");
+                let texel = texels.next_if(|texel| texel.page == index);
+                assert_eq!(texel.is_some(), chart_texel || sampled, "{at}");
+                let Some(texel) = texel else { continue };
+
+                let centre = [
+                    (x as f64 + 0.5) / WIDTH as f64,
+                    (y as f64 + 0.5) / HEIGHT as f64,
+                ];
+                // The packed weights are never negative, so the point is in the
+                // triangle. It is the closest one when no sample is closer.
+                let distance = uv_distance(shaded_point(texel, &uvs), centre);
+                let limit = if centre_inside {
+                    0.0
+                } else {
+                    sampled_outline_distance(centre, &uvs)
+                };
+                assert!(
+                    distance < limit + 5e-5,
+                    "{at} is shaded {distance} from its centre, not {limit}"
+                );
+            }
+        }
+        assert!(texels.next().is_none(), "a point outside {chart:?}'s page");
+    }
+}
+
+#[test]
+fn the_first_of_two_equal_shading_claims_stays() {
+    // Each chart holds two sub-samples of texel (3, 3) on its own side and
+    // neither holds the centre. The list order decides which one shades it.
+    let left = [[0.1, 0.2], [0.42, 0.2], [0.42, 0.7]];
+    let right = [[0.45, 0.2], [0.9, 0.2], [0.45, 0.7]];
+    for (first, second) in [(left, right), (right, left)] {
+        let scene = flat_panels(&[(first, 0), (second, 1)]);
+        let raster = rasterise(&scene, &small_page(8, 8, &["panel"])).expect("raster");
+        assert!(!raster.is_covered(3, 3));
+        let shared: Vec<u32> = raster
+            .texels
+            .iter()
+            .filter(|texel| texel.page == 3 * 8 + 3)
+            .map(|texel| texel.triangle)
+            .collect();
+        assert_eq!(shared, [0], "one point, from the first chart");
+    }
+}
+
+#[test]
+fn a_texel_range_spans_the_chart_and_one_texel_more() {
+    // On ten texels, 0.33 to 0.58 touches texels 3 to 5; the range rounds the
+    // far coordinate up and adds one texel at each end.
+    assert_eq!(texel_range(0.33, 0.58, 10), 2..=7);
+    // The page's own first and last texel bound it.
+    assert_eq!(texel_range(-3.0, 0.31, 10), 0..=5);
+    assert_eq!(texel_range(0.77, 4.0, 10), 6..=9);
+    // A chart that is off the page reaches no texel.
+    assert!(texel_range(1.4, 1.6, 10).is_empty());
+    assert!(texel_range(-1.6, -1.4, 10).is_empty());
+}
+
+#[test]
+fn a_page_one_texel_wide_or_high_keeps_its_chart() {
+    let uvs = [[0.0, 0.0], [3.0, 0.0], [0.0, 3.0]];
+    for (width, height) in [(1, 5), (5, 1)] {
+        let raster = rasterise(
+            &flat_panels(&[(uvs, 0)]),
+            &small_page(width, height, &["panel"]),
+        )
+        .expect("raster");
+        assert_eq!(raster.covered_texels(), 5, "{width} x {height}");
+    }
+    for (width, height) in [(0, 5), (5, 0)] {
+        let page = small_page(width, height, &["panel"]);
+        assert!(matches!(
+            rasterise(&flat_panels(&[(uvs, 0)]), &page),
+            Err(RasterError::ZeroSide { .. })
+        ));
+    }
+}
+
+#[test]
+fn a_reversed_chart_is_mirrored() {
+    // The box around this triangle is 0.5 by 0.8, and the three right
+    // triangles outside it hold 0.05, 0.09 and 0.08, so its area is 0.18.
+    let uvs = [[0.2, 0.1], [0.7, 0.3], [0.4, 0.9]];
+    assert!((uv_determinant(uvs) - 0.36).abs() < 1e-6);
+    let mirrored = |uvs| {
+        flat_scene(&flat_panels(&[(uvs, 0)]))
+            .expect("one triangle")
+            .mirrored_triangles
+    };
+    for start in 0..3 {
+        let turned = [0, 1, 2].map(|corner| uvs[(start + corner) % 3]);
+        assert!((uv_determinant(turned) - 0.36).abs() < 1e-6);
+        assert_eq!(mirrored(turned), 0);
+        let [a, b, c] = turned;
+        assert!((uv_determinant([a, c, b]) + 0.36).abs() < 1e-6);
+        assert_eq!(mirrored([a, c, b]), 1);
+    }
+}
+
+#[test]
+fn every_solver_shares_one_area_limit() {
+    // One side is the limit itself and the other is one, so twice the area is
+    // exactly the limit. The triangle keeps its area at the limit and has none
+    // below it, for the raster skip and for each solver.
+    let sliver = |side: f32| [[0.0, 0.0], [side, 0.0], [0.0, 1.0]];
+    let solve = |side| raw_weights(Vec2::new(0.0, 0.25), [0.0, 0.0], [side, 0.0], [0.0, 1.0]);
+    let zero_area = |side| {
+        let flat = flat_scene(&flat_panels(&[(sliver(side), 0)])).expect("one triangle");
+        assert_eq!(flat.usable[0], flat.zero_area.is_empty());
+        flat.zero_area.len()
+    };
+    assert_eq!(zero_area(UV_EPSILON), 0);
+    assert_eq!(solve(UV_EPSILON), Some([0.75, 0.0, 0.25]));
+    assert_eq!(zero_area(UV_EPSILON * 0.5), 1);
+    assert_eq!(solve(UV_EPSILON * 0.5), None);
+
+    // A triangle overlaps itself by its whole area.
+    let overlap = |first, second| {
+        uv_overlap_area(
+            &uv_triangle(first, [[0.0; 3]; 3]),
+            &uv_triangle(second, [[0.0; 3]; 3]),
+        )
+    };
+    let at_limit = sliver(UV_EPSILON);
+    assert_eq!(overlap(at_limit, at_limit), f64::from(UV_EPSILON) * 0.5);
+    let below = sliver(UV_EPSILON * 0.5);
+    assert_eq!(overlap(below, below), 0.0);
+    let point = [[0.3, 0.2]; 3];
+    let around = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
+    assert_eq!(overlap(around, point), 0.0, "a point has no area to share");
+
+    // The upright line x = limit / 2 halves the flat segment. A segment along
+    // the line has no single crossing, so its own end stands for one.
+    let limit = f64::from(UV_EPSILON);
+    let line = ([limit * 0.5, 0.0], [limit * 0.5, 1.0]);
+    let crossing = line_intersection([0.0, 0.0], [limit, 0.0], line.0, line.1);
+    assert_eq!(crossing, [limit * 0.5, 0.0]);
+    let along = line_intersection([limit * 0.5, 0.2], [limit * 0.5, 0.7], line.0, line.1);
+    assert_eq!(along, [limit * 0.5, 0.7]);
+}
+
+#[test]
+fn a_triangle_at_the_world_limit_is_collapsed() {
+    // Half of 2e-7 times one is the limit, 1e-7 square metres. A triangle of
+    // that area has no surface: it is degenerate, and a chart without area is
+    // no fault for it.
+    let flat = |side: f32, uvs: [[f32; 2]; 3]| {
+        let mut scene = flat_panels(&[(uvs, 0)]);
+        scene.meshes[0].positions = vec![[0.0, 0.0, 0.0], [side, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        flat_scene(&scene).expect("one triangle")
+    };
+    let chart = [[0.2, 0.1], [0.7, 0.3], [0.4, 0.9]];
+    let point = [[0.2, 0.1]; 3];
+    for side in [2e-7, 1.2e-7] {
+        assert_eq!(flat(side, chart).usable, [false]);
+        assert!(flat(side, point).zero_area.is_empty());
+    }
+    assert_eq!(flat(2.2e-7, chart).usable, [true]);
+    assert_eq!(flat(2.2e-7, point).zero_area.len(), 1);
+}
+
+#[test]
+fn a_model_density_divides_by_its_world_area_wherever_it_stands() {
+    // Two right triangles with legs 3 and 4, so 6 square metres each, away
+    // from the origin and along different axes. A collapsed third mesh covers
+    // texels but has no area to divide by.
+    let positions = [
+        [[7.0, -2.0, 5.0], [10.0, -2.0, 5.0], [7.0, 2.0, 5.0]],
+        [[-6.0, 8.0, 3.0], [-6.0, 11.0, 3.0], [-6.0, 8.0, 7.0]],
+        [[2.0, 2.0, 2.0]; 3],
+    ];
+    let uvs = [
+        [[0.05, 0.05], [0.45, 0.05], [0.05, 0.45]],
+        [[0.55, 0.05], [0.95, 0.05], [0.95, 0.45]],
+        [[0.05, 0.55], [0.45, 0.95], [0.05, 0.95]],
+    ];
+    let mut scene = flat_panels(&[(uvs[0], 0), (uvs[1], 1), (uvs[2], 2)]);
+    for (mesh, corners) in scene.meshes.iter_mut().zip(positions) {
+        mesh.positions = corners.to_vec();
+    }
+    let raster = rasterise(&scene, &small_page(32, 32, &["panel"])).expect("raster");
+    let audit = audit_size(&scene, &raster, 32, MARGIN_TEXELS);
+    assert_eq!(audit.models.len(), 3);
+    for model in &audit.models {
+        let texels = raster
+            .owners
+            .iter()
+            .filter(|owner| **owner == model.mesh)
+            .count();
+        assert!(texels > 50, "{texels}");
+        let area = if model.mesh == 2 { f64::INFINITY } else { 6.0 };
+        assert!((model.density - texels as f64 / area).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn an_island_needs_the_same_edge_in_uv_and_in_space() {
+    // The pair shares the edge B-C in both spaces. Each case moves one corner
+    // of the second triangle, in one coordinate, on one side only.
+    let uvs = [[0.1, 0.2], [0.6, 0.3], [0.3, 0.8]];
+    let positions = [[1.0, 2.0, 3.0], [4.0, 2.5, 3.5], [1.5, 6.0, 4.5]];
+    let first = uv_triangle(uvs, positions);
+    let second = uv_triangle(
+        [[0.9, 0.9], uvs[2], uvs[1]],
+        [[5.0, 7.0, 6.0], positions[2], positions[1]],
+    );
+    let joined = |second: Triangle| {
+        let labels = uv_islands(&[first, second], &[true, true]);
+        assert_eq!(labels[0], 0);
+        labels[1] == 0
+    };
+    assert!(joined(second));
+    for axis in 0..2 {
+        let mut moved = second;
+        moved.uvs[1][axis] += 0.01;
+        assert!(!joined(moved), "UV axis {axis}");
+        moved.uvs[1][axis] = second.uvs[1][axis] + 1e-6;
+        assert!(joined(moved), "a tenth of the weld on UV axis {axis}");
+    }
+    for axis in 0..3 {
+        let mut moved = second;
+        moved.positions[1][axis] += 0.01;
+        assert!(!joined(moved), "position axis {axis}");
+    }
+
+    // One corner in common, in both spaces, is not an edge.
+    let mut corner = second;
+    corner.uvs[2] = [0.95, 0.5];
+    corner.positions[2] = [9.0, 1.0, 2.0];
+    assert!(!joined(corner));
+}
+
+#[test]
+fn a_page_with_one_kind_of_fault_is_not_clean() {
+    let overlap = TriangleOverlap {
+        first: 0,
+        second: 1,
+        first_material: 0,
+        second_material: 0,
+        texels: 4,
+    };
+    let conflict = MarginConflict {
+        first_chart: 0,
+        second_chart: 1,
+        distance: 3,
+        first_triangle: 0,
+        first_material: 0,
+        second_triangle: 1,
+        second_material: 0,
+    };
+    let page = |overlaps: [usize; 2], conflicts: [usize; 2], zero_area: usize| PageAudit {
+        sizes: [0, 1]
+            .map(|index| SizeAudit {
+                size: 512 << index,
+                margin_texels: MARGIN_TEXELS,
+                charts: 2,
+                sub_texel_shares: None,
+                overlaps: vec![overlap; overlaps[index]],
+                margin_conflicts: vec![conflict; conflicts[index]],
+                models: Vec::new(),
+                worst_margin_texels: None,
+            })
+            .to_vec(),
+        zero_area: vec![
+            ZeroAreaTriangle {
+                triangle: 0,
+                material: 0,
+            };
+            zero_area
+        ],
+    };
+    assert!(page([0, 0], [0, 0], 0).is_clean());
+    assert!(!page([0, 0], [0, 0], 1).is_clean());
+    assert!(!page([0, 1], [0, 0], 0).is_clean());
+    assert!(!page([0, 0], [0, 1], 0).is_clean());
+
+    let faulty = page([2, 3], [4, 7], 0);
+    assert_eq!(faulty.chart_overlaps(), 5);
+    assert_eq!(faulty.margin_conflicts(), 11);
+}
+
+#[test]
+fn the_first_of_two_equal_worst_shares_is_kept() {
+    let share = |size, larger, gap| {
+        Some(SubTexelShares {
+            count: 1,
+            worst_uv_area: 0.25,
+            worst_uv_area_size: size,
+            worst_larger_area: larger,
+            worst_gap: gap,
+            worst_gap_size: size,
+        })
+    };
+    let size = |size, sub_texel_shares| SizeAudit {
+        size,
+        margin_texels: MARGIN_TEXELS,
+        charts: 1,
+        sub_texel_shares,
+        overlaps: Vec::new(),
+        margin_conflicts: Vec::new(),
+        models: Vec::new(),
+        worst_margin_texels: None,
+    };
+    let page = PageAudit {
+        sizes: vec![
+            size(256, share(256, 3.0, 0.5)),
+            size(512, share(512, 9.0, 0.5)),
+        ],
+        zero_area: Vec::new(),
+    };
+    let record = page.sub_texel_shares().expect("two shares");
+    assert_eq!(
+        record,
+        SubTexelShares {
+            count: 2,
+            ..share(256, 3.0, 0.5).expect("a share")
+        }
+    );
+
+    // The same rule inside one size: both pairs hold the same small triangle,
+    // with a different larger one.
+    let small = [[0.51, 0.51], [0.52, 0.51], [0.51, 0.52]];
+    let scene = flat_panels(&[
+        (small, 0),
+        ([[0.53, 0.53], [0.6, 0.53], [0.53, 0.6]], 0),
+        ([[0.53, 0.56], [0.55, 0.56], [0.53, 0.58]], 0),
+    ]);
+    let mut raster = rasterise(&scene, &small_page(8, 8, &["panel"])).expect("raster");
+    let pair = |second| TriangleOverlap {
+        first: 0,
+        second,
+        first_material: 0,
+        second_material: 0,
+        texels: 1,
+    };
+    for (order, larger) in [([1, 2], 0.0049), ([2, 1], 0.0004)] {
+        raster.overlaps = order.map(pair).to_vec();
+        let shares = audit_size(&scene, &raster, 8, MARGIN_TEXELS)
+            .sub_texel_shares
+            .expect("two sub-texel shares");
+        assert_eq!(shares.count, 2);
+        // Half the product of the legs, on a page of 64 texels.
+        assert!((shares.worst_uv_area - 0.00005 * 64.0).abs() < 1e-6);
+        assert!((shares.worst_larger_area - larger * 0.5 * 64.0).abs() < 1e-5);
+    }
+}
+
 /// A fixed sequence of pseudo-random numbers below a bound.
 fn sequence() -> impl FnMut(u32) -> u32 {
     let mut state = 0x9e37_79b9_u32;
@@ -2261,4 +2704,336 @@ fn a_collapsed_chart_takes_no_part_in_the_margin() {
     assert_eq!(audit.margin_conflicts.len(), 1);
     assert_eq!(audit.margin_conflicts[0].distance, 3);
     assert_eq!(audit.margin_conflicts[0].second_triangle, 1);
+}
+
+#[test]
+fn neighbours_are_the_touching_texels_in_page_order() {
+    let (width, height) = (5, 4);
+    for index in 0..width * height {
+        let mut visited = Vec::new();
+        for_neighbours(index, width as u32, height as u32, |cell| {
+            visited.push(cell)
+        });
+        let touching: Vec<usize> = (0..width * height)
+            .filter(|&cell| chebyshev(index, cell, width) == 1)
+            .collect();
+        assert_eq!(visited, touching, "around {index}");
+    }
+}
+
+/// A scalene triangle, its area of 0.18, and unrelated 3D corners.
+const SCALENE: [[f32; 2]; 3] = [[0.2, 0.1], [0.7, 0.3], [0.4, 0.9]];
+const SCALENE_AREA: f64 = 0.18;
+const CORNERS: [[f32; 3]; 3] = [[1.0, 2.0, 3.0], [4.0, 2.5, 3.5], [1.5, 6.0, 4.5]];
+
+/// The six orders of a triangle's corners.
+const ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [0, 2, 1],
+    [2, 1, 0],
+    [1, 0, 2],
+];
+
+#[test]
+fn an_overlap_area_has_its_known_value() {
+    let centroid = [0, 1].map(|axis| SCALENE.iter().map(|corner| corner[axis]).sum::<f32>() / 3.0);
+    // A triangle and its half turn about the centroid share two thirds of its
+    // area. A step of a share s along one edge leaves (1 - s) squared. A copy
+    // half the size about the centroid is a quarter, all inside.
+    let half_turn = SCALENE.map(|corner| [0, 1].map(|axis| 2.0 * centroid[axis] - corner[axis]));
+    let step = |share: f32| {
+        SCALENE.map(|corner| {
+            [0, 1].map(|axis| corner[axis] + share * (SCALENE[1][axis] - SCALENE[0][axis]))
+        })
+    };
+    let half = SCALENE.map(|corner| [0, 1].map(|axis| (centroid[axis] + corner[axis]) / 2.0));
+    for (other, share) in [
+        (SCALENE, 1.0),
+        (half_turn, 2.0 / 3.0),
+        (step(0.3), 0.49),
+        (step(-0.6), 0.16),
+        (step(1.1), 0.0),
+        (half, 0.25),
+    ] {
+        for first in ORDERS {
+            for second in ORDERS {
+                let first = uv_triangle(first.map(|corner| SCALENE[corner]), CORNERS);
+                let second = uv_triangle(second.map(|corner| other[corner]), CORNERS);
+                for area in [
+                    uv_overlap_area(&first, &second),
+                    uv_overlap_area(&second, &first),
+                ] {
+                    assert!(
+                        (area - SCALENE_AREA * share).abs() < 1e-7,
+                        "{area} is not {share} of the triangle"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gap_is_the_distance_from_a_corner_to_the_facing_edge() {
+    // The other triangle points one corner at a place along an edge, straight
+    // out from it, so the gap is that corner's distance from the edge.
+    let gap = 0.04;
+    for edge in 0..3 {
+        let from = SCALENE[edge].map(f64::from);
+        let to = SCALENE[(edge + 1) % 3].map(f64::from);
+        let along = [0, 1].map(|axis| (to[axis] - from[axis]) / uv_distance(from, to));
+        let outward = [along[1], -along[0]];
+        let place = |share: f64, out: f64, side: f64| {
+            [0, 1].map(|axis| {
+                (from[axis] * (1.0 - share)
+                    + to[axis] * share
+                    + out * outward[axis]
+                    + side * along[axis]) as f32
+            })
+        };
+        let pointed = [
+            place(0.35, gap, 0.0),
+            place(0.35, 0.3, 0.05),
+            place(0.35, 0.3, -0.07),
+        ];
+        for order in ORDERS {
+            let first = uv_triangle(SCALENE, CORNERS);
+            let second = uv_triangle(order.map(|corner| pointed[corner]), CORNERS);
+            for texels in [
+                uv_gap_texels(&first, &second, 70),
+                uv_gap_texels(&second, &first, 70),
+            ] {
+                assert!((texels - gap * 70.0).abs() < 1e-5, "edge {edge}: {texels}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_segment_distance_ends_at_the_corners() {
+    let (a, b) = ([0.5, 0.25], [4.5, 3.25]);
+    // The segment runs along (4, 3) / 5, so (-3, 4) / 5 is straight out.
+    for (point, distance) in [
+        ([2.5 - 1.2, 1.75 + 1.6], 2.0),
+        ([0.5 - 3.0, 0.25 - 4.0], 5.0),
+        ([4.5 + 5.0, 3.25 + 12.0], 13.0),
+    ] {
+        assert!((uv_point_segment_distance(point, a, b) - distance).abs() < 1e-12);
+        assert!((uv_point_segment_distance(point, b, a) - distance).abs() < 1e-12);
+    }
+    // A segment without length is its one point.
+    let point = [0.5 - 5.0, 0.25 + 12.0];
+    assert!((uv_point_segment_distance(point, a, a) - 13.0).abs() < 1e-12);
+    let hair = [a[0] + 1e-16, a[1]];
+    assert!((uv_point_segment_distance(point, a, hair) - 13.0).abs() < 1e-12);
+}
+
+/// The second triangle of a pair that shares the first one's edge between two
+/// corners, with its own third corner, in one of the six corner orders.
+fn edge_partner(corners: [usize; 2], order: [usize; 3]) -> Triangle {
+    let uvs = [SCALENE[corners[0]], SCALENE[corners[1]], [0.95, 0.05]];
+    let positions = [CORNERS[corners[0]], CORNERS[corners[1]], [9.0, 8.0, 7.0]];
+    uv_triangle(
+        order.map(|corner| uvs[corner]),
+        order.map(|corner| positions[corner]),
+    )
+}
+
+#[test]
+fn a_shared_edge_is_found_in_every_corner_order() {
+    let first = uv_triangle(SCALENE, CORNERS);
+    for corners in [[0, 1], [1, 2], [2, 0]] {
+        for order in ORDERS {
+            let second = edge_partner(corners, order);
+            assert!(shared_3d_edge(&first, &second));
+            assert!(!uv_only_weld(&first, &second), "one edge in both spaces");
+            assert_eq!(common_uv_vertices(&first, &second), 2);
+
+            // Lift one end of the edge: the UV edge is still shared, the 3D
+            // edge is not.
+            for end in corners {
+                let mut lifted = second;
+                for position in &mut lifted.positions {
+                    if *position == CORNERS[end] {
+                        position[2] += 1.0;
+                    }
+                }
+                assert!(!shared_3d_edge(&first, &lifted));
+                assert!(uv_only_weld(&first, &lifted));
+                assert!(uv_only_weld(&lifted, &first));
+
+                // Move the other end's UV as well: no edge is shared at all.
+                for uv in &mut lifted.uvs {
+                    if *uv == SCALENE[end] {
+                        uv[1] += 0.1;
+                    }
+                }
+                assert!(!uv_only_weld(&first, &lifted));
+                assert_eq!(common_uv_vertices(&first, &lifted), 1);
+            }
+        }
+    }
+    let same = uv_triangle(SCALENE, CORNERS);
+    assert_eq!(common_uv_vertices(&first, &same), 3);
+    let other_mesh = Triangle { group: 1, ..same };
+    assert!(shared_3d_edge(&first, &same) && !shared_3d_edge(&first, &other_mesh));
+}
+
+#[test]
+fn a_weld_forgives_rounding_in_each_coordinate_and_no_more() {
+    // The corners meet at the origin of each space, where a step is exact.
+    let first = uv_triangle(
+        [[0.0, 0.0], [0.7, 0.3], [0.4, 0.9]],
+        [[0.0, 0.0, 0.0], CORNERS[1], CORNERS[2]],
+    );
+    let second = uv_triangle(
+        [[0.0, 0.0], [0.7, 0.3], [0.95, 0.05]],
+        [[0.0, 0.0, 0.0], CORNERS[1], [9.0, 8.0, 7.0]],
+    );
+    let mut lifted = second;
+    lifted.positions[1][2] += 1.0;
+    for sign in [1.0, -1.0] {
+        for axis in 0..3 {
+            let moved = |step: f32| {
+                let mut moved = second;
+                moved.positions[0][axis] = step * sign;
+                moved
+            };
+            assert!(shared_3d_edge(&first, &moved(5e-7)));
+            assert!(!uv_only_weld(&first, &moved(5e-7)));
+            for step in [1e-6, 3e-6, 0.5] {
+                assert!(!shared_3d_edge(&first, &moved(step)), "{step} on {axis}");
+            }
+            for step in [3e-6, 0.5] {
+                assert!(uv_only_weld(&first, &moved(step)), "{step} on {axis}");
+            }
+        }
+        for axis in 0..2 {
+            let moved = |step: f32| {
+                let mut moved = lifted;
+                moved.uvs[0][axis] = step * sign;
+                moved
+            };
+            assert!(uv_only_weld(&first, &moved(5e-6)));
+            assert_eq!(common_uv_vertices(&first, &moved(5e-7)), 2);
+            for step in [3e-5, 0.5] {
+                assert!(!uv_only_weld(&first, &moved(step)), "{step} on {axis}");
+            }
+            for step in [1e-6, 3e-6, 0.5] {
+                assert_eq!(common_uv_vertices(&first, &moved(step)), 1);
+            }
+        }
+    }
+
+    // The position weld is a float64 value, and these two float32 corners are
+    // exactly that far apart. The limit itself no longer joins them.
+    let weld = 1e-6_f64;
+    let near = weld as f32;
+    let rest = (weld - f64::from(near)) as f32;
+    assert_eq!(f64::from(near) + f64::from(rest), weld);
+    for axis in 0..3 {
+        let (mut first, mut second) = (first, second);
+        first.positions[0][axis] = near;
+        second.positions[0][axis] = -rest;
+        assert!(uv_only_weld(&first, &second), "axis {axis}");
+    }
+}
+
+#[test]
+fn each_exemption_accepts_a_pair_on_its_own() {
+    // Both triangles are above one square texel on a page of 8, so a pair with
+    // no rule in its favour is a fault.
+    let far = [[5.0, 9.0, 1.0], [8.0, 9.0, 1.0], [5.0, 7.0, 2.0]];
+    let beside = [[0.75, 0.35], [0.95, 0.4], [0.8, 0.95]];
+    let first = uv_triangle(SCALENE, CORNERS);
+    let verdict = |second: &Triangle, same_island| {
+        let verdict = classify_overlap(&first, second, same_island, 8);
+        assert_eq!(verdict, classify_overlap(second, &first, same_island, 8));
+        verdict
+    };
+    let stranger = uv_triangle(beside, far);
+    assert_eq!(verdict(&stranger, false), OverlapVerdict::Fault);
+    assert_eq!(verdict(&stranger, true), OverlapVerdict::Accepted);
+    let hinged = uv_triangle(beside, [CORNERS[0], CORNERS[1], far[2]]);
+    assert_eq!(verdict(&hinged, false), OverlapVerdict::Accepted);
+    let corner = uv_triangle([SCALENE[1], beside[1], beside[2]], far);
+    assert_eq!(verdict(&corner, false), OverlapVerdict::Accepted);
+}
+
+#[test]
+fn one_square_texel_is_not_sub_texel() {
+    // Legs of an eighth and a quarter hold 1/64 of the page, one texel of 64.
+    let first = uv_triangle(SCALENE, CORNERS);
+    let far = [[5.0, 9.0, 1.0], [8.0, 9.0, 1.0], [5.0, 7.0, 2.0]];
+    let texel = uv_triangle([[0.75, 0.0], [0.875, 0.0], [0.75, 0.25]], far);
+    assert_eq!(uv_area_texels(&texel, 8), 1.0);
+    // The weld runs along the texel's long leg.
+    let weld = uv_triangle(
+        [[0.75, 0.0], [0.75, 0.25], [0.5, 0.0]],
+        [[1.0, 2.0, 3.0], [4.0, 2.0, 3.0], [1.0, 5.0, 3.0]],
+    );
+    assert!(uv_only_weld(&texel, &weld));
+    for (other, texels) in [(&first, SCALENE_AREA * 64.0), (&weld, 2.0)] {
+        assert!((uv_area_texels(other, 8) - texels).abs() < 1e-5);
+        assert_eq!(
+            classify_overlap(&texel, other, false, 8),
+            OverlapVerdict::Fault
+        );
+        assert_eq!(
+            classify_overlap(&texel, other, false, 7),
+            OverlapVerdict::SubTexelShare
+        );
+    }
+}
+
+#[test]
+fn the_closest_point_is_the_nearest_of_the_whole_triangle() {
+    // Points on a grid around the triangle, inside it and beside every edge
+    // and corner. An inside point is its own closest point.
+    for order in ORDERS {
+        let uvs = order.map(|corner| SCALENE[corner]);
+        let mut inside = 0;
+        for (x, y) in (0..11).flat_map(|x| (0..11).map(move |y| (x, y))) {
+            let point = [0.03 + 0.09 * x as f32, 0.02 + 0.1 * y as f32];
+            let weights = closest_barycentric(Vec2::from_array(point), uvs[0], uvs[1], uvs[2])
+                .expect("the triangle has area");
+            let found = [0, 1].map(|axis| {
+                (0..3)
+                    .map(|corner| f64::from(weights[corner]) * f64::from(uvs[corner][axis]))
+                    .sum::<f64>()
+            });
+            assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+            assert!(weights.iter().all(|weight| *weight >= 0.0));
+            let distance = uv_distance(found, point.map(f64::from));
+            let limit = if contains_uv(point, uvs) {
+                inside += 1;
+                0.0
+            } else {
+                sampled_outline_distance(point.map(f64::from), &uvs)
+            };
+            assert!(distance < limit + 1e-6, "{point:?}: {distance}");
+        }
+        assert!(inside > 10, "{inside}");
+    }
+}
+
+#[test]
+fn an_edge_too_short_to_divide_by_keeps_its_corners_apart() {
+    // Two corners are 9e-11 apart, so the edge between them has no usable
+    // length, but the triangle still has area. The nearer corner is the one
+    // that faces the point, whichever corner of the list it is.
+    let near = [0.0, 0.0];
+    let twin = [0.0, 9e-11];
+    let far = [-3e-10, 0.0];
+    let point = Vec2::new(1e-10, -1e-10);
+    for order in ORDERS {
+        let corners = order.map(|corner| [near, twin, far][corner]);
+        let weights =
+            closest_barycentric(point, corners[0], corners[1], corners[2]).expect("an area");
+        for (corner, weight) in order.into_iter().zip(weights) {
+            assert_eq!(weight, if corner == 0 { 1.0 } else { 0.0 }, "{order:?}");
+        }
+    }
 }

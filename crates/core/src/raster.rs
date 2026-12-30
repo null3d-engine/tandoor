@@ -8,6 +8,7 @@
 //! encoder's zero fill are not part of this step.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::RangeInclusive;
 
 use glam::{Vec2, Vec3};
 use thiserror::Error;
@@ -379,9 +380,7 @@ fn flat_scene(scene: &Scene) -> Result<FlatScene, RasterError> {
                 continue;
             }
 
-            let [a_uv, b_uv, c_uv] = flat.uvs;
-            let area = (b_uv[0] - a_uv[0]) * (c_uv[1] - a_uv[1])
-                - (c_uv[0] - a_uv[0]) * (b_uv[1] - a_uv[1]);
+            let area = uv_determinant(flat.uvs);
             let world_area = (Vec3::from_array(flat.positions[1])
                 - Vec3::from_array(flat.positions[0]))
             .cross(Vec3::from_array(flat.positions[2]) - Vec3::from_array(flat.positions[0]))
@@ -489,26 +488,8 @@ fn rasterise_inner(
         let max_u = a_uv[0].max(b_uv[0]).max(c_uv[0]);
         let min_v = a_uv[1].min(b_uv[1]).min(c_uv[1]);
         let max_v = a_uv[1].max(b_uv[1]).max(c_uv[1]);
-        // A coordinate far off the page takes the largest integer, which one
-        // more step must not wrap.
-        let first = |least: f32, side: u32| {
-            ((least * side as f32).floor() as i64)
-                .saturating_sub(1)
-                .max(0)
-        };
-        let last = |most: f32, side: u32| {
-            ((most * side as f32).ceil() as i64)
-                .saturating_add(1)
-                .min(i64::from(side) - 1)
-        };
-        let (x0, y0) = (first(min_u, width), first(min_v, height));
-        let (x1, y1) = (last(max_u, width), last(max_v, height));
-        if x0 > x1 || y0 > y1 {
-            continue;
-        }
-
-        for y in y0..=y1 {
-            for x in x0..=x1 {
+        for y in texel_range(min_v, max_v, height) {
+            for x in texel_range(min_u, max_u, width) {
                 let page_index = y as u32 * width + x as u32;
                 let byte = page_index as usize / 8;
                 let bit = 1_u8 << (page_index % 8);
@@ -523,16 +504,14 @@ fn rasterise_inner(
                 if let Some([l0, l1, l2]) = barycentric(centre, a_uv, b_uv, c_uv) {
                     let _ = l0;
                     if covered[byte] & bit != 0 {
+                        // Triangles claim in ascending order, so an earlier
+                        // one owns every covered texel here.
                         let owner = owners[page_index as usize];
-                        if owner != u32::MAX && owner != id {
-                            let owner_uvs = triangles[owner as usize].uvs;
-                            let owner_holds_centre =
-                                barycentric(centre, owner_uvs[0], owner_uvs[1], owner_uvs[2])
-                                    .is_some();
-                            if owner_holds_centre || centroid_owners[page_index as usize] {
-                                let key = if owner < id { (owner, id) } else { (id, owner) };
-                                overlap_texels.insert((key.0, key.1, page_index));
-                            }
+                        let owner_uvs = triangles[owner as usize].uvs;
+                        let owner_holds_centre =
+                            barycentric(centre, owner_uvs[0], owner_uvs[1], owner_uvs[2]).is_some();
+                        if owner_holds_centre || centroid_owners[page_index as usize] {
+                            overlap_texels.insert((owner, id, page_index));
                         }
                     } else {
                         covered[byte] |= bit;
@@ -590,19 +569,16 @@ fn rasterise_inner(
             let bit = 1_u8 << (page_index % 8);
             if covered[byte] & bit != 0 {
                 let owner = owners[page_index as usize];
-                if owner != u32::MAX && owner != id {
-                    let key = if owner < id { (owner, id) } else { (id, owner) };
-                    overlap_texels.insert((key.0, key.1, page_index));
+                if owner != id {
+                    overlap_texels.insert((owner, id, page_index));
                 }
             } else {
                 let centre = Vec2::new(
                     (x as f32 + 0.5) / width as f32,
                     (y as f32 + 0.5) / height as f32,
                 );
-                let (l1, l2) = match closest_barycentric(centre, a_uv, b_uv, c_uv) {
-                    Some([_, l1, l2]) => (l1, l2),
-                    None => (1.0 / 3.0, 1.0 / 3.0),
-                };
+                let [_, l1, l2] = closest_barycentric(centre, a_uv, b_uv, c_uv)
+                    .expect("a usable triangle has a solvable determinant");
                 covered[byte] |= bit;
                 owners[page_index as usize] = id;
                 centroid_owners[page_index as usize] = true;
@@ -635,9 +611,7 @@ fn rasterise_inner(
             continue;
         }
         let [a_uv, b_uv, c_uv] = triangle.uvs;
-        let area =
-            (b_uv[0] - a_uv[0]) * (c_uv[1] - a_uv[1]) - (c_uv[0] - a_uv[0]) * (b_uv[1] - a_uv[1]);
-        if area.abs() < UV_EPSILON {
+        if uv_determinant(triangle.uvs).abs() < UV_EPSILON {
             continue;
         }
         let id = id as u32;
@@ -645,15 +619,8 @@ fn rasterise_inner(
         let max_u = a_uv[0].max(b_uv[0]).max(c_uv[0]);
         let min_v = a_uv[1].min(b_uv[1]).min(c_uv[1]);
         let max_v = a_uv[1].max(b_uv[1]).max(c_uv[1]);
-        let x0 = ((min_u * width as f32).floor() as i64).max(0);
-        let y0 = ((min_v * height as f32).floor() as i64).max(0);
-        let x1 = ((max_u * width as f32).ceil() as i64).min(width as i64 - 1);
-        let y1 = ((max_v * height as f32).ceil() as i64).min(height as i64 - 1);
-        if x0 > x1 || y0 > y1 {
-            continue;
-        }
-        for y in y0..=y1 {
-            for x in x0..=x1 {
+        for y in texel_range(min_v, max_v, height) {
+            for x in texel_range(min_u, max_u, width) {
                 let page_index = y as u32 * width + x as u32;
                 let byte = page_index as usize / 8;
                 let bit = 1_u8 << (page_index % 8);
@@ -723,6 +690,17 @@ fn rasterise_inner(
         overlaps,
         zero_area,
     })
+}
+
+/// The texels along one page side that a chart between two coordinates can
+/// reach, with one texel to spare for float rounding. The range is empty when
+/// the chart is off the page.
+fn texel_range(least: f32, most: f32, side: u32) -> RangeInclusive<i64> {
+    // A coordinate far off the page takes the largest integer, which one more
+    // step must not wrap.
+    let first = ((least * side as f32).floor() as i64).saturating_sub(1);
+    let last = ((most * side as f32).ceil() as i64).saturating_add(1);
+    first.max(0)..=last.min(i64::from(side) - 1)
 }
 
 /// Light-map island labels for one scene, parallel to its triangle order.
@@ -1473,16 +1451,23 @@ fn margin_conflicts(
     (results, model_margins, worst)
 }
 
+/// Twice the signed area of a UV triangle, positive when its vertices turn
+/// counter-clockwise with v up. The raster skip and the barycentric solvers
+/// compare this one value with [`UV_EPSILON`].
+fn uv_determinant([a, b, c]: [[f32; 2]; 3]) -> f32 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+}
+
 /// The unclamped barycentrics of a point in the triangle, or `None` when the
 /// triangle's area is too small to define them.
 fn raw_weights(point: Vec2, a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Option<[f32; 3]> {
+    let denominator = uv_determinant([a, b, c]);
     let a = Vec2::from_array(a);
     let b = Vec2::from_array(b);
     let c = Vec2::from_array(c);
     let v0 = b - a;
     let v1 = c - a;
     let v2 = point - a;
-    let denominator = v0.x * v1.y - v1.x * v0.y;
     if denominator.abs() < UV_EPSILON {
         return None;
     }
