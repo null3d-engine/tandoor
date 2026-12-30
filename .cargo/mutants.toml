@@ -69,9 +69,6 @@ exclude_re = [
     'replace < with <= in audit_size',
     # A clip triangle with no area returns before its winding is read.
     'replace > with >= in uv_overlap_area',
-    # The inside test refuses the same triangles by the same limit; this check
-    # only saves the search over their texels.
-    'replace < with == in rasterise_inner',
 ]
 
 # The sign normalisation in the watertight test and its determinant sign differ
