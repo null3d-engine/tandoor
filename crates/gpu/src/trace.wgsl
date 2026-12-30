@@ -774,7 +774,6 @@ fn intersect_triangle_from(
     }
     let shear_x = direction[kx] / direction[kz];
     let shear_y = direction[ky] / direction[kz];
-    let scale_z = 1.0 / direction[kz];
 
     let a = triangle.p0.xyz - origin;
     let b = triangle.p1.xyz - origin;
@@ -872,15 +871,35 @@ fn bvh_node(index: u32) -> BvhNode {
     );
 }
 
-fn box_hit_from(
-    node: BvhNode,
+/// A direction component below this moves a ray by nothing that matters, so the
+/// ray runs parallel to that slab.
+const PARALLEL_DIRECTION: f32 = 1e-30;
+/// How far outside a parallel slab a ray may run and still count as inside.
+const SLAB_EPSILON: f32 = 1e-6;
+
+/// What the box test needs of one ray.
+struct SlabRay {
     origin: vec3f,
     inverse: vec3f,
-    t_max: f32,
-    t_min: f32,
-) -> bool {
-    let first = (node.min - origin) * inverse;
-    let second = (node.max - origin) * inverse;
+    slack: vec3f,
+};
+
+/// A zero direction component would divide to infinity, and a ray that runs in
+/// the face of a box would then multiply it by zero. The inverse stays finite
+/// here, and the slack keeps such a ray inside the box, as the core hierarchy
+/// does.
+fn slab_ray(origin: vec3f, direction: vec3f) -> SlabRay {
+    let parallel = abs(direction) < vec3f(PARALLEL_DIRECTION);
+    return SlabRay(
+        origin,
+        1.0 / select(direction, vec3f(PARALLEL_DIRECTION), parallel),
+        select(vec3f(0.0), vec3f(SLAB_EPSILON), parallel),
+    );
+}
+
+fn box_hit_from(node: BvhNode, ray: SlabRay, t_max: f32, t_min: f32) -> bool {
+    let first = (node.min - ray.origin - ray.slack) * ray.inverse;
+    let second = (node.max - ray.origin + ray.slack) * ray.inverse;
     let low = min(first, second);
     let high = max(first, second);
     let near = max(max(low.x, low.y), max(low.z, t_min));
@@ -900,7 +919,7 @@ fn software_trace(
     if bvh[0] == 0u {
         return miss();
     }
-    let inverse = 1.0 / direction;
+    let slabs = slab_ray(origin, direction);
     let order_base = 1u + bvh[0] * 8u;
     var best = miss();
     var best_t = t_max;
@@ -914,7 +933,7 @@ fn software_trace(
         }
         top = top - 1u;
         let node = bvh_node(stack[top]);
-        if !box_hit_from(node, origin, inverse, best_t, t_min) {
+        if !box_hit_from(node, slabs, best_t, t_min) {
             continue;
         }
         if (node.left & LEAF_FLAG) != 0u {
@@ -6449,7 +6468,7 @@ fn local_trace_mesh(
     if bvh[0] == 0u {
         return empty_local_hit();
     }
-    let inverse = 1.0 / direction;
+    let slabs = slab_ray(origin, direction);
     let order_base = 1u + bvh[0] * 8u;
     var best = empty_local_hit();
     var best_t = t_max;
@@ -6463,7 +6482,7 @@ fn local_trace_mesh(
         }
         top = top - 1u;
         let node = bvh_node(stack[top]);
-        if !box_hit_from(node, origin, inverse, best_t, t_min) {
+        if !box_hit_from(node, slabs, best_t, t_min) {
             continue;
         }
         if (node.left & LEAF_FLAG) != 0u {
@@ -6985,7 +7004,7 @@ fn gsubsurface_disk(
     var num_hits = 0u;
     var lcg_state = hash_uint3(rng.pixel ^ 0x68bc21ebu, rng.offset, rng.sample);
     if bvh[0] != 0u {
-        let inverse = 1.0 / ray_direction;
+        let slabs = slab_ray(ray_origin, ray_direction);
         let order_base = 1u + bvh[0] * 8u;
         var stack: array<u32, STACK_SIZE>;
         var top = 0u;
@@ -6997,7 +7016,7 @@ fn gsubsurface_disk(
             }
             top = top - 1u;
             let node = bvh_node(stack[top]);
-            if !box_hit_from(node, ray_origin, inverse, ray_max, 0.0) {
+            if !box_hit_from(node, slabs, ray_max, 0.0) {
                 continue;
             }
             if (node.left & LEAF_FLAG) != 0u {

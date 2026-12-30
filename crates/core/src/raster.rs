@@ -275,8 +275,7 @@ pub struct Rasterised {
 }
 
 impl Rasterised {
-    /// The number of valid texels.
-    /// The number of chart texels: a centre inside a target triangle, or a
+    /// The number of valid texels, which are the chart texels: a centre inside a target triangle, or a
     /// triangle's centroid.
     pub fn valid_texels(&self) -> u64 {
         self.covered_texels()
@@ -1328,29 +1327,12 @@ fn line_intersection(previous: [f64; 2], current: [f64; 2], a: [f64; 2], b: [f64
     [previous[0] + t * r[0], previous[1] + t * r[1]]
 }
 
-fn record_conflict(
-    conflicts: &mut BTreeMap<(u32, u32), u32>,
-    first: u32,
-    second: u32,
-    distance: u32,
-) {
-    let key = if first < second {
-        (first, second)
-    } else {
-        (second, first)
-    };
-    conflicts
-        .entry(key)
-        .and_modify(|value| *value = (*value).min(distance))
-        .or_insert(distance);
-}
-
-/// Find chart pairs closer than Tandoor's margin at this sampled size.
+/// Find every pair of charts closer than Tandoor's margin at this sampled size.
 ///
-/// The search grows one texel at a time from every chart into the gutter. A
-/// conflict's distance is the number of texel steps between the two charts. A
-/// chart that only collapsed triangles cover has no surface, so it takes no
-/// part: the search passes over it as it does over the gutter.
+/// The search grows from one chart at a time, one texel per step and over the
+/// other charts too, so a chart between two others hides neither. The distance
+/// of a pair is the step that first meets the other chart. A chart that only
+/// collapsed triangles cover has no surface, so it takes no part.
 fn margin_conflicts(
     raster: &Rasterised,
     labels: &[u32],
@@ -1358,76 +1340,74 @@ fn margin_conflicts(
     groups: &[u32],
     margin: f32,
 ) -> (Vec<MarginConflict>, BTreeMap<u32, f32>, Option<f32>) {
-    let surface = |chart: u32| representatives.get(chart as usize).copied().flatten();
-    // The chart that reached each texel, and in how many steps. A chart's own
-    // texels are zero steps away.
-    let mut nearest = labels.to_vec();
-    let mut distance: Vec<u32> = labels
-        .iter()
-        .map(|&chart| surface(chart).map_or(u32::MAX, |_| 0))
-        .collect();
-    let mut queue = VecDeque::new();
-    let mut conflicts: BTreeMap<(u32, u32), u32> = BTreeMap::new();
-    let mut grow = |cell: usize, queue: &mut VecDeque<usize>| {
-        let chart = nearest[cell];
-        let step = distance[cell] + 1;
-        if step as f32 >= margin {
-            return;
-        }
-        for_neighbours(cell, raster.width, raster.height, |neighbour| {
-            if distance[neighbour] == u32::MAX {
-                distance[neighbour] = step;
-                nearest[neighbour] = chart;
-                queue.push_back(neighbour);
-            } else if nearest[neighbour] != chart {
-                let steps = step + distance[neighbour];
-                record_conflict(&mut conflicts, chart, nearest[neighbour], steps);
-            }
-        });
-    };
-    for (index, &chart) in labels.iter().enumerate() {
-        if surface(chart).is_some() {
-            grow(index, &mut queue);
+    let mut cells: Vec<Vec<usize>> = vec![Vec::new(); representatives.len()];
+    for (cell, &chart) in labels.iter().enumerate() {
+        if let Some(cells) = cells.get_mut(chart as usize) {
+            cells.push(cell);
         }
     }
-    while let Some(cell) = queue.pop_front() {
-        grow(cell, &mut queue);
-    }
+    let mesh_of = |triangle: u32| raster.triangles[triangle as usize].mesh;
+    let group_of = |triangle: u32| groups.get(mesh_of(triangle) as usize);
 
     let mut results = Vec::new();
     let mut model_margins: BTreeMap<u32, f32> = BTreeMap::new();
     let mut worst: Option<f32> = None;
-    for ((first_chart, second_chart), distance) in conflicts {
-        let (Some(first_triangle), Some(second_triangle)) =
-            (surface(first_chart), surface(second_chart))
-        else {
-            unreachable!("only a chart with a surface grows");
-        };
-        let first = &raster.triangles[first_triangle as usize];
-        let second = &raster.triangles[second_triangle as usize];
-        // One engine mesh split by material into primitives is one chart; its
-        // own parts are not held apart by the margin.
-        let same_group = groups.get(first.mesh as usize) == groups.get(second.mesh as usize);
-        let distance_texels = distance as f32;
-        if same_group || distance_texels >= margin {
+    // The last chart whose search reached each texel.
+    let mut reached = vec![u32::MAX; labels.len()];
+    for (first_chart, mut edge) in (0_u32..).zip(cells) {
+        let Some(first_triangle) = representatives[first_chart as usize] else {
             continue;
+        };
+        for &cell in &edge {
+            reached[cell] = first_chart;
         }
-        for mesh in [first.mesh, second.mesh] {
-            model_margins
-                .entry(mesh)
-                .and_modify(|value| *value = value.min(distance_texels))
-                .or_insert(distance_texels);
+        let mut met: BTreeMap<u32, u32> = BTreeMap::new();
+        for step in (1_u32..).take_while(|&step| (step as f32) < margin) {
+            let mut next = Vec::new();
+            for &cell in &edge {
+                for_neighbours(cell, raster.width, raster.height, |neighbour| {
+                    if reached[neighbour] != first_chart {
+                        reached[neighbour] = first_chart;
+                        next.push(neighbour);
+                        // Each pair is recorded from its lower chart.
+                        let second_chart = labels[neighbour];
+                        if second_chart > first_chart && second_chart != u32::MAX {
+                            met.entry(second_chart).or_insert(step);
+                        }
+                    }
+                });
+            }
+            if next.is_empty() {
+                break;
+            }
+            edge = next;
         }
-        worst = Some(worst.map_or(distance_texels, |value| value.min(distance_texels)));
-        results.push(MarginConflict {
-            first_chart,
-            second_chart,
-            distance,
-            first_triangle,
-            first_material: first.material,
-            second_triangle,
-            second_material: second.material,
-        });
+        for (second_chart, distance) in met {
+            // One engine mesh split by material into primitives is one chart;
+            // its own parts are not held apart by the margin.
+            let Some(second_triangle) = representatives[second_chart as usize]
+                .filter(|&second| group_of(second) != group_of(first_triangle))
+            else {
+                continue;
+            };
+            let distance_texels = distance as f32;
+            for mesh in [mesh_of(first_triangle), mesh_of(second_triangle)] {
+                model_margins
+                    .entry(mesh)
+                    .and_modify(|value| *value = value.min(distance_texels))
+                    .or_insert(distance_texels);
+            }
+            worst = Some(worst.map_or(distance_texels, |value| value.min(distance_texels)));
+            results.push(MarginConflict {
+                first_chart,
+                second_chart,
+                distance,
+                first_triangle,
+                first_material: raster.triangles[first_triangle as usize].material,
+                second_triangle,
+                second_material: raster.triangles[second_triangle as usize].material,
+            });
+        }
     }
     (results, model_margins, worst)
 }

@@ -87,8 +87,6 @@ exclude_re = [
     # The comparison only puts an edge's two ends into one fixed order. The
     # reverse order, or either order of two equal ends, matches the same edges.
     'replace < with (>|<=) in uv_islands',
-    # A pair always holds two different charts.
-    'replace < with <= in record_conflict',
     # An equal gap at one size writes the value and the size already there.
     'replace < with <= in audit_size',
     # The difference of two float32 values never equals the UV weld, a float64

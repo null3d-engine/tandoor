@@ -340,7 +340,6 @@ fn intersect_triangle(ray: &Ray, triangle: &[[f32; 3]; 3]) -> Option<(f32, [f32;
     }
     let shear_x = direction[kx] / direction[kz];
     let shear_y = direction[ky] / direction[kz];
-    let scale_z = 1.0 / direction[kz];
 
     let a = subtract(triangle[0], ray.origin);
     let b = subtract(triangle[1], ray.origin);
@@ -359,7 +358,14 @@ fn intersect_triangle(ray: &Ray, triangle: &[[f32; 3]; 3]) -> Option<(f32, [f32;
     if determinant == 0.0 {
         return None;
     }
-    let t = (u * (scale_z * a[kz]) + v * (scale_z * b[kz]) + w * (scale_z * c[kz])) / determinant;
+    // The distance comes from the triangle's plane, as in Cycles, so a point on
+    // the plane gives a stable zero.
+    let normal = face_normal(triangle);
+    let denominator = dot(normal, direction);
+    if denominator == 0.0 {
+        return None;
+    }
+    let t = dot(a, normal) / denominator;
     if !(t >= ray.t_min && t <= ray.t_max) {
         return None;
     }
@@ -377,9 +383,14 @@ fn intersect_triangle(ray: &Ray, triangle: &[[f32; 3]; 3]) -> Option<(f32, [f32;
 }
 
 fn front_face(triangle: &[[f32; 3]; 3], direction: [f32; 3]) -> bool {
+    dot(face_normal(triangle), direction) < 0.0
+}
+
+/// The normal of the side that a front hit sees, as long as twice the area.
+fn face_normal(triangle: &[[f32; 3]; 3]) -> [f32; 3] {
     let first = subtract(triangle[1], triangle[0]);
     let second = subtract(triangle[2], triangle[0]);
-    dot(cross(first, second), direction) < 0.0
+    cross(first, second)
 }
 
 fn subtract(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {

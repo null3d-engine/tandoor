@@ -361,3 +361,71 @@ fn shared_edge_hit_resolves_to_one_surface() {
         "both paths hit the shared edge"
     );
 }
+
+/// Every corner of a wall of tiles lies on the edge of the boxes around it. A
+/// ray along an axis runs inside those box faces for its whole length, so it
+/// may not slip between two boxes, whichever way it goes.
+#[test]
+fn a_ray_along_an_axis_meets_a_wall_at_every_tile_corner() {
+    const TILES: usize = 5;
+    let Ok((_adapter, device, queue)) = tandoor_gpu::open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the wall of tiles: no GPU adapter is available");
+        return;
+    };
+    let bake = bake();
+    for axis in 0..3 {
+        // The wall is five metres from the origin and square to the axis.
+        let at = |column: usize, row: usize| {
+            let mut point = [5.0; 3];
+            point[(axis + 1) % 3] = 6.0 + 0.25 * column as f32;
+            point[(axis + 2) % 3] = 7.0 + 0.5 * row as f32;
+            point
+        };
+        let mut triangles = Vec::new();
+        let mut rays = Vec::new();
+        for row in 0..=TILES {
+            for column in 0..=TILES {
+                if row < TILES && column < TILES {
+                    let [a, b] = [at(column, row), at(column + 1, row)];
+                    let [c, d] = [at(column, row + 1), at(column + 1, row + 1)];
+                    triangles.extend([[a, b, c], [b, d, c]]);
+                }
+                for side in [1.0, -1.0] {
+                    let mut origin = at(column, row);
+                    origin[axis] -= side;
+                    let mut direction = [0.0; 3];
+                    direction[axis] = side;
+                    rays.push(ray(origin, direction));
+                }
+            }
+        }
+        let scene = tie_scene(triangles);
+        let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+        let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
+        let inputs = TraceInputs {
+            uploaded: None,
+            scene: &scene,
+            raster: &raster,
+            bake: &bake,
+            page_name: bake.pages[0].name.as_str(),
+            lights: &lights,
+            direction: None,
+            footprint_distance: false,
+            rows: None,
+        };
+        let hits = probe_ray_hits(&device, &queue, &inputs, true, GATHER_CULL, &rays)
+            .expect("software hits");
+        let missed: Vec<_> = rays
+            .iter()
+            .zip(&hits)
+            .filter(|(_, hit)| hit.triangle == u32::MAX || hit.triangle < 2)
+            .map(|(ray, _)| (ray.origin, ray.direction))
+            .collect();
+        assert!(
+            missed.is_empty(),
+            "axis {axis}: {} of {} rays pass the wall: {missed:?}",
+            missed.len(),
+            rays.len()
+        );
+    }
+}

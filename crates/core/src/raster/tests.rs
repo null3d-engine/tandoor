@@ -2645,12 +2645,21 @@ fn margins_match_the_distance_of_every_texel_pair() {
         let within = worst.filter(|least| *least <= 5).map(|least| least as f32);
         assert_eq!(audit.worst_margin_texels, within, "round {round}");
 
-        // A third chart between a pair can stand in for it, so the list holds
-        // the closest pair of each place and never a wrong distance.
-        assert_eq!(audit.margin_conflicts.is_empty(), within.is_none());
+        // The list holds every pair within the margin, also a pair with a third
+        // chart between the two.
+        let listed: BTreeMap<(u32, u32), usize> = audit
+            .margin_conflicts
+            .iter()
+            .map(|conflict| {
+                let key = (conflict.first_chart, conflict.second_chart);
+                (key, conflict.distance as usize)
+            })
+            .collect();
+        pairs.retain(|_, distance| *distance <= 5);
+        assert_eq!(listed, pairs, "round {round}");
+        assert_eq!(audit.margin_conflicts.len(), listed.len());
         for conflict in &audit.margin_conflicts {
             let key = (conflict.first_chart, conflict.second_chart);
-            assert_eq!(pairs.get(&key), Some(&(conflict.distance as usize)));
             for (chart, triangle, material) in [
                 (key.0, conflict.first_triangle, conflict.first_material),
                 (key.1, conflict.second_triangle, conflict.second_material),
