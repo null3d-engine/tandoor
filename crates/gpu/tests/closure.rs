@@ -116,9 +116,10 @@ fn probe_principled_sample(mode: u32) -> PrincipledSample {
             s.thin_film_thickness = 350.0;
             s.thin_film_ior = 1.8;
         }
-    } else if mode == 15u {
-        // A volume below the cutoff beside a diffuse part above it.
-        s.base = vec3f(0.6e-5, 0.0, 3.4e-5);
+    } else if mode == 15u || mode == 16u {
+        // A volume below the cutoff beside a diffuse part above it, and a layer
+        // that is below it as a whole.
+        s.base = select(vec3f(0.6e-5, 0.0, 3.4e-5), vec3f(1.2e-5, 0.0, 1.2e-5), mode == 16u);
         s.subsurface_weight = 1.0;
         s.subsurface_radius = vec3f(1.0, 0.2, 0.0);
     }
@@ -286,8 +287,12 @@ fn cpu_material(mode: u32) -> PrincipledMaterial {
                 m.thin_film_ior = 1.8;
             }
         }
-        15 => {
-            m.base_color = [0.6e-5, 0.0, 3.4e-5];
+        15 | 16 => {
+            m.base_color = if mode == 15 {
+                [0.6e-5, 0.0, 3.4e-5]
+            } else {
+                [1.2e-5, 0.0, 1.2e-5]
+            };
             m.subsurface_weight = 1.0;
             m.subsurface_radius = [1.0, 0.2, 0.0];
         }
@@ -355,6 +360,7 @@ fn the_general_closure_matches_the_cpu_stack() {
         (13, 1.0, false),
         (14, 1.0, false),
         (15, 1.0, false),
+        (16, 1.0, false),
     ] {
         let wavelength = if mode == 3 || mode == 8 { 0.65 } else { 0.0 };
         let mut params = [0.0; PARAMS];
