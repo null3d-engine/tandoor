@@ -30,6 +30,8 @@ mod math;
 mod principled;
 pub mod subsurface;
 #[cfg(test)]
+mod subsurface_tests;
+#[cfg(test)]
 mod tests;
 
 pub use fresnel::*;

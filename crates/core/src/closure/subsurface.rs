@@ -143,7 +143,9 @@ pub fn volume_channel_pdf(albedo: Color, throughput: Color) -> Color {
     let weights = mul(albedo, throughput);
     let weights: Color = std::array::from_fn(|channel| weights[channel].abs());
     let sum: f32 = weights.iter().sum();
-    if 1.0 - sum < 1.0 && sum > 0.0 {
+    // A sum too small to change one counts as zero: a division by a denormal sum
+    // could give a value that is not a number.
+    if 1.0 - sum < 1.0 {
         std::array::from_fn(|channel| weights[channel] / sum)
     } else {
         [1.0 / 3.0; 3]
