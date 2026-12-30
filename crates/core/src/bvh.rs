@@ -109,7 +109,8 @@ impl Bvh {
     /// Trace a ray to its nearest accepted triangle.
     ///
     /// The mask test matches the hardware path: a triangle is visible when one
-    /// of its mask bits is in the ray's cull mask.
+    /// of its mask bits is in the ray's cull mask. Of two triangles at exactly
+    /// one distance, the one with the lower index is the hit.
     pub fn intersect(
         &self,
         triangles: &[[[f32; 3]; 3]],
@@ -141,7 +142,10 @@ impl Bvh {
             1.0 / ray.direction[2],
         ];
         let mut best = None;
-        let mut best_t = ray.t_max;
+        // An exact distance tie takes the lowest triangle index, as the shader
+        // does, so the tree's order never shows. No index is below the first
+        // one, so a triangle exactly at the ray's end is not met.
+        let mut nearest = (ray.t_max, 0_u32);
         let mut stack = [0_u32; STACK_SIZE];
         let mut top = 0_usize;
         stack[top] = 0;
@@ -149,7 +153,7 @@ impl Bvh {
         while top > 0 {
             top -= 1;
             let node = &self.nodes[stack[top] as usize];
-            if !box_hit(node, ray, &inverse, best_t) {
+            if !box_hit(node, ray, &inverse, nearest.0) {
                 continue;
             }
             if Self::is_leaf(node) {
@@ -161,9 +165,9 @@ impl Bvh {
                     }
                     let positions = &triangles[triangle as usize];
                     if let Some((t, bary)) = intersect_triangle(ray, positions)
-                        && t < best_t
+                        && (t, triangle) < nearest
                     {
-                        best_t = t;
+                        nearest = (t, triangle);
                         best = Some(Hit {
                             triangle,
                             bary,
@@ -889,5 +893,275 @@ mod tests {
         let (nodes, order) = reference_build(&triangles);
         assert_eq!(built.nodes(), nodes.as_slice());
         assert_eq!(built.order(), order.as_slice());
+    }
+
+    /// The triangles below one child, in the order that the leaves list them.
+    fn below(bvh: &Bvh, node: u32) -> Vec<u32> {
+        let node = &bvh.nodes()[node as usize];
+        if Bvh::is_leaf(node) {
+            let first = (node.left & !LEAF_FLAG) as usize;
+            return bvh.order()[first..first + node.right as usize].to_vec();
+        }
+        [below(bvh, node.left), below(bvh, node.right)].concat()
+    }
+
+    #[test]
+    fn a_split_halves_the_triangles_along_the_longest_axis() {
+        // Sixteen triangles take shuffled places along each axis, with a
+        // different spacing for each. The root must part the lower eight places
+        // of the axis with the widest spacing from the upper eight.
+        let places = |step: usize| (0..16).map(move |index| (index * step + 3) % 16);
+        for spacing in [
+            [5.0, 1.0, 2.0],
+            [5.0, 2.0, 1.0],
+            [1.0, 5.0, 2.0],
+            [2.0, 5.0, 1.0],
+            [1.0, 2.0, 5.0],
+            [2.0, 1.0, 5.0],
+        ] {
+            let centres: Vec<[f32; 3]> = places(5)
+                .zip(places(7))
+                .zip(places(11))
+                .map(|((x, y), z)| {
+                    [
+                        x as f32 * spacing[0] - 20.0,
+                        y as f32 * spacing[1] - 9.0,
+                        z as f32 * spacing[2] + 4.0,
+                    ]
+                })
+                .collect();
+            // Offsets that sum to zero keep each centroid at its centre.
+            let triangles: Vec<[[f32; 3]; 3]> = centres
+                .iter()
+                .map(|centre| {
+                    [[0.5, -0.25, 0.0], [-0.5, 0.0, 0.25], [0.0, 0.25, -0.25]]
+                        .map(|offset| [0, 1, 2].map(|axis| centre[axis] + offset[axis]))
+                })
+                .collect();
+            let bvh = Bvh::build(&triangles);
+            let root = &bvh.nodes()[0];
+            assert!(!Bvh::is_leaf(root));
+
+            let axis = (0..3).find(|&axis| spacing[axis] == 5.0).expect("a widest");
+            let mut sorted: Vec<u32> = (0..16).collect();
+            sorted
+                .sort_by(|&a, &b| centres[a as usize][axis].total_cmp(&centres[b as usize][axis]));
+            for (child, half) in [(root.left, &sorted[..8]), (root.right, &sorted[8..])] {
+                let (mut found, mut half) = (below(&bvh, child), half.to_vec());
+                found.sort_unstable();
+                half.sort_unstable();
+                assert_eq!(found, half, "spacing {spacing:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_exact_tie_takes_the_lowest_index_and_the_ray_ends_before_its_limit() {
+        // Nine copies of one triangle fill three leaves. The shader takes the
+        // lowest index of a tie, and the hierarchy must name the same one
+        // whichever leaf it reaches first, and whichever copies the ray sees.
+        let triangles = [facing_z(); 9];
+        let bvh = Bvh::build(&triangles);
+        assert!(bvh.nodes().len() > 3);
+        let down = ray([0.1, -0.2, 1.0], [0.0, 0.0, -1.0]);
+        for lowest in 0..9 {
+            let masks: Vec<u32> = (0..9).map(|index| u32::from(index >= lowest)).collect();
+            let hit = bvh.intersect(&triangles, &masks, &down, 1).expect("a copy");
+            assert_eq!(hit.triangle, lowest);
+            assert_eq!(hit.t, 1.0);
+        }
+
+        // The end of the ray is not part of it, for the shader as well.
+        let ends_at = |t_max| {
+            let cast = Ray { t_max, ..down };
+            bvh.intersect(&triangles, &[1; 9], &cast, 1)
+        };
+        assert_eq!(ends_at(1.0), None);
+        assert!(ends_at(1.0 + f32::EPSILON).is_some());
+    }
+
+    /// Whether a line segment meets a box, from its crossing of each face.
+    fn segment_meets_box(min: [f64; 3], max: [f64; 3], from: [f64; 3], to: [f64; 3]) -> bool {
+        let inside = |point: [f64; 3], skip: usize| {
+            (0..3).all(|axis| axis == skip || (min[axis]..=max[axis]).contains(&point[axis]))
+        };
+        let crosses = |axis: usize, face: f64| {
+            let share = (face - from[axis]) / (to[axis] - from[axis]);
+            let point = [0, 1, 2].map(|other| from[other] + share * (to[other] - from[other]));
+            (0.0..=1.0).contains(&share) && inside(point, axis)
+        };
+        inside(from, 3) || (0..3).any(|axis| crosses(axis, min[axis]) || crosses(axis, max[axis]))
+    }
+
+    #[test]
+    fn a_box_is_entered_where_the_ray_crosses_a_face() {
+        let node = Node {
+            min: [1.0, 2.0, 3.0],
+            max: [2.0, 4.5, 7.0],
+            ..Node::default()
+        };
+        let mut state = 7_u32;
+        let mut next = |low: f32, high: f32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            low + (high - low) * ((state >> 16) as f32 / 65536.0)
+        };
+        let mut met = 0;
+        for _ in 0..2000 {
+            let direction = [next(-3.0, 3.0), next(-3.0, 3.0), next(-3.0, 3.0)];
+            let ray = Ray {
+                origin: [next(0.0, 3.0), next(1.0, 6.0), next(2.0, 8.0)],
+                direction,
+                t_min: next(0.0, 0.5),
+                t_max: 1e30,
+            };
+            let limit = next(0.5, 3.0);
+            let at = |t: f32| {
+                [0, 1, 2].map(|axis| {
+                    f64::from(ray.origin[axis]) + f64::from(t) * f64::from(direction[axis])
+                })
+            };
+            let expected = segment_meets_box(
+                node.min.map(f64::from),
+                node.max.map(f64::from),
+                at(ray.t_min),
+                at(limit),
+            );
+            let inverse = direction.map(|value| 1.0 / value);
+            assert_eq!(box_hit(&node, &ray, &inverse, limit), expected, "{ray:?}");
+            met += usize::from(expected);
+        }
+        assert!((200..1800).contains(&met), "{met} rays meet the box");
+    }
+
+    #[test]
+    fn a_ray_along_a_box_stays_inside_the_other_two_slabs() {
+        // One corner is at zero, where the tolerance of a millionth is exact.
+        let boxes = [
+            ([0.0, 0.0, 0.0], [2.0, 3.0, 4.0]),
+            ([-2.0, -3.0, -4.0], [0.0, 0.0, 0.0]),
+            ([1.0, 2.0, 3.0], [2.0, 4.0, 6.0]),
+        ];
+        for (min, max) in boxes {
+            let node = Node {
+                min,
+                max,
+                ..Node::default()
+            };
+            for along in 0..3 {
+                let mut direction = [0.0; 3];
+                direction[along] = 1.0;
+                let hit = |across: usize, place: f32| {
+                    let mut origin = [0, 1, 2].map(|axis| (min[axis] + max[axis]) * 0.5);
+                    origin[along] = min[along] - 1.0;
+                    origin[across] = place;
+                    let inverse = direction.map(|value: f32| 1.0 / value);
+                    box_hit(&node, &ray(origin, direction), &inverse, 1e30)
+                };
+                for across in (0..3).filter(|&axis| axis != along) {
+                    assert!(hit(across, min[across]) && hit(across, max[across]));
+                    assert!(hit(across, min[across] + 0.5) && hit(across, max[across] - 0.5));
+                    assert!(hit(across, min[across] - 1e-6) && hit(across, max[across] + 1e-6));
+                    assert!(!hit(across, min[across] - 1e-3) && !hit(across, max[across] + 1e-3));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_edge_tolerance_does_not_depend_on_the_triangle_size() {
+        // The point misses the edge by a thousandth of the triangle's size. The
+        // tolerance is a millionth of it, so the ray misses at every size.
+        for size in [1e-4_f32, 1e-2, 1.0, 1e2, 1e4] {
+            let triangle = [[0.0, 0.0, 0.0], [size, 0.0, 0.0], [0.0, size, 0.0]];
+            for (x, y) in [(-0.001, 0.4), (0.3, -0.001), (0.6, 0.401)] {
+                let cast = ray([x * size, y * size, 1.0], [0.0, 0.0, -1.0]);
+                assert_eq!(intersect_triangle(&cast, &triangle), None, "size {size}");
+            }
+            let cast = ray([0.3 * size, 0.4 * size, 1.0], [0.0, 0.0, -1.0]);
+            let (_, bary) = intersect_triangle(&cast, &triangle).expect("inside");
+            assert!((bary[0] - 0.3).abs() < 1e-5 && (bary[1] - 0.4).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_ray_on_an_edge_or_at_the_tolerance_still_hits() {
+        // The middle of each edge, in exact float32 coordinates.
+        let up = |x: f32, y: f32| ray([x, y, -1.0], [0.0, 0.0, 1.0]);
+        let triangle = [[-1.0, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 1.0, 0.0]];
+        for (x, y, bary) in [
+            (1.0, 0.0, [0.5, 0.5]),
+            (-1.0, 0.0, [0.0, 0.5]),
+            (1.0, -1.0, [0.5, 0.0]),
+        ] {
+            assert_eq!(intersect_triangle(&up(x, y), &triangle), Some((1.0, bary)));
+        }
+
+        // A weight that is below zero by exactly the tolerance is accepted, as
+        // the shader accepts it. The origin's scaled weights are one, a
+        // millionth and minus a millionth in each order; the last triangle
+        // carries the rounding of its own sum.
+        let e = BARYCENTRIC_EPSILON;
+        let (a, b, c) = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [-e, e, 0.0]);
+        let below_one = 1.0 - f32::EPSILON * 0.5;
+        let last = [
+            [1.0, 0.0, 0.0],
+            [0.0, e * below_one, 0.0],
+            [0.0, 1.0 + 8.0 * f32::EPSILON, 0.0],
+        ];
+        for (corner, triangle) in [(0, [a, b, c]), (1, [c, a, b]), (2, last)] {
+            let (_, [second, third]) =
+                intersect_triangle(&up(0.0, 0.0), &triangle).expect("the tolerance itself");
+            let weight = [1.0 - second - third, second, third][corner];
+            assert!((weight + e).abs() < 2e-7, "weight {corner} is {weight}");
+        }
+    }
+
+    #[test]
+    fn a_slanted_ray_names_the_point_it_was_aimed_at() {
+        // Each ray starts three units before a chosen point of the triangle, so
+        // its distance and weights are known. It sees the front when it runs
+        // against the normal, which glam computes from the same corners. Every
+        // case also runs with its axes turned and at a quarter of the size.
+        let triangles = [
+            [[1.0_f32, 2.0, 0.5], [4.0, 2.5, -1.0], [1.5, 5.0, 2.0]],
+            [[-2.0, 0.5, 1.0], [-1.0, 3.5, 2.0], [-2.5, 1.0, 5.0]],
+            [[0.5, -3.0, 2.0], [1.0, -2.0, 5.5], [4.0, -2.5, 1.0]],
+        ];
+        let directions = [
+            [2.0_f32, 3.0, 6.0],
+            [-3.0, 6.0, 2.0],
+            [6.0, -2.0, 3.0],
+            [2.0, -6.0, -3.0],
+        ];
+        for (triangle, direction) in triangles
+            .iter()
+            .flat_map(|triangle| directions.map(|direction| (*triangle, direction)))
+        {
+            for turn in 0..3 {
+                let turned = |mut point: [f32; 3]| {
+                    point.rotate_left(turn);
+                    glam::Vec3::from(point)
+                };
+                let direction = turned(direction) / 7.0;
+                for size in [1.0, 0.25] {
+                    let corners = triangle.map(|corner| turned(corner) * size);
+                    let [a, b, c] = corners;
+                    let normal = (b - a).cross(c - a);
+                    let point = a * 0.2 + b * 0.3 + c * 0.5;
+                    let triangle = [corners.map(<[f32; 3]>::from)];
+                    let bvh = Bvh::build(&triangle);
+                    for direction in [direction, -direction] {
+                        let cast = ray((point - direction * 3.0).into(), direction.into());
+                        let hit = bvh
+                            .intersect(&triangle, &[SHADOW_MASK], &cast, GATHER_CULL)
+                            .expect("the ray was aimed at the triangle");
+                        assert!((hit.t - 3.0).abs() < 1e-4, "{hit:?}");
+                        assert!((hit.bary[0] - 0.3).abs() < 1e-4, "{hit:?}");
+                        assert!((hit.bary[1] - 0.5).abs() < 1e-4, "{hit:?}");
+                        assert_eq!(hit.front_face, normal.dot(direction) < 0.0);
+                    }
+                }
+            }
+        }
     }
 }

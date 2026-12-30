@@ -82,6 +82,20 @@ exclude_re = [
     'delete - in Light::width_direction_problem',
     # White is one in every channel, so the value is the same.
     'replace white -> \[f32; 3\] with \[1\.0; 3\]',
+    # The two halves of the word share no bit, so OR and XOR give one word.
+    'replace \| with \^ in (Bvh::build_node|packed_bary)',
+    # The comparison only puts an edge's two ends into one fixed order. The
+    # reverse order, or either order of two equal ends, matches the same edges.
+    'replace < with (>|<=) in uv_islands',
+    # A pair always holds two different charts.
+    'replace < with <= in record_conflict',
+    # An equal gap at one size writes the value and the size already there.
+    'replace < with <= in audit_size',
+    # The difference of two float32 values never equals the UV weld, a float64
+    # constant whose 53-bit mantissa no such difference can hold.
+    'replace < with <= in uv_only_weld',
+    # A clip triangle with no area returns before its winding is read.
+    'replace > with >= in uv_overlap_area',
 ]
 
 # The sign normalisation in the watertight test and its determinant sign differ
