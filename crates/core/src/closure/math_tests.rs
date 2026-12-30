@@ -223,7 +223,7 @@ fn a_turned_normal_reflects_just_above_the_surface() {
         (0.007, 0.0063, 2e-4),
     ] {
         let level = (1.0_f32 - height * height).sqrt();
-        for turn in [0.3_f32, 2.8] {
+        for turn in [0.3_f32, 1.3, 2.8] {
             let view = direction(height, level * turn.cos(), level * turn.sin());
             for across in [2.5, -2.5] {
                 let shading = direction(0.6, across, 0.4);
