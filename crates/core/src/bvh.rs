@@ -1120,37 +1120,48 @@ mod tests {
     fn a_slanted_ray_names_the_point_it_was_aimed_at() {
         // Each ray starts three units before a chosen point of the triangle, so
         // its distance and weights are known. It sees the front when it runs
-        // against the normal, which glam computes from the same corners.
+        // against the normal, which glam computes from the same corners. Every
+        // case also runs with its axes turned and at a quarter of the size.
         let triangles = [
             [[1.0_f32, 2.0, 0.5], [4.0, 2.5, -1.0], [1.5, 5.0, 2.0]],
             [[-2.0, 0.5, 1.0], [-1.0, 3.5, 2.0], [-2.5, 1.0, 5.0]],
             [[0.5, -3.0, 2.0], [1.0, -2.0, 5.5], [4.0, -2.5, 1.0]],
         ];
         let directions = [
-            [2.0, 3.0, 6.0],
+            [2.0_f32, 3.0, 6.0],
             [-3.0, 6.0, 2.0],
             [6.0, -2.0, 3.0],
             [2.0, -6.0, -3.0],
         ];
-        let mut fronts = 0;
-        for triangle in triangles {
-            let [a, b, c] = triangle.map(glam::Vec3::from);
-            let normal = (b - a).cross(c - a);
-            let point = a * 0.2 + b * 0.3 + c * 0.5;
-            for direction in directions.map(|direction| glam::Vec3::from(direction) / 7.0) {
-                for direction in [direction, -direction] {
-                    let cast = ray((point - direction * 3.0).into(), direction.into());
-                    let hit = Bvh::build(&[triangle])
-                        .intersect(&[triangle], &[SHADOW_MASK], &cast, GATHER_CULL)
-                        .expect("the ray was aimed at the triangle");
-                    assert!((hit.t - 3.0).abs() < 1e-4, "{hit:?}");
-                    assert!((hit.bary[0] - 0.3).abs() < 1e-4, "{hit:?}");
-                    assert!((hit.bary[1] - 0.5).abs() < 1e-4, "{hit:?}");
-                    assert_eq!(hit.front_face, normal.dot(direction) < 0.0);
-                    fronts += usize::from(hit.front_face);
+        for (triangle, direction) in triangles
+            .iter()
+            .flat_map(|triangle| directions.map(|direction| (*triangle, direction)))
+        {
+            for turn in 0..3 {
+                let turned = |mut point: [f32; 3]| {
+                    point.rotate_left(turn);
+                    glam::Vec3::from(point)
+                };
+                let direction = turned(direction) / 7.0;
+                for size in [1.0, 0.25] {
+                    let corners = triangle.map(|corner| turned(corner) * size);
+                    let [a, b, c] = corners;
+                    let normal = (b - a).cross(c - a);
+                    let point = a * 0.2 + b * 0.3 + c * 0.5;
+                    let triangle = [corners.map(<[f32; 3]>::from)];
+                    let bvh = Bvh::build(&triangle);
+                    for direction in [direction, -direction] {
+                        let cast = ray((point - direction * 3.0).into(), direction.into());
+                        let hit = bvh
+                            .intersect(&triangle, &[SHADOW_MASK], &cast, GATHER_CULL)
+                            .expect("the ray was aimed at the triangle");
+                        assert!((hit.t - 3.0).abs() < 1e-4, "{hit:?}");
+                        assert!((hit.bary[0] - 0.3).abs() < 1e-4, "{hit:?}");
+                        assert!((hit.bary[1] - 0.5).abs() < 1e-4, "{hit:?}");
+                        assert_eq!(hit.front_face, normal.dot(direction) < 0.0);
+                    }
                 }
             }
         }
-        assert_eq!(fronts, 12, "each line meets one front and one back");
     }
 }
