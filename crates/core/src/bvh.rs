@@ -1369,6 +1369,17 @@ mod tests {
     }
 
     #[test]
+    fn the_rounding_of_a_distance_follows_the_terms_of_its_sum() {
+        // The normal is (2, 2, 2). The offset (2, -4, 4) has terms 4, -8 and 8,
+        // and the ray crosses the plane with 8.
+        let triangle = [[3.0, -3.0, 7.0], [5.0, -5.0, 7.0], [4.0, -3.0, 6.0]];
+        for step in [4.0, -4.0] {
+            let cast = ray([1.0, 1.0, 3.0], [0.0, 0.0, step]);
+            assert_eq!(distance_rounding(&cast, &triangle), 2.5 * SLAB_ROUNDING);
+        }
+    }
+
+    #[test]
     fn a_tilted_surface_keeps_its_first_and_nearest_triangle() {
         // On a tilted plane the terms of a distance cancel, so it rounds by far
         // more than the distance to a box. These rays meet edges of the roof.
