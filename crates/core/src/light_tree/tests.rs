@@ -1170,6 +1170,46 @@ fn a_grid_of_spheres_splits_by_the_boxes_of_cycles() {
     assert_eq!(topology(&tree, left), "((0,2 1,3) (4 5))");
 }
 
+/// Every node holds the whole of its lamps, at each level and also where a scene
+/// has no sun or nothing but suns.
+#[test]
+fn every_node_holds_the_whole_of_its_lamps() {
+    fn held(tree: &LightTree, index: usize) -> Bounds {
+        let mut bounds = Bounds::EMPTY;
+        match tree.nodes[index].kind {
+            TreeNodeKind::Inner { left, right } => {
+                bounds.grow(&held(tree, left));
+                bounds.grow(&held(tree, right));
+            }
+            TreeNodeKind::Leaf { first, count } | TreeNodeKind::Distant { first, count } => {
+                for emitter in &tree.emitters[first..first + count] {
+                    // Only the spheres have a place in this rig.
+                    if emitter.centroid != [0.0; 3] {
+                        let sphere = Bounds::holding(emitter.centroid, [0.05; 3]);
+                        assert_eq!(emitter.bbox, sphere);
+                        for axis in 0..3 {
+                            bounds.min[axis] = bounds.min[axis].min(sphere.min[axis]);
+                            bounds.max[axis] = bounds.max[axis].max(sphere.max[axis]);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(tree.nodes[index].measure.bbox, bounds, "node {index}");
+        bounds
+    }
+    let spheres: Vec<_> = (0..20_u8)
+        .map(|index| LightRecord {
+            position: [0.3, 1.7, -0.9].map(|step| step * f32::from(index + 1)),
+            ..sphere_light(0.05)
+        })
+        .collect();
+    let suns = vec![sun_light([0.0, 1.0, 0.0], 3.0)];
+    for lights in [spheres.clone(), [spheres, suns.clone()].concat(), suns] {
+        held(&LightTree::build(&lights), 0);
+    }
+}
+
 /// Emitters at the given coordinates along z, numbered in order.
 fn emitters_along_z(coordinates: impl Iterator<Item = f32>) -> Vec<BuildEmitter> {
     coordinates

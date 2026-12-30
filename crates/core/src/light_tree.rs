@@ -81,10 +81,12 @@ impl Bounds {
         }
     }
 
-    /// Grow the box to include another box.
+    /// Grow the box to include another box. An empty one adds nothing.
     pub fn grow(&mut self, other: &Self) {
-        self.grow_point(other.min);
-        self.grow_point(other.max);
+        for axis in 0..3 {
+            self.min[axis] = self.min[axis].min(other.min[axis]);
+            self.max[axis] = self.max[axis].max(other.max[axis]);
+        }
     }
 
     /// The box's edge lengths.
