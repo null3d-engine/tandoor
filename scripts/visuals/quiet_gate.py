@@ -100,12 +100,11 @@ SYSTEM_SCAN_COMMANDS = frozenset(
 )
 
 # Binaries whose work is a timing run or a test of the baker, whatever their
-# CPU share. A matching process always fails the gate.
+# CPU share. A matching process always fails the gate. Cargo ends the name of
+# each test binary with a hash of 16 digits.
 HEAVY_PROCESS_PATTERN = re.compile(
     r"^(?:tandoor.*|Blender|blender|cargo|clippy|clippy-driver|rustc|"
-    r"estimator-|hit_parity-|tie_determinism-|closed_box-|closure-|lobe-|"
-    r"light_importance-|light_paths-|walks-|"
-    r"sampler-|subsurface-|textures-|shader-build)$"
+    r"shader-build|\w+-[0-9a-f]{16})$"
 )
 
 SCRIPT_NAMES = frozenset({"node", "bun"})
@@ -610,6 +609,8 @@ def self_test() -> None:
             "501 23 1 22.0 /usr/bin/find /home/tester/project",
             "501 24 1 0.0 /Applications/Blender.app/Contents/MacOS/Blender --background",
             "0 25 1 9.0 /usr/sbin/bluetoothd",
+            "501 26 1 0.0 target/debug/deps/hit_parity-0123456789abcdef --exact",
+            "501 27 1 0.0 /usr/bin/hit_parity-viewer",
         ]
     )
     scan = parse_process_scan(ps_text)
@@ -620,6 +621,8 @@ def self_test() -> None:
     assert "Google" in heavy_names or "Google Chrome" in heavy_names, heavy_names
     assert "find" in heavy_names, heavy_names
     assert "bash" not in heavy_names, heavy_names
+    assert "hit_parity-0123456789abcdef" in heavy_names, heavy_names
+    assert "hit_parity-viewer" not in heavy_names, heavy_names
     node_entries = [e for e in scan["heavy"] if e["name"] == "node"]
     assert len(node_entries) == 1 and node_entries[0]["cpu"] == 12.5, node_entries
     system_names = [entry["name"] for entry in scan["systemBusy"]]
