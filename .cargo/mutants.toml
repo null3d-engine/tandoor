@@ -77,6 +77,12 @@ exclude_re = [
     'replace < with <= in uv_only_weld',
     # A clip triangle with no area returns before its winding is read.
     'replace > with >= in uv_overlap_area',
+    # A light and a view at right angles give zero, and zero divided by the
+    # positive cosine is the same zero.
+    'replace > with >= in oren_nayar_intensity',
+    # Every entry of the energy tables is above 0.01, and so is every blend of
+    # them: the energy is never zero.
+    'replace > with >= in MicrofacetBsdf::preserve_energy_terms',
 ]
 
 # The sign tests of the watertight test stay as reported survivors. Every one of
