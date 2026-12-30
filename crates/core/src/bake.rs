@@ -232,7 +232,7 @@ pub struct Light {
     /// True when the light casts shadows.
     #[serde(default = "truth")]
     pub cast_shadows: bool,
-    /// An area light's width and height in metres.
+    /// An area light's width and height, in scene units.
     #[serde(default)]
     pub area: Option<[f32; 2]>,
     /// The direction of an area light's width side, in the scene's frame. Only
@@ -1173,13 +1173,14 @@ impl BakeDescription {
                 ));
             }
             if let Some(area) = light.area
-                && !area
-                    .iter()
-                    .all(|side| side.is_finite() && *side >= SHORTEST_LENGTH)
+                && !area.iter().all(|side| {
+                    let metres = side * self.scene.unit_scale;
+                    metres.is_finite() && metres >= SHORTEST_LENGTH
+                })
             {
                 problems.push(format!(
                     "light {} has an invalid area {area:?}; each side needs at least \
-                     {SHORTEST_LENGTH:e} m",
+                     {SHORTEST_LENGTH:e} m after scene.unitScale",
                     light.name
                 ));
             }
@@ -1831,9 +1832,18 @@ mod tests {
             let error = value.validate().expect_err("an invalid side");
             assert!(error.to_string().contains("invalid area"), "{error}");
         }
-        value.lights[0].area = Some([1.0, 1e-12]);
-        let accepted = value.validate();
-        assert!(!format!("{accepted:?}").contains("invalid area"));
+        // The limit is in metres, which the scale of the scene gives.
+        for (scale, side, valid) in [
+            (1.0, 1e-12, true),
+            (1e-3, 5e-10, false),
+            (1e-3, 2e-9, true),
+            (1e3, 5e-13, true),
+        ] {
+            value.scene.unit_scale = scale;
+            value.lights[0].area = Some([side, 1.0]);
+            let refused = format!("{:?}", value.validate()).contains("invalid area");
+            assert_eq!(refused, !valid, "a side of {side} at {scale}");
+        }
     }
 
     #[test]

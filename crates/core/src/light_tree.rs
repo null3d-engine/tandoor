@@ -10,8 +10,8 @@ use std::cmp::Ordering;
 
 use crate::bake::LightKind;
 use crate::light::{
-    Extent, LightRecord, PI, SHORTEST_LENGTH, add, dot, length, length_squared, normalize_or,
-    orthonormals, scale, spot_attenuation, subtract,
+    LightRecord, PI, SHORTEST_LENGTH, add, dot, length, length_squared, normalize_or, orthonormals,
+    scale, spot_attenuation, subtract,
 };
 
 /// The most emitters one leaf node holds, as Cycles passes to its builder.
@@ -35,6 +35,39 @@ impl Bounds {
         min: [f32::MAX; 3],
         max: [-f32::MAX; 3],
     };
+
+    /// The box of a lamp that reaches `half` to both sides of its centre.
+    ///
+    /// Each side rounds outwards, so a lamp smaller than the spacing of f32 at
+    /// its place still has a size.
+    fn around(centre: [f32; 3], half: [f32; 3]) -> Self {
+        let mut bounds = Self {
+            min: subtract(centre, half),
+            max: add(centre, half),
+        };
+        // The difference of two f32 values is exact in f64.
+        let reach = |from: f32, to: f32| f64::from(to) - f64::from(from);
+        for axis in 0..3 {
+            if reach(bounds.min[axis], centre[axis]) < f64::from(half[axis]) {
+                bounds.min[axis] = bounds.min[axis].next_down();
+            }
+            if reach(centre[axis], bounds.max[axis]) < f64::from(half[axis]) {
+                bounds.max[axis] = bounds.max[axis].next_up();
+            }
+        }
+        bounds
+    }
+
+    /// The box's middle, and how far the box reaches from it on each axis.
+    ///
+    /// The middle can round to a corner, so the reach is the larger one of the
+    /// two sides.
+    fn middle_and_reach(&self) -> ([f32; 3], [f32; 3]) {
+        let middle = scale(add(self.min, self.max), 0.5);
+        let (below, above) = (subtract(middle, self.min), subtract(self.max, middle));
+        let reach = |axis: usize| below[axis].max(above[axis]);
+        (middle, std::array::from_fn(reach))
+    }
 
     /// Grow the box to include one point.
     pub fn grow_point(&mut self, point: [f32; 3]) {
@@ -737,12 +770,10 @@ impl LightTree {
                     1.0_f32,
                 )
             } else {
-                let centroid = scale(add(bbox.min, bbox.max), 0.5);
-                let bbox_extent = subtract(bbox.max, centroid);
+                let (centroid, reach) = bbox.middle_and_reach();
                 let absolute = |value: [f32; 3]| [value[0].abs(), value[1].abs(), value[2].abs()];
                 let visible = has_transmission
-                    || (dot(normal, subtract(centroid, point))
-                        + dot(absolute(normal), absolute(bbox_extent))
+                    || (dot(normal, subtract(centroid, point)) + dot(absolute(normal), reach)
                         > 0.0);
                 if !visible {
                     return (0.0, 0.0);
@@ -750,13 +781,13 @@ impl LightTree {
                 let offset = subtract(centroid, point);
                 let (direction, mut distance) = normalize_len(offset);
                 let distance_sq = length_squared(offset);
-                let radius_sq = length_squared(subtract(bbox.max, centroid));
+                let radius_sq = length_squared(reach);
                 let cos_theta_u = if distance_sq <= radius_sq {
                     -1.0
                 } else {
                     (1.0 - radius_sq / distance_sq).max(0.0).sqrt()
                 };
-                let half_diagonal = length(subtract(centroid, bbox.max));
+                let half_diagonal = length(reach);
                 if distance + half_diagonal < SHORTEST_LENGTH {
                     // Every lamp is a point at the shading point itself, where
                     // it gives no light.
@@ -1106,29 +1137,15 @@ fn build_emitter(light_index: usize, light: &LightRecord) -> Option<BuildEmitter
         LightKind::Area => (0.0, std::f32::consts::FRAC_PI_2),
         LightKind::Sun => (0.0, 0.0),
     };
-    let mut bbox = Bounds::EMPTY;
-    match light.kind {
-        LightKind::Point | LightKind::Spot => {
-            let radius = light.radius.max(0.0);
-            bbox.grow_point(add(centroid, [-radius; 3]));
-            bbox.grow_point(add(centroid, [radius; 3]));
-        }
+    let bbox = match light.kind {
+        LightKind::Point | LightKind::Spot => Bounds::around(centroid, [light.radius.max(0.0); 3]),
         LightKind::Area => {
             let (width, height) = light.area_sides();
-            for (su, sv) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
-                let corner = add(centroid, add(scale(width, su), scale(height, sv)));
-                bbox.grow_point(corner);
-            }
+            let half = |axis: usize| 0.5 * (width[axis].abs() + height[axis].abs());
+            Bounds::around(centroid, std::array::from_fn(half))
         }
-        LightKind::Sun => {}
-    }
-    let middle = scale(add(bbox.min, bbox.max), 0.5);
-    if light.extent != Extent::Delta && length(subtract(bbox.max, middle)) < SHORTEST_LENGTH {
-        // The lamp is smaller than the spacing of f32 at its place. It still
-        // has a size, so its box must have one.
-        bbox.min = middle.map(f32::next_down);
-        bbox.max = middle.map(f32::next_up);
-    }
+        LightKind::Sun => Bounds::EMPTY,
+    };
     Some(BuildEmitter {
         light_index,
         centroid,

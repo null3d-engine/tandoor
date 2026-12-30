@@ -1723,60 +1723,94 @@ fn a_lamp_at_the_point_itself_does_not_hide_the_others() {
 
 #[test]
 fn a_cluster_of_tiny_lamps_keeps_the_weight_of_its_light() {
-    let up = [0.0, 1.0, 0.0];
-    let sphere = |position: [f32; 3], radius: f32| LightRecord {
+    let sphere = |position: [f32; 3]| LightRecord {
         position,
-        ..sphere_light(radius)
+        ..sphere_light(5.9e-8)
     };
+    let up = [0.0, 1.0, 0.0];
     let panel = |position: [f32; 3]| area_light(position, up, [6e-8, 6e-8], 40.0);
     let point = |position: [f32; 3]| point_light(position, 40.0, [1.0; 3]);
-    // The first place has more room between two f32 values than the lamps have
-    // size, and one coordinate where that room is not the same on both sides.
-    let place = [23.28, -2.0, 28.9];
-    let below = [23.28, -2.1, 28.9];
-    let far = [24.0, 0.0, 28.0];
-    for (label, at, lamps) in [
+    // Two f32 values have more room between them here than the lamps have size:
+    // on every axis, and on all but one.
+    let lost = [23.28, -2.0, 28.9];
+    let flat = [23.28, 0.0, 28.9];
+    let far = [24.0, 0.5, 28.0];
+    let side = [0.8, 0.6, 0.0];
+    let left = [-1.0, 0.0, 0.0];
+    let down = [0.0, -1.0, 0.0];
+    for (label, at, normal, lamps) in [
         (
             "spheres",
-            place,
-            [sphere(place, 5.9e-8), sphere(place, 5.9e-8), point(far)],
+            lost,
+            up,
+            [sphere(lost), sphere(lost), point(far)],
         ),
         (
             "panels",
             [23.28, -1.9, 28.9],
-            [panel(place), panel(place), point(far)],
+            down,
+            [panel(lost), panel(lost), point(far)],
         ),
         (
-            "spheres above",
-            below,
-            [sphere(place, 5.9e-8), sphere(place, 5.9e-8), point(far)],
+            "flat spheres",
+            [23.28, 7e-8, 28.9],
+            side,
+            [sphere(flat), sphere(flat), point(far)],
         ),
         (
             "points",
             [0.0; 3],
+            up,
+            [point([0.0; 3]), point([0.0, 1.5e-12, 0.0]), point([1.0; 3])],
+        ),
+        // The middle of the two rounds to the lamp at the shading point.
+        (
+            "neighbours",
+            [3.0, 0.0, 0.0],
+            left,
             [
-                point([0.0; 3]),
-                point([0.0, 1.5e-12, 0.0]),
-                point([1.0, 1.0, 0.0]),
+                point([3.0, 0.0, 0.0]),
+                point([2.999_999_8, 0.0, 0.0]),
+                point([2.0, 1.0, 0.0]),
             ],
         ),
     ] {
         let tree = LightTree::build(&lamps);
+        let mut lit = 0;
         for (index, lamp) in lamps.iter().enumerate() {
-            let light = lamp.sample(at, up, 0.3, 0.4, false).map_or(0.0, |sample| {
-                lamp.sampled_contribution_over_pi(at, up, &sample)[0]
+            let given = [0.1, 0.4, 0.7, 0.95].into_iter().any(|random| {
+                lamp.sample(at, normal, random, 0.4, false)
+                    .is_some_and(|sample| {
+                        lamp.sampled_contribution_over_pi(at, normal, &sample)[0] > 0.0
+                    })
             });
-            let share = tree.pdf_for_light(&lamps, at, up, false, index);
-            assert!(
-                share > 0.0 || light == 0.0,
-                "{label}: {index} gives {light}"
-            );
+            lit += usize::from(given);
+            let share = tree.pdf_for_light(&lamps, at, normal, false, index);
+            assert!(share > 0.0 || !given, "{label}: lamp {index}");
         }
+        assert!(lit >= 2, "{label}: {lit} lamps give light");
     }
-    for lamp in [sphere(place, 5.9e-8), panel(place)] {
-        let bbox = LightTree::build(&[lamp]).emitters[0].bbox;
-        for (axis, at) in place.into_iter().enumerate() {
-            assert!(bbox.min[axis] < at && at < bbox.max[axis], "{bbox:?}");
+}
+
+/// A box that rounding makes smaller than its lamp could hide a part of it.
+#[test]
+fn the_box_of_a_lamp_holds_all_of_the_lamp() {
+    let places = [-23.28, -2.0, -1e-9, 0.0, 0.3, 4.0, 1e4];
+    let sizes = [0.0, 1e-12, 5.9e-8, 0.1, 3.0];
+    for place in places {
+        for half in sizes {
+            let bounds = Bounds::around([place; 3], [half, 0.0, half]);
+            for (axis, half) in [half, 0.0, half].into_iter().enumerate() {
+                let room = f64::from(place.abs() + half) * f64::from(f32::EPSILON);
+                for gap in [
+                    f64::from(place) - f64::from(bounds.min[axis]),
+                    f64::from(bounds.max[axis]) - f64::from(place),
+                ] {
+                    let beyond = gap - f64::from(half);
+                    let limit = if half == 0.0 { 0.0 } else { room };
+                    assert!((0.0..=limit).contains(&beyond), "{half} at {place}: {gap}");
+                }
+            }
         }
     }
 }

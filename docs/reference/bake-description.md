@@ -166,7 +166,7 @@ world. A page placement is validated before the device is opened.
 - The light-map UV set is 0 or 1.
 - A spot needs `target`, `spotSizeDeg` and `spotBlend`; its size is above 0 and
   at most 180 degrees, and its blend lies from 0 to 1.
-- An area light needs an `area`, with both sides above 0. Its `widthDirection`,
+- An area light needs an `area`, with both sides at least 1e-12 m after `scene.unitScale`. Its `widthDirection`,
   when present, is finite, has a length and does not run along `direction`. No
   other kind of light takes one.
 - A light's colour components are at least 0, and its position, target and

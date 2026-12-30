@@ -201,12 +201,15 @@ fn the_shader_weighs_and_samples_every_lamp_as_the_core_does() {
     assert!(at_the_lamp(true) && at_the_lamp(false));
 }
 
-/// Each case is one leaf of the light tree, seen from the origin.
+/// Each case is one leaf of the light tree, seen from a point on the y axis.
 const CLUSTER_PROBE: &str = r#"
+@group(0) @binding(50) var<storage, read> probe_heights: array<f32>;
+
 @compute @workgroup_size(1)
 fn probe_cluster(@builtin(global_invocation_id) id: vec3u) {
     let node = light_tree_nodes[id.x];
-    let bounds = light_tree_node_importance(node, vec3f(0.0), vec3f(0.0, 1.0, 0.0), false);
+    let point = vec3f(0.0, probe_heights[id.x], 0.0);
+    let bounds = light_tree_node_importance(node, point, vec3f(0.0, 1.0, 0.0), true);
     out[id.x] = vec4f(bounds, 0.0, 0.0);
 }
 "#;
@@ -214,22 +217,24 @@ fn probe_cluster(@builtin(global_invocation_id) id: vec3u) {
 /// A cluster of lamps has no weight only when all its lamps are at the point.
 #[test]
 fn the_shader_drops_only_a_cluster_at_the_point_itself() {
-    let Some(probe) = Probe::open(CLUSTER_PROBE, "probe_cluster", &[13]) else {
+    let Some(probe) = Probe::open(CLUSTER_PROBE, "probe_cluster", &[13, 50]) else {
         return;
     };
-    // The lowest and the highest lamp of each cluster on the y axis.
-    let clusters: [([f32; 2], bool); 7] = [
-        ([0.0, 0.0], false),
-        ([0.0, 1.5e-12], true),
-        ([-9e-13, 9e-13], false),
-        ([-1.1e-12, 1.1e-12], true),
-        ([1e-9, 1e-9], true),
-        ([-1e-6, 1e-6], true),
-        ([1.0, 2.0], true),
+    // The shading point, and the lowest and the highest lamp of each cluster on
+    // the y axis. The middle of 2.9999998 and 3 rounds to 3.
+    let clusters: [([f32; 3], bool); 8] = [
+        ([0.0, 0.0, 0.0], false),
+        ([0.0, 0.0, 1.5e-12], true),
+        ([3.0, 2.999_999_8, 3.0], true),
+        ([0.0, -9e-13, 9e-13], false),
+        ([0.0, -1.1e-12, 1.1e-12], true),
+        ([0.0, 1e-9, 1e-9], true),
+        ([0.0, -1e-6, 1e-6], true),
+        ([0.0, 1.0, 2.0], true),
     ];
     let half_turn = std::f32::consts::FRAC_PI_2;
     let leaf = f32::from_bits(1);
-    let nodes = clusters.map(|([low, high], _)| {
+    let nodes = clusters.map(|([_, low, high], _)| {
         [
             [0.0, low, 0.0, 10.0],
             [0.0, high, 0.0, 2.0 * half_turn],
@@ -237,7 +242,8 @@ fn the_shader_drops_only_a_cluster_at_the_point_itself() {
             [leaf, 0.0, leaf, 0.0],
         ]
     });
-    let inputs: [Input; 1] = [(13, cast_slice(&nodes))];
+    let heights = clusters.map(|([height, ..], _)| height);
+    let inputs: [Input; 2] = [(13, cast_slice(&nodes)), (50, cast_slice(&heights))];
     let found: Vec<[f32; 4]> = probe.run(&inputs, clusters.len());
     for ((cluster, has_weight), [upper, lower, ..]) in clusters.iter().zip(found) {
         assert_eq!(upper > 0.0, *has_weight, "{cluster:?}: {upper}");

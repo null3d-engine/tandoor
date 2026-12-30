@@ -1327,24 +1327,24 @@ fn light_tree_node_importance(
         let bbox_min = node.bbox_min.xyz;
         let bbox_max = node.bbox_max.xyz;
         let centroid = 0.5 * (bbox_min + bbox_max);
-        let extent = bbox_max - centroid;
+        // The centroid can round to a corner, so the reach is the larger side.
+        let reach = max(bbox_max - centroid, centroid - bbox_min);
         let visible = has_transmission
-            || (dot(normal, centroid - point) + dot(abs(normal), abs(extent)) > 0.0);
+            || (dot(normal, centroid - point) + dot(abs(normal), reach) > 0.0);
         if !visible {
             return vec2f(0.0);
         }
         let offset = centroid - point;
         let unit = unit_len(offset);
         let distance_sq = dot(offset, offset);
-        let radius = bbox_max - centroid;
-        let radius_sq = dot(radius, radius);
+        let radius_sq = dot(reach, reach);
         point_to_centroid = unit.direction;
         cos_theta_u = select(
             sqrt(max(0.0, 1.0 - radius_sq / max(distance_sq, 1e-30))),
             -1.0,
             distance_sq <= radius_sq,
         );
-        let half_diagonal = length(centroid - bbox_max);
+        let half_diagonal = length(reach);
         if unit.distance + half_diagonal < SHORTEST_LENGTH {
             // Every lamp is a point at the shading point itself, where it gives
             // no light.

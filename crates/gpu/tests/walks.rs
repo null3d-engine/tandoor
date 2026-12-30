@@ -43,6 +43,16 @@ fn probe_walks(@builtin(global_invocation_id) id: vec3u) {
 }
 "#;
 
+/// How far beyond a hit at 0.5625 a walk searches, for one ray and triangle.
+const ROUNDING_PROBE: &str = r#"
+@compute @workgroup_size(1)
+fn probe_rounding(@builtin(global_invocation_id) id: vec3u) {
+    let direction = vec3f(2.0, 2.0, 3.5) * (1.0 - 2.0 * f32(id.x));
+    let rounding = distance_rounding(vec3f(1.0, 1.0, 3.0), direction, triangles[0], 0.5625);
+    out[id.x] = vec4f(rounding / SLAB_ROUNDING, 0.0, 0.0, 0.0);
+}
+"#;
+
 /// A triangle as the shader reads it.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -51,6 +61,16 @@ struct ShaderTriangle {
     normals_and_uvs: [[f32; 4]; 6],
     /// Material, mesh, shadow mask and a spare word.
     info: [u32; 4],
+}
+
+impl ShaderTriangle {
+    fn new(corners: &[[f32; 3]; 3]) -> Self {
+        Self {
+            corners: corners.map(|[x, y, z]| [x, y, z, 0.0]),
+            normals_and_uvs: [[0.0; 4]; 6],
+            info: [0, MESH, 0xFF, 0],
+        }
+    }
 }
 
 /// A large square and 256 small ones that cover a part of it, on a plane with
@@ -105,14 +125,7 @@ fn both_walks_find_the_first_of_the_nearest_triangles() {
         let mut hierarchy = vec![bvh.nodes().len() as u32];
         hierarchy.extend_from_slice(cast_slice(bvh.nodes()));
         hierarchy.extend_from_slice(bvh.order());
-        let records: Vec<ShaderTriangle> = triangles
-            .iter()
-            .map(|corners| ShaderTriangle {
-                corners: corners.map(|[x, y, z]| [x, y, z, 0.0]),
-                normals_and_uvs: [[0.0; 4]; 6],
-                info: [0, MESH, 0xFF, 0],
-            })
-            .collect();
+        let records: Vec<_> = triangles.iter().map(ShaderTriangle::new).collect();
         let inputs: [Input; 3] = [
             (1, cast_slice(&records)),
             (7, cast_slice(&hierarchy)),
@@ -125,5 +138,19 @@ fn both_walks_find_the_first_of_the_nearest_triangles() {
             assert_eq!(whole, first, "the whole scene, slope {slope:?}: {ray:?}");
             assert_eq!(mesh, first, "one mesh, slope {slope:?}: {ray:?}");
         }
+    }
+}
+
+/// The ray and the triangle are those of the core's test
+/// `the_rounding_of_a_distance_follows_the_terms_of_its_sum`.
+#[test]
+fn a_walk_searches_as_far_beyond_a_hit_as_the_core_does() {
+    let Some(probe) = Probe::open(ROUNDING_PROBE, "probe_rounding", &[1]) else {
+        return;
+    };
+    let triangle = ShaderTriangle::new(&[[3.0, -3.0, 7.0], [5.0, -5.0, 8.0], [4.0, 0.0, 6.0]]);
+    let found: Vec<[f32; 4]> = probe.run(&[(1, cast_slice(&[triangle]))], 2);
+    for [rounding, ..] in found {
+        assert!((rounding - 78.75 / 32.0).abs() < 1e-5, "{rounding}");
     }
 }

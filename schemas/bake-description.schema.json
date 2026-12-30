@@ -287,6 +287,7 @@
 				},
 				"area": {
 					"type": "array",
+					"description": "An area light's width and height in scene units, each at least 1e-12 m after scene.unitScale.",
 					"items": {
 						"type": "number",
 						"exclusiveMinimum": 0

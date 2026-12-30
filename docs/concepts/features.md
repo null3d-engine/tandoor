@@ -261,7 +261,7 @@ Common fields:
 | `spotBlend` | required for spot | Blend from 0 (hard edge) to 1 (soft edge). The inner half-angle is the outer half-angle times one minus the blend. |
 | `range` | none | Range cut-off in metres, above zero. Radiance tracing ignores it, as Cycles does; the direction pass applies it when `rangeCut` is true. |
 | `castShadows` | `true` | False removes shadow rays for this light; the light contributes in full. |
-| `area` | required for area | Width and height in metres, each at least 1e-12. |
+| `area` | required for area | Width and height in scene units, each at least 1e-12 m after `scene.unitScale`. |
 | `position` | required for point, spot, area | World position in scene units. |
 | `target` | required for spot | World aim point in scene units. |
 | `direction` | required for sun | Sun travel direction in the scene frame. For an area light it is the emitting normal and defaults to down (`[0, -1, 0]`). |
