@@ -276,11 +276,13 @@ impl TextureImage {
             let next_width = width.div_ceil(2);
             let next_height = height.div_ceil(2);
             let mut rgba = vec![0_u8; (next_width * next_height * 4) as usize];
+            // Halving rounds up, so the first of two source texels always exists
+            // and only the second can fall past an odd side.
             for y in 0..next_height {
-                let y0 = (2 * y).min(height - 1);
+                let y0 = 2 * y;
                 let y1 = (2 * y + 1).min(height - 1);
                 for x in 0..next_width {
-                    let x0 = (2 * x).min(width - 1);
+                    let x0 = 2 * x;
                     let x1 = (2 * x + 1).min(width - 1);
                     let out = ((y * next_width + x) * 4) as usize;
                     for channel in 0..4 {
