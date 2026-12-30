@@ -218,8 +218,9 @@ fn the_shader_drops_only_a_cluster_at_the_point_itself() {
         return;
     };
     // The lowest and the highest lamp of each cluster on the y axis.
-    let clusters: [([f32; 2], bool); 6] = [
+    let clusters: [([f32; 2], bool); 7] = [
         ([0.0, 0.0], false),
+        ([0.0, 1.5e-12], true),
         ([-9e-13, 9e-13], false),
         ([-1.1e-12, 1.1e-12], true),
         ([1e-9, 1e-9], true),

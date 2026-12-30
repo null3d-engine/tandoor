@@ -1378,32 +1378,34 @@ impl SurfaceCharts {
     /// second mesh at a chart's own texel is the nearest other one. The cost is
     /// two passes over the page, whatever the margin is.
     fn near_another_mesh(&self, margin: f32) -> Vec<bool> {
-        const NONE: Option<u32> = None;
+        // A page has at most 4096 by 4096 texels, so four bytes hold a cell. The
+        // arrays are the largest that the audit needs.
+        const NONE: u32 = u32::MAX;
         let mut meshes = vec![[NONE; 2]; self.charts.len()];
-        let mut edge = Vec::new();
+        let mut edge: Vec<(u32, u32)> = Vec::new();
         for (cell, &chart) in self.charts.iter().enumerate() {
             if let Some(&Some((_, mesh))) = self.surfaces.get(chart as usize) {
-                meshes[cell][0] = Some(mesh);
-                edge.push((cell, mesh));
+                meshes[cell][0] = mesh;
+                edge.push((cell as u32, mesh));
             }
         }
         let mut near = vec![false; self.surfaces.len()];
         for _ in (1_u32..).take_while(|&step| (step as f32) < margin) {
             let mut next = Vec::new();
             for &(cell, mesh) in &edge {
-                for_neighbours(cell, self.width, self.height, |neighbour| {
+                for_neighbours(cell as usize, self.width, self.height, |neighbour| {
                     let [first, second] = &mut meshes[neighbour];
-                    if first.is_none() {
-                        *first = Some(mesh);
-                    } else if second.is_none() && *first != Some(mesh) {
-                        *second = Some(mesh);
+                    if *first == NONE {
+                        *first = mesh;
+                    } else if *second == NONE && *first != mesh {
+                        *second = mesh;
                         if let Some(near) = near.get_mut(self.charts[neighbour] as usize) {
                             *near = true;
                         }
                     } else {
                         return;
                     }
-                    next.push((neighbour, mesh));
+                    next.push((neighbour as u32, mesh));
                 });
             }
             if next.is_empty() {

@@ -167,7 +167,7 @@ impl Bvh {
                         && (t, triangle) < nearest
                     {
                         nearest = (t, triangle);
-                        reach = t + distance_rounding(ray, positions);
+                        reach = t + distance_rounding(ray, positions, t);
                         best = Some(Hit {
                             triangle,
                             bary,
@@ -332,14 +332,21 @@ const SLAB_ROUNDING: f32 = 16.0 * f32::EPSILON;
 
 /// How far rounding can move the distance to a triangle's plane.
 ///
-/// The distance is one sum over another. When the terms of the first cancel, on
-/// a plane that is not square to an axis, its error is a share of the terms and
-/// not of the result.
-fn distance_rounding(ray: &Ray, triangle: &[[f32; 3]; 3]) -> f32 {
-    let normal = face_normal(triangle);
+/// The distance is one sum over another, and each part of the normal in them is
+/// a difference of two products. Where the terms cancel, on a plane that is not
+/// square to an axis or on a thin triangle, the error is a share of the terms
+/// and not of the result.
+fn distance_rounding(ray: &Ray, triangle: &[[f32; 3]; 3], distance: f32) -> f32 {
+    let [first, second] = [1, 2].map(|corner| subtract(triangle[corner], triangle[0]));
     let offset = subtract(triangle[0], ray.origin);
-    let terms: f32 = (0..3).map(|axis| (offset[axis] * normal[axis]).abs()).sum();
-    SLAB_ROUNDING * terms / dot(normal, ray.direction).abs()
+    let terms: f32 = (0..3)
+        .map(|axis| {
+            let (next, last) = ((axis + 1) % 3, (axis + 2) % 3);
+            let products = (first[next] * second[last]).abs() + (first[last] * second[next]).abs();
+            (offset[axis].abs() + distance * ray.direction[axis].abs()) * products
+        })
+        .sum();
+    SLAB_ROUNDING * terms / dot(face_normal(triangle), ray.direction).abs()
 }
 
 /// A direction component below this moves a ray by nothing that matters, so the
@@ -1370,12 +1377,15 @@ mod tests {
 
     #[test]
     fn the_rounding_of_a_distance_follows_the_terms_of_its_sum() {
-        // The normal is (2, 2, 2). The offset (2, -4, 4) has terms 4, -8 and 8,
-        // and the ray crosses the plane with 8.
-        let triangle = [[3.0, -3.0, 7.0], [5.0, -5.0, 7.0], [4.0, -3.0, 6.0]];
-        for step in [4.0, -4.0] {
-            let cast = ray([1.0, 1.0, 3.0], [0.0, 0.0, step]);
-            assert_eq!(distance_rounding(&cast, &triangle), 2.5 * SLAB_ROUNDING);
+        // The edges are (2, -2, 1) and (1, 3, -1), so the normal is (-1, 3, 8)
+        // from products of 5, 3 and 8. The offset is (2, -4, 4), the way to the
+        // plane (1.125, 1.125, 1.96875), and the ray crosses it with 32.
+        let triangle = [[3.0, -3.0, 7.0], [5.0, -5.0, 8.0], [4.0, 0.0, 6.0]];
+        for turn in [1.0, -1.0] {
+            let cast = ray([1.0, 1.0, 3.0], [2.0, 2.0, 3.5].map(|part| part * turn));
+            let terms = (2.0 + 1.125) * 5.0 + (4.0 + 1.125) * 3.0 + (4.0 + 1.968_75) * 8.0;
+            let rounding = distance_rounding(&cast, &triangle, 0.5625);
+            assert_eq!(rounding, terms / 32.0 * SLAB_ROUNDING);
         }
     }
 

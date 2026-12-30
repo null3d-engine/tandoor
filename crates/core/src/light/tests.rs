@@ -1008,10 +1008,9 @@ fn the_centre_of_a_sphere_receives_its_whole_emission() {
     assert!(speck.sample(speck.position, up, 0.5, 0.5, true).is_none());
 }
 
-/// The square of a shorter radius leaves the range of f32, so the lamp is a
-/// point.
+/// A radius below the shortest length is no radius, so the lamp is a point.
 #[test]
-fn a_lamp_with_a_radius_too_small_to_square_is_a_point() {
+fn a_lamp_with_a_radius_below_the_shortest_length_is_a_point() {
     for (radius, extent) in [
         (0.0, Extent::Delta),
         (1e-25, Extent::Delta),

@@ -916,10 +916,12 @@ fn box_hit_from(node: BvhNode, ray: SlabRay, t_max: f32, t_min: f32) -> bool {
 
 /// How far rounding can move the distance to a triangle's plane, as in the core
 /// hierarchy. A walk searches the boxes that far beyond its nearest hit.
-fn distance_rounding(origin: vec3f, direction: vec3f, triangle: Triangle) -> f32 {
-    let normal = cross(triangle.p1.xyz - triangle.p0.xyz, triangle.p2.xyz - triangle.p0.xyz);
-    let terms = dot(abs(triangle.p0.xyz - origin), abs(normal));
-    return SLAB_ROUNDING * terms / abs(dot(normal, direction));
+fn distance_rounding(origin: vec3f, direction: vec3f, triangle: Triangle, distance: f32) -> f32 {
+    let first = triangle.p1.xyz - triangle.p0.xyz;
+    let second = triangle.p2.xyz - triangle.p0.xyz;
+    let products = abs(first.yzx * second.zxy) + abs(first.zxy * second.yzx);
+    let terms = dot(abs(triangle.p0.xyz - origin) + distance * abs(direction), products);
+    return SLAB_ROUNDING * terms / abs(dot(cross(first, second), direction));
 }
 
 fn software_trace(
@@ -984,7 +986,7 @@ fn software_trace(
                     || (result.t == best_t && best.hit != 0u && triangle_id < best.triangle)
                 {
                     best_t = result.t;
-                    reach = best_t + distance_rounding(origin, direction, triangle);
+                    reach = best_t + distance_rounding(origin, direction, triangle, best_t);
                     best = Hit(1u, triangle_id, result.bary, result.front);
                 }
             }
@@ -1343,8 +1345,9 @@ fn light_tree_node_importance(
             distance_sq <= radius_sq,
         );
         let half_diagonal = length(centroid - bbox_max);
-        if max(unit.distance, half_diagonal) < SHORTEST_LENGTH {
-            // Lamps with no size at the point itself give it no light.
+        if unit.distance + half_diagonal < SHORTEST_LENGTH {
+            // Every lamp is a point at the shading point itself, where it gives
+            // no light.
             return vec2f(0.0);
         }
         let distance = max(unit.distance, 0.5 * half_diagonal);
@@ -6523,7 +6526,7 @@ fn local_trace_mesh(
                         || (result.t == best_t && best.hit != 0u && triangle_id < best.triangle))
                 {
                     best_t = result.t;
-                    reach = best_t + distance_rounding(origin, direction, triangle);
+                    reach = best_t + distance_rounding(origin, direction, triangle, best_t);
                     best = LocalHit(1u, triangle_id, result.bary, result.front, result.t);
                 }
             }

@@ -10,8 +10,8 @@ use std::cmp::Ordering;
 
 use crate::bake::LightKind;
 use crate::light::{
-    LightRecord, PI, SHORTEST_LENGTH, add, dot, length, length_squared, normalize_or, orthonormals,
-    scale, spot_attenuation, subtract,
+    Extent, LightRecord, PI, SHORTEST_LENGTH, add, dot, length, length_squared, normalize_or,
+    orthonormals, scale, spot_attenuation, subtract,
 };
 
 /// The most emitters one leaf node holds, as Cycles passes to its builder.
@@ -757,8 +757,9 @@ impl LightTree {
                     (1.0 - radius_sq / distance_sq).max(0.0).sqrt()
                 };
                 let half_diagonal = length(subtract(centroid, bbox.max));
-                if distance.max(half_diagonal) < SHORTEST_LENGTH {
-                    // Lamps with no size at the point itself give it no light.
+                if distance + half_diagonal < SHORTEST_LENGTH {
+                    // Every lamp is a point at the shading point itself, where
+                    // it gives no light.
                     return (0.0, 0.0);
                 }
                 distance = distance.max(0.5 * half_diagonal);
@@ -1120,6 +1121,13 @@ fn build_emitter(light_index: usize, light: &LightRecord) -> Option<BuildEmitter
             }
         }
         LightKind::Sun => {}
+    }
+    let middle = scale(add(bbox.min, bbox.max), 0.5);
+    if light.extent != Extent::Delta && length(subtract(bbox.max, middle)) < SHORTEST_LENGTH {
+        // The lamp is smaller than the spacing of f32 at its place. It still
+        // has a size, so its box must have one.
+        bbox.min = middle.map(f32::next_down);
+        bbox.max = middle.map(f32::next_up);
     }
     Some(BuildEmitter {
         light_index,

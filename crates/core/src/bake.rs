@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::document::{self, Misspelling, UnknownField};
-use crate::light::{cross, length, normalize_or};
+use crate::light::{SHORTEST_LENGTH, cross, length, normalize_or};
 use crate::names::did_you_mean;
 use crate::scene::Scene;
 
@@ -1173,9 +1173,15 @@ impl BakeDescription {
                 ));
             }
             if let Some(area) = light.area
-                && !area.iter().all(|side| side.is_finite() && *side > 0.0)
+                && !area
+                    .iter()
+                    .all(|side| side.is_finite() && *side >= SHORTEST_LENGTH)
             {
-                problems.push(format!("light {} has an invalid area", light.name));
+                problems.push(format!(
+                    "light {} has an invalid area {area:?}; each side needs at least \
+                     {SHORTEST_LENGTH:e} m",
+                    light.name
+                ));
             }
             self.light_group_problems(light, &mut problems);
             match light.kind {
@@ -1820,12 +1826,14 @@ mod tests {
     fn an_area_light_needs_positive_sides() {
         let mut value = minimal();
         value.lights[0].kind = LightKind::Area;
-        value.lights[0].area = Some([1.0, 0.0]);
-        let error = value.validate().expect_err("a zero area side");
-        assert!(error.to_string().contains("invalid area"), "{error}");
-
-        value.lights[0].area = Some([1.0, f32::NAN]);
-        assert!(value.validate().is_err());
+        for side in [0.0, -1.0, 9e-13, f32::NAN, f32::INFINITY] {
+            value.lights[0].area = Some([1.0, side]);
+            let error = value.validate().expect_err("an invalid side");
+            assert!(error.to_string().contains("invalid area"), "{error}");
+        }
+        value.lights[0].area = Some([1.0, 1e-12]);
+        let accepted = value.validate();
+        assert!(!format!("{accepted:?}").contains("invalid area"));
     }
 
     #[test]

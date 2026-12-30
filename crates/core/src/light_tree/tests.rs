@@ -1722,6 +1722,66 @@ fn a_lamp_at_the_point_itself_does_not_hide_the_others() {
 }
 
 #[test]
+fn a_cluster_of_tiny_lamps_keeps_the_weight_of_its_light() {
+    let up = [0.0, 1.0, 0.0];
+    let sphere = |position: [f32; 3], radius: f32| LightRecord {
+        position,
+        ..sphere_light(radius)
+    };
+    let panel = |position: [f32; 3]| area_light(position, up, [6e-8, 6e-8], 40.0);
+    let point = |position: [f32; 3]| point_light(position, 40.0, [1.0; 3]);
+    // The first place has more room between two f32 values than the lamps have
+    // size, and one coordinate where that room is not the same on both sides.
+    let place = [23.28, -2.0, 28.9];
+    let below = [23.28, -2.1, 28.9];
+    let far = [24.0, 0.0, 28.0];
+    for (label, at, lamps) in [
+        (
+            "spheres",
+            place,
+            [sphere(place, 5.9e-8), sphere(place, 5.9e-8), point(far)],
+        ),
+        (
+            "panels",
+            [23.28, -1.9, 28.9],
+            [panel(place), panel(place), point(far)],
+        ),
+        (
+            "spheres above",
+            below,
+            [sphere(place, 5.9e-8), sphere(place, 5.9e-8), point(far)],
+        ),
+        (
+            "points",
+            [0.0; 3],
+            [
+                point([0.0; 3]),
+                point([0.0, 1.5e-12, 0.0]),
+                point([1.0, 1.0, 0.0]),
+            ],
+        ),
+    ] {
+        let tree = LightTree::build(&lamps);
+        for (index, lamp) in lamps.iter().enumerate() {
+            let light = lamp.sample(at, up, 0.3, 0.4, false).map_or(0.0, |sample| {
+                lamp.sampled_contribution_over_pi(at, up, &sample)[0]
+            });
+            let share = tree.pdf_for_light(&lamps, at, up, false, index);
+            assert!(
+                share > 0.0 || light == 0.0,
+                "{label}: {index} gives {light}"
+            );
+        }
+    }
+    for lamp in [sphere(place, 5.9e-8), panel(place)] {
+        let bbox = LightTree::build(&[lamp]).emitters[0].bbox;
+        for (axis, at) in place.into_iter().enumerate() {
+            assert!(bbox.min[axis] < at && at < bbox.max[axis], "{bbox:?}");
+        }
+    }
+}
+
+#[test]
 fn a_lamp_has_a_weight_exactly_where_it_gives_light() {
     // A lamp that is chosen and then gives nothing would hide the others, and a
     // lamp that gives light but is never chosen would lose it. The distances run

@@ -665,7 +665,8 @@ fn record(light: &Light, gain: f32, mode: LightMode) -> LightRecord {
         LightKind::Area => area_width_axis(direction, light.width_direction),
         LightKind::Point | LightKind::Spot | LightKind::Sun => [0.0; 3],
     };
-    // An emitter below the shortest length has no size that f32 can square.
+    // An emitter below the shortest length has no size. The limit is the one of
+    // a direction, and it keeps every square and its inverse in the range of f32.
     let has_size = |length: f32| length >= SHORTEST_LENGTH;
     let extent = match light.kind {
         LightKind::Sun => Extent::Delta,
