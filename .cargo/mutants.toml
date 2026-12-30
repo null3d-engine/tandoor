@@ -77,6 +77,13 @@ exclude_re = [
     'replace < with <= in uv_only_weld',
     # A clip triangle with no area returns before its winding is read.
     'replace > with >= in uv_overlap_area',
+    # An index of exactly one reflects nothing: its F0 is zero, the index of that
+    # F0 is one again, and one over one is one.
+    'replace < with <= in (dielectric_specular|PrincipledClosure::evaluate_at_wavelength)',
+    # Every value of the reflectance table is above zero, so no read is zero.
+    'replace > with >= in ggx_energy_terms',
+    # At an index of one, the glass tables of both sides hold the same numbers.
+    'replace < with <= in ggx_glass_energy',
 ]
 
 # The sign tests of the watertight test stay as reported survivors. Every one of
