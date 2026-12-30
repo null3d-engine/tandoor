@@ -2149,6 +2149,7 @@ fn each_texel_follows_an_exact_inside_test() {
             (centroid[1] * HEIGHT).div_euclid(192),
         ];
 
+        let mut chart_texels = 0;
         let mut texels = raster.texels.iter().peekable();
         for y in 0..HEIGHT {
             for x in 0..WIDTH {
@@ -2156,6 +2157,7 @@ fn each_texel_follows_an_exact_inside_test() {
                 let index = (y * WIDTH + x) as u32;
                 let centre_inside = inside(x, y, [2, 2]);
                 let chart_texel = centre_inside || centroid_texel == [x, y];
+                chart_texels += u64::from(chart_texel);
                 let sampled = [[1, 1], [3, 1], [1, 3], [3, 3]]
                     .into_iter()
                     .any(|quarters| inside(x, y, quarters));
@@ -2186,6 +2188,7 @@ fn each_texel_follows_an_exact_inside_test() {
             }
         }
         assert!(texels.next().is_none(), "a point outside {chart:?}'s page");
+        assert_eq!(raster.valid_texels(), chart_texels, "{chart:?}");
     }
 }
 
