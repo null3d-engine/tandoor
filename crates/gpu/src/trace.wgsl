@@ -5615,34 +5615,6 @@ fn primary_differentials(texel: Texel, triangle: Triangle) -> PrimaryDifferentia
 }
 // #endif
 
-struct DifferentialBasis {
-    first: vec3f,
-    second: vec3f,
-}
-
-// #if MIP_FILTERING
-/// Cycles' `make_orthonormals`: two unit vectors tangent to a normal.
-fn differential_orthonormals(normal: vec3f) -> DifferentialBasis {
-    var first = vec3f(1.0, 0.0, 0.0);
-    if abs(normal.x) > abs(normal.y) {
-        let span = normal.x * normal.x + normal.z * normal.z;
-        if span > 0.0 {
-            let inverse = inverseSqrt(span);
-            first = vec3f(normal.z * inverse, 0.0, -normal.x * inverse);
-        }
-    } else {
-        let span = normal.y * normal.y + normal.z * normal.z;
-        if span > 0.0 {
-            let inverse = inverseSqrt(span);
-            first = vec3f(0.0, normal.z * inverse, -normal.y * inverse);
-        } else {
-            first = vec3f(0.0, 1.0, 0.0);
-        }
-    }
-    return DifferentialBasis(first, cross(normal, first));
-}
-// #endif
-
 struct TriangleTangents {
     d_p_du: vec3f,
     d_p_dv: vec3f,
@@ -5714,12 +5686,12 @@ fn differential_dudv(
 /// Transfer a compact hit footprint to material UV derivatives.
 fn hit_derivatives(triangle: Triangle, normal: vec3f, d_p: f32) -> UvDerivatives {
     let tangents = triangle_dpdu_dpdv(triangle);
-    let basis = differential_orthonormals(normal);
+    let basis = gmake_orthonormals(normal);
     return differential_dudv(
         tangents.d_p_du,
         tangents.d_p_dv,
-        basis.first * d_p,
-        basis.second * d_p,
+        basis[0] * d_p,
+        basis[1] * d_p,
         normal,
     );
 }
