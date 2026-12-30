@@ -429,3 +429,104 @@ fn a_ray_along_an_axis_meets_a_wall_at_every_tile_corner() {
         );
     }
 }
+
+/// The box of a flat triangle has no thickness, and its distance and the
+/// triangle's come from different arithmetic. Neither may lose a hit, or give a
+/// tie to another triangle than the first.
+#[test]
+fn rounding_never_hides_the_nearest_triangle() {
+    let Ok((_adapter, device, queue)) = tandoor_gpu::open_device(false) else {
+        tandoor_gpu::skip_without_adapter("the stairs and floors: no GPU adapter is available");
+        return;
+    };
+    let square = |[a, b, c, d]: [[f32; 3]; 4]| [[a, b, c], [a, c, d]];
+    let tile = |x: [f32; 2], y: f32, z: [f32; 2]| {
+        square([
+            [x[0], y, z[0]],
+            [x[1], y, z[0]],
+            [x[1], y, z[1]],
+            [x[0], y, z[1]],
+        ])
+    };
+    // One large tile comes first and covers many small ones in its plane. Its
+    // centre lies to one side, so the hierarchy meets it after the small ones.
+    let mut floors = tile([-10.0, 6.0], 0.1, [-10.0, 6.0]).to_vec();
+    let mut stairs = Vec::new();
+    for column in 0..16_u8 {
+        for row in 0..16_u8 {
+            // Neighbours share the same corners to the last bit.
+            let [x, z] = [column, row].map(|step| [step, step + 1].map(f32::from));
+            let half = |steps: [f32; 2]| steps.map(|step| step * 0.5 - 2.0);
+            floors.extend(tile(half(x), 0.1, half(z)));
+            let [low, high] = x.map(|step| step * 0.17);
+            let [[_, edge], [near, far]] = [x, z].map(|steps| steps.map(|step| step * 0.3));
+            stairs.extend(tile(x.map(|step| step * 0.3), low, [near, far]));
+            stairs.extend(square([
+                [edge, low, near],
+                [edge, high, near],
+                [edge, high, far],
+                [edge, low, far],
+            ]));
+        }
+    }
+    let mut random = tandoor_core::light::Random::new(7);
+    let mut between = |low: f32, high: f32| low + (high - low) * random.uniform();
+    // Every ray goes down onto a place well inside both scenes. Many of them aim
+    // at a corner of a tread.
+    let mut rays = vec![
+        ray(
+            [0.239_478_59, 2.824_591, 0.450_000_02],
+            [0.134_575_13, -0.990_903_4, 0.0],
+        ),
+        ray(
+            [0.184_209_88, 3.817_651_3, 2.85],
+            [0.799_208, -0.601_054_67, 0.0],
+        ),
+    ];
+    for index in 0..4000_u32 {
+        // A third of the rays start far away, where the distances to a box round
+        // by more than its size.
+        let reach = if index % 3 == 2 { 100.0 } else { 1.0 };
+        let origin = [between(1.0, 3.0), between(3.5, 5.0), between(1.0, 3.0)];
+        let origin = origin.map(|place| place * reach);
+        let step = between(3.0, 8.0).floor();
+        let aim = if index.is_multiple_of(2) {
+            [step * 0.3, step * 0.17, between(3.0, 8.0).floor() * 0.3]
+        } else {
+            [between(1.0, 2.0), 0.1, between(1.0, 2.0)]
+        };
+        let toward: [f32; 3] = std::array::from_fn(|axis| aim[axis] - origin[axis]);
+        let length = toward.iter().map(|part| part * part).sum::<f32>().sqrt();
+        rays.push(ray(origin, toward.map(|part| part / length)));
+    }
+    let bake = bake();
+    for (name, triangles) in [("floors", floors), ("stairs", stairs)] {
+        let mut scene = tie_scene(triangles);
+        // The page's own floor stays out of the way, and out of their boxes.
+        for place in &mut scene.meshes[0].positions {
+            place[0] += 50.0;
+        }
+        let raster = rasterise(&scene, &bake.pages[0]).expect("raster");
+        let lights = bake.lights_for_page(&bake.pages[0]).expect("page lights");
+        let inputs = TraceInputs {
+            uploaded: None,
+            scene: &scene,
+            raster: &raster,
+            bake: &bake,
+            page_name: bake.pages[0].name.as_str(),
+            lights: &lights,
+            direction: None,
+            footprint_distance: false,
+            rows: None,
+        };
+        let hits = probe_ray_hits(&device, &queue, &inputs, true, GATHER_CULL, &rays)
+            .expect("software hits");
+        for (ray, hit) in rays.iter().zip(&hits) {
+            // The page's own floor has the first two triangles, and the large
+            // tile of the floors the next two.
+            let is_first = name == "stairs" || hit.triangle < 4;
+            let is_met = hit.triangle != u32::MAX && hit.triangle >= 2;
+            assert!(is_met && is_first, "{name}: {ray:?} meets {hit:?}");
+        }
+    }
+}

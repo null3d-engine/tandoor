@@ -1,8 +1,8 @@
-//! CPU and GPU agreement of one lamp's importance.
+//! CPU and GPU agreement of one lamp's importance and of one sample of it.
 //!
-//! The probe runs the real shader's importance function for lamps of every
-//! kind and compares both bounds with the core light tree, for surfaces that
-//! transmit and surfaces that do not.
+//! The probe runs the real shader's functions for lamps of every kind. It
+//! compares both importance bounds and the sample with the core light model, for
+//! surfaces that transmit and surfaces that do not.
 
 use bytemuck::cast_slice;
 use tandoor_core::bake::{LightKind, LightMode};
@@ -17,16 +17,26 @@ use wgpu::{
 
 const CASES: usize = 256;
 
-/// Each case holds a point with the transmission flag, and a normal.
+/// How far each near lamp is from its point, in metres. A lamp at the point
+/// itself gives no light. The square of 1e-18 is zero in f32.
+const NEAR: [f32; 5] = [0.0, 1e-18, 1e-11, 1e-9, 1e-7];
+
+/// Each case holds a point with the transmission flag, a normal, and the two
+/// random numbers of a sample.
 const PROBE: &str = r#"
 @group(0) @binding(50) var<storage, read> probe_views: array<vec4f>;
 
 @compute @workgroup_size(1)
 fn probe_importance(@builtin(global_invocation_id) id: vec3u) {
-    let place = probe_views[2u * id.x];
-    let normal = probe_views[2u * id.x + 1u].xyz;
-    let bounds = light_tree_emitter_importance(id.x, place.xyz, normal, place.w > 0.0);
-    out[id.x] = vec4f(bounds, 0.0, 0.0);
+    let place = probe_views[3u * id.x];
+    let normal = probe_views[3u * id.x + 1u].xyz;
+    let random = probe_views[3u * id.x + 2u];
+    let has_transmission = place.w > 0.0;
+    let bounds = light_tree_emitter_importance(id.x, place.xyz, normal, has_transmission);
+    let sample = sample_emitter(id.x, place.xyz, normal, random.x, random.y, has_transmission);
+    let light = light_contribution(place.xyz, normal, id.x, sample);
+    out[2u * id.x] = vec4f(bounds, f32(sample.valid), light.x);
+    out[2u * id.x + 1u] = vec4f(sample.direction, sample.distance);
 }
 "#;
 
@@ -76,7 +86,7 @@ fn four([x, y, z]: [f32; 3], w: f32) -> [f32; 4] {
 }
 
 #[test]
-fn the_shader_gives_every_lamp_the_importance_of_the_core() {
+fn the_shader_weighs_and_samples_every_lamp_as_the_core_does() {
     let Ok((_adapter, device, queue)) = open_device(false) else {
         skip_without_adapter("no GPU adapter for the lamp importance probe");
         return;
@@ -98,11 +108,14 @@ fn the_shader_gives_every_lamp_the_importance_of_the_core() {
         let point = if case % 11 == 0 {
             light.position
         } else if case % 7 == 0 {
-            // So near that the square of the distance divides to infinity.
-            light.position = [0.0, 1e-18, 0.0];
+            // A lamp with no size, or a rectangle above the point.
+            light.position = [0.0, NEAR[case / 7 % NEAR.len()], 0.0];
             light.direction = [0.0, -1.0, 0.0];
             light.width_axis = area_width_axis(light.direction, None);
-            light.radius = 0.0;
+            if light.extent == Extent::Sphere {
+                light.radius = 0.0;
+                light.extent = Extent::Delta;
+            }
             [0.0; 3]
         } else {
             [any(), any(), any()]
@@ -120,11 +133,18 @@ fn the_shader_gives_every_lamp_the_importance_of_the_core() {
                 light.watts,
             ],
             [1.0, 0.0, light.area[0], light.area[1]],
-            [0.0; 4],
+            [0.0, 0.0, light.extent as u32 as f32, 0.0],
             four(light.width_axis, 0.0),
         ]);
         views.push(four(point, f32::from(has_transmission)));
         views.push(four(normal, 0.0));
+        let random = [rng.uniform(), rng.uniform()];
+        views.push([random[0], random[1], 0.0, 0.0]);
+        let sample = light.sample(point, normal, random[0], random[1], has_transmission);
+        let given = sample.map(|sample| {
+            let light = light.sampled_contribution_over_pi(point, normal, &sample);
+            (sample, light[0])
+        });
         let lights = [light];
         let tree = LightTree::build(&lights);
         let emitter = &tree.emitters[0];
@@ -132,7 +152,7 @@ fn the_shader_gives_every_lamp_the_importance_of_the_core() {
         let (energy, theta_o, theta_e) = (emitter.energy, emitter.theta_o, emitter.theta_e);
         emitters.push([energy, theta_o, theta_e, 0.0, index, 0.0, 0.0, 0.0]);
         let bounds = tree.emitter_importance(&lights, 0, point, normal, has_transmission);
-        expected.push((format!("case {case}: {:?}", lights[0]), bounds));
+        expected.push((format!("case {case}: {:?}", lights[0]), bounds, given));
     }
 
     let source = format!("{}{PROBE}", shader_source(true));
@@ -155,7 +175,7 @@ fn the_shader_gives_every_lamp_the_importance_of_the_core() {
             usage: BufferUsages::STORAGE,
         })
     };
-    let bytes = (CASES * 16) as u64;
+    let bytes = (CASES * 32) as u64;
     let output = device.create_buffer(&BufferDescriptor {
         label: Some("lamp importance output"),
         size: bytes,
@@ -200,9 +220,10 @@ fn the_shader_gives_every_lamp_the_importance_of_the_core() {
         .poll(PollType::wait_indefinitely())
         .expect("the probe readback did not finish");
     let data = readback.get_mapped_range(..).expect("the mapped range");
-    let found: &[[f32; 4]] = cast_slice(&data);
-    for ((label, (upper, lower)), actual) in expected.iter().zip(found) {
-        for (bound, actual) in [(upper, actual[0]), (lower, actual[1])] {
+    let found: &[[[f32; 4]; 2]] = cast_slice(&data);
+    let pairs = expected.iter().zip(found).enumerate();
+    for (case, ((label, (upper, lower), given), [weight, aim])) in pairs {
+        for (bound, actual) in [(upper, weight[0]), (lower, weight[1])] {
             // WGSL allows an arc cosine and a sine a coarse error, which the
             // blend of a spot makes several times larger.
             assert!(
@@ -210,7 +231,37 @@ fn the_shader_gives_every_lamp_the_importance_of_the_core() {
                 "{label}: {actual} against {bound}"
             );
         }
+        if case % 11 == 0 && kinds[case % kinds.len()] == LightKind::Area {
+            // The point lies in the plane of the rectangle, where rounding
+            // decides the side. Either side gives no light.
+            assert!(weight[3] <= 1e-4, "{label}: {}", weight[3]);
+            continue;
+        }
+        assert_eq!(weight[2] > 0.0, given.is_some(), "{label}: a sample");
+        let Some((sample, light)) = given else {
+            continue;
+        };
+        assert!(
+            (weight[3] - light).abs() <= 1e-2 * light.max(0.1),
+            "{label}: a sample gives {} against {light}",
+            weight[3]
+        );
+        for (found, wanted) in aim.iter().zip(sample.direction) {
+            assert!((found - wanted).abs() <= 1e-3, "{label}: {aim:?}");
+        }
+        let distance = sample.distance.min(1e30);
+        assert!(
+            (aim[3] - distance).abs() <= 1e-3 * distance,
+            "{label}: {} against {distance}",
+            aim[3]
+        );
     }
     let shines_through = |case: usize| expected[case].1.0 > 0.0 && case % 8 == 2;
     assert!((0..CASES).filter(|&case| shines_through(case)).count() > 8);
+    // The centre of a sphere is a place with light, and the place of a lamp with
+    // no size has none.
+    let at_the_lamp = |lit: bool| {
+        (0..CASES).any(|case| case % 11 == 0 && case % 4 < 2 && expected[case].2.is_some() == lit)
+    };
+    assert!(at_the_lamp(true) && at_the_lamp(false));
 }

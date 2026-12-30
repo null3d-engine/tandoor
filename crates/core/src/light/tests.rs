@@ -946,39 +946,66 @@ fn a_sample_without_a_density_adds_nothing() {
     );
 }
 
-/// A direction needs a distance. A micrometre is the least that has one, and a
-/// tenth of a millimetre the least for a point chosen on the emitter.
+/// A direction needs a distance, however small. Only a point at the sample
+/// itself has none.
 #[test]
-fn a_point_too_close_to_its_emitter_has_no_direction() {
+fn a_point_at_its_emitter_has_no_direction() {
     let at_origin = |light: LightRecord| LightRecord {
         position: [0.0; 3],
         ..light
     };
     let up = [0.0, 1.0, 0.0];
-    for light in [
-        at_origin(lamp(LightKind::Point)),
-        at_origin(sphere_lamp(LightKind::Point, 0.5)),
-        at_origin(panel()),
-    ] {
-        for (distance, apart) in [(9e-7_f32, false), (1e-6, true)] {
+    for light in [at_origin(lamp(LightKind::Point)), at_origin(panel())] {
+        for (distance, apart) in [
+            (0.0_f32, false),
+            (9e-13, false),
+            (1e-12, true),
+            (1e-7, true),
+        ] {
             let point = [0.0, -distance, 0.0];
+            let label = format!("{:?} at {distance}", light.extent);
             let sample = light.sample(point, up, 0.5, 0.5, true);
-            assert_eq!(sample.is_some(), apart, "{:?}", light.extent);
+            assert_eq!(sample.is_some(), apart, "{label}");
             let density = light.emitter_pdf_solid(point, up, [0.0; 3], true);
-            assert_eq!(density > 0.0, apart, "{:?}", light.extent);
+            assert_eq!(density > 0.0, apart, "{label}");
+            let given = light.contribution_over_pi(point, up, light.position)[0];
+            assert_eq!(given > 0.0, apart, "{label}");
+            assert!(density.is_finite() && given.is_finite(), "{label}");
         }
     }
+}
 
-    let light = at_origin(lamp(LightKind::Point));
-    let limit = [-3.6e-5, -4.8e-5, -8e-5];
-    assert_eq!(
-        length_squared(limit),
-        1e-8,
-        "exactly a tenth of a millimetre"
-    );
-    let light_at = |point| light.contribution_over_pi(point, up, light.position)[0];
-    assert!(light_at(limit) > 0.0);
-    assert_eq!(light_at(scale(limit, 0.99)), 0.0);
+/// The centre of a sphere sees the whole sphere at one distance, so a white
+/// surface there returns the radiance of the emitter, as any point inside does.
+#[test]
+fn the_centre_of_a_sphere_receives_its_whole_emission() {
+    let radius = 0.5;
+    let light = sphere_lamp(LightKind::Point, radius);
+    let up = [0.0, 1.0, 0.0];
+    let radiance = light.watts / (4.0 * PI * PI * radius * radius);
+    for offset in [0.0, 1e-13, 1e-7, 0.1] {
+        let point = add(light.position, [0.0, offset, 0.0]);
+        for has_transmission in [false, true] {
+            let mean = grid_mean(32, |u1, u2| {
+                let sample = light
+                    .sample(point, up, u1, u2, has_transmission)
+                    .expect("a point inside sees the sphere");
+                if offset < 1e-6 {
+                    assert!((sample.distance - radius).abs() < 1e-5);
+                }
+                light.sampled_contribution_over_pi(point, up, &sample)
+            });
+            assert_ratio(
+                mean[0],
+                f64::from(light.color[0] * radiance),
+                1e-2,
+                &format!("{offset} from the centre"),
+            );
+        }
+    }
+    // A sphere with no extent worth the name is at the point as well.
+    let speck = sphere_lamp(LightKind::Point, 9e-13);
+    assert!(speck.sample(speck.position, up, 0.5, 0.5, true).is_none());
 }
 
 #[test]

@@ -10,8 +10,8 @@ use std::cmp::Ordering;
 
 use crate::bake::LightKind;
 use crate::light::{
-    LightRecord, PI, add, dot, length, length_squared, normalize_or, orthonormals, scale,
-    spot_attenuation, subtract,
+    LightRecord, PI, SHORTEST_LENGTH, add, dot, length, length_squared, normalize_or, orthonormals,
+    scale, spot_attenuation, subtract,
 };
 
 /// The most emitters one leaf node holds, as Cycles passes to its builder.
@@ -757,6 +757,10 @@ impl LightTree {
                     (1.0 - radius_sq / distance_sq).max(0.0).sqrt()
                 };
                 distance = distance.max(0.5 * length(subtract(centroid, bbox.max)));
+                if distance < SHORTEST_LENGTH {
+                    // Lamps with no size at the point itself give it no light.
+                    return (0.0, 0.0);
+                }
                 (direction, cos_theta_u, distance)
             };
         light_tree_importance(
@@ -819,7 +823,9 @@ impl LightTree {
         let (point_to_centroid, distance) = normalize_len(subtract(centroid, point));
         match light.kind {
             LightKind::Point => {
-                let span = SphereSpan::new(light.radius.max(0.0), distance);
+                let Some(span) = SphereSpan::new(light.radius.max(0.0), distance) else {
+                    return (0.0, 0.0);
+                };
                 let point_bcone = OrientationBounds {
                     axis: bcone.axis,
                     theta_o: 0.0,
@@ -837,7 +843,9 @@ impl LightTree {
                 )
             }
             LightKind::Spot => {
-                let span = SphereSpan::new(light.radius.max(0.0), distance);
+                let Some(span) = SphereSpan::new(light.radius.max(0.0), distance) else {
+                    return (0.0, 0.0);
+                };
                 let axis_to_point = scale(point_to_centroid, -1.0);
                 let cos_axis_point = dot(bcone.axis, axis_to_point).clamp(-1.0, 1.0);
                 let cos_min_outgoing_angle = (cos_axis_point.acos() - span.cos_theta_u.acos())
@@ -878,7 +886,10 @@ impl LightTree {
                     + dot(normal, extent_v).abs()
                     > 0.0;
                 // A surface that transmits can receive the lamp from either side.
-                if !(has_transmission || front_facing && above_surface) {
+                let visible = has_transmission || front_facing && above_surface;
+                // The lamp gives nothing in its own plane, where its centre is
+                // at the point.
+                if !visible || distance == 0.0 {
                     return (0.0, 0.0);
                 }
                 light_tree_importance(
@@ -887,8 +898,8 @@ impl LightTree {
                     point_to_centroid,
                     bound_cos,
                     bcone,
-                    max_distance,
-                    distance,
+                    max_distance.max(SHORTEST_LENGTH),
+                    distance.max(SHORTEST_LENGTH),
                     emitter.energy,
                 )
             }
@@ -910,9 +921,13 @@ struct SphereSpan {
 
 impl SphereSpan {
     /// The span of a sphere whose centre is `distance` away. A lamp with no
-    /// size has a zero radius.
-    fn new(radius: f32, distance: f32) -> Self {
-        if distance > radius {
+    /// size has a zero radius, and at the point itself it has no span and gives
+    /// no light.
+    fn new(radius: f32, distance: f32) -> Option<Self> {
+        if distance.max(radius) < SHORTEST_LENGTH {
+            return None;
+        }
+        Some(if distance > radius {
             // The sphere looks like a disk of the same angle.
             let cos_theta_u = cos_from_sin(radius / distance);
             Self {
@@ -929,13 +944,9 @@ impl SphereSpan {
                 max_distance: scaled,
                 min_distance: scaled,
             }
-        }
+        })
     }
 }
-
-/// The shortest distance, in metres, that an importance divides by. The square of
-/// a shorter one is so small that the importance would be infinite.
-const SHORTEST_DISTANCE: f32 = 1e-15;
 
 /// The Cycles importance formula for one cluster or emitter.
 #[allow(clippy::too_many_arguments)]
@@ -949,14 +960,6 @@ fn light_tree_importance(
     min_distance: f32,
     energy: f32,
 ) -> (f32, f32) {
-    // This is a lamp with no size at the point itself, or a rectangle seen
-    // edge-on from its centre. It gives the point no light, and an infinite
-    // weight would hide every other lamp.
-    if min_distance <= 0.0 {
-        return (0.0, 0.0);
-    }
-    let min_distance = min_distance.max(SHORTEST_DISTANCE);
-    let max_distance = max_distance.max(SHORTEST_DISTANCE);
     let sin_theta_u = sin_from_cos(cos_theta_u);
     let cos_theta_i = if has_transmission {
         dot(point_to_centroid, normal).abs()

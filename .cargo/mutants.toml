@@ -38,31 +38,14 @@ timeout_multiplier = 10.0
 # Gated-equivalent mutations. Each one changes a tree shape or a float boundary
 # that no valid ray can reach; none changes a ray hit.
 exclude_re = [
-    # The centroid only orders the median split. Any deterministic centroid
-    # gives a valid tree and the same hits; the split-axis test pins the axis
-    # choice. The `%` mutations are not listed: the test catches them.
-    'replace \+ with [-*] in centroid',
-    'replace / with \* in centroid',
-    # The extent arithmetic and the equal-extent tie only choose the split
-    # axis. They change balance, not the hit; the split-axis test pins it.
-    'replace - with \+ in longest_axis',
-    'replace - with / in longest_axis',
-    'replace > with >= in longest_axis',
-    # An equal-extent tie in the triangle axis choice. Both axes are valid
-    # shears; the zero-direction and barycentric tests pin the hit.
-    'replace > with >= in intersect_triangle',
-    # A hit needs a non-zero determinant, so the face dot is never exactly zero.
+    # A hit needs a direction that is not in the plane of the triangle, so the
+    # face dot is never exactly zero.
     'replace < with <= in front_face',
     # The four corner cases of a rectangle come in another order. The nearest
     # cosine and the farthest corner of all four stay the same.
     'replace != with == in LightTree::emitter_importance',
     # The bit of a level is still clear when the builder sets it.
     'replace \| with \^ in recursive_build',
-    # A parallel slab that accepts a ray outside the box is a conservative
-    # false positive; the triangle test still rejects the hit. Only the
-    # maximum-edge comparison can reject a real hit, and the max-plane test
-    # pins that one.
-    'replace (\|\| with &&|> with ==) in box_hit',
     # A folded coordinate of exactly one is its own mirror image: 2 - 1 = 1.
     'replace > with >= in WrapMode::apply',
     # The coarser level only repeats the finer one at the end of the chain,

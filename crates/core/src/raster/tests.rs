@@ -2727,14 +2727,15 @@ fn a_collapsed_chart_takes_no_part_in_the_margin() {
     assert_eq!((conflict.first_triangle, conflict.second_triangle), (0, 1));
     assert_eq!(conflict.distance, 5);
 
-    // Attached to a chart with a surface, its texels extend that chart.
+    // Attached to a chart with a surface, its texels join that chart but still
+    // show nothing, so the distance is the one between the two surfaces.
     let mut raster = chart_raster(24, 8, &[(4, 3, 0), (8, 3, 2), (10, 3, 1)]);
     raster.triangles.push(raster.triangles[1]);
     raster.islands.push(u32::MAX);
     let audit = audit_size(&scene, &raster, 24, MARGIN_TEXELS);
     assert_eq!(audit.charts, 2);
     assert_eq!(audit.margin_conflicts.len(), 1);
-    assert_eq!(audit.margin_conflicts[0].distance, 3);
+    assert_eq!(audit.margin_conflicts[0].distance, 5);
     assert_eq!(audit.margin_conflicts[0].second_triangle, 1);
 }
 

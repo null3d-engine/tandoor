@@ -877,6 +877,11 @@ const PARALLEL_DIRECTION: f32 = 1e-30;
 /// How far outside a parallel slab a ray may run and still count as inside.
 const SLAB_EPSILON: f32 = 1e-6;
 
+/// Four times the relative rounding of a box distance and a triangle distance
+/// together, for a triangle square to an axis: 16 times the spacing of f32 at
+/// one, as in the core hierarchy.
+const SLAB_ROUNDING: f32 = 1.9073486328125e-6;
+
 /// What the box test needs of one ray.
 struct SlabRay {
     origin: vec3f,
@@ -904,7 +909,9 @@ fn box_hit_from(node: BvhNode, ray: SlabRay, t_max: f32, t_min: f32) -> bool {
     let high = max(first, second);
     let near = max(max(low.x, low.y), max(low.z, t_min));
     let far = min(min(high.x, high.y), min(high.z, t_max));
-    return near <= far;
+    // The triangle's distance comes from other arithmetic. Without this margin,
+    // rounding could cull the box of a triangle that the ray hits.
+    return near * (1.0 - SLAB_ROUNDING) <= far * (1.0 + SLAB_ROUNDING);
 }
 
 fn software_trace(
@@ -1050,9 +1057,13 @@ fn trace_path(
 
 const NO_TREE_ROOT: u32 = 0xFFFFFFFFu;
 
+/// A vector shorter than this has no direction. A lamp sample that is nearer
+/// than this, in metres, is at the shading point itself and gives it no light.
+const SHORTEST_LENGTH: f32 = 1e-12;
+
 fn safe_normalize_or(value: vec3f, fallback: vec3f) -> vec3f {
     let magnitude = length(value);
-    if magnitude < 1e-12 {
+    if magnitude < SHORTEST_LENGTH {
         return fallback;
     }
     return value * (1.0 / magnitude);
@@ -1215,10 +1226,6 @@ fn power_heuristic(primary: f32, secondary: f32) -> f32 {
     return 0.0;
 }
 
-/// The shortest distance, in metres, that an importance divides by. The square of
-/// a shorter one is so small that the importance would be infinite.
-const SHORTEST_DISTANCE: f32 = 1e-15;
-
 fn light_tree_importance(
     normal: vec3f,
     has_transmission: bool,
@@ -1227,18 +1234,10 @@ fn light_tree_importance(
     bcone_axis: vec3f,
     theta_o: f32,
     theta_e: f32,
-    distance_high: f32,
-    distance_low: f32,
+    max_distance: f32,
+    min_distance: f32,
     energy: f32,
 ) -> vec2f {
-    // A lamp with no size at the point itself, or a rectangle seen edge-on from
-    // its centre. It gives the point no light, and an infinite weight would
-    // hide every other lamp.
-    if distance_low <= 0.0 {
-        return vec2f(0.0);
-    }
-    let min_distance = max(distance_low, SHORTEST_DISTANCE);
-    let max_distance = max(distance_high, SHORTEST_DISTANCE);
     let sin_theta_u = sin_from_cos(cos_theta_u);
     let raw_cosine = dot(point_to_centroid, normal);
     let cos_theta_i = select(raw_cosine, abs(raw_cosine), has_transmission);
@@ -1334,6 +1333,10 @@ fn light_tree_node_importance(
             distance_sq <= radius_sq,
         );
         let distance = max(unit.distance, 0.5 * length(centroid - bbox_max));
+        if distance < SHORTEST_LENGTH {
+            // Lamps with no size at the point itself give it no light.
+            return vec2f(0.0);
+        }
         max_distance = distance;
         min_distance = distance;
     }
@@ -1349,6 +1352,28 @@ fn light_tree_node_importance(
         min_distance,
         energy,
     );
+}
+
+/// How much of the view a lamp's sphere covers from a distance, and the
+/// distances that bound its light.
+struct SphereSpan {
+    cos_theta_u: f32,
+    max_distance: f32,
+    min_distance: f32,
+};
+
+/// The span of a sphere whose centre is `distance` away. A lamp with no size has
+/// a zero radius.
+fn sphere_span(radius: f32, distance: f32) -> SphereSpan {
+    if distance > radius {
+        // The sphere looks like a disk of the same angle.
+        let cos_theta_u = cos_from_sin(radius / distance);
+        return SphereSpan(cos_theta_u, distance / max(cos_theta_u, 1e-30), distance);
+    }
+    // From the inside the sphere covers every direction. Cycles packs the
+    // radiance scale into the distance.
+    let scaled = radius / 1.4142135623730951;
+    return SphereSpan(-1.0, scaled, scaled);
 }
 
 fn light_tree_emitter_importance(
@@ -1386,35 +1411,23 @@ fn light_tree_emitter_importance(
         let unit = unit_len(centroid - point);
         point_to_centroid = unit.direction;
         let min_dist = unit.distance;
-        let is_sphere = radius > 0.0 && (kind == 0u || kind == 1u);
         var max_dist = min_dist;
-        var min_param_distance = min_dist;
-        var cos_u = 0.0;
         axis_for_importance = axis;
         if kind == 0u || kind == 1u {
-            if is_sphere {
-                if min_dist > radius {
-                    cos_u = cos_from_sin(radius / min_dist);
-                    max_dist = min_dist / max(cos_u, 1e-30);
-                } else {
-                    cos_u = -1.0;
-                    max_dist = radius / 1.4142135623730951;
-                    min_param_distance = max_dist;
-                }
-            } else {
-                let hypotenuse = sqrt(radius * radius + min_dist * min_dist);
-                cos_u = select(1.0, min_dist / hypotenuse, hypotenuse > 0.0);
-                max_dist = hypotenuse;
+            if max(min_dist, radius) < SHORTEST_LENGTH {
+                // A lamp with no size at the point itself gives it no light.
+                return vec2f(0.0);
             }
-            cos_theta_u = cos_u;
-            max_distance = max_dist;
-            min_distance = min_param_distance;
+            let span = sphere_span(radius, min_dist);
+            cos_theta_u = span.cos_theta_u;
+            max_distance = span.max_distance;
+            min_distance = span.min_distance;
             if kind == 1u {
                 let cos_axis_point = dot(axis, -point_to_centroid);
                 let cos_min_outgoing_angle = cos(max(
                     0.0,
                     acos(clamp(cos_axis_point, -1.0, 1.0))
-                        - acos(clamp(cos_u, -1.0, 1.0)),
+                        - acos(clamp(cos_theta_u, -1.0, 1.0)),
                 ));
                 importance_energy = energy
                     * spot_attenuation(
@@ -1445,12 +1458,15 @@ fn light_tree_emitter_importance(
                 + abs(dot(normal, extent_v))
                 > 0.0;
             // A surface that transmits can receive the lamp from either side.
-            if !(has_transmission || (front_facing && above_surface)) {
+            let visible = has_transmission || (front_facing && above_surface);
+            // The lamp gives nothing in its own plane, where its centre is at
+            // the point.
+            if !visible || min_dist == 0.0 {
                 return vec2f(0.0);
             }
             cos_theta_u = bound_cos;
-            max_distance = max_dist;
-            min_distance = min_param_distance;
+            max_distance = max(max_dist, SHORTEST_LENGTH);
+            min_distance = max(min_dist, SHORTEST_LENGTH);
         }
     }
     return light_tree_importance(
@@ -1581,9 +1597,7 @@ fn light_tree_cluster_select_emitter(
     var total_min = 0.0;
     var selected_index = -1;
     let sample_max = *rand > 0.5;
-    if count > 1u {
-        *rand = *rand * 2.0 - select(0.0, 1.0, sample_max);
-    }
+    *rand = *rand * 2.0 - select(0.0, 1.0, sample_max);
     var has_importance = 0u;
     for (var offset = 0u; offset < count; offset = offset + 1u) {
         let current = first + offset;
@@ -1917,10 +1931,10 @@ fn sample_delta_light(
 ) -> EmitterSample {
     let delta = light.position.xyz - point;
     let distance_squared = dot(delta, delta);
-    if distance_squared < 1e-12 {
+    let distance = sqrt(distance_squared);
+    if distance < SHORTEST_LENGTH {
         return invalid_emitter_sample();
     }
-    let distance = sqrt(distance_squared);
     let direction = delta / distance;
     let attenuation = lamp_attenuation(light, point, direction);
     if attenuation <= 0.0 {
@@ -1953,11 +1967,13 @@ fn sample_sphere_light(
     let r_sq = radius * radius;
     let light_to_point = point - light.position.xyz;
     let d_sq = dot(light_to_point, light_to_point);
-    if d_sq < 1e-12 {
+    let d = sqrt(d_sq);
+    if max(d, radius) < SHORTEST_LENGTH {
         return invalid_emitter_sample();
     }
-    let d = sqrt(d_sq);
-    let light_n = light_to_point / d;
+    // The centre has no direction to the point. It sees the sphere at one
+    // distance on every side, which a zero vector gives below.
+    let light_n = safe_normalize_or(light_to_point, vec3f(0.0));
     let eval_fac = 1.0 / (4.0 * PI * PI * r_sq);
     if d_sq > r_sq {
         let one_minus_cos = sin_sqr_to_one_minus_cos(r_sq / d_sq);
@@ -2032,10 +2048,10 @@ fn sample_rectangle_light(
         + basis.bitangent * ((u2 - 0.5) * light.params2.w);
     let delta = position - point;
     let distance_squared = dot(delta, delta);
-    if distance_squared < 1e-12 {
+    let distance = sqrt(distance_squared);
+    if distance < SHORTEST_LENGTH {
         return invalid_emitter_sample();
     }
-    let distance = sqrt(distance_squared);
     let direction = delta / distance;
     let emitter_normal = safe_normalize_or(light.direction.xyz, vec3f(0.0, -1.0, 0.0));
     let emitter_cosine = dot(emitter_normal, -direction);
@@ -2150,10 +2166,10 @@ fn emitter_pdf_solid(
     }
     let delta = emitter_point - point;
     let distance_squared = dot(delta, delta);
-    if distance_squared < 1e-12 {
+    let distance = sqrt(distance_squared);
+    if distance < SHORTEST_LENGTH {
         return 0.0;
     }
-    let distance = sqrt(distance_squared);
     let direction = delta / distance;
     let kind = u32(light.params.x);
     let extent = u32(light.params3.z);
@@ -6498,7 +6514,11 @@ fn local_trace_mesh(
                     continue;
                 }
                 let result = intersect_triangle_from(origin, direction, triangle, t_min);
-                if result.hit != 0u && result.t < best_t {
+                // As in `software_trace`, the lowest id takes an exact tie.
+                if result.hit != 0u
+                    && (result.t < best_t
+                        || (result.t == best_t && best.hit != 0u && triangle_id < best.triangle))
+                {
                     best_t = result.t;
                     best = LocalHit(1u, triangle_id, result.bary, result.front, result.t);
                 }

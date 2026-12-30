@@ -230,10 +230,10 @@ impl LightRecord {
     fn sample_delta(&self, point: [f32; 3], _has_transmission: bool) -> Option<EmitterSample> {
         let delta = subtract(self.position, point);
         let distance_squared = length_squared(delta);
-        if distance_squared < 1e-12 {
+        let distance = distance_squared.sqrt();
+        if distance < SHORTEST_LENGTH {
             return None;
         }
-        let distance = distance_squared.sqrt();
         let direction = scale(delta, 1.0 / distance);
         let attenuation = self.attenuation(point, direction);
         if attenuation <= 0.0 {
@@ -266,11 +266,13 @@ impl LightRecord {
         let r_sq = radius * radius;
         let light_to_point = subtract(point, self.position);
         let d_sq = length_squared(light_to_point);
-        if d_sq < 1e-12 {
+        let d = d_sq.sqrt();
+        if d.max(radius) < SHORTEST_LENGTH {
             return None;
         }
-        let d = d_sq.sqrt();
-        let light_n = scale(light_to_point, 1.0 / d);
+        // The centre has no direction to the point. It sees the sphere at one
+        // distance on every side, which a zero vector gives below.
+        let light_n = normalize_or(light_to_point, [0.0; 3]);
         let eval_fac = 1.0 / (4.0 * PI * PI * r_sq);
         if d_sq > r_sq {
             let one_minus_cos = sin_sqr_to_one_minus_cos(r_sq / d_sq);
@@ -338,10 +340,10 @@ impl LightRecord {
         );
         let delta = subtract(position, point);
         let distance_squared = length_squared(delta);
-        if distance_squared < 1e-12 {
+        let distance = distance_squared.sqrt();
+        if distance < SHORTEST_LENGTH {
             return None;
         }
-        let distance = distance_squared.sqrt();
         let direction = scale(delta, 1.0 / distance);
         let emitter_normal = normalize_or(self.direction, [0.0, -1.0, 0.0]);
         let emitter_cosine = dot(emitter_normal, scale(direction, -1.0));
@@ -405,10 +407,10 @@ impl LightRecord {
         }
         let delta = subtract(emitter_point, point);
         let distance_squared = length_squared(delta);
-        if distance_squared < 1e-12 {
+        let distance = distance_squared.sqrt();
+        if distance < SHORTEST_LENGTH {
             return 0.0;
         }
-        let distance = distance_squared.sqrt();
         let direction = scale(delta, 1.0 / distance);
         match self.kind {
             LightKind::Sun => 1.0,
@@ -470,10 +472,10 @@ impl LightRecord {
 
         let delta = subtract(emitter, point);
         let distance_squared = dot(delta, delta);
-        if distance_squared < 1e-8 {
+        let distance = distance_squared.sqrt();
+        if distance < SHORTEST_LENGTH {
             return [0.0; 3];
         }
-        let distance = distance_squared.sqrt();
         let to_light = scale(delta, 1.0 / distance);
         let cosine = dot(normal, to_light).max(0.0);
         if cosine <= 0.0 {
@@ -817,9 +819,13 @@ pub(crate) fn length(value: [f32; 3]) -> f32 {
     length_squared(value).sqrt()
 }
 
+/// A vector shorter than this has no direction. A lamp sample that is nearer
+/// than this, in metres, is at the shading point itself and gives it no light.
+pub(crate) const SHORTEST_LENGTH: f32 = 1e-12;
+
 pub(crate) fn normalize_or(value: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     let magnitude = length(value);
-    if magnitude < 1e-12 {
+    if magnitude < SHORTEST_LENGTH {
         fallback
     } else {
         scale(value, 1.0 / magnitude)

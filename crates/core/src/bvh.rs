@@ -136,11 +136,7 @@ impl Bvh {
             return None;
         }
 
-        let inverse = [
-            1.0 / ray.direction[0],
-            1.0 / ray.direction[1],
-            1.0 / ray.direction[2],
-        ];
+        let inverse = inverse_direction(ray.direction);
         let mut best = None;
         // An exact distance tie takes the lowest triangle index, as the shader
         // does, so the tree's order never shows. No index is below the first
@@ -229,6 +225,11 @@ impl Bvh {
     }
 }
 
+/// A box that holds every point where a ray can hit one of the triangles.
+///
+/// The hit test accepts a weight that is a little below zero, so a hit can lie
+/// outside its triangle by that share of the triangle's extent, for each of two
+/// weights. The box grows by twice as much, and by the rounding of its corners.
 fn bounds(indices: &[u32], triangles: &[[[f32; 3]; 3]]) -> ([f32; 3], [f32; 3]) {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
@@ -239,6 +240,12 @@ fn bounds(indices: &[u32], triangles: &[[[f32; 3]; 3]]) -> ([f32; 3], [f32; 3]) 
                 *high = (*high).max(value);
             }
         }
+    }
+    for (low, high) in min.iter_mut().zip(max.iter_mut()) {
+        let farthest = low.abs().max(high.abs());
+        let slack = 4.0 * BARYCENTRIC_EPSILON * (*high - *low) + 4.0 * f32::EPSILON * farthest;
+        *low -= slack;
+        *high += slack;
     }
     (min, max)
 }
@@ -268,12 +275,17 @@ fn centroid(triangle: [[f32; 3]; 3]) -> [f32; 3] {
 }
 
 fn longest_axis(min: [f32; 3], max: [f32; 3]) -> usize {
-    let extent = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+    first_largest([max[0] - min[0], max[1] - min[1], max[2] - min[2]])
+}
+
+/// The axis with the largest value, and the first of equal ones, as in the
+/// shader.
+fn first_largest(values: [f32; 3]) -> usize {
     let mut axis = 0;
-    if extent[1] > extent[axis] {
+    if values[1] > values[axis] {
         axis = 1;
     }
-    if extent[2] > extent[axis] {
+    if values[2] > values[axis] {
         axis = 2;
     }
     axis
@@ -285,10 +297,10 @@ fn box_hit(node: &Node, ray: &Ray, inverse: &[f32; 3], t_max: f32) -> bool {
     for (axis, &inverse) in inverse.iter().enumerate() {
         let origin = ray.origin[axis];
         if !inverse.is_finite() {
-            // A zero direction component runs parallel to this slab. The ray
-            // enters only when its origin lies inside the slab; multiplying by
-            // infinity would give a non-finite interval. The small tolerance
-            // keeps a ray that starts on the boundary inside.
+            // The ray runs parallel to this slab, so it enters only when its
+            // origin lies inside. Multiplying by infinity would give a
+            // non-finite interval. The small tolerance keeps a ray that starts
+            // on the boundary inside.
             const SLAB_EPSILON: f32 = 1e-6;
             if origin < node.min[axis] - SLAB_EPSILON || origin > node.max[axis] + SLAB_EPSILON {
                 return false;
@@ -305,7 +317,28 @@ fn box_hit(node: &Node, ray: &Ray, inverse: &[f32; 3], t_max: f32) -> bool {
         near = near.max(low);
         far = far.min(high);
     }
-    near <= far
+    // The triangle's distance comes from other arithmetic. Without this margin,
+    // rounding could cull the box of a triangle that the ray hits.
+    near * (1.0 - SLAB_ROUNDING) <= far * (1.0 + SLAB_ROUNDING)
+}
+
+/// Four times the relative rounding of a box distance and a triangle distance
+/// together, for a triangle square to an axis.
+const SLAB_ROUNDING: f32 = 16.0 * f32::EPSILON;
+
+/// A direction component below this moves a ray by nothing that matters, so the
+/// ray runs parallel to that slab.
+const PARALLEL_DIRECTION: f32 = 1e-30;
+
+/// One over each direction component, infinite where the ray runs parallel.
+fn inverse_direction(direction: [f32; 3]) -> [f32; 3] {
+    direction.map(|value| {
+        if value.abs() < PARALLEL_DIRECTION {
+            f32::INFINITY
+        } else {
+            1.0 / value
+        }
+    })
 }
 
 /// How far a barycentric weight may fall below zero and still count as a hit.
@@ -326,13 +359,7 @@ const BARYCENTRIC_EPSILON: f32 = 1e-6;
 fn intersect_triangle(ray: &Ray, triangle: &[[f32; 3]; 3]) -> Option<(f32, [f32; 2])> {
     let direction = ray.direction;
     let absolute = [direction[0].abs(), direction[1].abs(), direction[2].abs()];
-    let mut kz = 0;
-    if absolute[1] > absolute[kz] {
-        kz = 1;
-    }
-    if absolute[2] > absolute[kz] {
-        kz = 2;
-    }
+    let kz = first_largest(absolute);
     let mut kx = (kz + 1) % 3;
     let mut ky = (kx + 1) % 3;
     if direction[kz] < 0.0 {
@@ -935,9 +962,9 @@ mod tests {
                 .zip(places(11))
                 .map(|((x, y), z)| {
                     [
-                        x as f32 * spacing[0] - 20.0,
-                        y as f32 * spacing[1] - 9.0,
-                        z as f32 * spacing[2] + 4.0,
+                        x as f32 * spacing[0] - 500.0,
+                        y as f32 * spacing[1] - 300.0,
+                        z as f32 * spacing[2] + 400.0,
                     ]
                 })
                 .collect();
@@ -1037,7 +1064,7 @@ mod tests {
                 at(ray.t_min),
                 at(limit),
             );
-            let inverse = direction.map(|value| 1.0 / value);
+            let inverse = inverse_direction(direction);
             assert_eq!(box_hit(&node, &ray, &inverse, limit), expected, "{ray:?}");
             met += usize::from(expected);
         }
@@ -1051,6 +1078,8 @@ mod tests {
             ([0.0, 0.0, 0.0], [2.0, 3.0, 4.0]),
             ([-2.0, -3.0, -4.0], [0.0, 0.0, 0.0]),
             ([1.0, 2.0, 3.0], [2.0, 4.0, 6.0]),
+            // The tolerance is below the spacing of f32 here.
+            ([32.0, 64.0, 128.0], [40.0, 80.0, 160.0]),
         ];
         for (min, max) in boxes {
             let node = Node {
@@ -1065,7 +1094,7 @@ mod tests {
                     let mut origin = [0, 1, 2].map(|axis| (min[axis] + max[axis]) * 0.5);
                     origin[along] = min[along] - 1.0;
                     origin[across] = place;
-                    let inverse = direction.map(|value: f32| 1.0 / value);
+                    let inverse = inverse_direction(direction);
                     box_hit(&node, &ray(origin, direction), &inverse, 1e30)
                 };
                 for across in (0..3).filter(|&axis| axis != along) {
@@ -1171,6 +1200,145 @@ mod tests {
                         assert!((hit.bary[1] - 0.5).abs() < 1e-4, "{hit:?}");
                         assert_eq!(hit.front_face, normal.dot(direction) < 0.0);
                     }
+                }
+            }
+        }
+    }
+
+    /// The two triangles of a square, from its corners in order.
+    fn square([a, b, c, d]: [[f32; 3]; 4]) -> [[[f32; 3]; 3]; 2] {
+        [[a, b, c], [a, c, d]]
+    }
+
+    /// The two triangles of a tile on the plane at `y`.
+    fn floor_tile(x: [f32; 2], y: f32, z: [f32; 2]) -> [[[f32; 3]; 3]; 2] {
+        square([
+            [x[0], y, z[0]],
+            [x[1], y, z[0]],
+            [x[1], y, z[1]],
+            [x[0], y, z[1]],
+        ])
+    }
+
+    /// The first of the nearest triangles, from a test of every one.
+    fn nearest_of_all(ray: &Ray, triangles: &[[[f32; 3]; 3]]) -> Option<(f32, u32)> {
+        (0_u32..)
+            .zip(triangles)
+            .filter_map(|(id, triangle)| Some((intersect_triangle(ray, triangle)?.0, id)))
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+    }
+
+    #[test]
+    fn rounding_never_culls_the_box_of_the_nearest_triangle() {
+        // A large tile covers a floor of small ones in the same plane, whose box
+        // has no thickness. The large one has the lowest indices, so it takes
+        // every tie. The stairs have boxes that end at the tread the ray meets.
+        let mut sheets = floor_tile([0.0, 4.0], 0.1, [0.0, 4.0]).to_vec();
+        let mut stairs = Vec::new();
+        for column in 0..12_u8 {
+            for row in 0..12_u8 {
+                let [x, z] = [column, row].map(|step| [step, step + 1].map(f32::from));
+                let quarter = |steps: [f32; 2]| steps.map(|step| step * 0.25);
+                sheets.extend(floor_tile(quarter(x), 0.1, quarter(z)));
+                let [low, high] = x.map(|step| step * 0.17);
+                let [x, [near, far]] = [x, z].map(|steps| steps.map(|step| step * 0.3));
+                stairs.extend(floor_tile(x, low, [near, far]));
+                stairs.extend(square([
+                    [x[1], low, near],
+                    [x[1], high, near],
+                    [x[1], high, far],
+                    [x[1], low, far],
+                ]));
+            }
+        }
+        // This ray meets the corner of a tread and a riser.
+        let corner = ray(
+            [0.184_209_88, 3.817_651_3, 2.85],
+            [0.799_208, -0.601_054_67, 0.0],
+        );
+        let rounds = 1500;
+        let mut state = 11_u32;
+        let mut next = |low: f32, high: f32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            low + (high - low) * ((state >> 16) as f32 / 65536.0)
+        };
+        for triangles in [sheets, stairs] {
+            let bvh = Bvh::build(&triangles);
+            let masks = vec![1; triangles.len()];
+            let mut met = 0;
+            for round in 0..rounds {
+                // A third of the rays start far away, where the distances to a
+                // box round by more than its size.
+                let reach = if round % 3 == 2 { 300.0 } else { 1.0 };
+                let origin = [next(0.1, 3.0), next(2.5, 4.0), next(0.1, 3.0)];
+                let origin = origin.map(|place| place * reach);
+                let toward = triangles[round % triangles.len()][round / 3 % 3];
+                let aimed = [0, 1, 2].map(|axis| {
+                    let miss = if round % 2 == 0 { 0.0 } else { next(-0.2, 0.2) };
+                    toward[axis] + miss - origin[axis]
+                });
+                let size = dot(aimed, aimed).sqrt();
+                let random = ray(origin, aimed.map(|value| value / size));
+                let cast = if round == 0 { corner } else { random };
+                let found = bvh.intersect(&triangles, &masks, &cast, 1);
+                let nearest = nearest_of_all(&cast, &triangles);
+                assert_eq!(found.map(|hit| (hit.t, hit.triangle)), nearest, "{cast:?}");
+                met += usize::from(nearest.is_some());
+            }
+            assert!(met > rounds / 2, "{met} rays meet a triangle");
+        }
+    }
+
+    #[test]
+    fn equal_values_take_the_first_axis() {
+        for (values, axis) in [
+            ([1.0, 1.0, 1.0], 0),
+            ([2.0, 2.0, 1.0], 0),
+            ([2.0, 1.0, 2.0], 0),
+            ([1.0, 2.0, 2.0], 1),
+            ([3.0, 2.0, 1.0], 0),
+            ([1.0, 3.0, 2.0], 1),
+            ([1.0, 2.0, 3.0], 2),
+            ([2.0, 1.0, 3.0], 2),
+        ] {
+            assert_eq!(first_largest(values), axis, "{values:?}");
+        }
+    }
+
+    #[test]
+    fn a_box_holds_every_hit_that_the_triangle_test_accepts() {
+        // The hit test takes a ray that passes an edge by up to a millionth of
+        // the triangle, so neighbours with rounded corners leave no gap.
+        let triangle = [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [0.0, 100.0, 0.0]];
+        let bvh = Bvh::build(&[triangle]);
+        for (x, y) in [(-5e-5, 50.0), (50.0, -5e-5), (100.000_02, 0.0)] {
+            let down = ray([x, y, 1.0], [0.0, 0.0, -1.0]);
+            let direct = intersect_triangle(&down, &triangle).map(|(t, _)| t);
+            let found = bvh.intersect(&[triangle], &[1], &down, 1).map(|hit| hit.t);
+            assert_eq!(direct, Some(1.0), "{x} {y}");
+            assert_eq!(found, direct, "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn a_box_grows_with_its_size_and_its_distance_from_the_origin() {
+        for (low, high) in [
+            (0.0, 1.0),
+            (-300.0, 0.0),
+            (5000.0, 5001.0),
+            (-8000.0, -7990.0),
+        ] {
+            let triangle = [[low, low, low], [high, low, high], [low, high, high]];
+            let (min, max) = bounds(&[0], &[triangle]);
+            let [low, high, size] = [low, high, high - low].map(f64::from);
+            let ulp = low.abs().max(high.abs()) * f64::from(f32::EPSILON);
+            for (min, max) in min.map(f64::from).into_iter().zip(max.map(f64::from)) {
+                for growth in [low - min, max - high] {
+                    let least = 3e-6 * size + 3.0 * ulp;
+                    assert!(
+                        (least..2.0 * least).contains(&growth),
+                        "{low} to {high}: {growth}"
+                    );
                 }
             }
         }

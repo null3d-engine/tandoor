@@ -1109,6 +1109,9 @@ fn the_tree_splits_lamps_as_cycles_does() {
             })
             .collect::<Vec<_>>()
     };
+    let two_places = (0..9_u8)
+        .map(|i| point_light([1.5, 0.5, if i < 5 { 0.0 } else { 2.0 }], 20.0, [1.0; 3]))
+        .collect();
     for (name, lights, expected) in [
         (
             "mixed",
@@ -1126,6 +1129,9 @@ fn the_tree_splits_lamps_as_cycles_does() {
         // halves a run of more than eight.
         ("wall of eight", wall_rig(8), "0,1,2,3,4,5,6,7"),
         ("wall of nine", wall_rig(9), "(0,1,2,3 4,5,6,7,8)"),
+        // Neither the whole run nor its two places have an area, so no split
+        // costs less than the run, and it is halved too.
+        ("two places", two_places, "(0,1,2,3 4,5,6,7,8)"),
         (
             "wall of nineteen",
             wall_rig(19),
@@ -1716,28 +1722,52 @@ fn a_lamp_at_the_point_itself_does_not_hide_the_others() {
 }
 
 #[test]
-fn a_lamp_almost_at_the_point_has_a_finite_weight() {
-    // Near the origin a lamp can be so near that the square of its distance
-    // divides to infinity. It still gives the point almost all of its light.
+fn a_lamp_has_a_weight_exactly_where_it_gives_light() {
+    // A lamp that is chosen and then gives nothing would hide the others, and a
+    // lamp that gives light but is never chosen would lose it. The distances run
+    // from the point itself to a micrometre, where their squares are small
+    // enough to divide to infinity.
     let point = [0.0; 3];
     let normal = [0.0, 1.0, 0.0];
-    for distance in [1e-22, 1e-20, 1e-18, 1e-16] {
+    let down = [0.0, -1.0, 0.0];
+    for distance in [0.0, 1e-22, 1e-18, 9e-13, 1e-12, 1e-9, 5e-7, 1e-6] {
         let position = [0.0, distance, 0.0];
+        let sphere = |radius| LightRecord {
+            radius,
+            extent: Extent::Sphere,
+            ..point_light(position, 1e6, [1.0; 3])
+        };
         for near in [
-            spot_light(position, [0.0, -1.0, 0.0], 60.0, 0.4, 1e6),
-            area_light(position, [0.0, -1.0, 0.0], [1.0, 2.0], 1e6),
+            point_light(position, 1e6, [1.0; 3]),
+            spot_light(position, add(position, down), 60.0, 0.4, 1e6),
+            sphere(1e-14),
+            sphere(2e-12),
+            sphere(0.1),
         ] {
-            let kind = near.kind;
-            let lights = [near, point_light([1.4, 2.0, 0.5], 20.0, [1.0; 3])];
-            let tree = LightTree::build(&lights);
-            let (upper, lower) = tree.emitter_importance(&lights, 0, point, normal, false);
-            assert!(upper.is_finite() && upper > 1e30, "{kind:?} {distance}");
-            assert!(lower.is_finite(), "{kind:?} {distance}");
-            let [first, second] =
-                [0, 1].map(|index| tree.pdf_for_light(&lights, point, normal, false, index));
-            assert!((first + second - 1.0).abs() < 1e-6, "{kind:?} {distance}");
-            assert!(first >= 0.5, "{kind:?} {distance}: {first}");
+            let label = format!("{:?} {} at {distance}", near.kind, near.radius);
+            let gives = near.sample(point, normal, 0.4, 0.6, false).is_some();
+            // Two of them share a leaf cluster that has no size.
+            for count in [1, 2] {
+                let mut lights = vec![near.clone(); count];
+                lights.push(point_light([1.4, 2.0, 0.5], 20.0, [1.0; 3]));
+                let tree = LightTree::build(&lights);
+                let density = |index| tree.pdf_for_light(&lights, point, normal, false, index);
+                let near_share: f32 = (0..count).map(density).sum();
+                let far_share = density(count);
+                assert_eq!(near_share > 0.0, gives, "{label}");
+                assert!((near_share + far_share - 1.0).abs() < 1e-6, "{label}");
+                let (upper, lower) = tree.emitter_importance(&lights, 0, point, normal, false);
+                assert!(upper.is_finite() && lower.is_finite(), "{label}");
+            }
         }
+        // A rectangle lights the point from every place but its own plane.
+        let panel = area_light(position, down, [1.0, 2.0], 30.0);
+        let lights = [panel, point_light([1.4, 2.0, 0.5], 20.0, [1.0; 3])];
+        let tree = LightTree::build(&lights);
+        let share = tree.pdf_for_light(&lights, point, normal, false, 0);
+        let is_apart = length(position) > 0.0;
+        assert!(share.is_finite(), "{distance}");
+        assert_eq!(share > 0.0, is_apart, "{distance}");
     }
 }
 
