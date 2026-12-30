@@ -19,6 +19,8 @@ pub(super) fn near(actual: &[f32], expected: &[f32], label: &str) {
     }
 }
 
+/// One part of a unit vector with two equal ones.
+const DIAGONAL: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// A unit vector with three different components.
 const NORMAL: [f32; 3] = [0.206_284_3, -0.309_426_4, 0.928_279_2];
 
@@ -92,17 +94,17 @@ fn the_tangent_frames_are_those_of_cycles() {
         ),
         (
             [0.444_444_5, 0.444_444_5, 0.777_777_8],
-            [0.707_106_8, -0.707_106_8, 0.0],
+            [DIAGONAL, -DIAGONAL, 0.0],
             [0.549_971_9, 0.549_971_9, -0.628_539_4],
         ),
         (
             [0.609_207_7, -0.507_673_1, 0.609_207_7],
-            [0.707_106_8, 0.0, -0.707_106_8],
+            [DIAGONAL, 0.0, -DIAGONAL],
             [0.358_979_1, 0.861_549_9, 0.358_979_1],
         ),
         (
             [-0.577_350_3; 3],
-            [0.0, -0.707_106_8, 0.707_106_8],
+            [0.0, -DIAGONAL, DIAGONAL],
             [-0.816_496_6, 0.408_248_3, 0.408_248_3],
         ),
     ];
