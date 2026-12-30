@@ -241,8 +241,9 @@ pub struct StackSample {
 ///
 /// The legacy summary fields describe the dielectric/metal/diffuse path used
 /// by the reference scene. `layers` holds every active Cycles closure in
-/// allocation order for the general model, with the transparent and emission
-/// weights reported separately.
+/// allocation order for the general model, except that the diffuse part of a
+/// subsurface layer stands before its volume part. The transparent and emission
+/// weights are reported separately.
 #[derive(Debug, Clone)]
 pub struct PrincipledClosure {
     /// The saturated surface roughness.
@@ -281,7 +282,7 @@ pub struct PrincipledClosure {
     pub transparent_weight: Color,
     /// The emission *weight*, already attenuated by alpha, sheen and coat.
     pub emission: Color,
-    /// Every active BSDF/BSSRDF closure in Cycles allocation order.
+    /// Every active BSDF/BSSRDF closure, in the order above.
     pub layers: Vec<Layer>,
     /// The sum of all layer sample weights.
     pub total_sample_weight: f32,

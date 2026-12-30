@@ -27,8 +27,14 @@ mod energy_tests;
 mod fresnel;
 mod lobes;
 mod math;
+#[cfg(test)]
+mod math_tests;
 mod principled;
+#[cfg(test)]
+mod principled_tests;
 pub mod subsurface;
+#[cfg(test)]
+mod table_tests;
 #[cfg(test)]
 mod tests;
 
