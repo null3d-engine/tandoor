@@ -77,6 +77,9 @@ exclude_re = [
     'replace < with <= in uv_only_weld',
     # A clip triangle with no area returns before its winding is read.
     'replace > with >= in uv_overlap_area',
+    # No float32 index of refraction reflects exactly the limit of 1e-5 at the
+    # normal. A scan of every index near one finds none.
+    'replace > with >= in generalized_schlick_fresnel_rgb',
 ]
 
 # The sign tests of the watertight test stay as reported survivors. Every one of

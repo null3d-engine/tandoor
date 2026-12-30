@@ -167,6 +167,9 @@ fn the_power_curve_matches_cycles() {
     for (cosine, ior, expected) in [
         (0.35, 1.45, [0.238_198_25, 0.454_986_8, 0.777_859_03]),
         (0.8, 0.7, [0.117_494_45, 0.355_583_67, 0.792_059_5]),
+        // At an index of one the incident angle leads. The refracted one is
+        // the same angle, but it has lost its digits this near to grazing.
+        (3e-4, 1.0, [0.899_107_8, 0.999_265_3, 0.700_104_95]),
     ] {
         let value = generalized_schlick_fresnel_power(cosine, ior, F0, F90, 3.5);
         within(
