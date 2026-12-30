@@ -7,6 +7,7 @@
 //! axis, and no two channels or roughnesses are equal where they could be
 //! mixed up.
 
+use super::test_support::{NO_FILM, within};
 use super::*;
 
 /// The shading normal, the face normal, and the view direction.
@@ -27,14 +28,8 @@ const RAND: [f32; 2] = [0.3, 0.85];
 /// Two lists of numbers agree to about a part in 50,000, which leaves room for
 /// the rounding of two float32 implementations and for nothing else.
 #[track_caller]
-fn near(actual: &[f32], expected: &[f32], label: &str) {
-    assert_eq!(actual.len(), expected.len(), "{label}");
-    for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
-        assert!(
-            (a - e).abs() <= 2e-5 * e.abs().max(1e-3),
-            "{label} [{index}]: {actual:?} against {expected:?}"
-        );
-    }
+fn matches_kernel(actual: &[f32], expected: &[f32], label: &str) {
+    within(actual, expected, 2e-5, 1e-3, label);
 }
 
 /// What a kernel sampler returns for one set of random numbers.
@@ -59,8 +54,8 @@ fn layer(kind: LayerKind) -> Layer {
 #[track_caller]
 fn check_eval(layer: &Layer, wo: [f32; 3], eval: Color, pdf: f32, label: &str) {
     let actual = layer.eval(WI, wo, NG);
-    near(&actual.0, &mul(WEIGHT, eval), label);
-    near(&[actual.1], &[pdf], label);
+    matches_kernel(&actual.0, &mul(WEIGHT, eval), label);
+    matches_kernel(&[actual.1], &[pdf], label);
 }
 
 #[track_caller]
@@ -68,9 +63,9 @@ fn check_sample(layer: &Layer, pick: f32, drawn: &Drawn, label: &str) {
     let actual = layer
         .sample(WI, NG, [RAND[0], RAND[1], pick])
         .unwrap_or_else(|| panic!("{label}: no sample"));
-    near(&actual.wo, &drawn.wo, label);
-    near(&actual.eval, &mul(WEIGHT, drawn.eval), label);
-    near(&[actual.pdf, actual.eta], &[drawn.pdf, drawn.eta], label);
+    matches_kernel(&actual.wo, &drawn.wo, label);
+    matches_kernel(&actual.eval, &mul(WEIGHT, drawn.eval), label);
+    matches_kernel(&[actual.pdf, actual.eta], &[drawn.pdf, drawn.eta], label);
     assert_eq!(actual.transmit, drawn.transmit, "{label}");
     assert!(!actual.singular, "{label}");
 }
@@ -123,13 +118,13 @@ fn the_rough_diffuse_lobes_match_the_kernel() {
         assert!((actual - expected).abs() < 3e-7, "G({cosine}): {actual}");
     }
     let param = oren_nayar_param([0.8, 0.35, 0.1], dot(N, WI), 0.65);
-    near(
+    matches_kernel(
         &[param.roughness, param.a, param.b],
         &[0.65, 0.26814848, 0.17429651],
         "param",
     );
     let bounces = [0.24785894, 0.10243777, 0.028395012];
-    near(&param.multiscatter_term, &bounces, "multiple bounces");
+    matches_kernel(&param.multiscatter_term, &bounces, "multiple bounces");
 
     let rough = layer(LayerKind::OrenNayar { normal: N, param });
     let eval = [0.15480235, 0.1409168, 0.13384682];
@@ -174,7 +169,7 @@ fn the_rough_diffuse_lobe_keeps_to_its_roughness_range() {
     for roughness in [0.0, -0.5] {
         let param = oren_nayar_param(color, dot(N, WI), roughness);
         let actual = oren_nayar_intensity(&param, N, WI, UP);
-        near(&actual, &[cosine / PI; 3], "no roughness");
+        matches_kernel(&actual, &[cosine / PI; 3], "no roughness");
     }
     let value = |roughness| {
         let param = oren_nayar_param(color, dot(N, WI), roughness);
@@ -248,15 +243,15 @@ fn sheen(ltc: &SheenLtc) -> LayerKind {
 #[test]
 fn the_sheen_lobe_matches_the_kernel() {
     let ltc = sheen_setup(N, WI, 0.37).expect("a sheen lobe");
-    near(
+    matches_kernel(
         &[ltc.transform_a, ltc.transform_b, ltc.albedo],
         &[0.37601918, -0.034110945, 0.02504468],
         "the sheen fit",
     );
     let tangent = [0.7102277, 0.6851117, 0.16185941];
-    near(&ltc.tangent, &tangent, "tangent");
+    matches_kernel(&ltc.tangent, &tangent, "tangent");
     let bitangent = [-0.63540524, 0.5248999, 0.56633943];
-    near(&ltc.bitangent, &bitangent, "bitangent");
+    matches_kernel(&ltc.bitangent, &bitangent, "bitangent");
     let layer = layer(sheen(&ltc));
     check_eval(&layer, UP, [0.08931523; 3], 0.08931523, "sheen");
     check_eval(&layer, DOWN, [0.0; 3], 0.0, "sheen from below");
@@ -273,9 +268,9 @@ fn the_sheen_lobe_matches_the_kernel() {
     // ones that it derives from the normal alone.
     let ltc = sheen_setup(N, N, 0.37).expect("a sheen lobe");
     let tangent = [0.80934465, -0.3112864, -0.49805823];
-    near(&ltc.tangent, &tangent, "tangent at the normal");
+    matches_kernel(&ltc.tangent, &tangent, "tangent at the normal");
     let bitangent = [0.50311476, 0.8049836, 0.31444675];
-    near(&ltc.bitangent, &bitangent, "bitangent at the normal");
+    matches_kernel(&ltc.bitangent, &bitangent, "bitangent at the normal");
 }
 
 /// `bsdf_sheen_setup` drops a lobe whose albedo is under 1e-5, also when its
@@ -292,7 +287,7 @@ fn the_sheen_setup_drops_the_lobes_the_kernel_drops() {
     };
     // The kernel's fit at the view cosine 0.05 and the smallest roughness.
     let kept = setup(0.05, 1e-4).expect("an albedo of 1.1e-5");
-    near(
+    matches_kernel(
         &[kept.transform_a, kept.transform_b],
         &[0.0010288745, -0.00021216401],
         "the smallest roughness",
@@ -303,7 +298,7 @@ fn the_sheen_setup_drops_the_lobes_the_kernel_drops() {
     let limit = setup(1.0, 4.0 / 31.0).expect("an albedo of 1e-5");
     assert_eq!(limit.albedo, 1e-5);
     let rough = setup(0.6, 1.7).expect("the largest roughness");
-    near(
+    matches_kernel(
         &[rough.transform_a, rough.albedo],
         &[0.867692, 0.458934],
         "the largest roughness",
@@ -340,10 +335,6 @@ fn lobe(kind: MicrofacetKind, alpha: [f32; 2], ior: f32, fresnel: FresnelModel) 
     }
 }
 
-const NO_FILM: FresnelThinFilm = FresnelThinFilm {
-    thickness: 0.0,
-    ior: 0.0,
-};
 const FILM: FresnelThinFilm = FresnelThinFilm {
     thickness: 420.0,
     ior: 1.33,
@@ -630,7 +621,10 @@ fn glossy_lobes() -> Vec<Glossy> {
             label: "glass schlick under a film",
             lobe: lobe(MicrofacetKind::Glass, [0.6, 0.3], 1.35, schlick(FILM)),
             up: ([0.02804597, 0.04463881, 0.015884738], 0.031908967),
-            down: ([0.08506016, -0.0015208435, 0.23254661], 0.10414312),
+            // The kernel gives -0.0015208435 for green and a density of
+            // 0.10414312: its film reflects more than all the light where
+            // the F0 is above that of the index.
+            down: ([0.08506016, 0.0, 0.23254661], 0.104653716),
             low: reflected(
                 [-0.38826066, -0.9108714, 0.13988161],
                 [0.046775248, 0.06693971, 0.025037592],
@@ -688,15 +682,15 @@ fn the_glossy_lobes_match_the_kernel() {
             ((true, true), add(reflection, transmission)),
         ] {
             let actual = lobe.estimate_albedo(WI, parts.0, parts.1);
-            near(&actual, &expected, &format!("{label} albedo {parts:?}"));
+            matches_kernel(&actual, &expected, &format!("{label} albedo {parts:?}"));
         }
 
         let (scale, factor, mean) = case.energy;
         let mut kept = *lobe;
         let mut weight = WEIGHT;
         let average = kept.preserve_energy(dot(N, WI), [0.9, 0.5, 0.2], &mut weight);
-        near(&[kept.energy_scale, average], &[scale, mean], label);
-        near(&weight, &mul(WEIGHT, factor), label);
+        matches_kernel(&[kept.energy_scale, average], &[scale, mean], label);
+        matches_kernel(&weight, &mul(WEIGHT, factor), label);
     }
 }
 
@@ -793,15 +787,15 @@ fn a_glossy_lobe_holds_at_grazing_and_straight_down() {
     };
     let (eval, pdf) = stretched.eval([0.6, 0.0, 0.8], flat);
     assert_eq!(eval, [0.0; 3]);
-    near(&[pdf], &[0.0038900445], "a light along the surface");
+    matches_kernel(&[pdf], &[0.0038900445], "a light along the surface");
 
     let down = stretched
         .sample(up, up, [0.3, 0.85, 0.5])
         .expect("a sample");
     let wo = [-0.16457702, 0.82019484, 0.5479002];
-    near(&down.wo, &wo, "straight down");
-    near(&down.eval, &[0.24545938; 3], "straight down");
-    near(&[down.pdf], &[0.23036327], "straight down");
+    matches_kernel(&down.wo, &wo, "straight down");
+    matches_kernel(&down.eval, &[0.24545938; 3], "straight down");
+    matches_kernel(&[down.pdf], &[0.23036327], "straight down");
     assert_eq!(down.sampled_roughness, [0.25, 0.6]);
 }
 
@@ -837,15 +831,15 @@ fn a_smooth_or_unbending_glass_is_a_delta() {
     };
     let low = sample(&smooth, 0.004);
     let wo = [-0.35910138, -0.85016155, 0.38506037];
-    near(&low.wo, &wo, "smooth reflection");
-    near(&low.eval, &[74083.414; 3], "smooth reflection");
-    near(&[low.pdf, low.eta], &[59266.73, 1.0], "smooth reflection");
+    matches_kernel(&low.wo, &wo, "smooth reflection");
+    matches_kernel(&low.eval, &[74083.414; 3], "smooth reflection");
+    matches_kernel(&[low.pdf, low.eta], &[59266.73, 1.0], "smooth reflection");
     assert!(low.singular && !low.transmit);
     let high = sample(&smooth, 0.996);
     let wo = [-0.6264758, 0.0783505, -0.7754929];
-    near(&high.wo, &wo, "smooth refraction");
-    near(&high.eval, &[1175916.5; 3], "smooth refraction");
-    near(
+    matches_kernel(&high.wo, &wo, "smooth refraction");
+    matches_kernel(&high.eval, &[1175916.5; 3], "smooth refraction");
+    matches_kernel(
         &[high.pdf, high.eta],
         &[940733.25, 1.5],
         "smooth refraction",
@@ -858,8 +852,8 @@ fn a_smooth_or_unbending_glass_is_a_delta() {
         let clear = glass(0.4, ior);
         let through = sample(&clear, 0.996);
         assert!(through.singular && through.transmit, "{ior}");
-        near(&through.eval, &[1.25e6; 3], "unbending glass");
-        near(&[through.pdf], &[1e6], "unbending glass");
+        matches_kernel(&through.eval, &[1.25e6; 3], "unbending glass");
+        matches_kernel(&[through.pdf], &[1e6], "unbending glass");
         assert_eq!(clear.eval(WI, through.wo), ([0.0; 3], 0.0), "{ior}");
     }
     let bent = glass(0.4, 1.0002);
@@ -1020,16 +1014,16 @@ fn the_subsurface_setup_matches_the_kernel() {
         let label = case.label;
         let actual = setup(case, 0.2);
         let [weight, diffuse, radius] = case.colors;
-        near(&actual.weight, &weight, label);
-        near(&actual.diffuse_weight, &diffuse, label);
-        near(&actual.radius, &radius, label);
+        matches_kernel(&actual.weight, &weight, label);
+        matches_kernel(&actual.diffuse_weight, &diffuse, label);
+        matches_kernel(&actual.radius, &radius, label);
         let values = [
             actual.alpha,
             actual.ior,
             actual.anisotropy,
             actual.sample_weight,
         ];
-        near(&values, &case.values, label);
+        matches_kernel(&values, &case.values, label);
         let channels = weight.iter().filter(|weight| **weight > 0.0).count() as u32;
         let volume = case.values[3] > 0.0;
         assert_eq!(

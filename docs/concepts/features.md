@@ -340,9 +340,9 @@ alpha](materials.md#closure-stack) for the layer detail.
 | 2 | Sheen | Sheen tint and weight form a Linearly Transformed Cosines lobe; its albedo attenuates lower layers; a non-zero coat weight also tilts the sheen normal toward the coat normal. |
 | 3 | Coat | Dielectric GGX lobe on the coat normal; its Beer-Lambert tint at the view angle attenuates lower layers; `coatIor` sets the film IOR. |
 | 4 | Emission | Emission colour times emission strength, attenuated by alpha, sheen and coat. It is added when a bounce path hits the surface, not at the primary surface. |
-| 5 | Metal | F82-Tint conductor GGX lobe with weight equal to metalness; base colour clamped to one is F0 and `specularTint` is the F82 target. |
+| 5 | Metal | F82-Tint conductor GGX lobe with weight equal to metalness; base colour clamped to one is F0 and `specularTint` is the F82 target. A thin film replaces that curve with the Airy summation over the metal. |
 | 6 | Transmission | Thin-wall front/back Fresnel slab with absorption and internal reflection, or closed GGX glass with reflection and refraction, back-face IOR inversion, thin-film Fresnel and RGB dispersion. |
-| 7 | Dielectric specular | GGX dielectric lobe using the exact unpolarised Fresnel remapped through Generalized Schlick between F0 and F90; a thin-film stack replaces the F0 curve with the Airy summation. |
+| 7 | Dielectric specular | GGX dielectric lobe using the exact unpolarised Fresnel remapped through Generalized Schlick between F0 and F90, with the tinted F0 clamped to one; a thin-film stack replaces the F0 curve with the Airy summation. |
 | 8 | Subsurface | Thin-wall diffuse/translucent split, or closed BSSRDF: random-walk, Burley, legacy random-walk or skin radius adjustments; random-walk paths refract in, scatter and exit at the mesh boundary. |
 | 9 | Diffuse | Remaining weight times base colour: Lambertian when diffuse roughness is near zero, else improved Oren-Nayar with multiple-scatter energy compensation. |
 

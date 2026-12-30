@@ -6,34 +6,24 @@
 //! and `util/colorspace.h` and prints what the named function returns. Every
 //! other expected value follows from a law that the test states.
 
+use super::test_support::{NO_FILM, within};
 use super::*;
 
 /// Both sides use the same order of float32 steps, so they differ by the
 /// rounding of a few of them.
 const TOLERANCE: f32 = 4e-6;
 
-/// Compares two lists of numbers, each to `TOLERANCE` of its own size.
+/// Two lists of numbers agree, each to `TOLERANCE` of its own size.
 #[track_caller]
 fn same(actual: &[f32], expected: &[f32], label: &str) {
-    within(actual, expected, TOLERANCE, label);
+    nearly(actual, expected, TOLERANCE, label);
 }
 
-/// Compares two lists of numbers, each to `tolerance` of its own size.
+/// The same with room for more rounding.
 #[track_caller]
-fn within(actual: &[f32], expected: &[f32], tolerance: f32, label: &str) {
-    assert_eq!(actual.len(), expected.len(), "{label}");
-    for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
-        assert!(
-            (a - e).abs() <= tolerance * e.abs().max(1e-3),
-            "{label} [{index}]: {a} against {e}"
-        );
-    }
+fn nearly(actual: &[f32], expected: &[f32], tolerance: f32, label: &str) {
+    within(actual, expected, tolerance, 1e-3, label);
 }
-
-const NO_FILM: FresnelThinFilm = FresnelThinFilm {
-    thickness: 0.0,
-    ior: 0.0,
-};
 
 fn film(thickness: f32, ior: f32) -> FresnelThinFilm {
     FresnelThinFilm { thickness, ior }
@@ -91,7 +81,7 @@ fn the_polarized_dielectric_matches_cycles() {
         let actual = fresnel_dielectric_polarized(cosine, eta);
         let refracted = actual.cos_theta_t.expect("a refracted ray");
         // The square root of a small difference grows its rounding.
-        within(
+        nearly(
             &[actual.r_s, actual.r_p, refracted],
             &[r_s, r_p, cos_t],
             2e-5,
@@ -99,7 +89,7 @@ fn the_polarized_dielectric_matches_cycles() {
         );
         assert_eq!((actual.phasor, actual.tir), (phasor, false), "{label}");
         let (value, refracted) = fresnel_dielectric_with_cos_t(cosine, eta);
-        within(
+        nearly(
             &[
                 value,
                 refracted.expect("a refracted ray"),
@@ -140,9 +130,9 @@ fn the_real_curve_between_f0_and_f90_matches_cycles() {
     for (cosine, ior, thin_film, expected, cos_t) in cases {
         let label = format!("cosine {cosine} index {ior}");
         let (value, refracted) = generalized_schlick_fresnel_rgb(cosine, ior, F0, F90, thin_film);
-        within(&value, &expected, 1e-5, &label);
+        nearly(&value, &expected, 1e-5, &label);
         assert_eq!(refracted.is_some(), cos_t.is_some(), "{label}");
-        within(
+        nearly(
             refracted.as_slice(),
             cos_t.as_slice(),
             2e-5,
@@ -214,9 +204,9 @@ fn the_polarized_conductor_matches_cycles() {
     for ([cosine, ambient, n, k, f82], reflectance, phase_s, phase_p) in cases {
         let (r_s, r_p, s, p) = fresnel_conductor_polarized(cosine, ambient, n, k, f82);
         let label = format!("cosine {cosine} n {n} k {k} F82 {f82}");
-        within(&[r_s, r_p], &reflectance, 2e-5, &label);
-        within(&[s.re, s.im], &phase_s, 2e-5, &format!("{label} s phase"));
-        within(&[p.re, p.im], &phase_p, 2e-5, &format!("{label} p phase"));
+        nearly(&[r_s, r_p], &reflectance, 2e-5, &label);
+        nearly(&[s.re, s.im], &phase_s, 2e-5, &format!("{label} s phase"));
+        nearly(&[p.re, p.im], &phase_p, 2e-5, &format!("{label} p phase"));
     }
 }
 
@@ -238,7 +228,7 @@ fn a_film_on_a_dielectric_matches_cycles() {
         let value: Color = std::array::from_fn(|channel| {
             thin_film_dielectric_channel(channel, ambient, thin_film, substrate, cosine)
         });
-        within(&value, &expected, 2e-5, &format!("{thin_film:?} {cosine}"));
+        nearly(&value, &expected, 2e-5, &format!("{thin_film:?} {cosine}"));
     }
 }
 
@@ -263,9 +253,9 @@ fn the_tint_of_a_film_matches_cycles() {
         let (value, refracted) =
             generalized_schlick_fresnel_rgb(cosine, ior, tint, [1.0; 3], thin_film);
         // The sum of the film's paths cancels, which grows the rounding.
-        within(&value, &expected, 5e-5, &label);
+        nearly(&value, &expected, 5e-5, &label);
         assert_eq!(refracted.is_some(), cos_t.is_some(), "{label}");
-        within(refracted.as_slice(), cos_t.as_slice(), 2e-5, &label);
+        nearly(refracted.as_slice(), cos_t.as_slice(), 2e-5, &label);
     }
 }
 
@@ -286,7 +276,7 @@ fn a_film_on_a_metal_matches_cycles() {
         let value: Color = std::array::from_fn(|channel| {
             thin_film_conductor_channel(channel, ambient, thin_film, n, k, f82, cosine)
         });
-        within(&value, &expected, 2e-5, &format!("{thin_film:?} {cosine}"));
+        nearly(&value, &expected, 2e-5, &format!("{thin_film:?} {cosine}"));
     }
 }
 
@@ -305,7 +295,7 @@ fn a_metal_colour_gives_the_indices_that_reflect_it() {
     same(&edge, &mul(schlick, tint), "edge colour");
     for channel in 0..2 {
         let normal = fresnel_conductor_polarized(1.0, 1.0, n[channel], k[channel], -1.0);
-        within(
+        nearly(
             &[normal.0, normal.1],
             &[f0[channel]; 2],
             1e-5,
@@ -314,7 +304,7 @@ fn a_metal_colour_gives_the_indices_that_reflect_it() {
         let root = f0[channel].sqrt();
         let largest = (1.0 + root) / (1.0 - root);
         let smallest = (1.0 - f0[channel]) / (1.0 + f0[channel]);
-        within(
+        nearly(
             &[(largest - n[channel]) / (largest - smallest)],
             &[edge[channel]],
             1e-5,
@@ -343,7 +333,7 @@ fn a_metal_colour_gives_the_indices_that_reflect_it() {
                 cosine,
             )
         });
-        within(&value, &expected, 2e-5, &format!("{thin_film:?}"));
+        nearly(&value, &expected, 2e-5, &format!("{thin_film:?}"));
     }
 }
 
@@ -356,7 +346,7 @@ fn dispersion_follows_the_abbe_number() {
     let at = |wavelength| glass_ior_at_wavelength(index, 1.0 / abbe, wavelength, false);
     same(&[at(0.5876)], &[index], "index at the d line");
     let spread = at(0.4861) - at(0.6563);
-    within(
+    nearly(
         &[(index - 1.0) / spread],
         &[abbe],
         1e-4,
@@ -389,7 +379,7 @@ fn sampled_wavelengths_match_cycles_and_add_up_to_white() {
         (0.92, 0.664_783_36, 0.697_622),
     ] {
         let actual = sample_wavelength(rand);
-        within(
+        nearly(
             &[actual.0, actual.1],
             &[wavelength, density],
             1e-5,
@@ -403,7 +393,7 @@ fn sampled_wavelengths_match_cycles_and_add_up_to_white() {
         (0.3799, [0.0; 3]),
         (0.7812, [0.0; 3]),
     ] {
-        within(
+        nearly(
             &wavelength_to_rgb_d65(wavelength),
             &rgb,
             5e-5,
@@ -418,7 +408,7 @@ fn sampled_wavelengths_match_cycles_and_add_up_to_white() {
         let weight = dispersion_throughput_weight(wavelength, density);
         mean = add(mean, scale(weight, 1.0 / samples as f32));
     }
-    within(&mean, &[1.0; 3], 2e-3, "mean weight");
+    nearly(&mean, &[1.0; 3], 2e-3, "mean weight");
 }
 
 /// Cycles `slab_color_at_angle` and `bsdf_thin_glass_transmission_alpha`.
@@ -433,7 +423,7 @@ fn the_slab_and_its_roughness_match_cycles() {
         (0.0, 1.0, [1.0; 3]),
     ];
     for (cosine, ior, expected) in cases {
-        within(
+        nearly(
             &slab_color_at_angle(color, cosine, ior),
             &expected,
             1e-5,
@@ -469,8 +459,38 @@ fn a_thin_pane_matches_cycles() {
     for (cosine, ior, thin_film, reflectance, transmittance) in cases {
         let label = format!("cosine {cosine} index {ior} {thin_film:?}");
         let pane = thin_glass_fresnel(ior, specular, color, thin_film, cosine);
-        within(&pane.reflectance, &reflectance, 5e-5, &label);
-        within(&pane.transmittance, &transmittance, 5e-5, &label);
+        nearly(&pane.reflectance, &reflectance, 5e-5, &label);
+        nearly(&pane.transmittance, &transmittance, 5e-5, &label);
+    }
+}
+
+/// A film on a surface whose F0 is above that of its index returns at most the
+/// light that arrives, and a pane passes none that is negative.
+#[test]
+fn a_filmed_surface_returns_no_more_than_it_receives() {
+    for ior in [0.7, 1.3, 1.5, 2.6] {
+        for thickness in [120.0, 350.0, 800.0] {
+            for cosine in [0.05, 0.3, 0.7, 1.0] {
+                let label = format!("index {ior}, film {thickness}, cosine {cosine}");
+                let thin_film = film(thickness, 1.8);
+                let (reflected, _) = generalized_schlick_fresnel_rgb(
+                    cosine,
+                    ior,
+                    [1.0, 0.6, 0.2],
+                    [1.0; 3],
+                    thin_film,
+                );
+                let pane = thin_glass_fresnel(ior, [40.0, 9.0, 2.0], [1.0; 3], thin_film, cosine);
+                for value in [reflected, pane.reflectance, pane.transmittance] {
+                    assert_eq!(value, saturate_color(value), "{label}");
+                }
+                let total = add(pane.reflectance, pane.transmittance);
+                assert!(
+                    total.iter().all(|sum| *sum <= 1.0 + 1e-5),
+                    "{label}: {total:?}"
+                );
+            }
+        }
     }
 }
 

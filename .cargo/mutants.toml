@@ -80,15 +80,16 @@ exclude_re = [
     # No float32 index of refraction reflects exactly the limit of 1e-5 at the
     # normal. A scan of every index near one finds none.
     'replace > with >= in generalized_schlick_fresnel_rgb',
-    # A light and a view at right angles give zero, and zero divided by the
-    # positive cosine is the same zero.
+    # The value compared is zero where the parts of the light and of the view
+    # along the surface are at right angles, and zero divided by the positive
+    # cosine is the same zero.
     'replace > with >= in oren_nayar_intensity',
     # Every entry of the energy tables is above 0.01, and so is every blend of
     # them: the energy is never zero.
     'replace > with >= in MicrofacetBsdf::preserve_energy_terms',
     # An index of exactly one reflects nothing: its F0 is zero, the index of that
     # F0 is one again, and one over one is one.
-    'replace < with <= in (dielectric_specular|PrincipledClosure::evaluate_at_wavelength)',
+    'replace < with <= in scaled_dielectric',
     # Every value of the reflectance table is above zero, so no read is zero.
     'replace > with >= in ggx_energy_terms',
     # At an index of one, the glass tables of both sides hold the same numbers.

@@ -4,8 +4,8 @@
 
 pub use super::math::Color;
 use super::math::{
-    add, clamp, mul, one_minus_color, pow_color, safe_divide, safe_sqrt, saturate, scale,
-    smoothstep,
+    add, clamp, mul, one_minus_color, pow_color, safe_divide, safe_sqrt, saturate, saturate_color,
+    scale, smoothstep,
 };
 use super::thin_film_sensitivity;
 
@@ -138,7 +138,9 @@ pub fn generalized_schlick_fresnel_rgb(
             for channel in 0..3 {
                 let s = saturate((result[channel] - 1.0) / (f0_real - 1.0));
                 let factor = f0[channel] / f0_real;
-                result[channel] *= 1.0 + (factor - 1.0) * s;
+                // Cycles lets a film with an F0 above that of the index return
+                // more than it receives, which leaves negative light to pass.
+                result[channel] = (result[channel] * (1.0 + (factor - 1.0) * s)).min(1.0);
             }
         }
         return (result, last_cos_t);
@@ -628,7 +630,7 @@ pub fn thin_glass_fresnel(
     thin_film: FresnelThinFilm,
     cos_theta_i: f32,
 ) -> FresnelCoeff {
-    let f0 = scale(specular_tint, f0_from_ior(ior));
+    let f0 = saturate_color(scale(specular_tint, f0_from_ior(ior)));
     let (front_f, cos_theta_t) =
         generalized_schlick_fresnel_rgb(cos_theta_i, ior, f0, [1.0; 3], thin_film);
     let front = FresnelCoeff::from_flags(true, true).split(front_f);

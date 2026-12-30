@@ -42,6 +42,8 @@ mod subsurface_tests;
 #[cfg(test)]
 mod table_tests;
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;
 
 pub use fresnel::*;

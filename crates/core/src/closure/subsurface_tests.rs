@@ -5,18 +5,15 @@
 //! Each test names its functions. The inputs differ in every component, and
 //! each test reaches every branch of its functions.
 
+use super::test_support::within;
 use super::*;
 use SubsurfaceMethod::{Burley, RandomWalk, RandomWalkLegacy, RandomWalkSkin};
 
 /// Compare with the numbers of Cycles. The tolerance leaves room for the last
 /// digits of another platform's `exp`, `pow` and `atan`.
+#[track_caller]
 fn matches_cycles<const N: usize>(actual: [f32; N], expected: [f32; N], label: &str) {
-    for (index, (a, e)) in actual.into_iter().zip(expected).enumerate() {
-        assert!(
-            (a - e).abs() <= 1e-5 * e.abs().max(0.1),
-            "{label}, value {index}: {a} against {e}"
-        );
-    }
+    within(&actual, &expected, 1e-5, 0.1, label);
 }
 
 fn pair((first, second): (f32, f32)) -> [f32; 2] {

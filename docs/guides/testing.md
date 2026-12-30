@@ -276,7 +276,7 @@ matter:
 | `fresnel_iridescence_channel_dielectric`, `thin_glass_fresnel` | The sign of a cosine, and `*` to `/` with a phase factor | The Fresnel terms use the square or the size of the cosine. The factor is 1 or -1. |
 | `fresnel_iridescence_channel_dielectric`, `fresnel_iridescence_channel_conductor` | `<` to `<=` at a film of 1 nm | The blend has a weight of one there, so only rounding can differ. |
 | `random_walk_coefficients`, `sheen_setup`, `sample_uniform_disk` | `<` to `<=` and similar | The branch gives the same value at the limit, or a later test drops the lobe. |
-| `MicrofacetBsdf::eval`, `MicrofacetBsdf::sample` | The limits of the index and of a cosine, the sign of a half vector, and `*` to `/` in a sign test | No float32 value meets the limit, or the terms use the size and the sign alone. |
+| `MicrofacetBsdf::eval`, `MicrofacetBsdf::sample` | The limits of the index and of a cosine, the sign of a half vector, and `*` to `/` in a sign test | The value is zero at a cosine of zero, no float32 index meets the other limit, or the terms use the size and the sign alone. |
 | `oren_nayar_intensity`, `ggx_sample_vndf`, `dipole_alpha_prime` | A limit, or the sign of the smallest float | Only an exact coincidence of rounding meets it. |
 | `safe_normalize_fallback`, `make_orthonormals_tangent`, `ensure_valid_specular_reflection`, `valid_reflection_normal` | A limit, or an early return | A computed length does not meet the limit, and the code below returns the same normal. |
 | `ggx_glass_energy` | `1.0 / ior` to `1.0 * ior` | The table coordinate is the same for an index and its inverse. |

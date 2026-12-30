@@ -1,6 +1,6 @@
 //! The Principled closure stack against Cycles' own kernel.
 
-use super::math_tests::near;
+use super::test_support::near;
 use super::*;
 
 /// One closure of the stack: its kind, weight, sample weight and normal, then
@@ -461,6 +461,102 @@ fn only_a_stretched_lobe_has_a_tangent() {
         &make_orthonormals(normalize(GEOMETRY.normal)).0,
         "axis",
     );
+}
+
+/// The cutoff is on the whole layer, before a channel without a radius leaves
+/// it, as `bssrdf_alloc` and then `bssrdf_setup` of Cycles have it. The volume
+/// that is left stays however faint it is. The diffuse part has to meet the
+/// cutoff again.
+#[test]
+fn a_faint_subsurface_layer_is_kept_or_dropped_as_a_whole() {
+    let split = |red: f32, blue: f32| {
+        kinds(PrincipledMaterial {
+            base_color: [red, 0.0, blue].map(|part| part * CLOSURE_WEIGHT_CUTOFF),
+            specular_factor: 0.0,
+            subsurface_weight: 1.0,
+            subsurface_radius: [1.0, 0.2, 0.0],
+            ..PLAIN
+        })
+    };
+    assert_eq!(split(1.8, 1.8), ["Bssrdf"]);
+    assert_eq!(split(0.6, 3.3), ["Diffuse", "Bssrdf"]);
+    assert_eq!(split(1.2, 1.2), [""; 0]);
+}
+
+/// A tint above one raises the reflectance at the normal to one and no
+/// further. The weights and sample weights of the layers are those of
+/// `svm_node_closure_bsdf` of the Cycles 5.3.0 kernel for this view.
+#[test]
+fn a_tint_above_one_reflects_no_more_than_all_the_light() {
+    let geometry = PrincipledGeometry {
+        normal: [0.0, 0.0, 1.0],
+        geometric_normal: None,
+        tangent: None,
+        view: [0.6, 0.0, 0.8],
+        ..GEOMETRY
+    };
+    type Weights = &'static [(Color, f32)];
+    #[rustfmt::skip]
+    let cases: [(f32, f32, Color, f32, Weights); 6] = [
+        (1.5, 1.0, [20.0; 3], 0.0, &[([0.978_356_2; 3], 0.784_014_94), ([0.107_992_59; 3], 0.107_992_59)]),
+        (1.5, 1.0, [40.0; 3], 0.0, &[([1.0; 3], 1.0)]),
+        (2.6, 1.0, [8.0, 1.0, 1.0], 0.0, &[([1.0, 0.919_213_95, 0.919_213_95], 0.443_028_63), ([0.0, 0.040_393_025, 0.040_393_025], 0.026_928_684)]),
+        (2.6, 1.0, [30.0, 1.0, 1.0], 0.0, &[([1.0, 0.919_213_95, 0.919_213_95], 0.443_028_63), ([0.0, 0.040_393_025, 0.040_393_025], 0.026_928_684)]),
+        (8.0, 2.0, [1.0; 3], 0.0, &[([1.0; 3], 1.0)]),
+        (1.5, 1.0, [40.0; 3], 1.0, &[([0.995_498_06; 3], 0.995_498_06)]),
+    ];
+    for (ior, specular_factor, specular_tint, transmission_weight, expected) in cases {
+        let material = PrincipledMaterial {
+            base_color: [0.5; 3],
+            ior,
+            specular_factor,
+            specular_tint,
+            transmission_weight,
+            ..PLAIN
+        };
+        let closure = PrincipledClosure::evaluate(&material, &geometry, true);
+        let label = format!("index {ior}, tint {specular_tint:?}");
+        assert_eq!(closure.layers.len(), expected.len(), "{label}");
+        for (layer, (weight, sample_weight)) in closure.layers.iter().zip(expected) {
+            near(&layer.weight, weight, &label);
+            near(&[layer.sample_weight], &[*sample_weight], &label);
+        }
+    }
+}
+
+/// The two sides of a thin wall share the light that arrives, whatever the
+/// tint, the index and the film. Cycles gives a side negative light here.
+#[test]
+fn a_thin_wall_shares_out_no_more_than_all_the_light() {
+    for ior in [0.7, 1.0, 1.5, 2.86] {
+        for tint in [[1.0; 3], [12.0, 28.0, 0.5], [60.0, 0.0, 5.0]] {
+            for thickness in [0.0, 250.0, 700.0] {
+                for roughness in [0.0, 0.4, 1.0] {
+                    let material = PrincipledMaterial {
+                        base_color: [1.0; 3],
+                        ior,
+                        roughness,
+                        specular_tint: tint,
+                        transmission_weight: 1.0,
+                        thin_wall: true,
+                        thin_film_thickness: thickness,
+                        thin_film_ior: 1.8,
+                        ..PLAIN
+                    };
+                    let closure = PrincipledClosure::evaluate(&material, &GEOMETRY, true);
+                    let label =
+                        format!("index {ior}, tint {tint:?}, film {thickness}, rough {roughness}");
+                    let mut total = closure.transparent_weight;
+                    for layer in &closure.layers {
+                        assert!(layer.weight.iter().all(|w| *w >= 0.0), "{label}: {layer:?}");
+                        assert!(layer.sample_weight >= 0.0, "{label}: {layer:?}");
+                        total = add(total, layer.weight);
+                    }
+                    assert!(reduce_max(total) <= 1.0 + 1e-5, "{label}: {total:?}");
+                }
+            }
+        }
+    }
 }
 
 /// The short form of the reflection for a half vector is the reflection of the

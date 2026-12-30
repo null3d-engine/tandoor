@@ -6,10 +6,9 @@
 mod common;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
-use common::run_probe;
+use common::{Input, Probe};
 use tandoor_core::bvh::Bvh;
 use tandoor_core::light::Random;
-use tandoor_gpu::{open_device, skip_without_adapter};
 
 const RAYS: usize = 4000;
 
@@ -21,7 +20,7 @@ const PROBE: &str = r#"
 @group(0) @binding(50) var<storage, read> probe_paths: array<vec4f>;
 
 @compute @workgroup_size(1)
-fn probe_case(@builtin(global_invocation_id) id: vec3u) {
+fn probe_walks(@builtin(global_invocation_id) id: vec3u) {
     let origin = probe_paths[2u * id.x].xyz;
     let direction = probe_paths[2u * id.x + 1u].xyz;
     let whole = software_trace_ray(origin, direction, 1e30, 0xFFu);
@@ -75,8 +74,7 @@ fn tiles(slope: [f32; 2]) -> Vec<[[f32; 3]; 3]> {
 
 #[test]
 fn both_walks_find_the_first_of_the_nearest_triangles() {
-    let Ok((_adapter, device, queue)) = open_device(false) else {
-        skip_without_adapter("no GPU adapter for the hierarchy walks");
+    let Some(probe) = Probe::open(PROBE, "probe_walks", &[1, 7, 50]) else {
         return;
     };
     for slope in [[0.0, 0.0], [0.25, 0.5], [0.37, -0.21]] {
@@ -115,12 +113,12 @@ fn both_walks_find_the_first_of_the_nearest_triangles() {
                 info: [0, MESH, 0xFF, 0],
             })
             .collect();
-        let inputs: [(u32, &[u8]); 3] = [
+        let inputs: [Input; 3] = [
             (1, cast_slice(&records)),
             (7, cast_slice(&hierarchy)),
             (50, cast_slice(&paths)),
         ];
-        let found: Vec<[u32; 4]> = run_probe(&device, &queue, PROBE, &inputs, RAYS);
+        let found: Vec<[u32; 4]> = probe.run(&inputs, RAYS);
         let met = found.iter().filter(|hit| hit[2] != u32::MAX).count();
         assert!(met > RAYS * 9 / 10, "{met} rays meet a tile");
         for (ray, [whole, mesh, first, _]) in paths.chunks(2).zip(found) {

@@ -7,10 +7,9 @@
 mod common;
 
 use bytemuck::cast_slice;
-use common::run_probe;
+use common::{Input, Probe};
 use tandoor_core::bake::{LightKind, LightMode};
 use tandoor_core::light::{Extent, LightRecord, LightTree, Random, area_width_axis, kind_index};
-use tandoor_gpu::{open_device, skip_without_adapter};
 
 const CASES: usize = 256;
 
@@ -24,7 +23,7 @@ const PROBE: &str = r#"
 @group(0) @binding(50) var<storage, read> probe_views: array<vec4f>;
 
 @compute @workgroup_size(1)
-fn probe_case(@builtin(global_invocation_id) id: vec3u) {
+fn probe_lamp(@builtin(global_invocation_id) id: vec3u) {
     let place = probe_views[3u * id.x];
     let normal = probe_views[3u * id.x + 1u].xyz;
     let random = probe_views[3u * id.x + 2u];
@@ -84,8 +83,7 @@ fn four([x, y, z]: [f32; 3], w: f32) -> [f32; 4] {
 
 #[test]
 fn the_shader_weighs_and_samples_every_lamp_as_the_core_does() {
-    let Ok((_adapter, device, queue)) = open_device(false) else {
-        skip_without_adapter("no GPU adapter for the lamp importance probe");
+    let Some(probe) = Probe::open(PROBE, "probe_lamp", &[3, 14, 50]) else {
         return;
     };
     let mut rng = Random::new(0x1A3B);
@@ -152,12 +150,12 @@ fn the_shader_weighs_and_samples_every_lamp_as_the_core_does() {
         expected.push((format!("case {case}: {:?}", lights[0]), bounds, given));
     }
 
-    let inputs: [(u32, &[u8]); 3] = [
+    let inputs: [Input; 3] = [
         (3, cast_slice(&records)),
         (14, cast_slice(&emitters)),
         (50, cast_slice(&views)),
     ];
-    let found: Vec<[[f32; 4]; 2]> = run_probe(&device, &queue, PROBE, &inputs, CASES);
+    let found: Vec<[[f32; 4]; 2]> = probe.run(&inputs, CASES);
     let pairs = expected.iter().zip(&found).enumerate();
     for (case, ((label, (upper, lower), given), [weight, aim])) in pairs {
         for (bound, actual) in [(upper, weight[0]), (lower, weight[1])] {
@@ -206,7 +204,7 @@ fn the_shader_weighs_and_samples_every_lamp_as_the_core_does() {
 /// Each case is one leaf of the light tree, seen from the origin.
 const CLUSTER_PROBE: &str = r#"
 @compute @workgroup_size(1)
-fn probe_case(@builtin(global_invocation_id) id: vec3u) {
+fn probe_cluster(@builtin(global_invocation_id) id: vec3u) {
     let node = light_tree_nodes[id.x];
     let bounds = light_tree_node_importance(node, vec3f(0.0), vec3f(0.0, 1.0, 0.0), false);
     out[id.x] = vec4f(bounds, 0.0, 0.0);
@@ -216,8 +214,7 @@ fn probe_case(@builtin(global_invocation_id) id: vec3u) {
 /// A cluster of lamps has no weight only when all its lamps are at the point.
 #[test]
 fn the_shader_drops_only_a_cluster_at_the_point_itself() {
-    let Ok((_adapter, device, queue)) = open_device(false) else {
-        skip_without_adapter("no GPU adapter for the lamp cluster probe");
+    let Some(probe) = Probe::open(CLUSTER_PROBE, "probe_cluster", &[13]) else {
         return;
     };
     // The lowest and the highest lamp of each cluster on the y axis.
@@ -239,8 +236,8 @@ fn the_shader_drops_only_a_cluster_at_the_point_itself() {
             [leaf, 0.0, leaf, 0.0],
         ]
     });
-    let inputs: [(u32, &[u8]); 1] = [(13, cast_slice(&nodes))];
-    let found: Vec<[f32; 4]> = run_probe(&device, &queue, CLUSTER_PROBE, &inputs, clusters.len());
+    let inputs: [Input; 1] = [(13, cast_slice(&nodes))];
+    let found: Vec<[f32; 4]> = probe.run(&inputs, clusters.len());
     for ((cluster, has_weight), [upper, lower, ..]) in clusters.iter().zip(found) {
         assert_eq!(upper > 0.0, *has_weight, "{cluster:?}: {upper}");
         assert!(upper.is_finite() && lower.is_finite(), "{cluster:?}");

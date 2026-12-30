@@ -3233,15 +3233,7 @@ fn sheen_eval_local_g(a: f32, b: f32, local: vec3f) -> f32 {
 // #if SHEEN
 fn gsheen_setup(normal: vec3f, view: vec3f, roughness: f32) -> GSheenLtc {
     let rough = clamp(roughness, 1.0e-3, 1.0);
-    var basis = gmake_orthonormals(normal);
-    if length(cross(normal, view)) > 0.0 {
-        let bitangent = gsafe_normalize(cross(normal, view));
-        if dot(bitangent, bitangent) < 0.99 {
-            basis = gmake_orthonormals(normal);
-        } else {
-            basis = mat3x3f(cross(bitangent, normal), bitangent, normal);
-        }
-    }
+    let basis = gmake_orthonormals_tangent(normal, view);
     let cos_ni = dot(normal, view);
     let table = sheen_ltc(cos_ni, rough);
     let valid = abs(table.x) >= 1.0e-5 && table.z >= 1.0e-5;
@@ -3268,7 +3260,7 @@ fn goren_param(color: vec3f, nv: f32, roughness: f32) -> GOrenParam {
     var multiscatter = vec3f(0.0);
     for (var c = 0u; c < 3u; c = c + 1u) {
         let denominator = 1.0 - albedo[c] * (1.0 - eavg);
-        let e_ms = select(0.0, (1.0 / PI) * albedo[c] * (eavg / (1.0 - eavg)) / denominator, denominator > 0.0);
+        let e_ms = (1.0 / PI) * albedo[c] * (eavg / (1.0 - eavg)) / denominator;
         multiscatter[c] = e_ms * (1.0 - e_v);
     }
     return GOrenParam(roughness, a, b, multiscatter);
@@ -4573,8 +4565,9 @@ fn ggeneralized_schlick_rgb(cosine: f32, ior: f32, f0: vec3f, f90: vec3f, film: 
         if f0_real > 1.0e-5 && any(result != vec3f(1.0)) {
             for (var c = 0u; c < 3u; c = c + 1u) {
                 let s = gsaturate((result[c] - 1.0) / (f0_real - 1.0));
-                let factor = select(0.0, f0[c] / f0_real, f0_real > 0.0);
-                result[c] = result[c] * (1.0 + (factor - 1.0) * s);
+                // Cycles lets a film with an F0 above that of the index return
+                // more than it receives, which leaves negative light to pass.
+                result[c] = min(result[c] * (1.0 + (f0[c] / f0_real - 1.0) * s), 1.0);
             }
         }
         return GFresnelRgb(result, has_cos, cos_t);
@@ -4600,7 +4593,7 @@ fn gthin_glass_transmission_alpha(alpha: f32, eta: f32) -> f32 {
 // #endif
 // #if THIN_WALL
 fn gthin_glass_fresnel(ior: f32, specular_tint: vec3f, trans_tint: vec3f, film: GThinFilm, cos_i: f32) -> GFresnelCoeff {
-    let f0 = specular_tint * f0_from_ior(ior);
+    let f0 = min(specular_tint * f0_from_ior(ior), vec3f(1.0));
     let front_f = ggeneralized_schlick_rgb(cos_i, ior, f0, vec3f(1.0), film);
     let front = gfresnel_split(gfresnel_flags(true, true), front_f.value);
     if gfresnel_is_zero(front) {
@@ -4716,20 +4709,25 @@ struct PrincipledClosure {
     metal_layer: f32,
 }
 
+/// The index and the F0 of a dielectric after its specular factor. A tint still
+/// multiplies the F0, so it can be above one here.
+fn scaled_dielectric(ior_in: f32, specular_factor: f32) -> vec2f {
+    let ior = max(ior_in, 1.0e-5);
+    let factor = max(specular_factor, 0.0);
+    let f0 = f0_from_ior(ior);
+    if factor == 1.0 {
+        return vec2f(ior, f0);
+    }
+    let scaled = f0 * factor;
+    let eta = ior_from_f0(scaled);
+    return vec2f(select(eta, 1.0 / eta, ior < 1.0), scaled);
+}
+
 /// The dielectric specular parameters: eta, F0, Fss and presence.
 fn dielectric_specular_params(ior_in: f32, specular_factor: f32) -> vec4f {
-    let ior = max(ior_in, 1.0e-5);
-    let level = max(0.5 * specular_factor, 0.0);
-    var eta = ior;
-    var f0 = f0_from_ior(eta);
-    if level != 0.5 {
-        f0 = f0 * 2.0 * level;
-        eta = ior_from_f0(f0);
-        if ior < 1.0 {
-            eta = 1.0 / eta;
-        }
-    }
-    let f0_clamped = clamp(f0, 0.0, 1.0);
+    let scaled = scaled_dielectric(ior_in, specular_factor);
+    let eta = scaled.x;
+    let f0_clamped = gsaturate(scaled.y);
     let f0_real = f0_from_ior(eta);
     let fss_real = fresnel_dielectric_fss(eta);
     let s = clamp((fss_real - f0_real) / (1.0 - f0_real), 0.0, 1.0);
@@ -4891,10 +4889,7 @@ fn gsubsurface_setup(
             }
         }
     }
-    var sample_weight = 0.0;
-    if channels > 0u {
-        sample_weight = average3(weight) * f32(channels);
-    }
+    let sample_weight = average3(weight) * f32(channels);
     if channels > 0u {
         if method == 1u || method == 2u {
             radius = radius * (0.25 / PI);
@@ -5114,7 +5109,9 @@ fn general_closure(
                 if average3(reflection_closure_weight) >= CLOSURE_WEIGHT_CUTOFF {
                     var bsdf = micro_make(valid_normal, vec3f(0.0), false, roughness * roughness, roughness * roughness, 1.0, false, 0u);
                     let initial = average3(reflection_closure_weight);
-                    let preserve = micro_preserve_dielectric(bsdf, cos_theta_i, specular_tint);
+                    // Cycles leaves a tint above one here and in the slab itself,
+                    // where it gives negative light.
+                    let preserve = micro_preserve_dielectric(bsdf, cos_theta_i, min(specular_tint, vec3f(1.0)));
                     reflected_weight = reflection_closure_weight * preserve.darkening;
                     bsdf.energy_scale = preserve.energy_scale;
                     let sample_weight = initial * preserve.average;
@@ -5164,7 +5161,7 @@ fn general_closure(
                 // #endif
                 let glass_film_ior = select(thinfilm_ior, thinfilm_ior * effective_ior, backfacing);
                 let glass_film = GThinFilm(thinfilm.thickness, glass_film_ior);
-                let f0 = specular_tint * f0_from_ior(original_ior);
+                let f0 = min(specular_tint * f0_from_ior(original_ior), vec3f(1.0));
                 let trans_tint = sqrt(max(clamped_base, vec3f(0.0)));
                 var bsdf = micro_make(valid_normal, tangent, tangent_present, alpha_x, alpha_y, effective_ior, true, 2u);
                 bsdf.film_thickness = glass_film.thickness;
@@ -5201,19 +5198,9 @@ fn general_closure(
     // #endif
 
     // Dielectric specular component.
-    let specular_level = max(0.5 * sample.specular_factor, 0.0);
-    var eta = max(material.alpha.w, 1.0e-5);
-    var f0_scalar = f0_from_ior(eta);
-    if specular_level != 0.5 {
-        f0_scalar = f0_scalar * (2.0 * specular_level);
-        eta = ior_from_f0(f0_scalar);
-        if material.alpha.w < 1.0 {
-            eta = 1.0 / eta;
-        }
-    }
-    let f0_tinted = specular_tint * f0_scalar;
-    c.eta = eta;
-    c.f0 = f0_scalar;
+    let scaled = scaled_dielectric(material.alpha.w, sample.specular_factor);
+    let eta = scaled.x;
+    let f0_tinted = min(specular_tint * scaled.y, vec3f(1.0));
     let active_dielectric = eta != 1.0 || thinfilm_thickness > THINFILM_THICKNESS_CUTOFF;
     if specular_transport && active_dielectric {
         if average3(weight) >= CLOSURE_WEIGHT_CUTOFF {
@@ -5288,21 +5275,21 @@ fn general_closure(
                     }
                 }
             }
-        } else {
+        } else if average3(closure_weight) >= CLOSURE_WEIGHT_CUTOFF {
         // #else
-        {
+        if average3(closure_weight) >= CLOSURE_WEIGHT_CUTOFF {
         // #endif
             let ior_for_subsurface = select(eta, sample.subsurface_ior, sample.subsurface_method == 3u);
             let setup = gsubsurface_setup(
                 sample.subsurface_method, closure_weight, sample.subsurface_radius, sample.subsurface_scale,
                 clamped_base, valid_normal, roughness, ior_for_subsurface, anisotropy, diffuse_ancestor
             );
-            if setup.channels < 3u && average3(setup.diffuse_weight) >= CLOSURE_WEIGHT_CUTOFF {
+            if average3(setup.diffuse_weight) >= CLOSURE_WEIGHT_CUTOFF {
                 let lobe = lobe_base(0u, setup.diffuse_weight, average3(setup.diffuse_weight), setup.normal);
                 c.layers[c.layer_count] = lobe;
                 c.layer_count = c.layer_count + 1u;
             }
-            if setup.channels > 0u && setup.sample_weight >= CLOSURE_WEIGHT_CUTOFF {
+            if setup.sample_weight > 0.0 {
                 var lobe = lobe_base(7u, setup.weight, setup.sample_weight, setup.normal);
                 lobe.stored_normal = setup.radius;
                 lobe.ss_albedo = clamped_base;

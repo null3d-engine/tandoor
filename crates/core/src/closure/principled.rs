@@ -9,7 +9,8 @@ use super::lobes::*;
 use super::math::{
     Color, add, average, clamp, dot, ensure_valid_specular_reflection, length_squared,
     make_orthonormals, max_color, min_color, mix3, mul, one_minus_color, reduce_max,
-    rotate_around_axis, safe_divide, safe_normalize_fallback, safe_sqrt, saturate, scale, sub,
+    rotate_around_axis, safe_divide, safe_normalize_fallback, safe_sqrt, saturate, saturate_color,
+    scale, sub,
 };
 use super::{CLOSURE_WEIGHT_CUTOFF, THINFILM_THICKNESS_CUTOFF, ggx_energy_terms};
 
@@ -616,8 +617,11 @@ impl PrincipledClosure {
                             FresnelModel::None,
                         );
                         let initial = average(reflection_closure_weight);
+                        // Cycles leaves a tint above one here and in the slab
+                        // itself, where it gives negative light.
+                        let fss = saturate_color(specular_tint);
                         let darkening =
-                            bsdf.preserve_energy(cos_theta_i, specular_tint, &mut reflected_weight);
+                            bsdf.preserve_energy(cos_theta_i, fss, &mut reflected_weight);
                         reflection_sample_weight = initial * darkening;
                         closure.layers.push(Layer {
                             kind: LayerKind::Microfacet(bsdf),
@@ -634,7 +638,6 @@ impl PrincipledClosure {
                         material.ior.max(1e-5),
                     );
                     let mut transmission_sample_weight = 0.0;
-                    let mut effective_transmission_weight = transmission_closure_weight;
                     let mut transparent_extra = [0.0; 3];
                     if alpha_is_almost_specular(transmission_alpha, transmission_alpha) {
                         // Non-camera smooth thin glass adds a transparent
@@ -656,10 +659,7 @@ impl PrincipledClosure {
                         );
                         let initial = average(transmission_closure_weight);
                         // Fss = one: preserve energy without darkening.
-                        let (energy_scale, darkening, _, _) =
-                            bsdf.preserve_energy_terms(cos_theta_i, [1.0; 3]);
-                        let _ = darkening;
-                        bsdf.energy_scale = energy_scale;
+                        bsdf.energy_scale = bsdf.preserve_energy_terms(cos_theta_i, [1.0; 3]).0;
                         transmission_sample_weight = initial;
                         closure.layers.push(Layer {
                             kind: LayerKind::ThinTransmission { bsdf },
@@ -672,12 +672,11 @@ impl PrincipledClosure {
                             fresnel,
                             reflection_weight: reflected_weight,
                             reflection_sample_weight,
-                            transmission_weight: effective_transmission_weight,
+                            transmission_weight: transmission_closure_weight,
                             transmission_sample_weight,
                             transmission_alpha,
                             transparent_weight: transparent_extra,
                         }));
-                    let _ = &mut effective_transmission_weight;
                 } else {
                     let backfacing = geometry.backfacing;
                     let dispersion_scale = saturate(material.dispersion_scale);
@@ -703,7 +702,7 @@ impl PrincipledClosure {
                         thickness: thinfilm.thickness,
                         ior: glass_film_ior,
                     };
-                    let f0 = scale(specular_tint, f0_from_ior(original_ior));
+                    let f0 = saturate_color(scale(specular_tint, f0_from_ior(original_ior)));
                     let trans_tint = clamped_base_color.map(safe_sqrt);
                     let mut bsdf = MicrofacetBsdf::new(
                         valid_normal,
@@ -769,19 +768,8 @@ impl PrincipledClosure {
         }
 
         // Dielectric specular component.
-        let specular_ior_level = (0.5 * material.specular_factor).max(0.0);
-        let mut eta = material.ior.max(1e-5);
-        let mut f0_scalar = f0_from_ior(eta);
-        if specular_ior_level != 0.5 {
-            f0_scalar *= 2.0 * specular_ior_level;
-            eta = ior_from_f0(f0_scalar);
-            if material.ior < 1.0 {
-                eta = 1.0 / eta;
-            }
-        }
-        let f0_tinted = scale(specular_tint, f0_scalar);
-        closure.eta = eta;
-        closure.f0 = f0_scalar;
+        let (eta, f0_scalar) = scaled_dielectric(material.ior, material.specular_factor);
+        let f0_tinted = saturate_color(scale(specular_tint, f0_scalar));
         let active_dielectric = eta != 1.0 || thinfilm_thickness > THINFILM_THICKNESS_CUTOFF;
         if specular_transport && active_dielectric {
             if average(weight) >= CLOSURE_WEIGHT_CUTOFF {
@@ -889,7 +877,7 @@ impl PrincipledClosure {
                         });
                     }
                 }
-            } else {
+            } else if average(closure_weight) >= CLOSURE_WEIGHT_CUTOFF {
                 let ior_for_subsurface =
                     if material.subsurface_method == SubsurfaceMethod::RandomWalkSkin {
                         material.subsurface_ior
@@ -917,7 +905,7 @@ impl PrincipledClosure {
                         sample_weight: average(setup.diffuse_weight),
                     });
                 }
-                if setup.sample_weight >= CLOSURE_WEIGHT_CUTOFF {
+                if setup.sample_weight > 0.0 {
                     closure.layers.push(Layer {
                         kind: LayerKind::Bssrdf(setup),
                         weight: setup.weight,
@@ -1134,21 +1122,25 @@ pub struct DielectricSpecular {
     pub present: bool,
 }
 
+/// The index and the F0 of a dielectric after its specular factor. A tint still
+/// multiplies the F0, so it can be above one here.
+fn scaled_dielectric(ior: f32, specular_factor: f32) -> (f32, f32) {
+    let ior = ior.max(1e-5);
+    let factor = specular_factor.max(0.0);
+    let f0 = f0_from_ior(ior);
+    if factor == 1.0 {
+        return (ior, f0);
+    }
+    let f0 = f0 * factor;
+    let eta = ior_from_f0(f0);
+    (if ior < 1.0 { 1.0 / eta } else { eta }, f0)
+}
+
 /// Compute the dielectric specular parameters from the material's IOR and
 /// glTF specular factor.
 pub fn dielectric_specular(ior: f32, specular_factor: f32) -> DielectricSpecular {
-    let ior = ior.max(1e-5);
-    let level = (0.5 * specular_factor).max(0.0);
-    let mut eta = ior;
-    let mut f0 = f0_from_ior(eta);
-    if level != 0.5 {
-        f0 *= 2.0 * level;
-        eta = ior_from_f0(f0);
-        if ior < 1.0 {
-            eta = 1.0 / eta;
-        }
-    }
-    let f0 = f0.clamp(0.0, 1.0);
+    let (eta, f0) = scaled_dielectric(ior, specular_factor);
+    let f0 = saturate(f0);
     let f0_real = f0_from_ior(eta);
     let fss_real = fresnel_dielectric_fss(eta);
     let s = ((fss_real - f0_real) / (1.0 - f0_real)).clamp(0.0, 1.0);

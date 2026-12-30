@@ -4,20 +4,8 @@
 //! The Cycles values come from `kernel/sample/mapping.h` and
 //! `util/math_float3.h` of the 5.3.0 kernel source, compiled for the CPU.
 
+use super::test_support::near;
 use super::*;
-
-/// Equal within a few parts in a hundred thousand of the largest component.
-pub(super) fn near(actual: &[f32], expected: &[f32], label: &str) {
-    let largest = |size: f32, value: &f32| size.max(value.abs());
-    let size = expected.iter().fold(1e-3, largest);
-    assert_eq!(actual.len(), expected.len(), "{label}");
-    for (one, other) in actual.iter().zip(expected) {
-        assert!(
-            (one - other).abs() <= 4e-5 * size,
-            "{label}: {actual:?} against {expected:?}"
-        );
-    }
-}
 
 /// One part of a unit vector with two equal ones.
 const DIAGONAL: f32 = std::f32::consts::FRAC_1_SQRT_2;

@@ -1,6 +1,6 @@
 //! The lookup tables: how they are read, and the curves that read them.
 
-use super::math_tests::near;
+use super::test_support::near;
 use super::*;
 
 /// A function that a read between the nodes must give back exactly, because it
