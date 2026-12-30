@@ -3,11 +3,11 @@
 
 use super::fresnel::{
     FresnelCoeff, FresnelThinFilm, conductor_fresnel_f82, conductor_nk_from_f0_f82, f0_from_ior,
-    fresnel_dielectric, generalized_schlick_fresnel_rgb,
+    fresnel_dielectric_with_cos_t, generalized_schlick_fresnel_rgb,
 };
 use super::math::{
-    Color, M_1_PI, PI, add, average, clamp, cross, dot, length, length_squared, make_orthonormals,
-    make_orthonormals_tangent, mul, normalize, reflect, safe_divide, safe_normalize, safe_sqrt,
+    Color, M_1_PI, PI, add, average, clamp, cross, dot, length, make_orthonormals,
+    make_orthonormals_tangent, mul, normalize, reflect, safe_divide, safe_sqrt,
     sample_cos_hemisphere, sample_uniform_disk, saturate, saturate_color, scale, sub,
 };
 use super::{
@@ -293,17 +293,7 @@ pub struct SheenLtc {
 /// Cycles rejects the closure as invalid.
 pub fn sheen_setup(normal: [f32; 3], view: [f32; 3], roughness: f32) -> Option<SheenLtc> {
     let rough = roughness.clamp(1e-3, 1.0);
-    let (tangent, bitangent) = if length(cross(normal, view)) > 0.0 {
-        let bitangent = safe_normalize(cross(normal, view));
-        if length_squared(bitangent) < 0.99 {
-            let (t, b) = make_orthonormals(normal);
-            (t, b)
-        } else {
-            (cross(bitangent, normal), bitangent)
-        }
-    } else {
-        make_orthonormals(normal)
-    };
+    let (tangent, bitangent) = make_orthonormals_tangent(normal, view);
     let cos_ni = dot(normal, view);
     let (a, b, albedo) = sheen_ltc(cos_ni, rough);
     if a.abs() < 1e-5 || albedo < 1e-5 {
@@ -360,16 +350,10 @@ pub fn oren_nayar_param(color: Color, nv: f32, roughness: f32) -> OrenNayarParam
     let albedo = saturate_color(color);
     let eavg = a * PI + ((2.0 * PI - 5.6) / 3.0) * b;
     let e_v = a * PI + b * oren_nayar_g(nv.max(0.0));
-    let mut multiscatter_term = [0.0_f32; 3];
-    for channel in 0..3 {
-        let denominator = 1.0 - albedo[channel] * (1.0 - eavg);
-        let e_ms = if denominator > 0.0 {
-            M_1_PI * albedo[channel] * (eavg / (1.0 - eavg)) / denominator
-        } else {
-            0.0
-        };
-        multiscatter_term[channel] = e_ms * (1.0 - e_v);
-    }
+    let multiscatter_term = albedo.map(|albedo| {
+        let e_ms = M_1_PI * albedo * (eavg / (1.0 - eavg)) / (1.0 - albedo * (1.0 - eavg));
+        e_ms * (1.0 - e_v)
+    });
     OrenNayarParam {
         roughness,
         a,
@@ -516,32 +500,30 @@ impl MicrofacetBsdf {
         match self.fresnel {
             FresnelModel::None => {
                 let mut coeff = FresnelCoeff::from_flags(has_reflection, has_transmission);
-                if has_transmission && fresnel_dielectric(cos_theta_i, self.ior) == 1.0 {
+                let (f, cos_t) = fresnel_dielectric_with_cos_t(cos_theta_i, self.ior);
+                if f == 1.0 {
                     coeff.transmittance = [0.0; 3];
                 }
-                (coeff, None)
+                (coeff, if has_transmission { cos_t } else { None })
             }
             FresnelModel::Dielectric { thin_film } => {
-                if thin_film.is_valid() {
-                    let mut f = [0.0_f32; 3];
-                    for (channel, slot) in f.iter_mut().enumerate() {
-                        *slot = super::fresnel::thin_film_dielectric_channel(
+                // A film changes how much light refracts, not where it goes.
+                let (f, cos_t) = fresnel_dielectric_with_cos_t(cos_theta_i, self.ior);
+                let f = if thin_film.is_valid() {
+                    std::array::from_fn(|channel| {
+                        super::fresnel::thin_film_dielectric_channel(
                             channel,
                             1.0,
                             thin_film,
                             self.ior,
                             cos_theta_i,
-                        );
-                    }
-                    let coeff = FresnelCoeff::from_flags(has_reflection, has_transmission).split(f);
-                    (coeff, None)
+                        )
+                    })
                 } else {
-                    let (f, cos_t) =
-                        super::fresnel::fresnel_dielectric_with_cos_t(cos_theta_i, self.ior);
-                    let coeff =
-                        FresnelCoeff::from_flags(has_reflection, has_transmission).split([f; 3]);
-                    (coeff, if has_transmission { cos_t } else { None })
-                }
+                    [f; 3]
+                };
+                let coeff = FresnelCoeff::from_flags(has_reflection, has_transmission).split(f);
+                (coeff, if has_transmission { cos_t } else { None })
             }
             FresnelModel::GeneralizedSchlick {
                 thin_film,
@@ -588,14 +570,9 @@ impl MicrofacetBsdf {
         let n = self.normal;
         let cos_ni = dot(n, wi);
         let cos_no = dot(n, wo);
-        let has_reflection = true;
         let has_transmission = self.kind == MicrofacetKind::Glass;
         let is_transmission = cos_no < 0.0;
-        if cos_ni <= 0.0
-            || !self.has_eval()
-            || (is_transmission && !has_transmission)
-            || (!is_transmission && !has_reflection)
-        {
+        if cos_ni <= 0.0 || !self.has_eval() || (is_transmission && !has_transmission) {
             return ([0.0; 3], 0.0);
         }
         // A refraction whose IOR is effectively one continues straight
@@ -828,7 +805,6 @@ impl MicrofacetBsdf {
                 let f0 = f0_from_ior(self.ior);
                 let factor = [f0 + (1.0 - f0) * s; 3];
                 let scaled = coeff.split(factor);
-                let _ = coeff;
                 if self.kind == MicrofacetKind::Glass {
                     scaled.sum()
                 } else {
@@ -1045,12 +1021,9 @@ pub fn subsurface_setup(
             }
         }
     }
-    let sample_weight = if channels > 0 {
-        average(weight) * channels as f32
-    } else {
-        0.0
-    };
+    let mut sample_weight = 0.0;
     if channels > 0 {
+        sample_weight = average(weight) * channels as f32;
         match method {
             SubsurfaceMethod::Burley | SubsurfaceMethod::RandomWalkLegacy => {
                 for value in &mut radius {

@@ -336,4 +336,11 @@ mod tests {
         trailing.push('}');
         parse(&trailing).expect_err("text after the document");
     }
+
+    #[test]
+    fn a_member_of_a_listed_object_is_not_suggested_beside_itself() {
+        let (message, word) = fault(|value| value["pages"][1]["target"] = json!(["floor"]));
+        assert!(message.starts_with("unknown field `target`"), "{message}");
+        assert_eq!(word, None, "the page already holds targets");
+    }
 }

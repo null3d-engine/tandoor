@@ -1,28 +1,28 @@
 {
 	"source": "scripted",
 	"script": "scripts/site_assets.py",
-	"stillCommand": "blender --background --python scripts/visuals/render_home.py -- fixtures/home/home-room.glb <scratch>/still.png && cwebp -q 88 <scratch>/still.png -o site/public/demo/still.webp",
+	"stillCommand": "blender --background --python scripts/visuals/render_home.py -- fixtures/home/home-room.glb fixtures/home/home-room.bake.json <scratch>/still.png && cwebp -q 88 <scratch>/still.png -o site/public/demo/still.webp",
 	"buildCommand": "cargo build --release -p tandoor-cli",
-	"bakeCommand": "target/release/tandoor bake <scratch>/home-room.glb <scratch>/site.bake.json --out <scratch>/bake --force --software",
-	"nightBakeCommand": "target/release/tandoor bake <scratch>/home-room.glb <scratch>/site-night.bake.json --out <scratch>/bake-night --force --software",
+	"bakeCommand": "target/release/tandoor bake <scratch>/home-room.glb <scratch>/site.bake.json --out <scratch>/bake --force",
+	"nightBakeCommand": "target/release/tandoor bake <scratch>/home-room.glb <scratch>/site-night.bake.json --out <scratch>/bake-night --force",
 	"encodeCommand": "npx --yes @null3d/cli@0.2.11 assets lightmap encode bake/demo.exr out/light-map.json --gltf home-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --scale 128 --radiance-file light-map-radiance.bin",
-	"nightEncodeCommand": "npx --yes @null3d/cli@0.2.11 assets lightmap encode bake-night/demo.exr out/light-map-night.json --gltf home-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --scale 10 --radiance-file light-map-night-radiance.bin",
-	"tandoorCommit": "e1ba00e",
-	"tandoorBinarySha256": "f4f286a44f7765996fe5b0dbe368462ae6f68ffc25489e7cefaf9059f41ad822",
+	"nightEncodeCommand": "npx --yes @null3d/cli@0.2.11 assets lightmap encode bake-night/demo.exr out/light-map-night.json --gltf home-room.glb --uv 1 --encoding rgb8 --percentile 99.9 --target 0.9 --scale 96 --radiance-file light-map-night-radiance.bin",
+	"tandoorCommit": "dfa71f0",
+	"tandoorBinarySha256": "4aaeaa88874a83007ce418b7c43d7e9cc851f5ce200a40d42601a9d079160db5",
 	"cliVersion": "0.2.11",
 	"engineVersion": "0.2.11",
 	"baseBakeDescription": "fixtures/home/home-room.bake.json",
-	"baseBakeDescriptionSha256": "7a33e916b24ce8cd98001aba0d8c7b72531d5dcba1193ecbdb8b84b9fac9b673",
+	"baseBakeDescriptionSha256": "7d6d893c184f2d9c4538ec3a6d44119c7e997a1e94ef88ba27009d9d2ca7bab2",
 	"nightBakeDescription": "fixtures/home/home-room-night.bake.json",
-	"nightBakeDescriptionSha256": "a5010329061ea2d2f2e934197b5da3d01cae0d87a29c7b954d114a191559feb7",
+	"nightBakeDescriptionSha256": "db450ed1ec6b2ac61fe2a8d055394f1fcb0ead8c197c3164d9ed595cd6a17e61",
 	"derivedBakeDescription": {
 		"path": "site/public/demo/site.bake.json",
-		"sha256": "99c59c4200d2f5066161fcd474ff035d7c84c879466735eee636c61898f8b942",
+		"sha256": "6953f426774957e65fcade181c07ca0f2a8744db8cdb3f6faa1606f33cc73b3d",
 		"pageSide": 960
 	},
 	"nightDerivedBakeDescription": {
 		"path": "site/public/demo/site-night.bake.json",
-		"sha256": "fc2d729d1d929cad5868b263e2e30947c494c60e3e540f38322b2f68c9f17d11",
+		"sha256": "fed728bb288e6882b7964c789f5ec5618b5df6fa8a549ef25feae571cc68c02a",
 		"pageSide": 896
 	},
 	"pageSide": 960,
@@ -34,7 +34,7 @@
 		"diffuseBounces": 8,
 		"specularTransport": true,
 		"glossyBounces": 8,
-		"indirectClamp": 1.0,
+		"indirectClamp": 30.0,
 		"seed": 1,
 		"gain": 1.0,
 		"denoise": false,
@@ -46,7 +46,31 @@
 	},
 	"encoding": "rgb8",
 	"dayScale": 128.0,
-	"nightScale": 10.0,
+	"nightScale": 96.0,
+	"mapRangeCheck": {
+		"percentile": 99.9,
+		"target": 0.9,
+		"day": {
+			"scale": 128.0,
+			"coveredTexels": 917490,
+			"percentileRadiance": 125.257248,
+			"peakRadiance": 152.880203,
+			"mappedPercentile": 0.978572,
+			"clippedTexels": 428,
+			"clippedShare": 0.000466,
+			"aboveScale": false
+		},
+		"night": {
+			"scale": 96.0,
+			"coveredTexels": 799452,
+			"percentileRadiance": 70.334236,
+			"peakRadiance": 87.010826,
+			"mappedPercentile": 0.732648,
+			"clippedTexels": 0,
+			"clippedShare": 0.0,
+			"aboveScale": false
+		}
+	},
 	"uvSet": 1,
 	"texturesInsideScene": true,
 	"textures": [
@@ -101,25 +125,25 @@
 			"path": "site/public/demo/light-map.json",
 			"url": "demo/light-map.json",
 			"bytes": 576,
-			"sha256": "140a749f7cf7211e4573b2af80ae942ec38d1d3fee67d8c633f0fe31fa93976b"
+			"sha256": "f8d27fff1bddda710d151587c940f574c53a7fbc6a493a45bbe820fa55b1b06e"
 		},
 		{
 			"path": "site/public/demo/light-map-radiance.bin",
 			"url": "demo/light-map-radiance.bin",
 			"bytes": 2764800,
-			"sha256": "8fcae65995eec23c677edf671c19068d96282eaee3e143eddded778e951ce741"
+			"sha256": "d993a332e991244d233c959b2cdd7274754a2a690b18d6987540056db3c10d88"
 		},
 		{
 			"path": "site/public/demo/light-map-night.json",
 			"url": "demo/light-map-night.json",
 			"bytes": 587,
-			"sha256": "5f4bbbb1ba6312c20375dc54116fd8fdfac39fdfaf8897ed57c573b706a6697e"
+			"sha256": "bcbffb59158032e604e73b1c142a21ec72750e509fc23c11d8b9b06afb1a433a"
 		},
 		{
 			"path": "site/public/demo/light-map-night-radiance.bin",
 			"url": "demo/light-map-night-radiance.bin",
 			"bytes": 2408448,
-			"sha256": "cc64365466b71089dcc0423ae59ff1d9fcaa1059a9387189e9ce0a80a9ff96aa"
+			"sha256": "9b6daf26b7f5bdd7d3b7f9c696d39336a1ce4d5177405ce0ba8547955fa483f6"
 		},
 		{
 			"path": "site/public/demo/demo.json",
@@ -130,20 +154,20 @@
 		{
 			"path": "site/public/demo/site.bake.json",
 			"url": "demo/site.bake.json",
-			"bytes": 5497,
-			"sha256": "99c59c4200d2f5066161fcd474ff035d7c84c879466735eee636c61898f8b942"
+			"bytes": 5498,
+			"sha256": "6953f426774957e65fcade181c07ca0f2a8744db8cdb3f6faa1606f33cc73b3d"
 		},
 		{
 			"path": "site/public/demo/site-night.bake.json",
 			"url": "demo/site-night.bake.json",
-			"bytes": 5632,
-			"sha256": "fc2d729d1d929cad5868b263e2e30947c494c60e3e540f38322b2f68c9f17d11"
+			"bytes": 5633,
+			"sha256": "fed728bb288e6882b7964c789f5ec5618b5df6fa8a549ef25feae571cc68c02a"
 		},
 		{
 			"path": "site/public/demo/still.webp",
 			"url": "demo/still.webp",
-			"bytes": 50016,
-			"sha256": "cc8505cc4a292868cf677974825238c8868a4abea3440a1c459df34727f36a97"
+			"bytes": 50680,
+			"sha256": "77b4e4edf2871f83256bc31d10f93bc4f8f4ec40c5d7d2f9a8d9d2a2fc48b880"
 		},
 		{
 			"path": "site/public/brand/tandoor-mark.svg",
@@ -158,5 +182,5 @@
 			"sha256": "5f21899dea8c7a2b51861590036a6a65628519d748adc51b9df0f79fe3e65597"
 		}
 	],
-	"totalBytes": 10302807
+	"totalBytes": 10303473
 }

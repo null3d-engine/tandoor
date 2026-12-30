@@ -25,10 +25,24 @@
 #[cfg(test)]
 mod energy_tests;
 mod fresnel;
+#[cfg(test)]
+mod fresnel_tests;
 mod lobes;
+#[cfg(test)]
+mod lobes_tests;
 mod math;
+#[cfg(test)]
+mod math_tests;
 mod principled;
+#[cfg(test)]
+mod principled_tests;
 pub mod subsurface;
+#[cfg(test)]
+mod subsurface_tests;
+#[cfg(test)]
+mod table_tests;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;
 
@@ -119,17 +133,17 @@ pub fn closure_table_values() -> Vec<f32> {
     values
 }
 
-/// A one-dimensional Cycles lookup-table read.
+/// A one-dimensional Cycles lookup-table read. The last node is read alone, so
+/// no read passes the end of the table.
 fn lookup_table_read(data: &[f32], x: f32, offset: usize, size: usize) -> f32 {
     let x = x.clamp(0.0, 1.0) * (size as f32 - 1.0);
-    let index = (x as usize).min(size - 1);
-    let nindex = (index + 1).min(size - 1);
+    let index = x as usize;
     let t = x - index as f32;
     let data0 = data[offset + index];
     if t == 0.0 {
         return data0;
     }
-    let data1 = data[offset + nindex];
+    let data1 = data[offset + index + 1];
     (1.0 - t) * data0 + t * data1
 }
 
@@ -143,14 +157,13 @@ fn lookup_table_read_2d(
     ysize: usize,
 ) -> f32 {
     let y = y.clamp(0.0, 1.0) * (ysize as f32 - 1.0);
-    let index = (y as usize).min(ysize - 1);
-    let nindex = (index + 1).min(ysize - 1);
+    let index = y as usize;
     let t = y - index as f32;
     let data0 = lookup_table_read(data, x, offset + xsize * index, xsize);
     if t == 0.0 {
         return data0;
     }
-    let data1 = lookup_table_read(data, x, offset + xsize * nindex, xsize);
+    let data1 = lookup_table_read(data, x, offset + xsize * (index + 1), xsize);
     (1.0 - t) * data0 + t * data1
 }
 
@@ -167,14 +180,20 @@ fn lookup_table_read_3d(
     zsize: usize,
 ) -> f32 {
     let z = z.clamp(0.0, 1.0) * (zsize as f32 - 1.0);
-    let index = (z as usize).min(zsize - 1);
-    let nindex = (index + 1).min(zsize - 1);
+    let index = z as usize;
     let t = z - index as f32;
     let data0 = lookup_table_read_2d(data, x, y, offset + xsize * ysize * index, xsize, ysize);
     if t == 0.0 {
         return data0;
     }
-    let data1 = lookup_table_read_2d(data, x, y, offset + xsize * ysize * nindex, xsize, ysize);
+    let data1 = lookup_table_read_2d(
+        data,
+        x,
+        y,
+        offset + xsize * ysize * (index + 1),
+        xsize,
+        ysize,
+    );
     (1.0 - t) * data0 + t * data1
 }
 

@@ -12,6 +12,35 @@ fn assert_close(actual: f32, expected: f32, tolerance: f32, label: &str) {
     );
 }
 
+/// Every value of the copied tables keeps its bits. The digest covers the tables
+/// in the order below, as little-endian floats.
+#[test]
+fn the_copied_tables_keep_every_value() {
+    use crate::closure_tables::*;
+    let tables: [&[f32]; 12] = [
+        &TABLE_GGX_E,
+        &TABLE_GGX_E_AVG,
+        &TABLE_GGX_GEN_SCHLICK_IOR_S,
+        &TABLE_GGX_GEN_SCHLICK_S_Z15_Z16,
+        &TABLE_GGX_GLASS_E,
+        &TABLE_GGX_GLASS_E_AVG,
+        &TABLE_GGX_GLASS_INV_E,
+        &TABLE_GGX_GLASS_INV_E_AVG,
+        &TABLE_SHEEN_LTC,
+        &TABLE_THIN_FILM_CMF,
+        &TABLE_CIE_COLOR_MATCH,
+        &TABLE_CIE_D65_SPD,
+    ];
+    let bytes = tables
+        .iter()
+        .flat_map(|table| table.iter())
+        .map(|value| value.to_le_bytes());
+    assert_eq!(
+        crate::hash::sha256_chunks(bytes),
+        "be84fdb886eed2b7c108b80002408bc941af9973efdcf22d2633df001fd50e20"
+    );
+}
+
 /// The lookup helpers read the Cycles tables at the same nodes as the
 /// Cycles 5.3.0 tables.
 #[test]
@@ -2675,8 +2704,6 @@ fn fresnel_curves_cover_endpoints_tir_and_thin_films() {
             "z index",
         );
     }
-    close(mu_to_y_index(0.25), 0.5, 1e-6, "mu table coordinate");
-    close(mu_to_y_index(-1.0), 0.0, 1e-7, "negative mu clamps");
 
     let normal = fresnel_dielectric_polarized(1.0, 1.5);
     assert!(!normal.tir);
@@ -2722,15 +2749,6 @@ fn fresnel_curves_cover_endpoints_tir_and_thin_films() {
         1e-6,
         "Generalized Schlick at grazing",
     );
-    let (powered, cos_t) = (
-        generalized_schlick_fresnel_power(0.5, 1.5, [0.2; 3], [1.0; 3], 5.0)
-            .expect("finite refraction"),
-        0,
-    );
-    let _ = cos_t;
-    assert!(powered[0] >= 0.2 && powered[0] <= 1.0);
-    assert!(generalized_schlick_fresnel_power(0.0, 0.5, [0.2; 3], [1.0; 3], 5.0).is_none());
-
     assert_eq!(fresnel_f82tint_b([0.5; 3], [1.0; 3]), [0.0; 3]);
     let b = fresnel_f82tint_b([0.5; 3], [0.8, 0.9, 1.0]);
     assert!(b[0] > 0.0 && b[1] > 0.0 && b[2] == 0.0);
@@ -2899,21 +2917,6 @@ fn fresnel_curves_cover_endpoints_tir_and_thin_films() {
     );
     assert!(FresnelCoeff::default().is_zero());
     assert!(!FresnelCoeff::from_flags(true, false).is_zero());
-    let scaled = fresnel_coeff_scale(FresnelCoeff::from_flags(true, true), 0.25);
-    near_color(scaled.reflectance, [0.25; 3], 1e-6, "scaled reflectance");
-    near_color(
-        scaled.transmittance,
-        [0.75; 3],
-        1e-6,
-        "scaled transmittance",
-    );
-    close(vec_average([1.0, 2.0, 3.0]), 2.0, 1e-6, "vector average");
-    near_color(
-        safe_pow_color([4.0, 0.0, -1.0], 0.5),
-        [2.0, 0.0, 0.0],
-        1e-6,
-        "safe colour power",
-    );
     let glass = thin_glass_fresnel(1.5, [1.0; 3], [0.5; 3], FresnelThinFilm::default(), 0.8);
     assert!(glass.reflectance.iter().all(|v| v.is_finite()));
     assert!(glass.transmittance.iter().all(|v| v.is_finite()));
@@ -3669,11 +3672,6 @@ fn closure_edge_branches_cover_remaining_tables_and_paths() {
     assert!(length(tiny) > 0.0);
 
     // Fresnel branches that need specific parameter combinations.
-    let (powered_low_ior, _) =
-        generalized_schlick_fresnel_power(0.99, 0.5, [0.1; 3], [1.0; 3], 2.0)
-            .map(|color| (color, 0))
-            .expect("refraction survives below one");
-    assert!(powered_low_ior[0] > 0.1);
     let (r_s, r_p, phasor_s, phasor_p) = fresnel_conductor_polarized(0.0, 0.0, 0.0, 0.0, -1.0);
     assert!(r_s.is_finite() && r_p.is_finite());
     assert_eq!(

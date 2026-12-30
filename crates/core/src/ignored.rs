@@ -781,4 +781,59 @@ mod tests {
             "the description lists this light"
         );
     }
+
+    #[test]
+    fn a_volume_without_transmission_is_solid() {
+        let volume = json!({ "KHR_materials_volume": {
+            "thicknessFactor": 0.5,
+            "attenuationColor": [0.2, 0.9, 0.3],
+            "attenuationDistance": 0.1,
+        }});
+        assert!(material_codes(volume, unchanged).is_empty());
+    }
+
+    /// A vertex's alpha matters only to a material that reads alpha.
+    #[test]
+    fn a_vertex_alpha_matters_to_a_material_with_coverage() {
+        let white = |alpha: &'static str, mode: &'static str| {
+            move |gltf: &mut Value| {
+                let mut push = |list: &str, item: Value| {
+                    let items = gltf[list].as_array_mut().expect(list);
+                    items.push(item);
+                    items.len() - 1
+                };
+                let uri = format!("data:application/octet-stream;base64,{alpha}");
+                let buffer = push("buffers", json!({ "uri": uri, "byteLength": 16 }));
+                let view = push("bufferViews", json!({ "buffer": buffer, "byteLength": 16 }));
+                let colours = push(
+                    "accessors",
+                    json!({
+                        "bufferView": view,
+                        "componentType": 5121,
+                        "normalized": true,
+                        "count": 4,
+                        "type": "VEC4",
+                    }),
+                );
+                gltf["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"] = json!(colours);
+                gltf["materials"][0]["alphaMode"] = json!(mode);
+            }
+        };
+        // Four white vertices with an alpha of 255, and of 128.
+        let (full, half) = ("/////////////////////w==", "////gP///4D///+A////gA==");
+        for (alpha, mode, reported) in [
+            (full, "OPAQUE", false),
+            (half, "OPAQUE", false),
+            (full, "BLEND", false),
+            (half, "BLEND", true),
+        ] {
+            let found = codes(&ignored(white(alpha, mode), unchanged));
+            assert_eq!(
+                found == ["ignored_vertex_colour"],
+                reported,
+                "{alpha} {mode}"
+            );
+            assert_eq!(found.is_empty(), !reported, "{found:?}");
+        }
+    }
 }

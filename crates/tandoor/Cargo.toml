@@ -2,9 +2,13 @@
 name = "tandoor"
 version.workspace = true
 edition.workspace = true
+description = "The tandoor light-map baker library: validate, inspect devices, trace glTF pages and write linear EXRs and a manifest."
+readme = "../../README.md"
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+keywords = ["lightmap", "baker", "gltf", "raytracing", "exr"]
+categories = ["rendering", "graphics"]
 
 [dependencies]
 anyhow.workspace = true

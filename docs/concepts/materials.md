@@ -91,7 +91,7 @@ selection probabilities are the Cycles sample weights.
 2. **Sheen.** The sheen tint and weight form a Linearly Transformed Cosines
    lobe. Its albedo attenuates the layers below it. A non-zero coat weight also
    tilts the sheen normal toward the coat normal.
-3. **Coat.** The coat is a dielectric GGX lobe on the coat normal and torso.
+3. **Coat.** The coat is a dielectric GGX lobe on the coat normal.
    Its Beer-Lambert tint at the view angle attenuates the layers below it.
    `coat_ior` sets the film IOR, and the clearcoat roughness sets its GGX width.
 4. **Emission.** The emission colour times emission strength is multiplied by
@@ -99,8 +99,9 @@ selection probabilities are the Cycles sample weights.
    hit, not at the primary surface.
 5. **Metal.** When metalness is non-zero, a GGX lobe with weight equal to the
    metalness uses the F82-Tint conductor Fresnel. The base colour clamped to one
-   is F0, and `specular_tint` is the F82 target. The remaining weight becomes
-   one minus the metalness.
+   is F0, and `specular_tint` is the F82 target. A thin film replaces that curve
+   with the Airy summation over the metal. The remaining weight becomes one
+   minus the metalness.
 6. **Transmission.** A thin-wall surface uses front and back Fresnel with the
    slab Beer-Lambert tint and the internal-reflection series. Its reflection is
    a dielectric GGX lobe with the specular-tint F0; its transmitted lobe is a
@@ -115,14 +116,17 @@ selection probabilities are the Cycles sample weights.
    wavelength across later bounces. This is exact Cycles 5.3 behavior, including
    its `#ifdef __SPECTRAL__` RGB implementation.
 7. **Dielectric specular.** The GGX dielectric lobe takes the remaining weight
-   and applies the specular-tint colour to its F0. Its layer albedo attenuates
-   the layers below it. A thin-film stack replaces the F0 curve with the Airy
-   summation over the film thickness and IOR.
+   and applies the specular-tint colour to its F0, clamped to one. Its layer
+   albedo attenuates the layers below it. A thin-film stack replaces the F0 curve
+   with the Airy summation over the film thickness and IOR. A tint can put the F0
+   above that of the index. Cycles then lets a filmed surface and a thin wall
+   reflect more than all the light and pass a negative rest; tandoor clamps the
+   reflectance to one.
 8. **Subsurface.** A thin wall splits the layer into diffuse reflection and
    translucent transmission around the normal. A closed surface uses the
    BSSRDF setup: each channel below the minimum radius stays a diffuse layer,
    and the remaining channels carry the random-walk, Burley, legacy or skin
-   radius adjustment and sample weight. The bakery transports the closed
+   radius adjustment and sample weight. The baker transports the closed
    closure through the same mesh locally. Random-walk methods refract through
    the entry interface with the Cycles GGX visible-normal draw (or sample a
    diffuse entry for skin), compute the Cycles homogeneous scattering albedo

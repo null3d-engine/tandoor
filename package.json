@@ -20,7 +20,7 @@
   "devDependencies": {
     "@null3d/vite-plugin": "0.2.11",
     "typescript": "6.0.3",
-    "vite": "8.3.3",
+    "vite": "8.3.7",
     "vitepress": "1.6.4"
   },
   "dependencies": {

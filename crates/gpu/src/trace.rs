@@ -11,10 +11,10 @@
 //! triangles and needs no ray-query feature. The shading, light sampling and
 //! mask test are the same source in both variants.
 //!
-//! The hierarchy also resolves a ray that meets a triangle which can tie with
-//! another surface at the same distance, from a shared contact or a coplanar
-//! overlap. The structure build can commit either surface, in an order that
-//! differs between processes, so those hits take the deterministic traversal.
+//! The hierarchy also resolves ties from a shared contact or coplanar overlap
+//! (whose build order differs between processes), and confirms a hardware
+//! query that reports no hit: near-edge misses stay stable across runs, and a
+//! genuine miss pays a software hierarchy walk.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -186,7 +186,7 @@ fn trace_ray(origin: vec3f, direction: vec3f, t_max: f32, mask: u32) -> Hit {
     while rayQueryProceed(&query) {}
     let intersection = rayQueryGetCommittedIntersection(&query);
     if intersection.kind == RAY_QUERY_INTERSECTION_NONE {
-        return miss();
+        return software_trace_ray(origin, direction, t_max, mask);
     }
     let triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
     // A surface that can tie with another is resolved through the
@@ -251,7 +251,7 @@ fn trace_shadow_ray(
     }
     let intersection = rayQueryGetCommittedIntersection(&query);
     if intersection.kind == RAY_QUERY_INTERSECTION_NONE {
-        return miss();
+        return software_trace_shadow(origin, direction, t_max, mask, excluded_triangle);
     }
     let triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
     if triangle == excluded_triangle
@@ -308,7 +308,7 @@ fn trace_path_ray(
     while rayQueryProceed(&query) {}
     var intersection = rayQueryGetCommittedIntersection(&query);
     if intersection.kind == RAY_QUERY_INTERSECTION_NONE {
-        return miss();
+        return software_trace_path(origin, direction, t_max, mask, excluded_triangle);
     }
     var triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
     if triangle == excluded_triangle {
@@ -329,7 +329,7 @@ fn trace_path_ray(
         }
         intersection = rayQueryGetCommittedIntersection(&walk);
         if intersection.kind == RAY_QUERY_INTERSECTION_NONE {
-            return miss();
+            return software_trace_path(origin, direction, t_max, mask, excluded_triangle);
         }
         triangle = triangle_starts[intersection.instance_index] + intersection.primitive_index;
     }
@@ -886,6 +886,10 @@ struct Uniforms {
     texture_mip_filtering: u32,
     /// One when any scene material has a nonzero emissive colour and strength.
     has_emissive: u32,
+    /// The probe entry's trace function: zero primary, one shadow, two path.
+    probe_kind: u32,
+    /// The triangle the probe's shadow or path query skips.
+    probe_excluded_triangle: u32,
     /// One when a texel stores its light times its own alpha.
     premultiply_alpha: u32,
 }
@@ -1779,6 +1783,8 @@ fn trace_page_batched(
                     finite_light_count: trace.finite_light_count,
                     texture_mip_filtering: u32::from(trace.texture_mip_filtering),
                     has_emissive: u32::from(trace.has_emissive),
+                    probe_kind: 0,
+                    probe_excluded_triangle: u32::MAX,
                     premultiply_alpha: u32::from(inputs.bake.settings.premultiply_alpha),
                 };
 
@@ -2220,6 +2226,8 @@ fn trace_direction(
                 finite_light_count: 0,
                 texture_mip_filtering: 0,
                 has_emissive: 0,
+                probe_kind: 0,
+                probe_excluded_triangle: u32::MAX,
                 premultiply_alpha: 0,
             };
             expected += (chunk_end - chunk_start) as u64;
@@ -2396,6 +2404,18 @@ fn direction_light_records(lights: &[DirectionLight]) -> Vec<GpuDirectionLight> 
         .collect()
 }
 
+/// The ray-query function a probe dispatch calls for each ray.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeRayKind {
+    /// The primary hit query.
+    Primary,
+    /// The shadow query, which walks candidates to skip an excluded triangle.
+    Shadow,
+    /// The path continuation query, which skips an excluded triangle.
+    Path,
+}
+
 /// Trace a sample of rays with the chosen path and return their nearest hits.
 ///
 /// This is the comparison entry point for the two intersection paths. It runs
@@ -2408,9 +2428,43 @@ pub fn probe_ray_hits(
     cull_mask: u32,
     rays: &[ProbeRay],
 ) -> Result<Vec<ProbeHit>> {
+    probe_ray_hits_kind(
+        device,
+        queue,
+        inputs,
+        software,
+        cull_mask,
+        ProbeRayKind::Primary,
+        None,
+        rays,
+    )
+}
+
+/// Trace a sample of rays with the chosen ray-query function.
+///
+/// The probe is the test harness for the intersection paths and the skip
+/// argument that the shadow and path queries take.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn probe_ray_hits_kind(
+    device: &Device,
+    queue: &Queue,
+    inputs: &TraceInputs<'_>,
+    software: bool,
+    cull_mask: u32,
+    kind: ProbeRayKind,
+    excluded_triangle: Option<u32>,
+    rays: &[ProbeRay],
+) -> Result<Vec<ProbeHit>> {
     if rays.is_empty() {
         return Ok(Vec::new());
     }
+    let probe_kind = match kind {
+        ProbeRayKind::Primary => 0u32,
+        ProbeRayKind::Shadow => 1u32,
+        ProbeRayKind::Path => 2u32,
+    };
+    let excluded = excluded_triangle.unwrap_or(u32::MAX);
 
     let trace = GpuTrace::new(device, queue, inputs, software)?;
     let hit_bytes = (rays.len() * std::mem::size_of::<ProbeHit>()) as u64;
@@ -2446,6 +2500,8 @@ pub fn probe_ray_hits(
 
     let uniform = Uniforms {
         cull_mask,
+        probe_kind,
+        probe_excluded_triangle: excluded,
         ..Uniforms::zeroed()
     };
     gpu_scope(device, "the probe dispatch", || {

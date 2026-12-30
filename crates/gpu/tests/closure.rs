@@ -4,17 +4,13 @@
 //! closure summaries, layer weights and one lobe evaluation against the CPU
 //! closure model for every Principled feature group.
 
+mod common;
+
 use bytemuck::cast_slice;
+use common::{Input, Probe};
 use tandoor_core::closure::{
     FresnelModel, FresnelThinFilm, MicrofacetBsdf, MicrofacetKind, PrincipledClosure,
-    PrincipledGeometry, PrincipledMaterial, SubsurfaceMethod,
-};
-use tandoor_gpu::{open_device, shader_source, skip_without_adapter};
-use wgpu::{
-    BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
-    BindingType, BufferBindingType, BufferDescriptor, BufferUsages, CommandEncoderDescriptor,
-    ComputePassDescriptor, ComputePipelineDescriptor, PipelineLayoutDescriptor, PollType,
-    ShaderModuleDescriptor, ShaderSource, ShaderStages,
+    PrincipledGeometry, PrincipledMaterial, SubsurfaceMethod, closure_table_values,
 };
 
 const PROBE: &str = r#"
@@ -104,6 +100,28 @@ fn probe_principled_sample(mode: u32) -> PrincipledSample {
         s.subsurface_weight = 0.8;
         s.subsurface_scale = 2.0;
         s.subsurface_anisotropy = 0.3;
+    } else if mode == 9u {
+        s.base = vec3f(0.9, 0.7, 0.2);
+        s.metallic = 0.7;
+        s.roughness = 0.3;
+        s.specular_tint = vec3f(0.8, 0.9, 1.0);
+        s.thin_film_thickness = 350.0;
+        s.thin_film_ior = 1.4;
+    } else if mode >= 10u && mode <= 14u {
+        // Tints above one: a plain and a filmed surface, two glasses, a wall.
+        s.specular_tint = vec3f(12.0, 28.0, 1.0);
+        s.transmission_weight = select(0.0, 0.8, mode >= 12u);
+        s.thin_wall = mode == 14u;
+        if mode == 11u || mode == 13u {
+            s.thin_film_thickness = 350.0;
+            s.thin_film_ior = 1.8;
+        }
+    } else if mode == 15u || mode == 16u {
+        // A volume below the cutoff beside a diffuse part above it, and a layer
+        // that is below it as a whole.
+        s.base = select(vec3f(0.6e-5, 0.0, 3.4e-5), vec3f(1.2e-5, 0.0, 1.2e-5), mode == 16u);
+        s.subsurface_weight = 1.0;
+        s.subsurface_radius = vec3f(1.0, 0.2, 0.0);
     }
     return s;
 }
@@ -177,164 +195,14 @@ fn probe_facets() {
 /// The words that one probe reads: four vectors.
 const PARAMS: usize = 16;
 
-fn read_words(device: &wgpu::Device, buffer: &wgpu::Buffer, bytes: u64) -> Vec<f32> {
-    let slice = buffer.slice(..bytes);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    device
-        .poll(PollType::wait_indefinitely())
-        .expect("the probe readback did not finish");
-    receiver.recv().expect("the probe readback").expect("map");
-    let data = slice.get_mapped_range().expect("the mapped range");
-    let values = cast_slice::<u8, f32>(&data).to_vec();
-    drop(data);
-    buffer.unmap();
-    values
-}
+/// The bindings of the parameters and of the closure tables.
+const BINDINGS: [u32; 2] = [50, 51];
 
-struct Probe {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    pipeline: wgpu::ComputePipeline,
-    layout: wgpu::BindGroupLayout,
-    output: wgpu::Buffer,
-    readback: wgpu::Buffer,
-    params: wgpu::Buffer,
-    table_buffer: wgpu::Buffer,
-}
-
-impl Probe {
-    fn new(entry: &str) -> Option<Self> {
-        let (_adapter, device, queue) = open_device(false).ok()?;
-        let source = format!("{}{}", shader_source(true), PROBE);
-        let shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("closure probe"),
-            source: ShaderSource::Wgsl(source.into()),
-        });
-        let storage_entry = |binding: u32, read_only: bool| BindGroupLayoutEntry {
-            binding,
-            visibility: ShaderStages::COMPUTE,
-            ty: BindingType::Buffer {
-                ty: BufferBindingType::Storage { read_only },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("closure probe"),
-            entries: &[
-                storage_entry(4, false),
-                storage_entry(50, true),
-                storage_entry(51, true),
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("closure probe"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
-            label: Some("closure probe"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let bytes = 10 * 16;
-        let output = device.create_buffer(&BufferDescriptor {
-            label: Some("closure probe output"),
-            size: bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback = device.create_buffer(&BufferDescriptor {
-            label: Some("closure probe readback"),
-            size: bytes,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let params = device.create_buffer(&BufferDescriptor {
-            label: Some("closure probe params"),
-            size: PARAMS as u64 * 4,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let tables = tandoor_core::closure::closure_table_values();
-        let table_buffer = device.create_buffer(&BufferDescriptor {
-            label: Some("closure probe tables"),
-            size: std::mem::size_of_val(tables.as_slice()) as u64,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&table_buffer, 0, cast_slice(&tables));
-        Some(Self {
-            device,
-            queue,
-            pipeline,
-            layout,
-            output,
-            readback,
-            params,
-            table_buffer,
-        })
-    }
-
-    fn run(&self, mode: u32, alpha: f32, backfacing: bool, wavelength: f32) -> [f32; 40] {
-        let mut params = [0.0; PARAMS];
-        params[..4].copy_from_slice(&[
-            mode as f32,
-            alpha,
-            f32::from(u8::from(backfacing)),
-            wavelength,
-        ]);
-        self.dispatch(&params)
-    }
-
-    fn dispatch(&self, params: &[f32; PARAMS]) -> [f32; 40] {
-        self.queue.write_buffer(&self.params, 0, cast_slice(params));
-        let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
-            label: Some("closure probe"),
-            layout: &self.layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 4,
-                    resource: self.output.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 50,
-                    resource: self.params.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 51,
-                    resource: self.table_buffer.as_entire_binding(),
-                },
-            ],
-        });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("closure probe"),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("closure probe"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
-        }
-        encoder.copy_buffer_to_buffer(&self.output, 0, &self.readback, 0, 10 * 16);
-        self.queue.submit(Some(encoder.finish()));
-        let words = read_words(&self.device, &self.readback, 10 * 16);
-        let mut out = [0.0_f32; 40];
-        out.copy_from_slice(&words);
-        out
-    }
+/// Run one entry of the probe for one set of parameters.
+fn run(probe: &Probe, params: &[f32; PARAMS]) -> [f32; 40] {
+    let tables = closure_table_values();
+    let inputs: [Input; 2] = [(50, cast_slice(params)), (51, cast_slice(&tables))];
+    probe.run(&inputs, 1)[0]
 }
 
 fn cpu_material(mode: u32) -> PrincipledMaterial {
@@ -402,6 +270,32 @@ fn cpu_material(mode: u32) -> PrincipledMaterial {
             m.subsurface_anisotropy = 0.3;
             m.subsurface_method = SubsurfaceMethod::RandomWalk;
         }
+        9 => {
+            m.base_color = [0.9, 0.7, 0.2];
+            m.metallic = 0.7;
+            m.roughness = 0.3;
+            m.specular_tint = [0.8, 0.9, 1.0];
+            m.thin_film_thickness = 350.0;
+            m.thin_film_ior = 1.4;
+        }
+        10..=14 => {
+            m.specular_tint = [12.0, 28.0, 1.0];
+            m.transmission_weight = if mode >= 12 { 0.8 } else { 0.0 };
+            m.thin_wall = mode == 14;
+            if mode == 11 || mode == 13 {
+                m.thin_film_thickness = 350.0;
+                m.thin_film_ior = 1.8;
+            }
+        }
+        15 | 16 => {
+            m.base_color = if mode == 15 {
+                [0.6e-5, 0.0, 3.4e-5]
+            } else {
+                [1.2e-5, 0.0, 1.2e-5]
+            };
+            m.subsurface_weight = 1.0;
+            m.subsurface_radius = [1.0, 0.2, 0.0];
+        }
         _ => unreachable!(),
     }
     m
@@ -446,8 +340,7 @@ fn assert_close(label: &str, gpu: f32, cpu: f32) {
 
 #[test]
 fn the_general_closure_matches_the_cpu_stack() {
-    let Some(probe) = Probe::new("probe_closure") else {
-        skip_without_adapter("no GPU adapter for the closure parity probe");
+    let Some(probe) = Probe::open(PROBE, "probe_closure", &BINDINGS) else {
         return;
     };
     for (mode, alpha, backfacing) in [
@@ -460,9 +353,24 @@ fn the_general_closure_matches_the_cpu_stack() {
         (6, 1.0, false),
         (7, 1.0, false),
         (8, 1.0, true),
+        (9, 1.0, false),
+        (10, 1.0, false),
+        (11, 1.0, false),
+        (12, 1.0, false),
+        (13, 1.0, false),
+        (14, 1.0, false),
+        (15, 1.0, false),
+        (16, 1.0, false),
     ] {
         let wavelength = if mode == 3 || mode == 8 { 0.65 } else { 0.0 };
-        let out = probe.run(mode, alpha, backfacing, wavelength);
+        let mut params = [0.0; PARAMS];
+        params[..4].copy_from_slice(&[
+            mode as f32,
+            alpha,
+            f32::from(u8::from(backfacing)),
+            wavelength,
+        ]);
+        let out = run(&probe, &params);
         assert!(out.iter().all(|v| v.is_finite()), "mode {mode}: {out:?}");
         let cpu = cpu_closure(
             mode,
@@ -602,8 +510,7 @@ fn the_general_closure_matches_the_cpu_stack() {
 /// enough to show an error of five parts in a hundred in one direction's term.
 #[test]
 fn the_facet_masking_matches_the_cpu() {
-    let Some(probe) = Probe::new("probe_facets") else {
-        skip_without_adapter("no GPU adapter for the facet probe");
+    let Some(probe) = Probe::open(PROBE, "probe_facets", &BINDINGS) else {
         return;
     };
     let assert_same = |label: &str, gpu: f32, cpu: f32| {
@@ -638,7 +545,7 @@ fn the_facet_masking_matches_the_cpu() {
                 params[4..7].copy_from_slice(&view);
                 params[8..11].copy_from_slice(&light);
                 params[12..15].copy_from_slice(&rand);
-                let out = probe.dispatch(&params);
+                let out = run(&probe, &params);
 
                 let (eval, pdf) = cpu.eval(view, light);
                 assert!(pdf > 0.0, "{label}: the lobe gives this pair no light");

@@ -5,11 +5,18 @@
 # slow, need a fixture on disk for every build, and mostly exercise gltf-rs
 # rather than tandoor's own logic. They stay out of the mutation gate and are
 # covered by the fixture tests instead.
-examine_globs = ["crates/core/src/*.rs"]
+examine_globs = ["crates/core/src/**/*.rs"]
+#
+# The closure tables are copied numbers, not logic. Their mutants only flip a
+# sign in one value, and a digest test pins every value at once.
 exclude_globs = [
     "crates/core/src/scene.rs",
     "crates/core/src/hash.rs",
+    "crates/core/src/closure_tables.rs",
 ]
+
+# Lightly optimised tests, so that one shard ends inside the CI job limit.
+profile = "mutants"
 
 # Test only the core package. The facade's software bake takes seconds to run
 # and is not needed to judge a core mutant.
@@ -28,33 +35,67 @@ additional_cargo_test_args = ["--lib", "--tests"]
 # a timeout.
 timeout_multiplier = 10.0
 
-# Gated-equivalent mutations. Each one changes a tree shape or a float boundary
-# that no valid ray can reach; none changes a ray hit.
+# Mutations that give the same result for every valid input. The reason stands
+# above each one; none changes a ray hit or a radiance value.
 exclude_re = [
-    # The centroid only orders the median split. Any deterministic centroid
-    # gives a valid tree and the same hits; the split-axis test pins the axis
-    # choice. The `%` mutations are not listed: the test catches them.
-    'replace \+ with [-*] in centroid',
-    'replace / with \* in centroid',
-    # The extent arithmetic and the equal-extent tie only choose the split
-    # axis. They change balance, not the hit; the split-axis test pins it.
-    'replace - with \+ in longest_axis',
-    'replace - with / in longest_axis',
-    'replace > with >= in longest_axis',
-    # An equal-extent tie in the triangle axis choice. Both axes are valid
-    # shears; the zero-direction and barycentric tests pin the hit.
-    'replace > with >= in intersect_triangle',
-    # A hit needs a non-zero determinant, so the face dot is never exactly zero.
+    # A hit needs a direction that is not in the plane of the triangle, so the
+    # face dot is never exactly zero.
     'replace < with <= in front_face',
-    # A parallel slab that accepts a ray outside the box is a conservative
-    # false positive; the triangle test still rejects the hit. Only the
-    # maximum-edge comparison can reject a real hit, and the max-plane test
-    # pins that one.
-    'replace (\|\| with &&|> with ==) in box_hit',
+    # The four corner cases of a rectangle come in another order. The nearest
+    # cosine and the farthest corner of all four stay the same.
+    'replace != with == in LightTree::emitter_importance',
+    # The bit of a level is still clear when the builder sets it.
+    'replace \| with \^ in recursive_build',
+    # A folded coordinate of exactly one is its own mirror image: 2 - 1 = 1.
+    'replace > with >= in WrapMode::apply',
+    # The coarser level only repeats the finer one at the end of the chain,
+    # where the clamped level is whole. Its weight is then zero, and a blend
+    # with a zero weight returns the finer sample.
+    'replace \|\| with && in sample_trilinear_chain',
+    # A footprint of exactly zero gives the ratio 0 / 1e-20, which the clamp
+    # raises to the same one that the other branch returns.
+    'replace > with >= in sample_anisotropic_chain',
+    # The two copies that each step joins overlap only in bits that the step's
+    # mask clears.
+    'replace \^ with \| in expand_bits',
+    # The two halves of the index hold even and odd bits, which never meet.
+    'replace \| with \^ in morton2d',
+    # The fallback direction only enters the length of a cross product, which is
+    # the same for a vector and its opposite.
+    'delete - in Light::width_direction_problem',
+    # White is one in every channel, so the value is the same.
+    'replace white -> \[f32; 3\] with \[1\.0; 3\]',
+    # The two halves of the word share no bit, so OR and XOR give one word.
+    'replace \| with \^ in (Bvh::build_node|packed_bary)',
+    # The comparison only puts an edge's two ends into one fixed order. The
+    # reverse order, or either order of two equal ends, matches the same edges.
+    'replace < with (>|<=) in uv_islands',
+    # An equal gap at one size writes the value and the size already there.
+    'replace < with <= in audit_size',
+    # The difference of two float32 values never equals the UV weld, a float64
+    # constant whose 53-bit mantissa no such difference can hold.
+    'replace < with <= in uv_only_weld',
+    # A clip triangle with no area returns before its winding is read.
+    'replace > with >= in uv_overlap_area',
+    # No float32 index of refraction reflects exactly the limit of 1e-5 at the
+    # normal. A scan of every index near one finds none.
+    'replace > with >= in generalized_schlick_fresnel_rgb',
+    # The value compared is zero where the parts of the light and of the view
+    # along the surface are at right angles, and zero divided by the positive
+    # cosine is the same zero.
+    'replace > with >= in oren_nayar_intensity',
+    # Every entry of the energy tables is above 0.01, and so is every blend of
+    # them: the energy is never zero.
+    'replace > with >= in MicrofacetBsdf::preserve_energy_terms',
+    # An index of exactly one reflects nothing: its F0 is zero, the index of that
+    # F0 is one again, and one over one is one.
+    'replace < with <= in scaled_dielectric',
+    # Every value of the reflectance table is above zero, so no read is zero.
+    'replace > with >= in ggx_energy_terms',
+    # At an index of one, the glass tables of both sides hold the same numbers.
+    'replace < with <= in ggx_glass_energy',
 ]
 
-# The sign normalisation in the watertight test and its determinant sign differ
-# only at an exactly zero component or determinant, which are not valid hits.
-# They stay as reported survivors rather than line-specific exclusions, which
-# would go stale when the file moves.
-
+# The sign tests of the watertight test stay as reported survivors. Every one of
+# them changes the winding, which the sign of the determinant then undoes, but a
+# pattern for them would also match a test that decides a hit.

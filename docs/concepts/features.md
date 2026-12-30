@@ -12,7 +12,8 @@ light-map bake: the closures, light sampling, bounce depth and energy model
 follow Cycles 5.3, while the output stays engine-agnostic. This page is the
 complete catalogue of what the baker offers. Each section states what a feature
 does, its settings and its limits, gives a short cost note where cost matters,
-and links to the detailed page.
+and links to the detailed page. For the parity gate result and its limits, see
+[Parity with Cycles](parity.md).
 
 ## What you get at a glance
 
@@ -29,7 +30,7 @@ and links to the detailed page.
 | Direction map | One unit vector per covered texel toward the aggregate light, with luminance weights, range cut, visibility and optional placement | [Direction maps](direction-maps.md) |
 | Diagnostics | Chart mask, per-texel raster record, footprint distance histogram, row-band tracing and parity comparison | [Command line](../cli.md) |
 | Determinism | Same inputs, seed and GPU give the same EXR bit for bit | [Manifest](../reference/manifest.md) |
-| Speed | One run per lighting state, not one bake per light; measured 33.7 times faster than Blender on the earlier public demo scene | [Performance](../reference/performance.md) |
+| Speed | One run per lighting state, not one bake per light; 33.7 times faster than Blender on the earlier public demo scene on 12 December 2026; the current scene is not timed yet | [Performance](../reference/performance.md) |
 
 ## Smallest example
 
@@ -260,7 +261,7 @@ Common fields:
 | `spotBlend` | required for spot | Blend from 0 (hard edge) to 1 (soft edge). The inner half-angle is the outer half-angle times one minus the blend. |
 | `range` | none | Range cut-off in metres, above zero. Radiance tracing ignores it, as Cycles does; the direction pass applies it when `rangeCut` is true. |
 | `castShadows` | `true` | False removes shadow rays for this light; the light contributes in full. |
-| `area` | required for area | Width and height in metres, each above zero. |
+| `area` | required for area | Width and height in scene units, each at least 1e-12 m after `scene.unitScale`. |
 | `position` | required for point, spot, area | World position in scene units. |
 | `target` | required for spot | World aim point in scene units. |
 | `direction` | required for sun | Sun travel direction in the scene frame. For an area light it is the emitting normal and defaults to down (`[0, -1, 0]`). |
@@ -313,7 +314,8 @@ and their continuation, tracing diffuse transport only as a caustics-off
 diagnostic. `specularTransport: true` with an explicit `glossyBounces` above
 zero is the full-look bake. A full-look map measures more than a
 diffuse-indirect reference, so the two are not compared as parity. D-0011
-records the reference quantity.
+records the reference quantity and [Parity with Cycles](parity.md) states the
+gate result and its limits.
 
 Cost: each emitter sample casts a shadow ray, and a shadow ray through a
 transparent stack takes one segment per crossing, up to the 16-crossing cap.
@@ -338,9 +340,9 @@ alpha](materials.md#closure-stack) for the layer detail.
 | 2 | Sheen | Sheen tint and weight form a Linearly Transformed Cosines lobe; its albedo attenuates lower layers; a non-zero coat weight also tilts the sheen normal toward the coat normal. |
 | 3 | Coat | Dielectric GGX lobe on the coat normal; its Beer-Lambert tint at the view angle attenuates lower layers; `coatIor` sets the film IOR. |
 | 4 | Emission | Emission colour times emission strength, attenuated by alpha, sheen and coat. It is added when a bounce path hits the surface, not at the primary surface. |
-| 5 | Metal | F82-Tint conductor GGX lobe with weight equal to metalness; base colour clamped to one is F0 and `specularTint` is the F82 target. |
+| 5 | Metal | F82-Tint conductor GGX lobe with weight equal to metalness; base colour clamped to one is F0 and `specularTint` is the F82 target. A thin film replaces that curve with the Airy summation over the metal. |
 | 6 | Transmission | Thin-wall front/back Fresnel slab with absorption and internal reflection, or closed GGX glass with reflection and refraction, back-face IOR inversion, thin-film Fresnel and RGB dispersion. |
-| 7 | Dielectric specular | GGX dielectric lobe using the exact unpolarised Fresnel remapped through Generalized Schlick between F0 and F90; a thin-film stack replaces the F0 curve with the Airy summation. |
+| 7 | Dielectric specular | GGX dielectric lobe using the exact unpolarised Fresnel remapped through Generalized Schlick between F0 and F90, with the tinted F0 clamped to one; a thin-film stack replaces the F0 curve with the Airy summation. |
 | 8 | Subsurface | Thin-wall diffuse/translucent split, or closed BSSRDF: random-walk, Burley, legacy random-walk or skin radius adjustments; random-walk paths refract in, scatter and exit at the mesh boundary. |
 | 9 | Diffuse | Remaining weight times base colour: Lambertian when diffuse roughness is near zero, else improved Oren-Nayar with multiple-scatter energy compensation. |
 
@@ -687,8 +689,9 @@ list:
   `mirroredTriangles`; a triangle with no UV or world area increments
   `degenerateTriangles`.
 
-A chart count is the number of 8-connected components of the chart mask. The
-manifest records `pageTexels`, `validTexels`, `mirroredTriangles` and
+A chart is an 8-connected set of chart texels that one node mesh owns. Two node
+meshes that touch on the page are therefore two charts with no gutter between
+them, and the margin audit reports the pair. The manifest records `pageTexels`, `validTexels`, `mirroredTriangles` and
 `degenerateTriangles`; `backFacing` stays 0 until that measurement lands.
 
 ### Supported sizes
@@ -1073,23 +1076,19 @@ tandoor is a library with a thin command line (D-0014):
 
 ## Measured performance
 
-Two public measurements are recorded in the [performance
-reference](../reference/performance.md):
+The public-fixture measurements are in the [performance
+reference](../reference/performance.md). They give the demo room's 2048 x 2048
+page at 64 and 256 samples and its 4096 x 4096 page at 64 samples, with the
+device, backend, driver, build, commit, binary hash, fixture and description
+hashes, settings, warm-up exclusion, median and range, rays per second and
+observed load.
 
-- On the earlier demo scene (fixture SHA-256 starts `4083f1ff`, before the
-  daylight change), baked at 2048 x 2048 with 256 samples, 10 bounces, 8
-  diffuse bounces, 8 glossy bounces, indirect clamp 1.0 and seed 1 on a shared
-  Apple M3 Max: Blender 5.3.0 on CPU took 1,047.0 s of process wall time, and
-  tandoor on the hardware ray-query path took a median of 31.058 s over three
-  timed runs (range 30.789 to 31.964 s), 33.7 times faster. The machine was
-  shared; the run is labelled as taken under load, not a bound.
-- On the same earlier fixture at 4096 x 4096, 64 samples and one diffuse
-  bounce, on an Apple M3 Max with a release build: 10,574,050 valid texels, 189
-  charts and 982,898,124 rays; trace time 2.11 to 2.46 s and wall time 3.32 to
-  3.70 s over three timed probes after a warm-up.
-
-The current demo fixture has SHA-256 starting `d056f060`; these figures have
-not been re-measured on it. No other performance figure is claimed here.
+TBD (benchmark): quote the measured wall times and the Blender comparison from
+the measurement JSON files once they land. The only comparison so far is the run
+of 12 December 2026 on the earlier demo scene: 31.058 s for tandoor on the GPU
+and 1,047.0 s for Blender on the CPU of the same Apple M3 Max, 33.7 to 1. The
+[performance reference](../reference/performance.md#the-run-of-12-december-2026)
+holds its settings.
 
 ## Current limits
 
@@ -1114,6 +1113,7 @@ ship: the Phase 2 evaluation kept the 1024-sample raw path (D-0021).
 
 ## Next
 
+- [Parity with Cycles](parity.md)
 - [Light maps](light-maps.md)
 - [Materials and alpha](materials.md)
 - [Light groups and passes](light-groups.md)

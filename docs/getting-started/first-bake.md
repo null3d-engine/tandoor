@@ -6,6 +6,9 @@ summary: "The input pair and the commands."
 
 # Your first bake
 
+Install the command as [Install](install.md) describes. From a source build,
+run `./target/release/tandoor` in place of `tandoor` in the commands below.
+
 A bake reads two inputs:
 
 - a glTF scene whose target nodes carry light-map coordinates in the texture
@@ -19,7 +22,7 @@ The repository's demo scene is a complete pair. [Build the
 command](install.md), then check the pair from the repository's root:
 
 ```sh
-./target/release/tandoor validate fixtures/demo/demo-room.bake.json
+tandoor validate fixtures/demo/demo-room.bake.json
 ```
 
 It reads the scene, checks each page as the bake will, and prints the page, light
@@ -30,7 +33,7 @@ not read, and three for full metals, whose texels store zero.
 ## The commands
 
 ```sh
-./target/release/tandoor bake fixtures/demo/demo-room.glb fixtures/demo/demo-room.bake.json --out out/
+tandoor bake fixtures/demo/demo-room.glb fixtures/demo/demo-room.bake.json --out out/
 ```
 
 The bake uses hardware ray queries. Add `--software` on a GPU without them, and

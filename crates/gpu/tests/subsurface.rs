@@ -4,29 +4,27 @@
 //! a small cube mesh and compares the sampled exit energy and position with
 //! the CPU formulas and a classic Monte Carlo reference.
 
+mod common;
+
 use bytemuck::{Pod, Zeroable, cast_slice};
+use common::{Input, Probe};
 use std::collections::BTreeMap;
 use tandoor_core::bake::{
     BakeDescription, Light, LightGroup, LightKind, LightMode, Page, Settings,
 };
 use tandoor_core::closure::subsurface::{
-    bssrdf_pdf, bssrdf_sample, random_walk_coefficients, random_walk_remap_scalar,
+    bssrdf_pdf, bssrdf_sample, disk_eval, random_walk_coefficients, random_walk_remap_scalar,
     random_walk_remap_van_de_hulst, sample_phase_henyey_greenstein, sample_volume_channel,
 };
 use tandoor_core::closure::{
-    Color, SubsurfaceMethod, dispersion_throughput_weight, sample_wavelength, wavelength_to_rgb_d65,
+    Color, SubsurfaceMethod, closure_table_values, dispersion_throughput_weight, sample_wavelength,
+    wavelength_to_rgb_d65,
 };
 use tandoor_core::raster::rasterise;
 use tandoor_core::scene::{AlphaMode, Material, Mesh, Scene};
 use tandoor_gpu::{
     TraceInputs, open_device, open_ray_query_device, shader_source, skip_without_adapter,
     trace_page,
-};
-use wgpu::{
-    BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
-    BindingType, BufferBindingType, BufferDescriptor, BufferUsages, CommandEncoderDescriptor,
-    ComputePassDescriptor, ComputePipelineDescriptor, PipelineLayoutDescriptor, PollType,
-    ShaderModuleDescriptor, ShaderSource, ShaderStages,
 };
 
 const PROBE: &str = r#"
@@ -119,7 +117,10 @@ fn probe_subsurface() {
     let dispersion = gdispersion_weight(wavelength.wavelength, wavelength.probability);
     out[5] = vec4f(wavelength.wavelength, wavelength.probability, rgb.x, rgb.y);
     out[6] = vec4f(rgb.z, dispersion.x, dispersion.y, dispersion.z);
-    out[7] = vec4f(f32(sample_count), f32(valid_count), 0.0, 0.0);
+    out[7] = vec4f(
+        bssrdf_disk_eval(vec3f(0.3, 0.05, 0.12), 0.4, 0.7),
+        bssrdf_disk_eval(vec3f(0.3, 0.05, 0.12), 0.0, 0.7).x,
+    );
 }
 "#;
 
@@ -257,131 +258,24 @@ fn cube_bvh(triangle_count: u32) -> Vec<u32> {
     bvh
 }
 
-fn read_words(device: &wgpu::Device, buffer: &wgpu::Buffer, bytes: u64) -> Vec<f32> {
-    let slice = buffer.slice(..bytes);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    device
-        .poll(PollType::wait_indefinitely())
-        .expect("the subsurface probe readback did not finish");
-    receiver.recv().expect("the probe readback").expect("map");
-    let data = slice.get_mapped_range().expect("the mapped range");
-    let values = cast_slice::<u8, f32>(&data).to_vec();
-    drop(data);
-    buffer.unmap();
-    values
+/// The probe with the closed cube that it walks in.
+struct CubeProbe {
+    probe: Probe,
+    triangles: Vec<GpuTriangle>,
+    bvh: Vec<u32>,
+    tables: Vec<f32>,
 }
 
-struct Probe {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    pipeline: wgpu::ComputePipeline,
-    layout: wgpu::BindGroupLayout,
-    triangles: wgpu::Buffer,
-    bvh: wgpu::Buffer,
-    output: wgpu::Buffer,
-    readback: wgpu::Buffer,
-    params: wgpu::Buffer,
-    tables: wgpu::Buffer,
-}
-
-impl Probe {
-    fn new() -> Option<Self> {
-        let (_adapter, device, queue) = open_device(false).ok()?;
-        let source = format!("{}{}", shader_source(true), PROBE);
-        let shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("subsurface probe"),
-            source: ShaderSource::Wgsl(source.into()),
-        });
-        let storage_entry = |binding: u32, read_only: bool| BindGroupLayoutEntry {
-            binding,
-            visibility: ShaderStages::COMPUTE,
-            ty: BindingType::Buffer {
-                ty: BufferBindingType::Storage { read_only },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("subsurface probe"),
-            entries: &[
-                storage_entry(1, true),
-                storage_entry(4, false),
-                storage_entry(7, true),
-                storage_entry(50, true),
-                storage_entry(51, true),
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("subsurface probe"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
-            label: Some("subsurface probe"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("probe_subsurface"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+impl CubeProbe {
+    fn open() -> Option<Self> {
+        let probe = Probe::open(PROBE, "probe_subsurface", &[1, 7, 50, 51])?;
         let triangles = cube_triangles();
-        let triangles_buffer = device.create_buffer(&BufferDescriptor {
-            label: Some("subsurface probe triangles"),
-            size: std::mem::size_of_val(triangles.as_slice()) as u64,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&triangles_buffer, 0, cast_slice(&triangles));
-        let bvh_data = cube_bvh(triangles.len() as u32);
-        let bvh = device.create_buffer(&BufferDescriptor {
-            label: Some("subsurface probe bvh"),
-            size: std::mem::size_of_val(bvh_data.as_slice()) as u64,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&bvh, 0, cast_slice(&bvh_data));
-        let output_bytes = 8 * 16;
-        let output = device.create_buffer(&BufferDescriptor {
-            label: Some("subsurface probe output"),
-            size: output_bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback = device.create_buffer(&BufferDescriptor {
-            label: Some("subsurface probe readback"),
-            size: output_bytes,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let params = device.create_buffer(&BufferDescriptor {
-            label: Some("subsurface probe params"),
-            size: 8 * 16,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let tables = tandoor_core::closure::closure_table_values();
-        let table_buffer = device.create_buffer(&BufferDescriptor {
-            label: Some("subsurface probe tables"),
-            size: std::mem::size_of_val(tables.as_slice()) as u64,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&table_buffer, 0, cast_slice(&tables));
+        let bvh = cube_bvh(triangles.len() as u32);
         Some(Self {
-            device,
-            queue,
-            pipeline,
-            layout,
-            triangles: triangles_buffer,
+            probe,
+            triangles,
             bvh,
-            output,
-            readback,
-            params,
-            tables: table_buffer,
+            tables: closure_table_values(),
         })
     }
 
@@ -418,54 +312,13 @@ impl Probe {
         values[20] = 0.0;
         values[21] = 0.0;
         values[22] = 1.0;
-        self.queue
-            .write_buffer(&self.params, 0, cast_slice(&values));
-        let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
-            label: Some("subsurface probe"),
-            layout: &self.layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 1,
-                    resource: self.triangles.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: self.output.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 7,
-                    resource: self.bvh.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 50,
-                    resource: self.params.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 51,
-                    resource: self.tables.as_entire_binding(),
-                },
-            ],
-        });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("subsurface probe"),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("subsurface probe"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
-        }
-        encoder.copy_buffer_to_buffer(&self.output, 0, &self.readback, 0, 8 * 16);
-        self.queue.submit(Some(encoder.finish()));
-        let words = read_words(&self.device, &self.readback, 8 * 16);
-        let mut out = [0.0_f32; 32];
-        out.copy_from_slice(&words);
-        out
+        let inputs: [Input; 4] = [
+            (1, cast_slice(&self.triangles)),
+            (7, cast_slice(&self.bvh)),
+            (50, cast_slice(&values)),
+            (51, cast_slice(&self.tables)),
+        ];
+        self.probe.run(&inputs, 1)[0]
     }
 }
 
@@ -667,8 +520,7 @@ fn classic_reference(
 
 #[test]
 fn closed_subsurface_transport_crosses_the_box_and_matches_the_cpu_formulas() {
-    let Some(probe) = Probe::new() else {
-        skip_without_adapter("no GPU adapter for the subsurface probe");
+    let Some(probe) = CubeProbe::open() else {
         return;
     };
     let albedo = [1.0_f32; 3];
@@ -737,6 +589,18 @@ fn closed_subsurface_transport_crosses_the_box_and_matches_the_cpu_formulas() {
             (gpu - cpu).abs() <= 1.0e-3 * cpu.abs().max(1.0),
             "{label}: {gpu} vs {cpu}"
         );
+    }
+    // The disk weight reads the profile at the distance of the hit and the
+    // density at the drawn radius. Off a flat surface the two differ.
+    let disk_radius = [0.3, 0.05, 0.12];
+    let weight = disk_eval(disk_radius, 0.4, 0.7);
+    for (gpu, cpu) in [
+        (out[28], weight[0]),
+        (out[29], weight[1]),
+        (out[30], weight[2]),
+        (out[31], disk_eval(disk_radius, 0.0, 0.7)[0]),
+    ] {
+        assert!((gpu - cpu).abs() <= 1.0e-4, "disk weight: {gpu} vs {cpu}");
     }
     let (wavelength, probability) = sample_wavelength(0.37);
     let rgb = wavelength_to_rgb_d65(wavelength);

@@ -691,6 +691,18 @@ fn a_rejected_description_names_its_unknown_members() {
 }
 
 #[test]
+fn a_rejected_description_without_unknown_members_gives_its_fault_alone() {
+    let error = read_edited("rejected", |document| {
+        document["settings"]["samples"] = serde_json::json!(0);
+    })
+    .expect_err("a bake needs a sample");
+    assert_eq!(
+        error.to_string(),
+        "invalid bake description: settings.samples must be above 0"
+    );
+}
+
+#[test]
 fn a_closed_object_names_its_misspelt_field_and_the_nearest_one() {
     type Pick = fn(&mut serde_json::Value) -> &mut serde_json::Value;
     let cases: [(Pick, &str, &str); 4] = [

@@ -4,8 +4,8 @@
 
 pub use super::math::Color;
 use super::math::{
-    add, average, clamp, mul, one_minus_color, pow_color, safe_divide, safe_sqrt, saturate, scale,
-    smoothstep,
+    add, clamp, mul, one_minus_color, pow_color, safe_divide, safe_sqrt, saturate, saturate_color,
+    scale, smoothstep,
 };
 use super::thin_film_sensitivity;
 
@@ -39,11 +39,6 @@ pub fn ior_from_f0(f0: f32) -> f32 {
 /// The ior table coordinate Cycles uses for the directional-albedo tables.
 pub fn ior_to_z_index(ior: f32) -> f32 {
     ((ior - 1.0) / (ior + 1.0)).abs().sqrt()
-}
-
-/// The mu table coordinate Cycles uses for the directional-albedo tables.
-pub fn mu_to_y_index(mu: f32) -> f32 {
-    safe_sqrt(mu)
 }
 
 /// The polarized reflectances and phase shifts at a dielectric interface.
@@ -142,12 +137,10 @@ pub fn generalized_schlick_fresnel_rgb(
         if f0_real > 1e-5 && result != [1.0; 3] {
             for channel in 0..3 {
                 let s = saturate((result[channel] - 1.0) / (f0_real - 1.0));
-                let factor = if f0_real > 0.0 {
-                    f0[channel] / f0_real
-                } else {
-                    0.0
-                };
-                result[channel] *= 1.0 + (factor - 1.0) * s;
+                let factor = f0[channel] / f0_real;
+                // Cycles lets a film with an F0 above that of the index return
+                // more than it receives, which leaves negative light to pass.
+                result[channel] = (result[channel] * (1.0 + (factor - 1.0) * s)).min(1.0);
             }
         }
         return (result, last_cos_t);
@@ -164,29 +157,6 @@ pub fn generalized_schlick_fresnel_rgb(
         std::array::from_fn(|channel| f0[channel] + (f90[channel] - f0[channel]) * s),
         cos_t,
     )
-}
-
-/// The Generalized-Schlick reflectance for the regular exponent parameter.
-///
-/// This is not used by the Principled nodes (which use the real-curve remap),
-/// but it is exposed for the closure oracle and completeness.
-pub fn generalized_schlick_fresnel_power(
-    cosine: f32,
-    ior: f32,
-    f0: Color,
-    f90: Color,
-    exponent: f32,
-) -> Option<Color> {
-    let cos_theta_t_sq = 1.0 - (1.0 - cosine * cosine) / (ior * ior);
-    if cos_theta_t_sq <= 0.0 {
-        return None;
-    }
-    let cos_theta_t = cos_theta_t_sq.sqrt();
-    let fresnel_angle = if ior < 1.0 { cos_theta_t } else { cosine };
-    let s = (1.0 - fresnel_angle).max(0.0).powf(exponent);
-    Some(std::array::from_fn(|channel| {
-        f0[channel] + (f90[channel] - f0[channel]) * s
-    }))
 }
 
 /// The F82-Tint B term from a tint target at the 82-degree angle.
@@ -529,7 +499,7 @@ pub fn sample_wavelength(rand: f32) -> (f32, f32) {
     const X0: f32 = 0.555_486_790_583_425_8;
     const Y0: f32 = 0.021_659_159_132_699_574;
     const N: f32 = 0.970_763_329_486_318_3;
-    let r = (N * rand.clamp(0.0, 0.999_999) + Y0).clamp(1.0e-7, 1.0 - 1.0e-7);
+    let r = N * rand.clamp(0.0, 0.999_999) + Y0;
     let mut probability = A * r * (1.0 - r);
     probability *= (0.78f32 - 0.38f32) / N;
     let wavelength = -(1.0 / r - 1.0).ln() / A + X0;
@@ -540,8 +510,7 @@ pub fn sample_wavelength(rand: f32) -> (f32, f32) {
 /// illuminant, using the Cycles CIE table and working-space matrix.
 #[allow(clippy::excessive_precision, clippy::inconsistent_digit_grouping)]
 pub fn wavelength_to_rgb_d65(wavelength_um: f32) -> Color {
-    use super::{TABLE_CIE_COLOR_MATCH, TABLE_CIE_D65_SPD, thin_film_sensitivity};
-    let _ = thin_film_sensitivity;
+    use super::{TABLE_CIE_COLOR_MATCH, TABLE_CIE_D65_SPD};
     let raw = (wavelength_um - 0.38) / 0.005;
     let index = raw.floor();
     let fraction = raw - index;
@@ -661,7 +630,7 @@ pub fn thin_glass_fresnel(
     thin_film: FresnelThinFilm,
     cos_theta_i: f32,
 ) -> FresnelCoeff {
-    let f0 = scale(specular_tint, f0_from_ior(ior));
+    let f0 = saturate_color(scale(specular_tint, f0_from_ior(ior)));
     let (front_f, cos_theta_t) =
         generalized_schlick_fresnel_rgb(cos_theta_i, ior, f0, [1.0; 3], thin_film);
     let front = FresnelCoeff::from_flags(true, true).split(front_f);
@@ -693,29 +662,4 @@ pub fn thin_glass_fresnel(
         mul(mul(transmittance, back.reflectance), color),
     );
     FresnelCoeff::new(reflectance, transmittance)
-}
-
-/// The average of a vector, using the same scalar average helper as Cycles.
-pub fn vec_average(value: Color) -> f32 {
-    average(value)
-}
-
-/// The `slab_color_at_angle` helper with a per-channel zero base returning
-/// zero rather than a NaN.
-pub fn safe_pow_color(base: Color, exponent: f32) -> Color {
-    std::array::from_fn(|channel| {
-        if base[channel] > 0.0 {
-            base[channel].powf(exponent)
-        } else {
-            0.0
-        }
-    })
-}
-
-/// A helper that mirrors `FresnelCoeff * float` for the closure table paths.
-pub fn fresnel_coeff_scale(coeff: FresnelCoeff, factor: f32) -> FresnelCoeff {
-    FresnelCoeff::new(
-        scale(coeff.reflectance, factor),
-        scale(coeff.transmittance, 1.0 - factor),
-    )
 }

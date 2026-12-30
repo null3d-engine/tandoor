@@ -22,6 +22,7 @@ const decisions = [
   ["0019-footprint-padding-ring", "D-0019: The footprint padding ring"],
   ["0020-principled-closure-tables", "D-0020: Read the Cycles Principled closure tables from one buffer"],
   ["0021-denoise-direction", "D-0021: Denoise direction after the Phase 2 evaluation"],
+  ["0022-public-release", "D-0022: First public release and versioning"],
   ["0023-indirect-clamp-default", "D-0023: Bake without an indirect clamp by default"],
   ["0024-target-alpha", "D-0024: Store a target's light without its alpha by default"],
 ].map(([id, text]) => ({ text, link: `/decisions/${id}` }));
@@ -73,6 +74,7 @@ export default defineConfig({
         text: "Concepts",
         items: [
           { text: "Light-map baking features", link: "/concepts/features" },
+          { text: "Parity with Cycles", link: "/concepts/parity" },
           { text: "Light maps", link: "/concepts/light-maps" },
           { text: "Materials and alpha", link: "/concepts/materials" },
           { text: "Light groups and passes", link: "/concepts/light-groups" },

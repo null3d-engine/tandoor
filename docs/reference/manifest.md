@@ -280,11 +280,22 @@ The direction counts in this shape example are illustrative.
 
 ## Example
 
+TBD (manifest): this example is regenerated from the public demo's 4096 x 4096
+page at 64 samples with the committed full-look description
+(`fixtures/demo/demo-room-4096.bake.json` with `--samples 64`). The run has 14
+lights in three groups: `room` (11 lights, `indirect`), `spill` (1 light,
+`direct-indirect`) and `daylight` (2 lights, `direct-indirect`). Its settings
+are 64 samples, 10 bounces, 8 diffuse bounces, 8 glossy bounces,
+`specularTransport: true`, `premultiplyAlpha: false`, no indirect clamp, seed 1,
+gain 1.0 and `denoise: false`. The audit, calibration, texel, footprint and timing members
+are copied from that run's `demo.manifest.json` when it lands; the light rig and
+trace members are fixed by the committed description.
+
 ```json
 {
   "format": "tandoor.manifest",
   "schemaVersion": 0,
-  "trace": { "mode": "hardware", "diffuseBounces": 1, "samples": 64, "bvhNodes": 0 },
+  "trace": { "mode": "hardware", "diffuseBounces": 8, "samples": 64, "bvhNodes": 0 },
   "page": {
     "name": "demo",
     "width": 4096,
@@ -293,120 +304,60 @@ The direction counts in this shape example are illustrative.
     "lightRig": {
       "groups": [
         { "name": "room", "mode": "indirect" },
-        { "name": "spill", "mode": "direct-indirect" }
+        { "name": "spill", "mode": "direct-indirect" },
+        { "name": "daylight", "mode": "direct-indirect" }
       ],
       "lights": [
         { "name": "key", "group": "room", "mode": "indirect" },
         { "name": "fill", "group": "room", "mode": "indirect" },
+        { "name": "sun", "group": "daylight", "mode": "direct-indirect" },
+        { "name": "window_sky", "group": "daylight", "mode": "direct-indirect" },
         { "name": "spill", "group": "spill", "mode": "direct-indirect" }
       ],
-      "lightCount": 13,
-      "directIndirect": 1,
-      "indirect": 12,
+      "lightCount": 14,
+      "directIndirect": 3,
+      "indirect": 11,
       "excludedUngrouped": []
     }
   },
-  "audit": {
-    "shippedSize": 4096,
-    "bakeSize": 4096,
-    "sampledSizes": [4096],
-    "coarsestSize": 4096,
-    "chartOverlaps": 0,
-    "zeroAreaTriangles": 0,
-    "textureUvSetConflicts": 0,
-    "marginConflicts": 0,
-    "marginTexels": 8.0,
-    "worstMarginTexels": null,
-    "sizes": [
-      { "size": 4096, "marginTexels": 8.0, "charts": 189, "chartOverlaps": 0, "marginConflicts": 0, "worstMarginTexels": null }
-    ],
-    "models": [
-      { "mesh": 0, "name": "bench_back", "density": 261033.89, "worstMarginTexels": null },
-      { "mesh": 1, "name": "bench_leg_1", "density": 559848.45, "worstMarginTexels": null }
-    ]
-  },
-  "calibration": {
-    "radiance": "linear E/pi",
-    "nearBlackRadiance": 0.002276452376616281,
-    "nearBlackTexels": 6588180,
-    "nearBlackShare": 0.392686128616333,
-    "intensityConvention": "map scale times material intensity",
-    "unitScale": 1.0
-  },
-  "texels": {
-    "pageTexels": 16777216,
-    "validTexels": 10574050,
-    "backFacing": 0,
-    "mirroredTriangles": 195086,
-    "degenerateTriangles": 158
-  },
-  "footprint": {
-    "status": "passed",
-    "basis": "paddingRing",
-    "ringTexels": 8,
-    "loadedSize": 2048,
-    "epsilon": 2e-06,
-    "targetEpsilon": 1e-3,
-    "allowedUvDistance": 0.00390625,
-    "bandTexels": 16.0,
-    "checkedHits": 642666474,
-    "outsideChartHits": 1640422,
-    "outsideChartShare": 0.0025525246241489795,
-    "beyondBandHits": 0,
-    "beyondBandShare": 0.0,
-    "pageCoveredShare": 0.6302624940872192,
+  "settings": {
+    "mode": "hardware",
+    "samples": 64,
+    "diffuseBounces": 8,
+    "glossyBounces": 8,
+    "specularTransport": true,
+    "seed": 1,
+    "indirectClamp": 0.0,
+    "gain": 1.0,
     "maxOutsideChartShare": 0.01,
-    "flatStatus": "passed",
-    "targetMinCheckedHits": 16,
-    "targetMaxOutsideChartShare": 0.05,
-    "chartMaskBytes": 2097152,
-    "distanceBuckets": {
-      "underOne": 0,
-      "underTwo": 1640395,
-      "underThree": 27,
-      "underEight": 0,
-      "underSixteen": 0,
-      "sixteenOrMore": 0
-    },
-    "targets": [
-      {
-        "mesh": 5,
-        "name": "ceiling",
-        "checkedHits": 130986300,
-        "outsideChartHits": 431130,
-        "outsideChartShare": 0.0032914129187556255,
-        "beyondBandHits": 0,
-        "beyondBandShare": 0.0,
-        "status": "passed",
-        "flatStatus": "passed",
-        "distanceBuckets": {
-          "underOne": 0,
-          "underTwo": 431130,
-          "underThree": 0,
-          "underEight": 0,
-          "underSixteen": 0,
-          "sixteenOrMore": 0
-        }
-      }
-    ]
+    "footprintRingTexels": 8,
+    "footprintLoadedSize": 2048,
+    "footprintEpsilon": 0.0,
+    "footprintTargetEpsilon": 0.001,
+    "textureFilter": "level0_encoded_bilinear",
+    "textureMaxLevel": 0,
+    "denoise": false
   }
 }
 ```
 
-The example shortens the 13-light `lights` list to three entries; a real
-manifest lists every selected light. It also shortens the footprint's `targets`
-list to one illustrative record; a real manifest lists every target.
+TBD (manifest): append the `baker` (version 0.1.0), `adapter`, `inputs`,
+`audit`, `calibration`, `texels`, `footprint` and `timings` members from the
+4096 x 64 run's manifest, and update the statements below from that run:
 
-The example audits the 4096 page, so its chart count is 189. The 2048 page audit
-has 2,640,884 valid texels and 186 charts, with 0 overlaps and 0 margin
-conflicts. The 256 page's 2.5-texel pack gap is below the default 8-texel
-margin, so the audit uses the 2048 page, not 256.
+- The example shortens the 14-light `lights` list to five entries; a real
+  manifest lists every selected light. It also shortens the footprint's
+  `targets` list to one illustrative record; a real manifest lists every
+  target.
+- The example audits the 4096 page; its chart count is the run's audit count.
+  The 2048 page has 2,640,900 valid texels in 186 charts, with 0 overlaps and
+  0 margin conflicts.
 
 When a named page leaves ungrouped lights out, the manifest's `warnings` gains
 one line: "A page that names groups leaves every ungrouped light out. The
 `lightRig` record names them in `excludedUngrouped`, and the manifest warning
 repeats their names."
 
-The values above come from the demo's 4096 page at 64 samples and one diffuse
-bounce, with the page side as the only sampled size. They describe that run; a
+The values in the completed example describe the demo's 4096 page at 64 samples
+with the full-look description and the page side as the only sampled size; a
 bake's own manifest carries its own numbers.

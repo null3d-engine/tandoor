@@ -5,6 +5,7 @@ The homepage's live demo: the package demo's props in a room whose north wall op
 - Geometry: 36 targets and 8 blockers, 198988 triangles.
 - Window: 3.6 m wide and 2.10 m tall, with mullions.
 - Page: 2048 texels a side.
+- Indirect clamp: 30. It limits the bright specks that rare paths from the sun leave at 256 samples, and it makes the page slightly darker. The baker's own default is no clamp.
 
 Regenerate it with:
 

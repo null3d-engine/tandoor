@@ -4,11 +4,17 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The release workflow runs every job here on the tagged commit.
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   rust:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -20,52 +26,84 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run the tests (macOS, serial)
-        if: matrix.os == 'macos-latest'
-        # Hosted macOS paravirtual Metal can drop part of a long compute
-        # command when tests share the device; serial tests keep each command
-        # whole.
-        env:
-          RUST_TEST_THREADS: "1"
-        run: cargo test --workspace
       - name: Run the tests (Ubuntu)
+        # The GPU job runs the same tests on macOS, under the stricter rule that
+        # an adapter must exist.
         if: matrix.os == 'ubuntu-latest'
         run: cargo test --workspace
+      - name: Run the documentation tests (macOS)
+        # The GPU job's test runner does not run these.
+        if: matrix.os == 'macos-latest'
+        run: cargo test --workspace --doc
 
+  # The three jobs below split the workspace's tests into parts. Of N parts, each
+  # takes every Nth test, so all parts together run each test once. A part
+  # prints the output of a passing test too: a skipped GPU test names its reason
+  # there.
   gpu:
-    name: GPU tests (macOS, software path required)
+    name: GPU tests (macOS, software path required, part ${{ matrix.part }})
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - name: Run the tests with a GPU adapter required
         # The software GPU path must run; a missing adapter or a failed device
         # creation is a failure here. A hardware ray-query test may still skip
         # when the runner's Metal device lacks ray tracing, and the skip names
         # that reason in the output. The hardware ray-query job covers it.
+        # Hosted macOS Metal can drop part of a long GPU command under parallel
+        # test load; one test at a time keeps each command whole.
         env:
           TANDOOR_GPU_REQUIRED: "1"
-          # Hosted macOS Metal can drop part of a long GPU command under
-          # parallel test load; serial tests keep each command whole.
-          RUST_TEST_THREADS: "1"
-        run: cargo test --workspace
+        run: >
+          cargo nextest run --workspace --test-threads 1 --no-fail-fast
+          --success-output immediate
+          --partition slice:${{ matrix.part }}/${{ strategy.job-total }}
 
   ray-query:
-    name: Hardware ray-query tests (Ubuntu, lavapipe)
+    name: Hardware ray-query tests (Ubuntu, lavapipe, part ${{ matrix.part }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The slowest tests need minutes each, and a runner can be half as fast as
+        # the next one, so few slow tests may share a part.
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - name: Install the software Vulkan driver
         # Mesa's lavapipe implements Vulkan ray queries on the CPU, so the
-        # hardware trace path runs without a graphics card.
+        # hardware trace path runs without a graphics card. The runner's package
+        # mirror takes seconds as a rule but can take ten minutes, so the second
+        # try leaves it out and uses Ubuntu's own servers.
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          packages="libvulkan1 mesa-vulkan-drivers"
+          fetch() {
+            sudo timeout 90 apt-get update &&
+              sudo timeout 90 apt-get install --yes --no-install-recommends --download-only $packages
+          }
+          if ! fetch; then
+            sudo sed -i '/azure/d' /etc/apt/apt-mirrors.txt || true
+            fetch
+          fi
+          sudo apt-get install --yes --no-install-recommends $packages
           dpkg-query --show mesa-vulkan-drivers
       - name: Trace one hardware ray
+        # One part is enough, and this one has the shortest tests.
+        if: matrix.part == 2
         run: cargo run -p tandoor-cli -- smoke
       - name: Run the tests with ray queries required
         # A missing adapter or a missing ray-query feature is a failure here,
@@ -73,34 +111,83 @@ jobs:
         env:
           TANDOOR_GPU_REQUIRED: "1"
           TANDOOR_RAY_QUERY_REQUIRED: "1"
-        run: cargo test --workspace --no-fail-fast
+        run: >
+          cargo nextest run --workspace --no-fail-fast
+          --success-output immediate
+          --partition slice:${{ matrix.part }}/${{ strategy.job-total }}
 
-  coverage:
-    name: Coverage (macos-latest, Metal)
+  coverage-tests:
+    name: Coverage tests (macOS, Metal, part ${{ matrix.part }})
     # Coverage runs on macOS because the Ubuntu runner's lavapipe device
     # segfaulted (signal 11) under instrumentation at the first device test.
     # The Metal software path instruments cleanly, so the numbers come from a
     # real adapter with the software trace path.
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
-      - name: Install cargo-llvm-cov
-        run: cargo install cargo-llvm-cov --locked
-      - name: Self-test the coverage checker
-        run: python3 scripts/check_coverage.py --self-test
-      - name: Measure the workspace
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-llvm-cov
+      - name: Measure this part
         env:
           # A missing adapter must fail, not silently skip the GPU path.
           TANDOOR_GPU_REQUIRED: "1"
-          # Hosted macOS Metal can drop part of a long GPU command under
-          # parallel test load; serial tests keep each command whole.
-          RUST_TEST_THREADS: "1"
+          # One profile for each test program, not one for each test. The part
+          # number keeps the names of the parts apart.
+          LLVM_PROFILE_FILE_NAME: part-${{ matrix.part }}-%m.profraw
+        # Hosted macOS Metal can drop part of a long GPU command under parallel
+        # test load; one test at a time keeps each command whole.
         run: >
-          cargo llvm-cov --workspace --json --summary-only
+          cargo llvm-cov nextest --no-report --workspace --test-threads 1
+          --success-output immediate
+          --partition slice:${{ matrix.part }}/${{ strategy.job-total }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-part-${{ matrix.part }}
+          path: target/llvm-cov-target/part-*.profraw
+          if-no-files-found: error
+          retention-days: 1
+
+  coverage:
+    name: Coverage (macos-latest, Metal)
+    # The report joins the parts. It needs every one of them: a missing part
+    # would show tested lines as untested.
+    needs: coverage-tests
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-llvm-cov
+      - name: Self-test the coverage checker
+        run: python3 scripts/check_coverage.py --self-test
+      - name: Build the measured programs
+        # The report reads the line tables from the test programs. The same
+        # source and compiler give the same tables as in the parts. The empty
+        # selection builds every program and runs no test.
+        run: >
+          cargo llvm-cov nextest --no-report --workspace
+          -E 'none()' --no-tests pass
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-part-*
+          path: target/llvm-cov-target
+          merge-multiple: true
+      - name: Join the parts
+        run: >
+          cargo llvm-cov report --json --summary-only
           --output-path target/coverage.json
           --ignore-filename-regex '(^|/)(tests|target|\.cargo)/'
       - name: Enforce the coverage floors
@@ -109,6 +196,7 @@ jobs:
   encode-roundtrip:
     name: Encode round trip (macOS)
     runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -121,6 +209,7 @@ jobs:
   privacy:
     name: No game data
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Refuse game paths and large binaries
@@ -136,6 +225,7 @@ jobs:
   docs:
     name: Docs
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -155,11 +245,20 @@ jobs:
       - name: Build the live demo
         run: npm run site:build
       - name: Prove the checks catch faults
-        run: python3 scripts/check_docs.py --self-test
-      - name: Self-test the scene and Cycles comparison scripts
+        run: |
+          python3 scripts/check_docs.py --self-test
+          python3 scripts/check_release.py --self-test
+          python3 scripts/check_ci.py --self-test
+      - name: Check the time limit of every CI job
+        run: python3 scripts/check_ci.py
+      - name: Self-test the scene, benchmark and Cycles comparison scripts
         run: |
           python3 scripts/scenes/demo_room.py --self-test
           python3 scripts/visuals/bake_cycles.py --self-test
+          python3 scripts/visuals/quiet_gate.py --self-test
+          python3 scripts/visuals/benchmark_common.py --self-test
+          python3 scripts/visuals/benchmark_demo.py --self-test
+          python3 scripts/visuals/benchmark_chart.py --self-test
           python3 scripts/visuals/tandoor_vs_cycles.py --self-test
       - name: Check links, images and privacy
         run: python3 scripts/check_docs.py

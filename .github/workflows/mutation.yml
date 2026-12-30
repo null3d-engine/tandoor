@@ -10,42 +10,73 @@ permissions:
   contents: read
 
 jobs:
-  mutants:
-    name: Mutation score (tandoor-core)
+  # One runner would need about fourteen hours. Every part tests an equal share of
+  # the mutants, spread over all files, and the report joins the shares.
+  part:
+    name: Mutants (part ${{ matrix.part }})
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 20
+    strategy:
+      # The parts leave runners free for pull requests.
+      max-parallel: 12
+      fail-fast: false
+      matrix:
+        part: [
+          1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+          20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+          36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+          52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
+          68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
+          84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+          100, 101, 102, 103, 104
+        ]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install cargo-mutants
-        run: cargo install cargo-mutants --locked
-      - name: Test the mutants
-        id: mutants
-        # A surviving mutant makes cargo-mutants exit non-zero. The reporting
-        # step owns the verdict: it applies the score floor and names the
-        # survivors. The exit status is kept so an infrastructure failure is
-        # not mistaken for surviving mutants.
-        continue-on-error: true
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+      - name: Test this part's mutants
+        # A surviving mutant makes cargo-mutants exit non-zero. The score job
+        # judges the survivors; this step fails only when the run itself failed.
+        # The toolchain step turns incremental builds off. Here one tree builds
+        # again for each mutant, and without them a mutant takes three times as
+        # long.
+        env:
+          CARGO_INCREMENTAL: "1"
         run: |
           set +e
-          cargo mutants --package tandoor-core --no-times --jobs 4
-          status=$?
-          echo "status=$status" >> "$GITHUB_OUTPUT"
-          exit $status
-      - name: Self-test the mutation checker
-        if: always()
-        run: python3 scripts/check_mutation.py --self-test
-      - name: Enforce the mutation floor
-        if: always()
-        env:
-          MUTANTS_STATUS: ${{ steps.mutants.outputs.status }}
-        run: >
-          python3 scripts/check_mutation.py mutants.out/outcomes.json 90
-          --step-status "$MUTANTS_STATUS"
-      - name: Keep the report
+          # A mutant can allocate without end, which would stop the runner and
+          # lose the part. With 6 GiB for each process it fails its test instead.
+          ulimit -v 6291456
+          cargo mutants --package tandoor-core --no-times --jobs 2 \
+            --shard ${{ strategy.job-index }}/${{ strategy.job-total }} \
+            --sharding round-robin
+          python3 scripts/check_mutation.py --step-status "$?"
+      - name: Keep the outcome
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mutants-report
-          path: mutants.out
-          if-no-files-found: warn
+          name: mutants-part-${{ matrix.part }}
+          path: |
+            mutants.out/*.json
+            mutants.out/*.txt
+          if-no-files-found: error
+
+  score:
+    name: Mutation score (tandoor-core)
+    needs: part
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Self-test the mutation checker
+        run: python3 scripts/check_mutation.py --self-test
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mutants-part-*
+          path: mutants
+      - name: Enforce the mutation floor
+        run: >
+          python3 scripts/check_mutation.py --floor 90 --parts 104
+          mutants/*/outcomes.json

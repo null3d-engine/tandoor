@@ -8,14 +8,11 @@
 //! off the normal, and checks that the contribution stays bounded; rebuilding
 //! the half from the reflected direction instead scales it by many orders.
 
+mod common;
+
 use bytemuck::cast_slice;
-use tandoor_gpu::{open_device, shader_source, skip_without_adapter};
-use wgpu::{
-    BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
-    BindingType, BufferBindingType, BufferDescriptor, BufferUsages, CommandEncoderDescriptor,
-    ComputePassDescriptor, ComputePipelineDescriptor, PipelineLayoutDescriptor, PollType,
-    ShaderModuleDescriptor, ShaderSource, ShaderStages,
-};
+use common::{Input, Probe};
+use tandoor_core::closure::closure_table_values;
 
 /// The grazing view cosine and the roughness clamp from the failing pair.
 const N_DOT_V: f32 = 9.128778e-5;
@@ -86,136 +83,15 @@ fn probe_peak() {
 }
 "#;
 
-/// Read every word of a mapped buffer as f32.
-fn read_words(device: &wgpu::Device, buffer: &wgpu::Buffer, bytes: u64) -> Vec<f32> {
-    let slice = buffer.slice(..bytes);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    device
-        .poll(PollType::wait_indefinitely())
-        .expect("the probe readback did not finish");
-    receiver.recv().expect("the probe readback").expect("map");
-    let data = slice.get_mapped_range().expect("the mapped range");
-    let values = cast_slice::<u8, f32>(&data).to_vec();
-    drop(data);
-    buffer.unmap();
-    values
-}
-
 /// Run one probe entry of the shader for each set of parameters.
-fn run_probe(entry: &str, runs: &[[f32; 4]]) -> Option<Vec<Vec<f32>>> {
-    let Ok((_adapter, device, queue)) = open_device(false) else {
-        skip_without_adapter(format!("no GPU adapter for {entry}"));
-        return None;
+fn run_probe(entry: &str, runs: &[[f32; 4]]) -> Option<Vec<[f32; 8]>> {
+    let probe = Probe::open(PROBE, entry, &[50, 51])?;
+    let tables = closure_table_values();
+    let run = |params: &[f32; 4]| {
+        let inputs: [Input; 2] = [(50, cast_slice(params)), (51, cast_slice(&tables))];
+        probe.run(&inputs, 1)[0]
     };
-    let source = format!("{}{}", shader_source(true), PROBE);
-    let shader = device.create_shader_module(ShaderModuleDescriptor {
-        label: Some("lobe probe"),
-        source: ShaderSource::Wgsl(source.into()),
-    });
-    let storage_entry = |binding: u32, read_only: bool| BindGroupLayoutEntry {
-        binding,
-        visibility: ShaderStages::COMPUTE,
-        ty: BindingType::Buffer {
-            ty: BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    };
-    let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-        label: Some("lobe probe"),
-        entries: &[
-            storage_entry(4, false),
-            storage_entry(50, true),
-            storage_entry(51, true),
-        ],
-    });
-    let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-        label: Some("lobe probe"),
-        bind_group_layouts: &[Some(&layout)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
-        label: Some("lobe probe"),
-        layout: Some(&pipeline_layout),
-        module: &shader,
-        entry_point: Some(entry),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-
-    let bytes = 2 * 16;
-    let output = device.create_buffer(&BufferDescriptor {
-        label: Some("lobe probe output"),
-        size: bytes,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let readback = device.create_buffer(&BufferDescriptor {
-        label: Some("lobe probe readback"),
-        size: bytes,
-        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let params = device.create_buffer(&BufferDescriptor {
-        label: Some("lobe probe params"),
-        size: 16,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let tables = tandoor_core::closure::closure_table_values();
-    let table_buffer = device.create_buffer(&BufferDescriptor {
-        label: Some("lobe probe closure tables"),
-        size: std::mem::size_of_val(tables.as_slice()) as u64,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&table_buffer, 0, bytemuck::cast_slice(&tables));
-    let bind_group = device.create_bind_group(&BindGroupDescriptor {
-        label: Some("lobe probe"),
-        layout: &layout,
-        entries: &[
-            BindGroupEntry {
-                binding: 4,
-                resource: output.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 50,
-                resource: params.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 51,
-                resource: table_buffer.as_entire_binding(),
-            },
-        ],
-    });
-
-    let results = runs
-        .iter()
-        .map(|run| {
-            queue.write_buffer(&params, 0, cast_slice(run));
-            let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("lobe probe"),
-            });
-            {
-                let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                    label: Some("lobe probe"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(1, 1, 1);
-            }
-            encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, bytes);
-            queue.submit(Some(encoder.finish()));
-
-            read_words(&device, &readback, bytes)
-        })
-        .collect();
-    Some(results)
+    Some(runs.iter().map(run).collect())
 }
 
 #[test]
@@ -287,6 +163,62 @@ fn a_half_vector_that_rounds_short_keeps_the_peak() {
                 (value / expected - 1.0).abs() < 0.05,
                 "{name} at {run:?} is {value} against {expected}"
             );
+        }
+    }
+}
+
+/// Each case is one glass lobe: its model, its film thickness, its index of
+/// refraction and the cosine of the view at the facet.
+const GLASS_PROBE: &str = r#"
+@group(0) @binding(50) var<storage, read> probe_glass: array<vec4f>;
+
+@compute @workgroup_size(1)
+fn probe_glass_lobe(@builtin(global_invocation_id) id: vec3u) {
+    let glass = probe_glass[id.x];
+    let up = vec3f(0.0, 0.0, 1.0);
+    var bsdf = micro_make(up, vec3f(0.0), false, 0.04, 0.04, glass.z, true, u32(glass.x));
+    bsdf.film_thickness = glass.y;
+    bsdf.film_ior = 1.4;
+    bsdf.f0 = vec3f(0.04);
+    bsdf.tint_trans = vec3f(1.0);
+    let fresnel = micro_fresnel(bsdf, glass.w);
+    out[id.x] = vec4f(
+        fresnel.cos_t,
+        f32(fresnel.has_cos_t),
+        fresnel.coeff.transmittance.x,
+        fresnel.coeff.reflectance.x,
+    );
+}
+"#;
+
+/// Every glass lobe bends light along Snell's law, whatever decides how much of
+/// it passes, and passes none beyond the angle of total reflection.
+#[test]
+fn every_glass_lobe_refracts_along_snells_law() {
+    let Some(probe) = Probe::open(GLASS_PROBE, "probe_glass_lobe", &[50, 51]) else {
+        return;
+    };
+    let mut cases: Vec<[f32; 4]> = Vec::new();
+    for model in [0.0, 1.0, 2.0] {
+        for film in [0.0, 350.0] {
+            for (ior, cosine) in [(1.5, 0.6), (1.5, 0.95), (0.72, 0.9), (0.72, 0.3)] {
+                cases.push([model, film, ior, cosine]);
+            }
+        }
+    }
+    let tables = closure_table_values();
+    let inputs: [Input; 2] = [(50, cast_slice(&cases)), (51, cast_slice(&tables))];
+    let found: Vec<[f32; 4]> = probe.run(&inputs, cases.len());
+    for (case, [cos_t, has_cos_t, passes, reflects]) in cases.iter().zip(found) {
+        let [_, _, ior, cosine] = *case;
+        let squared = 1.0 - (1.0 - cosine * cosine) / (ior * ior);
+        assert_eq!(has_cos_t > 0.0, squared > 0.0, "{case:?}");
+        assert!(reflects > 0.0, "{case:?}: {reflects}");
+        if squared > 0.0 {
+            assert!((cos_t + squared.sqrt()).abs() < 1e-4, "{case:?}: {cos_t}");
+            assert!(passes > 0.0, "{case:?}: {passes}");
+        } else {
+            assert!(passes.abs() < 1e-4, "{case:?}: {passes}");
         }
     }
 }

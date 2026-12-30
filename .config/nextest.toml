@@ -1,0 +1,47 @@
+# nextest starts each test in its own process, so a lock inside the test program
+# cannot keep two tests apart. This group does it for the Ctrl-C tests, as
+# `SIGINT_TESTS` in crates/cli/tests/commands.rs does for `cargo test`.
+[test-groups]
+sigint = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "binary_id(tandoor-cli::commands) and test(_stops_on_sigint_)"
+test-group = "sigint"
+
+# The slowest tests start first. One that starts last would run alone at the end
+# of a CI part and can bring it near the time limit. Each of these needs 90
+# seconds or more with ray queries on a CI runner.
+[[profile.default.overrides]]
+filter = """
+  (binary_id(tandoor-gpu::estimator) and (
+    test(=the_sized_emitters_soften_their_shadows)
+  ))
+  or (binary_id(tandoor-gpu::light_paths) and (
+    test(=a_bare_pane_passes_both_kinds_of_ray_alike)
+    or test(=a_coated_pane_passes_both_kinds_of_ray_alike)
+    or test(=a_lamp_behind_a_clear_pane_counts_once)
+    or test(=a_lamp_that_overlaps_a_wall_keeps_its_light)
+    or test(=a_lamp_that_overlaps_the_baked_floor_lights_it)
+    or test(=a_lamps_direct_light_passes_thin_panes)
+    or test(=a_large_lamp_keeps_a_closed_rooms_energy)
+    or test(=a_mixed_page_stores_the_same_bytes_in_batches)
+    or test(=a_partly_transmitting_pane_returns_its_diffuse_share)
+    or test(=a_white_body_vanishes_in_an_even_room)
+    or test(=a_white_body_vanishes_inside_a_lamp)
+    or test(=emission_needs_no_lamp_with_power)
+    or test(=the_other_white_bodies_vanish_in_an_even_room)
+    or test(=the_other_white_bodies_vanish_inside_a_lamp)
+    or test(=the_report_counts_the_rays_that_the_crossing_limit_ends)
+  ))
+  or (binary_id(tandoor-gpu::textures) and (
+    test(=a_target_stores_its_light_whatever_its_alpha)
+  ))
+  or (binary_id(tandoor::bake) and (
+    test(=a_diffuse_only_bake_equals_a_specular_free_scene_and_repeats)
+    or test(=a_one_target_page_relies_on_its_target_band)
+    or test(=a_software_bake_needs_no_ray_queries)
+    or test(=progress_is_ordered_and_ends_at_the_page_end)
+    or test(=the_demo_page_reports_its_footprint_share)
+  ))
+"""
+priority = 100

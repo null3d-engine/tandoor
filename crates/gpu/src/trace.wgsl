@@ -190,6 +190,10 @@ struct Uniforms {
     texture_mip_filtering: u32,
     // One when any scene material has a nonzero emissive colour and strength.
     has_emissive: u32,
+    // The probe entry's trace function (0 primary, 1 shadow, 2 path) and the
+    // triangle that its shadow or path query skips.
+    probe_kind: u32,
+    probe_excluded_triangle: u32,
     // One when a texel stores its light times its own alpha.
     premultiply_alpha: u32,
 };
@@ -770,7 +774,6 @@ fn intersect_triangle_from(
     }
     let shear_x = direction[kx] / direction[kz];
     let shear_y = direction[ky] / direction[kz];
-    let scale_z = 1.0 / direction[kz];
 
     let a = triangle.p0.xyz - origin;
     let b = triangle.p1.xyz - origin;
@@ -868,20 +871,57 @@ fn bvh_node(index: u32) -> BvhNode {
     );
 }
 
-fn box_hit_from(
-    node: BvhNode,
+/// A direction component below this moves a ray by nothing that matters, so the
+/// ray runs parallel to that slab.
+const PARALLEL_DIRECTION: f32 = 1e-30;
+/// How far outside a parallel slab a ray may run and still count as inside.
+const SLAB_EPSILON: f32 = 1e-6;
+
+/// Four times the relative rounding of a box distance and a triangle distance
+/// together, for a triangle square to an axis: 16 times the spacing of f32 at
+/// one, as in the core hierarchy.
+const SLAB_ROUNDING: f32 = 1.9073486328125e-6;
+
+/// What the box test needs of one ray.
+struct SlabRay {
     origin: vec3f,
     inverse: vec3f,
-    t_max: f32,
-    t_min: f32,
-) -> bool {
-    let first = (node.min - origin) * inverse;
-    let second = (node.max - origin) * inverse;
+    slack: vec3f,
+};
+
+/// A zero direction component would divide to infinity, and a ray that runs in
+/// the face of a box would then multiply it by zero. The inverse stays finite
+/// here, and the slack keeps such a ray inside the box, as the core hierarchy
+/// does.
+fn slab_ray(origin: vec3f, direction: vec3f) -> SlabRay {
+    let parallel = abs(direction) < vec3f(PARALLEL_DIRECTION);
+    return SlabRay(
+        origin,
+        1.0 / select(direction, vec3f(PARALLEL_DIRECTION), parallel),
+        select(vec3f(0.0), vec3f(SLAB_EPSILON), parallel),
+    );
+}
+
+fn box_hit_from(node: BvhNode, ray: SlabRay, t_max: f32, t_min: f32) -> bool {
+    let first = (node.min - ray.origin - ray.slack) * ray.inverse;
+    let second = (node.max - ray.origin + ray.slack) * ray.inverse;
     let low = min(first, second);
     let high = max(first, second);
     let near = max(max(low.x, low.y), max(low.z, t_min));
     let far = min(min(high.x, high.y), min(high.z, t_max));
-    return near <= far;
+    // The triangle's distance comes from other arithmetic. Without this margin,
+    // rounding could cull the box of a triangle that the ray hits.
+    return near * (1.0 - SLAB_ROUNDING) <= far * (1.0 + SLAB_ROUNDING);
+}
+
+/// How far rounding can move the distance to a triangle's plane, as in the core
+/// hierarchy. A walk searches the boxes that far beyond its nearest hit.
+fn distance_rounding(origin: vec3f, direction: vec3f, triangle: Triangle, distance: f32) -> f32 {
+    let first = triangle.p1.xyz - triangle.p0.xyz;
+    let second = triangle.p2.xyz - triangle.p0.xyz;
+    let products = abs(first.yzx * second.zxy) + abs(first.zxy * second.yzx);
+    let terms = dot(abs(triangle.p0.xyz - origin) + distance * abs(direction), products);
+    return SLAB_ROUNDING * terms / abs(dot(cross(first, second), direction));
 }
 
 fn software_trace(
@@ -896,10 +936,11 @@ fn software_trace(
     if bvh[0] == 0u {
         return miss();
     }
-    let inverse = 1.0 / direction;
+    let slabs = slab_ray(origin, direction);
     let order_base = 1u + bvh[0] * 8u;
     var best = miss();
     var best_t = t_max;
+    var reach = t_max;
     var stack: array<u32, STACK_SIZE>;
     var top = 0u;
     stack[0] = 0u;
@@ -910,7 +951,7 @@ fn software_trace(
         }
         top = top - 1u;
         let node = bvh_node(stack[top]);
-        if !box_hit_from(node, origin, inverse, best_t, t_min) {
+        if !box_hit_from(node, slabs, reach, t_min) {
             continue;
         }
         if (node.left & LEAF_FLAG) != 0u {
@@ -945,6 +986,7 @@ fn software_trace(
                     || (result.t == best_t && best.hit != 0u && triangle_id < best.triangle)
                 {
                     best_t = result.t;
+                    reach = best_t + distance_rounding(origin, direction, triangle, best_t);
                     best = Hit(1u, triangle_id, result.bary, result.front);
                 }
             }
@@ -1027,9 +1069,13 @@ fn trace_path(
 
 const NO_TREE_ROOT: u32 = 0xFFFFFFFFu;
 
+/// A vector shorter than this has no direction. A lamp sample that is nearer
+/// than this, in metres, is at the shading point itself and gives it no light.
+const SHORTEST_LENGTH: f32 = 1e-12;
+
 fn safe_normalize_or(value: vec3f, fallback: vec3f) -> vec3f {
     let magnitude = length(value);
-    if magnitude < 1e-12 {
+    if magnitude < SHORTEST_LENGTH {
         return fallback;
     }
     return value * (1.0 / magnitude);
@@ -1281,24 +1327,30 @@ fn light_tree_node_importance(
         let bbox_min = node.bbox_min.xyz;
         let bbox_max = node.bbox_max.xyz;
         let centroid = 0.5 * (bbox_min + bbox_max);
-        let extent = bbox_max - centroid;
+        // The centroid can round to a corner, so the reach is the larger side.
+        let reach = max(bbox_max - centroid, centroid - bbox_min);
         let visible = has_transmission
-            || (dot(normal, centroid - point) + dot(abs(normal), abs(extent)) > 0.0);
+            || (dot(normal, centroid - point) + dot(abs(normal), reach) > 0.0);
         if !visible {
             return vec2f(0.0);
         }
         let offset = centroid - point;
         let unit = unit_len(offset);
         let distance_sq = dot(offset, offset);
-        let radius = bbox_max - centroid;
-        let radius_sq = dot(radius, radius);
+        let radius_sq = dot(reach, reach);
         point_to_centroid = unit.direction;
         cos_theta_u = select(
             sqrt(max(0.0, 1.0 - radius_sq / max(distance_sq, 1e-30))),
             -1.0,
             distance_sq <= radius_sq,
         );
-        let distance = max(unit.distance, 0.5 * length(centroid - bbox_max));
+        let half_diagonal = length(reach);
+        if unit.distance + half_diagonal < SHORTEST_LENGTH {
+            // Every lamp is a point at the shading point itself, where it gives
+            // no light.
+            return vec2f(0.0);
+        }
+        let distance = max(unit.distance, 0.5 * half_diagonal);
         max_distance = distance;
         min_distance = distance;
     }
@@ -1314,6 +1366,28 @@ fn light_tree_node_importance(
         min_distance,
         energy,
     );
+}
+
+/// How much of the view a lamp's sphere covers from a distance, and the
+/// distances that bound its light.
+struct SphereSpan {
+    cos_theta_u: f32,
+    max_distance: f32,
+    min_distance: f32,
+};
+
+/// The span of a sphere whose centre is `distance` away. A lamp with no size has
+/// a zero radius.
+fn sphere_span(radius: f32, distance: f32) -> SphereSpan {
+    if distance > radius {
+        // The sphere looks like a disk of the same angle.
+        let cos_theta_u = cos_from_sin(radius / distance);
+        return SphereSpan(cos_theta_u, distance / max(cos_theta_u, 1e-30), distance);
+    }
+    // From the inside the sphere covers every direction. Cycles packs the
+    // radiance scale into the distance.
+    let scaled = radius / 1.4142135623730951;
+    return SphereSpan(-1.0, scaled, scaled);
 }
 
 fn light_tree_emitter_importance(
@@ -1351,35 +1425,23 @@ fn light_tree_emitter_importance(
         let unit = unit_len(centroid - point);
         point_to_centroid = unit.direction;
         let min_dist = unit.distance;
-        let is_sphere = radius > 0.0 && (kind == 0u || kind == 1u);
         var max_dist = min_dist;
-        var min_param_distance = min_dist;
-        var cos_u = 0.0;
         axis_for_importance = axis;
         if kind == 0u || kind == 1u {
-            if is_sphere {
-                if min_dist > radius {
-                    cos_u = cos_from_sin(radius / min_dist);
-                    max_dist = min_dist / max(cos_u, 1e-30);
-                } else {
-                    cos_u = -1.0;
-                    max_dist = radius / 1.4142135623730951;
-                    min_param_distance = max_dist;
-                }
-            } else {
-                let hypotenuse = sqrt(radius * radius + min_dist * min_dist);
-                cos_u = select(1.0, min_dist / hypotenuse, hypotenuse > 0.0);
-                max_dist = hypotenuse;
+            if max(min_dist, radius) < SHORTEST_LENGTH {
+                // A lamp with no size at the point itself gives it no light.
+                return vec2f(0.0);
             }
-            cos_theta_u = cos_u;
-            max_distance = max_dist;
-            min_distance = min_param_distance;
+            let span = sphere_span(radius, min_dist);
+            cos_theta_u = span.cos_theta_u;
+            max_distance = span.max_distance;
+            min_distance = span.min_distance;
             if kind == 1u {
                 let cos_axis_point = dot(axis, -point_to_centroid);
                 let cos_min_outgoing_angle = cos(max(
                     0.0,
                     acos(clamp(cos_axis_point, -1.0, 1.0))
-                        - acos(clamp(cos_u, -1.0, 1.0)),
+                        - acos(clamp(cos_theta_u, -1.0, 1.0)),
                 ));
                 importance_energy = energy
                     * spot_attenuation(
@@ -1409,12 +1471,16 @@ fn light_tree_emitter_importance(
                 + abs(dot(normal, extent_u))
                 + abs(dot(normal, extent_v))
                 > 0.0;
-            if !(front_facing && above_surface) {
+            // A surface that transmits can receive the lamp from either side.
+            let visible = has_transmission || (front_facing && above_surface);
+            // The lamp gives nothing in its own plane, where its centre is at
+            // the point.
+            if !visible || min_dist == 0.0 {
                 return vec2f(0.0);
             }
             cos_theta_u = bound_cos;
-            max_distance = max_dist;
-            min_distance = min_param_distance;
+            max_distance = max(max_dist, SHORTEST_LENGTH);
+            min_distance = max(min_dist, SHORTEST_LENGTH);
         }
     }
     return light_tree_importance(
@@ -1545,9 +1611,7 @@ fn light_tree_cluster_select_emitter(
     var total_min = 0.0;
     var selected_index = -1;
     let sample_max = *rand > 0.5;
-    if count > 1u {
-        *rand = *rand * 2.0 - select(0.0, 1.0, sample_max);
-    }
+    *rand = *rand * 2.0 - select(0.0, 1.0, sample_max);
     var has_importance = 0u;
     for (var offset = 0u; offset < count; offset = offset + 1u) {
         let current = first + offset;
@@ -1881,10 +1945,10 @@ fn sample_delta_light(
 ) -> EmitterSample {
     let delta = light.position.xyz - point;
     let distance_squared = dot(delta, delta);
-    if distance_squared < 1e-12 {
+    let distance = sqrt(distance_squared);
+    if distance < SHORTEST_LENGTH {
         return invalid_emitter_sample();
     }
-    let distance = sqrt(distance_squared);
     let direction = delta / distance;
     let attenuation = lamp_attenuation(light, point, direction);
     if attenuation <= 0.0 {
@@ -1917,11 +1981,13 @@ fn sample_sphere_light(
     let r_sq = radius * radius;
     let light_to_point = point - light.position.xyz;
     let d_sq = dot(light_to_point, light_to_point);
-    if d_sq < 1e-12 {
+    let d = sqrt(d_sq);
+    if max(d, radius) < SHORTEST_LENGTH {
         return invalid_emitter_sample();
     }
-    let d = sqrt(d_sq);
-    let light_n = light_to_point / d;
+    // The centre has no direction to the point. It sees the sphere at one
+    // distance on every side, which a zero vector gives below.
+    let light_n = safe_normalize_or(light_to_point, vec3f(0.0));
     let eval_fac = 1.0 / (4.0 * PI * PI * r_sq);
     if d_sq > r_sq {
         let one_minus_cos = sin_sqr_to_one_minus_cos(r_sq / d_sq);
@@ -1996,10 +2062,10 @@ fn sample_rectangle_light(
         + basis.bitangent * ((u2 - 0.5) * light.params2.w);
     let delta = position - point;
     let distance_squared = dot(delta, delta);
-    if distance_squared < 1e-12 {
+    let distance = sqrt(distance_squared);
+    if distance < SHORTEST_LENGTH {
         return invalid_emitter_sample();
     }
-    let distance = sqrt(distance_squared);
     let direction = delta / distance;
     let emitter_normal = safe_normalize_or(light.direction.xyz, vec3f(0.0, -1.0, 0.0));
     let emitter_cosine = dot(emitter_normal, -direction);
@@ -2114,10 +2180,10 @@ fn emitter_pdf_solid(
     }
     let delta = emitter_point - point;
     let distance_squared = dot(delta, delta);
-    if distance_squared < 1e-12 {
+    let distance = sqrt(distance_squared);
+    if distance < SHORTEST_LENGTH {
         return 0.0;
     }
-    let distance = sqrt(distance_squared);
     let direction = delta / distance;
     let kind = u32(light.params.x);
     let extent = u32(light.params3.z);
@@ -3170,15 +3236,7 @@ fn sheen_eval_local_g(a: f32, b: f32, local: vec3f) -> f32 {
 // #if SHEEN
 fn gsheen_setup(normal: vec3f, view: vec3f, roughness: f32) -> GSheenLtc {
     let rough = clamp(roughness, 1.0e-3, 1.0);
-    var basis = gmake_orthonormals(normal);
-    if length(cross(normal, view)) > 0.0 {
-        let bitangent = gsafe_normalize(cross(normal, view));
-        if dot(bitangent, bitangent) < 0.99 {
-            basis = gmake_orthonormals(normal);
-        } else {
-            basis = mat3x3f(cross(bitangent, normal), bitangent, normal);
-        }
-    }
+    let basis = gmake_orthonormals_tangent(normal, view);
     let cos_ni = dot(normal, view);
     let table = sheen_ltc(cos_ni, rough);
     let valid = abs(table.x) >= 1.0e-5 && table.z >= 1.0e-5;
@@ -3205,7 +3263,7 @@ fn goren_param(color: vec3f, nv: f32, roughness: f32) -> GOrenParam {
     var multiscatter = vec3f(0.0);
     for (var c = 0u; c < 3u; c = c + 1u) {
         let denominator = 1.0 - albedo[c] * (1.0 - eavg);
-        let e_ms = select(0.0, (1.0 / PI) * albedo[c] * (eavg / (1.0 - eavg)) / denominator, denominator > 0.0);
+        let e_ms = (1.0 / PI) * albedo[c] * (eavg / (1.0 - eavg)) / denominator;
         multiscatter[c] = e_ms * (1.0 - e_v);
     }
     return GOrenParam(roughness, a, b, multiscatter);
@@ -3262,24 +3320,25 @@ fn micro_fresnel(bsdf: GMicroBsdf, cos_i: f32) -> GMicroFresnel {
     let flags = gfresnel_flags(true, bsdf.glass);
     if bsdf.fresnel_model == 0u {
         var coeff = flags;
-        if bsdf.glass && gfresnel_dielectric(cos_i, bsdf.ior) == 1.0 {
+        let f = gfresnel_dielectric_cos_t(cos_i, bsdf.ior);
+        if f.x == 1.0 {
             coeff.transmittance = vec3f(0.0);
         }
-        return GMicroFresnel(coeff, false, 0.0);
+        return GMicroFresnel(coeff, bsdf.glass && f.y > 0.5, f.z);
     }
     if bsdf.fresnel_model == 1u {
+        let f = gfresnel_dielectric_cos_t(cos_i, bsdf.ior);
+        var reflectance = vec3f(f.x);
         // #if THIN_FILM
         let film = GThinFilm(bsdf.film_thickness, bsdf.film_ior);
         if gthin_film_valid(film) {
-            var f = vec3f(0.0);
+            // A film changes how much light refracts, not where it goes.
             for (var c = 0u; c < 3u; c = c + 1u) {
-                f[c] = gthin_film_dielectric_channel(i32(c), 1.0, film, bsdf.ior, cos_i).value;
+                reflectance[c] = gthin_film_dielectric_channel(i32(c), 1.0, film, bsdf.ior, cos_i).value;
             }
-            return GMicroFresnel(gfresnel_split(flags, f), false, 0.0);
         }
         // #endif
-        let f = gfresnel_dielectric_cos_t(cos_i, bsdf.ior);
-        return GMicroFresnel(gfresnel_split(flags, vec3f(f.x)), bsdf.glass && f.y > 0.5, f.z);
+        return GMicroFresnel(gfresnel_split(flags, reflectance), bsdf.glass && f.y > 0.5, f.z);
     }
     if bsdf.fresnel_model == 2u {
         let film = GThinFilm(bsdf.film_thickness, bsdf.film_ior);
@@ -3519,6 +3578,11 @@ fn micro_estimate_coat(bsdf: GMicroBsdf, wi: vec3f) -> vec3f {
 // #if GENERAL_METAL
 fn micro_estimate_metal(bsdf: GMicroBsdf, wi: vec3f) -> vec3f {
     let cos_ni = dot(bsdf.normal, wi);
+    // #if THIN_FILM
+    if gthin_film_valid(GThinFilm(bsdf.film_thickness, bsdf.film_ior)) {
+        return micro_fresnel(bsdf, cos_ni).coeff.reflectance;
+    }
+    // #endif
     let s = ggx_metal_interpolation(micro_roughness_index(bsdf), cos_ni);
     return bsdf.f0 + (vec3f(1.0) - bsdf.f0) * s;
 }
@@ -4302,10 +4366,6 @@ fn gfresnel_dielectric_polarized(cos_i: f32, eta: f32) -> GPolarized {
     let rp = (cos_t + eta * cosine) / (eta * cosine - cos_t);
     return GPolarized(rs * rs, rp * rp, true, cos_t, select(-1.0, 1.0, rs >= 0.0), select(-1.0, 1.0, rp >= 0.0), false);
 }
-fn gfresnel_dielectric(cosine: f32, eta: f32) -> f32 {
-    let p = gfresnel_dielectric_polarized(cosine, eta);
-    return 0.5 * (p.r_s + p.r_p);
-}
 fn gfresnel_dielectric_cos_t(cosine: f32, eta: f32) -> vec3f {
     let p = gfresnel_dielectric_polarized(cosine, eta);
     return vec3f(0.5 * (p.r_s + p.r_p), select(0.0, 1.0, p.has_cos_t), p.cos_t);
@@ -4508,8 +4568,9 @@ fn ggeneralized_schlick_rgb(cosine: f32, ior: f32, f0: vec3f, f90: vec3f, film: 
         if f0_real > 1.0e-5 && any(result != vec3f(1.0)) {
             for (var c = 0u; c < 3u; c = c + 1u) {
                 let s = gsaturate((result[c] - 1.0) / (f0_real - 1.0));
-                let factor = select(0.0, f0[c] / f0_real, f0_real > 0.0);
-                result[c] = result[c] * (1.0 + (factor - 1.0) * s);
+                // Cycles lets a film with an F0 above that of the index return
+                // more than it receives, which leaves negative light to pass.
+                result[c] = min(result[c] * (1.0 + (f0[c] / f0_real - 1.0) * s), 1.0);
             }
         }
         return GFresnelRgb(result, has_cos, cos_t);
@@ -4535,7 +4596,7 @@ fn gthin_glass_transmission_alpha(alpha: f32, eta: f32) -> f32 {
 // #endif
 // #if THIN_WALL
 fn gthin_glass_fresnel(ior: f32, specular_tint: vec3f, trans_tint: vec3f, film: GThinFilm, cos_i: f32) -> GFresnelCoeff {
-    let f0 = specular_tint * f0_from_ior(ior);
+    let f0 = min(specular_tint * f0_from_ior(ior), vec3f(1.0));
     let front_f = ggeneralized_schlick_rgb(cos_i, ior, f0, vec3f(1.0), film);
     let front = gfresnel_split(gfresnel_flags(true, true), front_f.value);
     if gfresnel_is_zero(front) {
@@ -4651,20 +4712,25 @@ struct PrincipledClosure {
     metal_layer: f32,
 }
 
+/// The index and the F0 of a dielectric after its specular factor. A tint still
+/// multiplies the F0, so it can be above one here.
+fn scaled_dielectric(ior_in: f32, specular_factor: f32) -> vec2f {
+    let ior = max(ior_in, 1.0e-5);
+    let factor = max(specular_factor, 0.0);
+    let f0 = f0_from_ior(ior);
+    if factor == 1.0 {
+        return vec2f(ior, f0);
+    }
+    let scaled = f0 * factor;
+    let eta = ior_from_f0(scaled);
+    return vec2f(select(eta, 1.0 / eta, ior < 1.0), scaled);
+}
+
 /// The dielectric specular parameters: eta, F0, Fss and presence.
 fn dielectric_specular_params(ior_in: f32, specular_factor: f32) -> vec4f {
-    let ior = max(ior_in, 1.0e-5);
-    let level = max(0.5 * specular_factor, 0.0);
-    var eta = ior;
-    var f0 = f0_from_ior(eta);
-    if level != 0.5 {
-        f0 = f0 * 2.0 * level;
-        eta = ior_from_f0(f0);
-        if ior < 1.0 {
-            eta = 1.0 / eta;
-        }
-    }
-    let f0_clamped = clamp(f0, 0.0, 1.0);
+    let scaled = scaled_dielectric(ior_in, specular_factor);
+    let eta = scaled.x;
+    let f0_clamped = gsaturate(scaled.y);
     let f0_real = f0_from_ior(eta);
     let fss_real = fresnel_dielectric_fss(eta);
     let s = clamp((fss_real - f0_real) / (1.0 - f0_real), 0.0, 1.0);
@@ -4826,10 +4892,7 @@ fn gsubsurface_setup(
             }
         }
     }
-    var sample_weight = 0.0;
-    if channels > 0u {
-        sample_weight = average3(weight) * f32(channels);
-    }
+    let sample_weight = average3(weight) * f32(channels);
     if channels > 0u {
         if method == 1u || method == 2u {
             radius = radius * (0.25 / PI);
@@ -5008,6 +5071,8 @@ fn general_closure(
                 let b = gfresnel_f82tint_b(clamped_base, f82_tint);
                 c.metal_f82_b = b;
                 var bsdf = micro_make(valid_normal, tangent, tangent_present, alpha_x, alpha_y, 1.0, false, 3u);
+                bsdf.film_thickness = thinfilm.thickness;
+                bsdf.film_ior = thinfilm.ior;
                 bsdf.f0 = clamped_base;
                 bsdf.b = b;
                 let cos_ni = dot(valid_normal, view);
@@ -5047,7 +5112,9 @@ fn general_closure(
                 if average3(reflection_closure_weight) >= CLOSURE_WEIGHT_CUTOFF {
                     var bsdf = micro_make(valid_normal, vec3f(0.0), false, roughness * roughness, roughness * roughness, 1.0, false, 0u);
                     let initial = average3(reflection_closure_weight);
-                    let preserve = micro_preserve_dielectric(bsdf, cos_theta_i, specular_tint);
+                    // Cycles leaves a tint above one here and in the slab itself,
+                    // where it gives negative light.
+                    let preserve = micro_preserve_dielectric(bsdf, cos_theta_i, min(specular_tint, vec3f(1.0)));
                     reflected_weight = reflection_closure_weight * preserve.darkening;
                     bsdf.energy_scale = preserve.energy_scale;
                     let sample_weight = initial * preserve.average;
@@ -5097,7 +5164,7 @@ fn general_closure(
                 // #endif
                 let glass_film_ior = select(thinfilm_ior, thinfilm_ior * effective_ior, backfacing);
                 let glass_film = GThinFilm(thinfilm.thickness, glass_film_ior);
-                let f0 = specular_tint * f0_from_ior(original_ior);
+                let f0 = min(specular_tint * f0_from_ior(original_ior), vec3f(1.0));
                 let trans_tint = sqrt(max(clamped_base, vec3f(0.0)));
                 var bsdf = micro_make(valid_normal, tangent, tangent_present, alpha_x, alpha_y, effective_ior, true, 2u);
                 bsdf.film_thickness = glass_film.thickness;
@@ -5134,19 +5201,9 @@ fn general_closure(
     // #endif
 
     // Dielectric specular component.
-    let specular_level = max(0.5 * sample.specular_factor, 0.0);
-    var eta = max(material.alpha.w, 1.0e-5);
-    var f0_scalar = f0_from_ior(eta);
-    if specular_level != 0.5 {
-        f0_scalar = f0_scalar * (2.0 * specular_level);
-        eta = ior_from_f0(f0_scalar);
-        if material.alpha.w < 1.0 {
-            eta = 1.0 / eta;
-        }
-    }
-    let f0_tinted = specular_tint * f0_scalar;
-    c.eta = eta;
-    c.f0 = f0_scalar;
+    let scaled = scaled_dielectric(material.alpha.w, sample.specular_factor);
+    let eta = scaled.x;
+    let f0_tinted = min(specular_tint * scaled.y, vec3f(1.0));
     let active_dielectric = eta != 1.0 || thinfilm_thickness > THINFILM_THICKNESS_CUTOFF;
     if specular_transport && active_dielectric {
         if average3(weight) >= CLOSURE_WEIGHT_CUTOFF {
@@ -5221,21 +5278,21 @@ fn general_closure(
                     }
                 }
             }
-        } else {
+        } else if average3(closure_weight) >= CLOSURE_WEIGHT_CUTOFF {
         // #else
-        {
+        if average3(closure_weight) >= CLOSURE_WEIGHT_CUTOFF {
         // #endif
             let ior_for_subsurface = select(eta, sample.subsurface_ior, sample.subsurface_method == 3u);
             let setup = gsubsurface_setup(
                 sample.subsurface_method, closure_weight, sample.subsurface_radius, sample.subsurface_scale,
                 clamped_base, valid_normal, roughness, ior_for_subsurface, anisotropy, diffuse_ancestor
             );
-            if setup.channels < 3u && average3(setup.diffuse_weight) >= CLOSURE_WEIGHT_CUTOFF {
+            if average3(setup.diffuse_weight) >= CLOSURE_WEIGHT_CUTOFF {
                 let lobe = lobe_base(0u, setup.diffuse_weight, average3(setup.diffuse_weight), setup.normal);
                 c.layers[c.layer_count] = lobe;
                 c.layer_count = c.layer_count + 1u;
             }
-            if setup.channels > 0u && setup.sample_weight >= CLOSURE_WEIGHT_CUTOFF {
+            if setup.sample_weight > 0.0 {
                 var lobe = lobe_base(7u, setup.weight, setup.sample_weight, setup.normal);
                 lobe.stored_normal = setup.radius;
                 lobe.ss_albedo = clamped_base;
@@ -5611,34 +5668,6 @@ fn primary_differentials(texel: Texel, triangle: Triangle) -> PrimaryDifferentia
 }
 // #endif
 
-struct DifferentialBasis {
-    first: vec3f,
-    second: vec3f,
-}
-
-// #if MIP_FILTERING
-/// Cycles' `make_orthonormals`: two unit vectors tangent to a normal.
-fn differential_orthonormals(normal: vec3f) -> DifferentialBasis {
-    var first = vec3f(1.0, 0.0, 0.0);
-    if abs(normal.x) > abs(normal.y) {
-        let span = normal.x * normal.x + normal.z * normal.z;
-        if span > 0.0 {
-            let inverse = inverseSqrt(span);
-            first = vec3f(normal.z * inverse, 0.0, -normal.x * inverse);
-        }
-    } else {
-        let span = normal.y * normal.y + normal.z * normal.z;
-        if span > 0.0 {
-            let inverse = inverseSqrt(span);
-            first = vec3f(0.0, normal.z * inverse, -normal.y * inverse);
-        } else {
-            first = vec3f(0.0, 1.0, 0.0);
-        }
-    }
-    return DifferentialBasis(first, cross(normal, first));
-}
-// #endif
-
 struct TriangleTangents {
     d_p_du: vec3f,
     d_p_dv: vec3f,
@@ -5710,12 +5739,12 @@ fn differential_dudv(
 /// Transfer a compact hit footprint to material UV derivatives.
 fn hit_derivatives(triangle: Triangle, normal: vec3f, d_p: f32) -> UvDerivatives {
     let tangents = triangle_dpdu_dpdv(triangle);
-    let basis = differential_orthonormals(normal);
+    let basis = gmake_orthonormals(normal);
     return differential_dudv(
         tangents.d_p_du,
         tangents.d_p_dv,
-        basis.first * d_p,
-        basis.second * d_p,
+        basis[0] * d_p,
+        basis[1] * d_p,
         normal,
     );
 }
@@ -6460,10 +6489,11 @@ fn local_trace_mesh(
     if bvh[0] == 0u {
         return empty_local_hit();
     }
-    let inverse = 1.0 / direction;
+    let slabs = slab_ray(origin, direction);
     let order_base = 1u + bvh[0] * 8u;
     var best = empty_local_hit();
     var best_t = t_max;
+    var reach = t_max;
     var stack: array<u32, STACK_SIZE>;
     var top = 0u;
     stack[0] = 0u;
@@ -6474,7 +6504,7 @@ fn local_trace_mesh(
         }
         top = top - 1u;
         let node = bvh_node(stack[top]);
-        if !box_hit_from(node, origin, inverse, best_t, t_min) {
+        if !box_hit_from(node, slabs, reach, t_min) {
             continue;
         }
         if (node.left & LEAF_FLAG) != 0u {
@@ -6490,8 +6520,13 @@ fn local_trace_mesh(
                     continue;
                 }
                 let result = intersect_triangle_from(origin, direction, triangle, t_min);
-                if result.hit != 0u && result.t < best_t {
+                // As in `software_trace`, the lowest id takes an exact tie.
+                if result.hit != 0u
+                    && (result.t < best_t
+                        || (result.t == best_t && best.hit != 0u && triangle_id < best.triangle))
+                {
                     best_t = result.t;
+                    reach = best_t + distance_rounding(origin, direction, triangle, best_t);
                     best = LocalHit(1u, triangle_id, result.bary, result.front, result.t);
                 }
             }
@@ -6936,9 +6971,12 @@ fn bssrdf_pdf_vec(radius: vec3f, r: f32) -> vec3f {
     );
 }
 fn bssrdf_disk_eval(radius: vec3f, disk_r: f32, r: f32) -> vec3f {
-    let eval = bssrdf_pdf_vec(radius, r);
-    let pdf = (eval.x + eval.y + eval.z) / max(bssrdf_num_channels(radius), 1.0);
-    return eval / max(pdf, 1.0e-20);
+    let density = bssrdf_pdf_vec(radius, disk_r);
+    let pdf = (density.x + density.y + density.z) / max(bssrdf_num_channels(radius), 1.0);
+    if pdf > 0.0 {
+        return bssrdf_pdf_vec(radius, r) / pdf;
+    }
+    return vec3f(0.0);
 }
 fn gsubsurface_disk(
     entry_point: vec3f,
@@ -6996,7 +7034,7 @@ fn gsubsurface_disk(
     var num_hits = 0u;
     var lcg_state = hash_uint3(rng.pixel ^ 0x68bc21ebu, rng.offset, rng.sample);
     if bvh[0] != 0u {
-        let inverse = 1.0 / ray_direction;
+        let slabs = slab_ray(ray_origin, ray_direction);
         let order_base = 1u + bvh[0] * 8u;
         var stack: array<u32, STACK_SIZE>;
         var top = 0u;
@@ -7008,7 +7046,7 @@ fn gsubsurface_disk(
             }
             top = top - 1u;
             let node = bvh_node(stack[top]);
-            if !box_hit_from(node, ray_origin, inverse, ray_max, 0.0) {
+            if !box_hit_from(node, slabs, ray_max, 0.0) {
                 continue;
             }
             if (node.left & LEAF_FLAG) != 0u {
@@ -8511,7 +8549,26 @@ fn probe(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let ray = probe_rays[id.x];
-    let hit = trace(ray.origin.xyz, ray.direction.xyz, ray.origin.w, uniforms.cull_mask);
+    var hit: Hit;
+    if uniforms.probe_kind == 1u {
+        hit = trace_shadow(
+            ray.origin.xyz,
+            ray.direction.xyz,
+            ray.origin.w,
+            uniforms.cull_mask,
+            uniforms.probe_excluded_triangle,
+        );
+    } else if uniforms.probe_kind == 2u {
+        hit = trace_path(
+            ray.origin.xyz,
+            ray.direction.xyz,
+            ray.origin.w,
+            uniforms.cull_mask,
+            uniforms.probe_excluded_triangle,
+        );
+    } else {
+        hit = trace(ray.origin.xyz, ray.direction.xyz, ray.origin.w, uniforms.cull_mask);
+    }
     if hit.hit == 0u {
         probe_hits[id.x] = ProbeHit(
             0xFFFFFFFFu,

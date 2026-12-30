@@ -6,10 +6,12 @@
 //! `kernel/light/tree.h`, so the selection density a sample divides by matches
 //! the density that produced it.
 
+use std::cmp::Ordering;
+
 use crate::bake::LightKind;
 use crate::light::{
-    LightRecord, PI, add, dot, length, length_squared, normalize_or, orthonormals, scale,
-    spot_attenuation, subtract,
+    LightRecord, PI, SHORTEST_LENGTH, add, dot, length, length_squared, normalize_or, orthonormals,
+    scale, spot_attenuation, subtract,
 };
 
 /// The most emitters one leaf node holds, as Cycles passes to its builder.
@@ -34,6 +36,43 @@ impl Bounds {
         max: [-f32::MAX; 3],
     };
 
+    /// The box of a lamp that reaches `half` to both sides of its centre, with
+    /// the rounding of Cycles.
+    fn around(centre: [f32; 3], half: [f32; 3]) -> Self {
+        Self {
+            min: subtract(centre, half),
+            max: add(centre, half),
+        }
+    }
+
+    /// The same box with each side rounded outwards, so it holds the whole lamp.
+    /// A lamp smaller than the spacing of f32 at its place still has a size.
+    fn holding(centre: [f32; 3], half: [f32; 3]) -> Self {
+        let mut bounds = Self::around(centre, half);
+        // The difference of two f32 values is exact in f64.
+        let reach = |from: f32, to: f32| f64::from(to) - f64::from(from);
+        for axis in 0..3 {
+            if reach(bounds.min[axis], centre[axis]) < f64::from(half[axis]) {
+                bounds.min[axis] = bounds.min[axis].next_down();
+            }
+            if reach(centre[axis], bounds.max[axis]) < f64::from(half[axis]) {
+                bounds.max[axis] = bounds.max[axis].next_up();
+            }
+        }
+        bounds
+    }
+
+    /// The box's middle, and how far the box reaches from it on each axis.
+    ///
+    /// The middle can round to a corner, so the reach is the larger one of the
+    /// two sides.
+    fn middle_and_reach(&self) -> ([f32; 3], [f32; 3]) {
+        let middle = scale(add(self.min, self.max), 0.5);
+        let (below, above) = (subtract(middle, self.min), subtract(self.max, middle));
+        let reach = |axis: usize| below[axis].max(above[axis]);
+        (middle, std::array::from_fn(reach))
+    }
+
     /// Grow the box to include one point.
     pub fn grow_point(&mut self, point: [f32; 3]) {
         for (axis, &coordinate) in point.iter().enumerate() {
@@ -42,10 +81,12 @@ impl Bounds {
         }
     }
 
-    /// Grow the box to include another box.
+    /// Grow the box to include another box. An empty one adds nothing.
     pub fn grow(&mut self, other: &Self) {
-        self.grow_point(other.min);
-        self.grow_point(other.max);
+        for axis in 0..3 {
+            self.min[axis] = self.min[axis].min(other.min[axis]);
+            self.max[axis] = self.max[axis].max(other.max[axis]);
+        }
     }
 
     /// The box's edge lengths.
@@ -53,10 +94,10 @@ impl Bounds {
         subtract(self.max, self.min)
     }
 
-    /// The box's surface-area measure: the sum of its three face pairs' areas.
+    /// The area of the box's six faces.
     pub fn area(&self) -> f32 {
         let extent = self.size();
-        extent[0] * extent[1] + extent[1] * extent[2] + extent[2] * extent[0]
+        2.0 * (extent[0] * extent[1] + extent[1] * extent[2] + extent[2] * extent[0])
     }
 }
 
@@ -305,7 +346,11 @@ pub struct LightTree {
 struct BuildEmitter {
     light_index: usize,
     centroid: [f32; 3],
+    /// What the splits compare. Lamps in a regular grid give equal costs, so
+    /// its box keeps the rounding of Cycles.
     measure: LightTreeMeasure,
+    /// The box that holds the whole lamp, for the weights.
+    bounds: Bounds,
     light_set: u64,
     bit_trail: u32,
 }
@@ -381,6 +426,7 @@ impl LightTree {
                 right: right_index,
             },
         };
+        hold_every_lamp(&mut nodes, &emitters);
         Self {
             nodes,
             emitters: emitters
@@ -388,7 +434,7 @@ impl LightTree {
                 .map(|emitter| LightTreeEmitter {
                     light_index: emitter.light_index,
                     centroid: emitter.centroid,
-                    bbox: emitter.measure.bbox,
+                    bbox: emitter.bounds,
                     axis: emitter.measure.bcone.axis,
                     theta_o: emitter.measure.bcone.theta_o,
                     theta_e: emitter.measure.bcone.theta_e,
@@ -623,9 +669,7 @@ impl LightTree {
         let mut total_importance = [0.0_f32; 2];
         let mut selected_index: i64 = -1;
         let sample_max = *rand > 0.5;
-        if count > 1 {
-            *rand = *rand * 2.0 - if sample_max { 1.0 } else { 0.0 };
-        }
+        *rand = *rand * 2.0 - if sample_max { 1.0 } else { 0.0 };
         let pool = if sample_max { 0 } else { 1 };
         let other = if sample_max { 1 } else { 0 };
         let mut has_importance = 0_u32;
@@ -737,12 +781,10 @@ impl LightTree {
                     1.0_f32,
                 )
             } else {
-                let centroid = scale(add(bbox.min, bbox.max), 0.5);
-                let bbox_extent = subtract(bbox.max, centroid);
+                let (centroid, reach) = bbox.middle_and_reach();
                 let absolute = |value: [f32; 3]| [value[0].abs(), value[1].abs(), value[2].abs()];
                 let visible = has_transmission
-                    || (dot(normal, subtract(centroid, point))
-                        + dot(absolute(normal), absolute(bbox_extent))
+                    || (dot(normal, subtract(centroid, point)) + dot(absolute(normal), reach)
                         > 0.0);
                 if !visible {
                     return (0.0, 0.0);
@@ -750,13 +792,19 @@ impl LightTree {
                 let offset = subtract(centroid, point);
                 let (direction, mut distance) = normalize_len(offset);
                 let distance_sq = length_squared(offset);
-                let radius_sq = length_squared(subtract(bbox.max, centroid));
+                let radius_sq = length_squared(reach);
                 let cos_theta_u = if distance_sq <= radius_sq {
                     -1.0
                 } else {
                     (1.0 - radius_sq / distance_sq).max(0.0).sqrt()
                 };
-                distance = distance.max(0.5 * length(subtract(centroid, bbox.max)));
+                let half_diagonal = length(reach);
+                if distance + half_diagonal < SHORTEST_LENGTH {
+                    // Every lamp is a point at the shading point itself, where
+                    // it gives no light.
+                    return (0.0, 0.0);
+                }
+                distance = distance.max(0.5 * half_diagonal);
                 (direction, cos_theta_u, distance)
             };
         light_tree_importance(
@@ -793,7 +841,7 @@ impl LightTree {
                 theta_o: emitter.theta_o,
                 theta_e: emitter.theta_e,
             };
-            let cos_theta_u = (emitter.theta_o + emitter.theta_e).cos();
+            let cos_theta_u = emitter.theta_e.cos();
             return light_tree_importance(
                 normal,
                 has_transmission,
@@ -816,32 +864,12 @@ impl LightTree {
             theta_o: emitter.theta_o,
             theta_e: emitter.theta_e,
         };
-        let (point_to_centroid, min_distance) = normalize_len(subtract(centroid, point));
-        let radius = light.radius.max(0.0);
-        let is_sphere = radius > 0.0 && matches!(light.kind, LightKind::Point | LightKind::Spot);
-        let mut max_distance = min_distance;
-        let mut min_param_distance = min_distance;
-        let cos_theta_u;
+        let (point_to_centroid, distance) = normalize_len(subtract(centroid, point));
         match light.kind {
             LightKind::Point => {
-                if is_sphere {
-                    if min_distance > radius {
-                        cos_theta_u = cos_from_sin(radius / min_distance);
-                        max_distance = min_distance / cos_theta_u.max(f32::MIN_POSITIVE);
-                    } else {
-                        cos_theta_u = -1.0;
-                        max_distance = radius / std::f32::consts::SQRT_2;
-                        min_param_distance = max_distance;
-                    }
-                } else {
-                    let hypotenuse = (radius * radius + min_distance * min_distance).sqrt();
-                    cos_theta_u = if hypotenuse > 0.0 {
-                        min_distance / hypotenuse
-                    } else {
-                        1.0
-                    };
-                    max_distance = hypotenuse;
-                }
+                let Some(span) = SphereSpan::new(light.radius.max(0.0), distance) else {
+                    return (0.0, 0.0);
+                };
                 let point_bcone = OrientationBounds {
                     axis: bcone.axis,
                     theta_o: 0.0,
@@ -851,36 +879,20 @@ impl LightTree {
                     normal,
                     has_transmission,
                     point_to_centroid,
-                    cos_theta_u,
+                    span.cos_theta_u,
                     point_bcone,
-                    max_distance,
-                    min_param_distance,
+                    span.max_distance,
+                    span.min_distance,
                     emitter.energy,
                 )
             }
             LightKind::Spot => {
-                if is_sphere {
-                    if min_distance > radius {
-                        cos_theta_u = cos_from_sin(radius / min_distance);
-                        max_distance = min_distance / cos_theta_u.max(f32::MIN_POSITIVE);
-                    } else {
-                        cos_theta_u = -1.0;
-                        max_distance = radius / std::f32::consts::SQRT_2;
-                        min_param_distance = max_distance;
-                    }
-                } else {
-                    let hypotenuse = (radius * radius + min_distance * min_distance).sqrt();
-                    cos_theta_u = if hypotenuse > 0.0 {
-                        min_distance / hypotenuse
-                    } else {
-                        1.0
-                    };
-                    max_distance = hypotenuse;
-                }
+                let Some(span) = SphereSpan::new(light.radius.max(0.0), distance) else {
+                    return (0.0, 0.0);
+                };
                 let axis_to_point = scale(point_to_centroid, -1.0);
                 let cos_axis_point = dot(bcone.axis, axis_to_point).clamp(-1.0, 1.0);
-                let cos_theta_u_clamped = cos_theta_u.clamp(-1.0, 1.0);
-                let cos_min_outgoing_angle = (cos_axis_point.acos() - cos_theta_u_clamped.acos())
+                let cos_min_outgoing_angle = (cos_axis_point.acos() - span.cos_theta_u.acos())
                     .max(0.0)
                     .cos();
                 let energy = emitter.energy
@@ -893,16 +905,17 @@ impl LightTree {
                     normal,
                     has_transmission,
                     point_to_centroid,
-                    cos_theta_u,
+                    span.cos_theta_u,
                     bcone,
-                    max_distance,
-                    min_param_distance,
+                    span.max_distance,
+                    span.min_distance,
                     energy,
                 )
             }
             LightKind::Area => {
                 let (extent_u, extent_v) = light.area_sides();
                 let mut bound_cos = f32::MAX;
+                let mut max_distance = distance;
                 for corner_index in 0..4_u32 {
                     let su = if corner_index & 1 != 0 { 0.5 } else { -0.5 };
                     let sv = if corner_index & 2 != 0 { 0.5 } else { -0.5 };
@@ -916,7 +929,11 @@ impl LightTree {
                     + dot(normal, extent_u).abs()
                     + dot(normal, extent_v).abs()
                     > 0.0;
-                if !(front_facing && above_surface) {
+                // A surface that transmits can receive the lamp from either side.
+                let visible = has_transmission || front_facing && above_surface;
+                // The lamp gives nothing in its own plane, where its centre is
+                // at the point.
+                if !visible || distance == 0.0 {
                     return (0.0, 0.0);
                 }
                 light_tree_importance(
@@ -925,13 +942,53 @@ impl LightTree {
                     point_to_centroid,
                     bound_cos,
                     bcone,
-                    max_distance,
-                    min_param_distance,
+                    max_distance.max(SHORTEST_LENGTH),
+                    distance.max(SHORTEST_LENGTH),
                     emitter.energy,
                 )
             }
             LightKind::Sun => unreachable!("handled above"),
         }
+    }
+}
+
+/// How much of the view a lamp's sphere covers from a distance, and the
+/// distances that bound its light.
+struct SphereSpan {
+    /// The cosine of the angle that the sphere covers around its centre.
+    cos_theta_u: f32,
+    /// The distance of the lower importance bound.
+    max_distance: f32,
+    /// The distance of the upper importance bound.
+    min_distance: f32,
+}
+
+impl SphereSpan {
+    /// The span of a sphere whose centre is `distance` away. A lamp with no
+    /// size has a zero radius, and at the point itself it has no span and gives
+    /// no light.
+    fn new(radius: f32, distance: f32) -> Option<Self> {
+        if distance.max(radius) < SHORTEST_LENGTH {
+            return None;
+        }
+        Some(if distance > radius {
+            // The sphere looks like a disk of the same angle.
+            let cos_theta_u = cos_from_sin(radius / distance);
+            Self {
+                cos_theta_u,
+                max_distance: distance / cos_theta_u.max(f32::MIN_POSITIVE),
+                min_distance: distance,
+            }
+        } else {
+            // From the inside the sphere covers every direction. Cycles packs
+            // the radiance scale into the distance.
+            let scaled = radius / std::f32::consts::SQRT_2;
+            Self {
+                cos_theta_u: -1.0,
+                max_distance: scaled,
+                min_distance: scaled,
+            }
+        })
     }
 }
 
@@ -1091,22 +1148,17 @@ fn build_emitter(light_index: usize, light: &LightRecord) -> Option<BuildEmitter
         LightKind::Area => (0.0, std::f32::consts::FRAC_PI_2),
         LightKind::Sun => (0.0, 0.0),
     };
-    let mut bbox = Bounds::EMPTY;
-    match light.kind {
-        LightKind::Point | LightKind::Spot => {
-            let radius = light.radius.max(0.0);
-            bbox.grow_point(add(centroid, [-radius; 3]));
-            bbox.grow_point(add(centroid, [radius; 3]));
-        }
+    let half = match light.kind {
+        LightKind::Point | LightKind::Spot => Some([light.radius.max(0.0); 3]),
         LightKind::Area => {
             let (width, height) = light.area_sides();
-            for (su, sv) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
-                let corner = add(centroid, add(scale(width, su), scale(height, sv)));
-                bbox.grow_point(corner);
-            }
+            let half = |axis: usize| 0.5 * (width[axis].abs() + height[axis].abs());
+            Some(std::array::from_fn(half))
         }
-        LightKind::Sun => {}
-    }
+        LightKind::Sun => None,
+    };
+    let bbox = half.map_or(Bounds::EMPTY, |half| Bounds::around(centroid, half));
+    let bounds = half.map_or(Bounds::EMPTY, |half| Bounds::holding(centroid, half));
     Some(BuildEmitter {
         light_index,
         centroid,
@@ -1119,9 +1171,30 @@ fn build_emitter(light_index: usize, light: &LightRecord) -> Option<BuildEmitter
             },
             energy,
         },
+        bounds,
         light_set: 1,
         bit_trail: 0,
     })
+}
+
+/// Give each node of a finished tree the box that holds all of its lamps.
+fn hold_every_lamp(nodes: &mut [LightTreeNode], emitters: &[BuildEmitter]) {
+    // A node comes before its children.
+    for index in (0..nodes.len()).rev() {
+        let mut bbox = Bounds::EMPTY;
+        match nodes[index].kind {
+            TreeNodeKind::Inner { left, right } => {
+                bbox.grow(&nodes[left].measure.bbox);
+                bbox.grow(&nodes[right].measure.bbox);
+            }
+            TreeNodeKind::Leaf { first, count } | TreeNodeKind::Distant { first, count } => {
+                for emitter in &emitters[first..first + count] {
+                    bbox.grow(&emitter.bounds);
+                }
+            }
+        }
+        nodes[index].measure.bbox = bbox;
+    }
 }
 
 /// One split candidate's bucket measure.
@@ -1147,16 +1220,17 @@ fn recursive_build(
     bit_trail: u32,
     depth: u32,
 ) -> usize {
+    // The node takes its place before its children; its content follows below.
     let node_index = nodes.len();
     nodes.push(LightTreeNode {
         measure: LightTreeMeasure::EMPTY,
         bit_trail,
         kind: TreeNodeKind::Leaf {
             first: start,
-            count: end - start,
+            count: 0,
         },
     });
-    let mut middle = (start + end) / 2;
+    let mut middle = start;
     let mut split_dim: Option<usize> = None;
     let mut measure = LightTreeMeasure::EMPTY;
     let split = should_split(
@@ -1276,19 +1350,17 @@ fn should_split(
                 break;
             }
         }
-        let mut right_buckets = vec![Bucket::default(); NUM_BUCKETS - 1];
-        right_buckets[NUM_BUCKETS - 2].measure = buckets[NUM_BUCKETS - 1].measure;
-        right_buckets[NUM_BUCKETS - 2].count = buckets[NUM_BUCKETS - 1].count;
+        let mut right_measures = vec![LightTreeMeasure::EMPTY; NUM_BUCKETS - 1];
+        right_measures[NUM_BUCKETS - 2] = buckets[NUM_BUCKETS - 1].measure;
         for index in (0..NUM_BUCKETS - 2).rev() {
-            let mut combined = right_buckets[index + 1].measure;
+            let mut combined = right_measures[index + 1];
             combined.add(&buckets[index + 1].measure);
-            right_buckets[index].measure = combined;
-            right_buckets[index].count = right_buckets[index + 1].count + buckets[index + 1].count;
+            right_measures[index] = combined;
         }
         let regularization = max_extent * inv_extent;
         for split in 0..NUM_BUCKETS - 1 {
             let left_cost = left_buckets[split].measure.calculate();
-            let right_cost = right_buckets[split].measure.calculate();
+            let right_cost = right_measures[split].calculate();
             let cost = regularization * (left_cost + right_cost);
             if cost < total_cost && cost < min_cost {
                 min_cost = cost;
@@ -1302,6 +1374,9 @@ fn should_split(
 
 /// The libc++ `std::nth_element` used by Cycles' builder, so ties and the
 /// resulting partition follow the same order.
+///
+/// It makes the swaps of libc++ in the same order. libc++ also stops early when
+/// a run is already sorted, which saves time and moves nothing.
 fn libcxx_nth_element(
     emitters: &mut [BuildEmitter],
     mut first: usize,
@@ -1315,150 +1390,91 @@ fn libcxx_nth_element(
             return;
         }
         let len = last - first;
-        match len {
-            0 | 1 => return,
-            2 => {
-                if less(emitters, last - 1, first, dim) {
-                    emitters.swap(first, last - 1);
-                }
-                return;
-            }
-            3 => {
-                sort3(emitters, first, first + 1, last - 1, dim);
-                return;
-            }
-            _ => {}
+        if len == 3 {
+            sort3(emitters, first, first + 1, last - 1, dim);
+            return;
         }
         if len <= LIMIT {
             selection_sort(emitters, first, last, dim);
             return;
         }
-        let mut m = first + len / 2;
-        let lm1 = last - 1;
-        let mut swaps = sort3(emitters, first, m, lm1, dim);
-        let mut i = first;
-        let mut j = lm1;
-        if !less(emitters, i, m, dim) {
-            if nth_element_find_guard(emitters, &mut i, &mut j, m, dim) {
-                emitters.swap(i, j);
-                swaps += 1;
-            } else {
-                i += 1;
-                j = last - 1;
-                if !less(emitters, first, j, dim) {
-                    loop {
-                        if i == j {
-                            return;
-                        } else if less(emitters, first, i, dim) {
-                            emitters.swap(i, j);
-                            swaps += 1;
-                            i += 1;
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-                if i == j {
+        let mut pivot = first + len / 2;
+        sort3(emitters, first, pivot, last - 1, dim);
+        let mut high = last;
+        if !less(emitters, first, pivot, dim) {
+            // The first emitter ties with the pivot, so it needs a smaller one
+            // in its place.
+            let smaller = (first..high)
+                .rev()
+                .find(|&at| less(emitters, at, pivot, dim));
+            let Some(smaller) = smaller else {
+                // No emitter is smaller than the first one.
+                let above = part_ties(emitters, first, last, dim);
+                if nth < above {
                     return;
                 }
-                loop {
-                    while !less(emitters, first, i, dim) {
-                        i += 1;
-                        if i == last {
-                            break;
-                        }
-                    }
-                    loop {
-                        j -= 1;
-                        if !less(emitters, first, j, dim) {
-                            break;
-                        }
-                        if j == first {
-                            break;
-                        }
-                    }
-                    if i >= j {
-                        break;
-                    }
-                    emitters.swap(i, j);
-                    swaps += 1;
-                    i += 1;
-                }
-                if nth < i {
-                    return;
-                }
-                first = i;
+                first = above;
                 continue;
+            };
+            emitters.swap(first, smaller);
+            high = smaller;
+        }
+        // The pivot stops the search upward and the first emitter the search
+        // downward.
+        let mut low = first;
+        loop {
+            low = (low..last)
+                .find(|&at| !less(emitters, at, pivot, dim))
+                .expect("the pivot is not below itself");
+            high = (first..high)
+                .rev()
+                .find(|&at| less(emitters, at, pivot, dim))
+                .expect("the first emitter is below the pivot");
+            if low >= high {
+                break;
+            }
+            emitters.swap(low, high);
+            if pivot == low {
+                pivot = high;
             }
         }
-        i += 1;
-        if i < j {
-            loop {
-                while less(emitters, i, m, dim) {
-                    i += 1;
-                    if i == last {
-                        break;
-                    }
-                }
-                loop {
-                    j -= 1;
-                    if less(emitters, j, m, dim) || j == first {
-                        break;
-                    }
-                }
-                if i >= j {
-                    break;
-                }
-                emitters.swap(i, j);
-                swaps += 1;
-                if m == i {
-                    m = j;
-                }
-                i += 1;
-            }
+        if less(emitters, pivot, low, dim) {
+            emitters.swap(low, pivot);
         }
-        if i != m && less(emitters, m, i, dim) {
-            emitters.swap(i, m);
-            swaps += 1;
+        match nth.cmp(&low) {
+            Ordering::Less => last = low,
+            Ordering::Equal => return,
+            Ordering::Greater => first = low + 1,
         }
-        if nth == i {
-            return;
+    }
+}
+
+/// Put the emitters that tie with the first one before the others, when no
+/// emitter is smaller. The result is where the others start.
+fn part_ties(emitters: &mut [BuildEmitter], first: usize, last: usize, dim: usize) -> usize {
+    let mut low = first;
+    let mut high = last - 1;
+    if !less(emitters, first, high, dim) {
+        // A larger emitter at the end stops the search upward.
+        let larger = (first..high).find(|&at| less(emitters, first, at, dim));
+        let Some(larger) = larger else {
+            return last;
+        };
+        emitters.swap(larger, high);
+        low = larger;
+    }
+    loop {
+        low = (low..last)
+            .find(|&at| less(emitters, first, at, dim))
+            .expect("the last emitter is larger");
+        high = (first..high)
+            .rev()
+            .find(|&at| !less(emitters, first, at, dim))
+            .expect("the first emitter ties with itself");
+        if low >= high {
+            return low;
         }
-        if swaps == 0 {
-            if nth < i {
-                let mut check = first;
-                let mut previous = first;
-                loop {
-                    check += 1;
-                    if check == i {
-                        return;
-                    }
-                    if less(emitters, check, previous, dim) {
-                        break;
-                    }
-                    previous = check;
-                }
-            } else {
-                let mut check = i;
-                let mut previous = i;
-                loop {
-                    check += 1;
-                    if check == last {
-                        return;
-                    }
-                    if less(emitters, check, previous, dim) {
-                        break;
-                    }
-                    previous = check;
-                }
-            }
-        }
-        if nth < i {
-            last = i;
-        } else {
-            i += 1;
-            first = i;
-        }
+        emitters.swap(low, high);
     }
 }
 
@@ -1466,62 +1482,34 @@ fn less(emitters: &[BuildEmitter], a: usize, b: usize, dim: usize) -> bool {
     emitters[a].centroid[dim] < emitters[b].centroid[dim]
 }
 
-fn sort3(emitters: &mut [BuildEmitter], x: usize, y: usize, z: usize, dim: usize) -> u32 {
+/// Sort three emitters, with the swaps that libc++ makes.
+fn sort3(emitters: &mut [BuildEmitter], x: usize, y: usize, z: usize, dim: usize) {
     if !less(emitters, y, x, dim) {
-        if !less(emitters, z, y, dim) {
-            return 0;
+        if less(emitters, z, y, dim) {
+            emitters.swap(y, z);
+            if less(emitters, y, x, dim) {
+                emitters.swap(x, y);
+            }
         }
-        emitters.swap(y, z);
-        if less(emitters, y, x, dim) {
-            emitters.swap(x, y);
-        }
-        return 1;
-    }
-    if less(emitters, z, y, dim) {
+    } else if less(emitters, z, y, dim) {
         emitters.swap(x, z);
-        return 1;
+    } else {
+        emitters.swap(x, y);
+        if less(emitters, z, y, dim) {
+            emitters.swap(y, z);
+        }
     }
-    emitters.swap(x, y);
-    let mut swaps = 1;
-    if less(emitters, z, y, dim) {
-        emitters.swap(y, z);
-        swaps += 1;
-    }
-    swaps
 }
 
 fn selection_sort(emitters: &mut [BuildEmitter], first: usize, last: usize, dim: usize) {
-    if first >= last {
-        return;
-    }
-    for index in first..last - 1 {
+    for index in first..last {
         let mut minimum = index;
-        for candidate in index + 1..last {
+        for candidate in index..last {
             if less(emitters, candidate, minimum, dim) {
                 minimum = candidate;
             }
         }
-        if minimum != index {
-            emitters.swap(index, minimum);
-        }
-    }
-}
-
-fn nth_element_find_guard(
-    emitters: &[BuildEmitter],
-    i: &mut usize,
-    j: &mut usize,
-    m: usize,
-    dim: usize,
-) -> bool {
-    loop {
-        *j -= 1;
-        if *i == *j {
-            return false;
-        }
-        if less(emitters, *j, m, dim) {
-            return true;
-        }
+        emitters.swap(index, minimum);
     }
 }
 
@@ -1537,558 +1525,4 @@ impl Default for LightTree {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bake::{LightMode, spot_cosines};
-    use crate::light::{
-        Extent, LightRecord, Random, area_width_axis, clamp_indirect, has_emitter_mis,
-        power_heuristic, spot_smooth_factor,
-    };
-
-    fn base_record(kind: LightKind, position: [f32; 3], watts: f32) -> LightRecord {
-        LightRecord {
-            name: "light".to_owned(),
-            kind,
-            mode: LightMode::Indirect,
-            position,
-            direction: [0.0, -1.0, 0.0],
-            color: [1.0, 1.0, 1.0],
-            watts,
-            radius: 0.0,
-            cos_outer: 0.0,
-            spot_smooth: 0.0,
-            range: 0.0,
-            cast_shadows: true,
-            area: [0.0, 0.0],
-            width_axis: [0.0; 3],
-            extent: Extent::Delta,
-        }
-    }
-
-    fn point_light(position: [f32; 3], watts: f32, color: [f32; 3]) -> LightRecord {
-        LightRecord {
-            color,
-            ..base_record(LightKind::Point, position, watts)
-        }
-    }
-
-    fn spot_light(
-        position: [f32; 3],
-        target: [f32; 3],
-        angle_deg: f32,
-        blend: f32,
-        watts: f32,
-    ) -> LightRecord {
-        let (cos_outer, _) = spot_cosines(angle_deg, blend);
-        LightRecord {
-            kind: LightKind::Spot,
-            direction: normalize_or(subtract(target, position), [0.0, -1.0, 0.0]),
-            cos_outer,
-            spot_smooth: spot_smooth_factor(angle_deg, blend),
-            ..base_record(LightKind::Spot, position, watts)
-        }
-    }
-
-    fn area_light(position: [f32; 3], normal: [f32; 3], size: [f32; 2], watts: f32) -> LightRecord {
-        LightRecord {
-            kind: LightKind::Area,
-            direction: normalize_or(normal, [0.0, -1.0, 0.0]),
-            area: size,
-            width_axis: area_width_axis(normal, None),
-            extent: Extent::Rectangle,
-            ..base_record(LightKind::Area, position, watts)
-        }
-    }
-
-    fn sun_light(toward: [f32; 3], watts: f32) -> LightRecord {
-        LightRecord {
-            kind: LightKind::Sun,
-            direction: normalize_or(toward, [0.0, 0.0, 1.0]),
-            ..base_record(LightKind::Sun, [0.0; 3], watts)
-        }
-    }
-
-    fn sphere_light(radius: f32) -> LightRecord {
-        LightRecord {
-            radius,
-            extent: Extent::Sphere,
-            ..point_light([0.0, 1.5, 0.0], 100.0, [1.0; 3])
-        }
-    }
-
-    #[test]
-    fn the_tree_keeps_leaves_bounded_and_covers_every_light() {
-        let mut lights = Vec::new();
-        for index in 0..24 {
-            let x = (index % 6) as f32 - 2.5;
-            let y = (index / 6) as f32 + 0.5;
-            let z = ((index * 7) % 5) as f32 * 0.3 - 0.6;
-            lights.push(point_light([x, y, z], 10.0 + index as f32, [1.0; 3]));
-        }
-        let tree = LightTree::build(&lights);
-        assert!(tree.root.is_some());
-        assert_eq!(tree.emitters.len(), lights.len());
-        let mut seen: Vec<usize> = tree.emitters.iter().map(|e| e.light_index).collect();
-        seen.sort_unstable();
-        assert_eq!(seen, (0..lights.len()).collect::<Vec<_>>());
-        for node in &tree.nodes {
-            if let Some((_, count)) = node.emitter_range() {
-                assert!(count <= MAX_LIGHTS_IN_LEAF, "leaf holds {count} emitters");
-            }
-        }
-        // The selection PDFs at a reachable point sum to one.
-        let point = [0.0, 0.0, 0.0];
-        let normal = [0.0, 1.0, 0.0];
-        let mut total = 0.0_f32;
-        for light_index in 0..lights.len() {
-            let pdf = tree.pdf_for_light(&lights, point, normal, false, light_index);
-            assert!(pdf >= 0.0);
-            total += pdf;
-        }
-        assert!((total - 1.0).abs() < 1e-4, "the PDFs sum to {total}");
-        // Every emitter has a bit trail consistent with being inside its leaf.
-        for (index, _emitter) in tree.emitters.iter().enumerate() {
-            let pdf = tree.pdf(&lights, point, normal, false, index);
-            assert!(pdf > 0.0, "emitter {index} has no reachable PDF");
-        }
-    }
-
-    #[test]
-    fn the_selection_pdf_matches_the_sampled_distribution() {
-        let lights = vec![
-            point_light([1.0, 1.0, 0.0], 100.0, [1.0, 0.5, 0.2]),
-            point_light([-1.0, 1.5, 0.2], 200.0, [0.2, 0.5, 1.0]),
-            point_light([0.2, 2.0, -1.0], 50.0, [0.6, 0.6, 0.6]),
-            spot_light([0.0, 2.0, 0.0], [0.0, 0.0, 0.0], 50.0, 0.4, 300.0),
-            spot_light([0.8, 2.2, 0.5], [0.0, 0.0, 0.0], 35.0, 0.2, 150.0),
-            area_light([-0.5, 1.8, 0.5], [0.0, -1.0, 0.0], [0.6, 0.4], 400.0),
-            sun_light([0.3, 0.9, 0.2], 4.0),
-        ];
-        let tree = LightTree::build(&lights);
-        let point = [0.0, 0.0, 0.0];
-        let normal = [0.0, 1.0, 0.0];
-        let pdfs: Vec<f32> = (0..lights.len())
-            .map(|index| tree.pdf_for_light(&lights, point, normal, false, index))
-            .collect();
-        let total: f32 = pdfs.iter().sum();
-        assert!((total - 1.0).abs() < 1e-4, "PDF sum is {total}: {pdfs:?}");
-        for (index, &pdf) in pdfs.iter().enumerate() {
-            let empirical = tree.sample_light_frequency(&lights, point, normal, index, 200_000);
-            let tolerance = 4.0 * (pdf * (1.0 - pdf) / 200_000.0).sqrt() + 0.001;
-            assert!(
-                (empirical - pdf).abs() <= tolerance,
-                "light {index}: empirical {empirical} against PDF {pdf}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_importance_matches_the_analytic_point_and_spot_values() {
-        let point = [0.0, 0.0, 0.0];
-        let normal = [0.0, 1.0, 0.0];
-        let light = point_light([0.0, 2.0, 0.0], 100.0, [1.0, 1.0, 1.0]);
-        let tree = LightTree::build(std::slice::from_ref(&light));
-        let energy = 100.0 * 0.25 / PI;
-        let (max_importance, min_importance) =
-            tree.emitter_importance(std::slice::from_ref(&light), 0, point, normal, false);
-        assert!((max_importance - energy / 4.0).abs() < 1e-5);
-        assert!((min_importance - energy / 4.0).abs() < 1e-5);
-
-        // Behind the surface the point emitter has zero importance.
-        let (behind_max, behind_min) = tree.emitter_importance(
-            std::slice::from_ref(&light),
-            0,
-            point,
-            [0.0, -1.0, 0.0],
-            false,
-        );
-        assert_eq!(behind_max, 0.0);
-        assert_eq!(behind_min, 0.0);
-
-        // A spot outside its cone is invisible; inside it scales by the cone
-        // smoothing and the outgoing cosine.
-        let spot = spot_light([0.0, 2.0, 0.0], [0.0, 0.0, 0.0], 40.0, 0.5, 100.0);
-        let spot_tree = LightTree::build(std::slice::from_ref(&spot));
-        let (inside_max, _) =
-            spot_tree.emitter_importance(std::slice::from_ref(&spot), 0, point, normal, false);
-        let silhouette = (20.0_f32).to_radians();
-        let outer_cosine = silhouette.cos();
-        let smooth = spot_smooth_factor(40.0, 0.5);
-        let expected_attenuation = spot_attenuation(1.0, outer_cosine, smooth);
-        // At the axis the outgoing cosine is one, the incidence cosine one,
-        // and the distance is two.
-        let expected = energy * expected_attenuation / 4.0;
-        assert!(
-            (inside_max - expected).abs() <= 1e-4 * expected.abs().max(1.0),
-            "{inside_max} against {expected}"
-        );
-        // A point far off the axis is outside the cone.
-        let (outside_max, _) = spot_tree.emitter_importance(
-            std::slice::from_ref(&spot),
-            0,
-            [2.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            false,
-        );
-        assert_eq!(outside_max, 0.0);
-    }
-
-    #[test]
-    fn an_area_emitter_bounds_the_rectangle_on_its_own_sides() {
-        let mut lamp = area_light([1.0, 2.0, 3.0], [0.0, -1.0, 0.0], [3.0, 1.0], 100.0);
-        for (width_axis, half) in [
-            ([1.0, 0.0, 0.0], [1.5, 0.0, 0.5]),
-            ([0.0, 0.0, 1.0], [0.5, 0.0, 1.5]),
-        ] {
-            lamp.width_axis = width_axis;
-            let bounds = build_emitter(0, &lamp).expect("an emitter").measure.bbox;
-            assert_eq!(bounds.min, subtract(lamp.position, half));
-            assert_eq!(bounds.max, add(lamp.position, half));
-        }
-    }
-
-    #[test]
-    fn the_emitter_sampling_converts_area_to_solid_angle() {
-        // Point: fixed position, inverse-square contribution, no range cut.
-        let mut point = point_light([0.0, 2.0, 0.0], 100.0, [1.0, 1.0, 1.0]);
-        point.range = 0.1;
-        let sample = point
-            .sample([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.3, 0.7, false)
-            .expect("a point sample");
-        assert!((sample.pdf - 4.0).abs() < 1e-6);
-        let value = point.sampled_contribution_over_pi([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], &sample);
-        assert!((value[0] - 100.0 / (4.0 * PI * PI * 4.0)).abs() < 1e-5);
-        assert!(!has_emitter_mis(&point));
-
-        // Spot smoothing band: the midpoint attenuation is one half.
-        let spot = spot_light([0.0, 2.0, 0.0], [0.0, 0.0, 0.0], 40.0, 0.5, 100.0);
-        let (outer, _) = spot_cosines(40.0, 0.5);
-        let smooth = spot_smooth_factor(40.0, 0.5);
-        let midpoint = outer + 0.5 / smooth;
-        let angle = midpoint.acos();
-        let point_at = [2.0 * angle.sin(), 2.0 - 2.0 * angle.cos(), 0.0];
-        let spot_sample = spot
-            .sample(point_at, [0.0, 1.0, 0.0], 0.1, 0.2, false)
-            .expect("a spot sample");
-        assert!((spot_sample.attenuation - 0.5).abs() < 1e-4);
-        assert!(!has_emitter_mis(&spot));
-
-        // Sphere: the sampled solid-angle density matches the analytic
-        // forward density, and the mean approaches the point limit.
-        let sphere = sphere_light(0.05);
-        let point = [0.0, 0.0, 0.0];
-        let normal = [0.0, 1.0, 0.0];
-        let mut rng = Random::new(7);
-        let mut sum = 0.0_f64;
-        for _ in 0..50_000 {
-            let u1 = rng.uniform();
-            let u2 = rng.uniform();
-            let sample = sphere
-                .sample(point, normal, u1, u2, false)
-                .expect("a sphere sample");
-            let density = sphere.emitter_pdf_solid(point, normal, sample.position, false);
-            assert!(
-                (sample.pdf - density).abs() <= 1e-4 * density,
-                "sphere pdf {} against forward {}",
-                sample.pdf,
-                density
-            );
-            let value = sphere.sampled_contribution_over_pi(point, normal, &sample)[0];
-            sum += f64::from(value);
-        }
-        let mean = (sum / 50_000.0) as f32;
-        let expected = 100.0 / (4.0 * PI * PI * 1.5 * 1.5);
-        assert!(
-            (mean - expected).abs() / expected < 0.01,
-            "{mean} against {expected}"
-        );
-        assert!(has_emitter_mis(&sphere));
-
-        // Area rectangle: uniform area density converts to the same solid-angle
-        // density and the mean approaches the flat light limit.
-        let area = area_light([0.0, 1.5, 0.0], [0.0, -1.0, 0.0], [0.05, 0.03], 100.0);
-        let mut area_sum = 0.0_f64;
-        for _ in 0..100_000 {
-            let sample = area
-                .sample(point, normal, rng.uniform(), rng.uniform(), false)
-                .expect("an area sample");
-            let density = area.emitter_pdf_solid(point, normal, sample.position, false);
-            assert!(
-                (sample.pdf - density).abs() <= 1e-3 * density,
-                "area pdf {} against forward {}",
-                sample.pdf,
-                density
-            );
-            let value = area.sampled_contribution_over_pi(point, normal, &sample)[0];
-            area_sum += f64::from(value);
-        }
-        let area_mean = (area_sum / 100_000.0) as f32;
-        let small = area_light([0.0, 1.5, 0.0], [0.0, -1.0, 0.0], [0.005, 0.005], 100.0);
-        let flat = 100.0 / (PI * PI * 1.5 * 1.5);
-        assert!(
-            (area_mean - flat).abs() / flat < 0.01,
-            "{area_mean} against {flat}"
-        );
-        assert!(has_emitter_mis(&area));
-        assert!(
-            small.emitter_pdf_solid([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.5, 0.0], false) > 0.0
-        );
-    }
-
-    #[test]
-    fn the_mis_weights_sum_to_one_for_a_finite_emitter() {
-        let nee = 0.7_f32;
-        let forward = 1.3_f32;
-        let nee_weight = power_heuristic(nee, forward);
-        let forward_weight = power_heuristic(forward, nee);
-        assert!((nee_weight + forward_weight - 1.0).abs() < 1e-6);
-        assert_eq!(power_heuristic(1.0, 0.0), 1.0);
-        assert_eq!(power_heuristic(0.0, 0.0), 0.0);
-        // A delta point has no forward hit and no MIS.
-        let delta = point_light([0.0, 1.0, 0.0], 10.0, [1.0; 3]);
-        assert!(!has_emitter_mis(&delta));
-        let sun = sun_light([0.0, 1.0, 0.0], 1.0);
-        assert!(!has_emitter_mis(&sun));
-    }
-
-    /// A point's clamped expectation under the tree estimator, computed by
-    /// enumerating the tree's selection probability.
-    #[test]
-    fn the_tree_keeps_the_clamped_mean_exact() {
-        let lights = vec![
-            spot_light([0.0, 2.0, 0.0], [0.0, 0.0, 0.0], 120.0, 0.5, 100.0),
-            spot_light([0.0, 2.0, 0.0], [0.0, 0.0, 0.0], 10.0, 0.0, 2000.0),
-        ];
-        let tree = LightTree::build(&lights);
-        let point = [0.0, 0.0, 0.0];
-        let normal = [0.0, 1.0, 0.0];
-        let mut expected = [0.0_f32; 3];
-        for (index, light) in lights.iter().enumerate() {
-            let pdf = tree.pdf_for_light(&lights, point, normal, false, index);
-            if pdf <= 0.0 {
-                continue;
-            }
-            let sample = light.sample(point, normal, 0.5, 0.5, false).unwrap();
-            let contribution = light.sampled_contribution_over_pi(point, normal, &sample);
-            let scaled = [
-                contribution[0] / pdf,
-                contribution[1] / pdf,
-                contribution[2] / pdf,
-            ];
-            let clamped = clamp_indirect(scaled, 1.0);
-            for channel in 0..3 {
-                expected[channel] += pdf * clamped[channel];
-            }
-        }
-        let mut rng = Random::new(0x5EED);
-        let samples = 200_000_u32;
-        let mut sums = [0.0_f64; 3];
-        for _ in 0..samples {
-            let selection = tree
-                .sample(&lights, point, normal, false, rng.uniform())
-                .expect("a tree sample");
-            let light = &lights[selection.light_index];
-            let sample = light
-                .sample(point, normal, rng.uniform(), rng.uniform(), false)
-                .expect("an emitter sample");
-            let contribution = light.sampled_contribution_over_pi(point, normal, &sample);
-            let scaled = [
-                contribution[0] / selection.pdf_selection,
-                contribution[1] / selection.pdf_selection,
-                contribution[2] / selection.pdf_selection,
-            ];
-            let clamped = clamp_indirect(scaled, 1.0);
-            for channel in 0..3 {
-                sums[channel] += f64::from(clamped[channel]);
-            }
-        }
-        for channel in 0..3 {
-            let mean = (sums[channel] / f64::from(samples)) as f32;
-            let tolerance = 0.02 * expected[channel].max(1.0);
-            assert!(
-                (mean - expected[channel]).abs() <= tolerance,
-                "channel {channel}: {mean} against {expected:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_tree_matches_the_golden_split_topology() {
-        // The golden topology comes from the Cycles 5.3 builder compiled with
-        // libc++, including its nth_element tie behaviour.
-        let mut lights = Vec::new();
-        for i in 0..18_usize {
-            let x = [
-                -2.0_f32, -2.0, -1.0, 0.0, 1.0, 2.0, 0.0, 0.5, -0.5, 1.5, -1.5, 0.25, 0.25, 0.75,
-                -0.75, 1.25, -1.25, 0.0,
-            ][i];
-            let y = [
-                0.5_f32, 0.5, 1.0, 1.5, 1.0, 0.5, 2.0, 2.0, 2.0, 1.0, 1.0, 0.25, 0.75, 1.75, 1.75,
-                0.5, 0.5, 0.5,
-            ][i];
-            let z = [
-                0.0_f32, 0.0, 0.5, -0.5, 0.5, -0.5, 0.0, 1.0, -1.0, 0.25, -0.25, 1.5, -1.5, 0.0,
-                0.0, 0.75, -0.75, 1.25,
-            ][i];
-            let watts = (50 + (i * 37) % 400) as f32;
-            let color = [1.0, 0.5 + 0.02 * i as f32, 0.2 + 0.03 * i as f32];
-            if i % 3 == 0 {
-                lights.push(point_light([x, y, z], watts, color));
-            } else {
-                let angle = if i % 2 != 0 { 40.0 } else { 25.0 };
-                let mut light = spot_light([x, y, z], [0.0, 0.0, 0.0], angle, 0.0, watts);
-                light.color = color;
-                lights.push(light);
-            }
-        }
-        let tree = LightTree::build(&lights);
-        let expected_nodes: [(&str, usize, usize, u32); 35] = [
-            ("I", 1, 34, 0),
-            ("I", 2, 13, 0),
-            ("I", 3, 6, 0),
-            ("I", 4, 5, 0),
-            ("L", 0, 2, 0),
-            ("L", 2, 1, 8),
-            ("I", 7, 10, 4),
-            ("I", 8, 9, 4),
-            ("L", 3, 1, 4),
-            ("L", 4, 1, 20),
-            ("I", 11, 12, 12),
-            ("L", 5, 1, 12),
-            ("L", 6, 1, 28),
-            ("I", 14, 19, 2),
-            ("I", 15, 18, 2),
-            ("I", 16, 17, 2),
-            ("L", 7, 1, 2),
-            ("L", 8, 1, 18),
-            ("L", 9, 1, 10),
-            ("I", 20, 29, 6),
-            ("I", 21, 26, 6),
-            ("I", 22, 25, 6),
-            ("I", 23, 24, 6),
-            ("L", 10, 1, 6),
-            ("L", 11, 1, 70),
-            ("L", 12, 1, 38),
-            ("I", 27, 28, 22),
-            ("L", 13, 1, 22),
-            ("L", 14, 1, 54),
-            ("I", 30, 31, 14),
-            ("L", 15, 1, 14),
-            ("I", 32, 33, 30),
-            ("L", 16, 1, 30),
-            ("L", 17, 1, 62),
-            ("D", 18, 0, 1),
-        ];
-        assert_eq!(tree.nodes.len(), expected_nodes.len());
-        for (index, (node, expected)) in tree.nodes.iter().zip(expected_nodes).enumerate() {
-            let (tag, a, b) = match node.kind {
-                TreeNodeKind::Inner { left, right } => ("I", left, right),
-                TreeNodeKind::Leaf { first, count } => ("L", first, count),
-                TreeNodeKind::Distant { first, count } => ("D", first, count),
-            };
-            assert_eq!((tag, a, b, node.bit_trail), expected, "node {index}");
-        }
-        let order: Vec<usize> = tree.emitters.iter().map(|e| e.light_index).collect();
-        assert_eq!(
-            order,
-            vec![0, 1, 16, 10, 2, 14, 8, 3, 12, 5, 17, 11, 4, 15, 9, 6, 7, 13]
-        );
-    }
-
-    /// A 42-emitter mixed point/spot rig, like the clean room's light set,
-    /// selects every light with the density the tree reports for it.
-    #[test]
-    fn the_selection_pdf_matches_the_sampled_distribution_on_a_large_rig() {
-        let mut lights = Vec::with_capacity(42);
-        for index in 0..42_usize {
-            let angle = index as f32 * 2.0 * PI / 42.0;
-            let radius = 2.0 + 0.25 * (index % 5) as f32;
-            let height = 0.5 + 0.35 * (index % 4) as f32;
-            let position = [radius * angle.cos(), height, radius * angle.sin()];
-            let color = [
-                1.0,
-                0.6 + 0.02 * (index % 7) as f32,
-                0.3 + 0.03 * (index % 5) as f32,
-            ];
-            let watts = 50.0 + ((index * 37) % 400) as f32;
-            let mut light = if index % 3 == 0 {
-                point_light(position, watts, color)
-            } else {
-                let target = [0.3 * angle.sin(), 0.0, -0.3 * angle.cos()];
-                spot_light(
-                    position,
-                    target,
-                    35.0 + (index % 3) as f32 * 15.0,
-                    0.2 + 0.1 * (index % 4) as f32,
-                    watts,
-                )
-            };
-            light.color = color;
-            lights.push(light);
-        }
-        let tree = LightTree::build(&lights);
-        assert_eq!(tree.emitters.len(), 42);
-        for (point, normal) in [
-            ([0.0_f32, 0.0, 0.0], [0.0_f32, 1.0, 0.0]),
-            ([1.2, 0.1, -0.7], [0.2, 0.9, 0.3]),
-            ([-0.8, 0.0, 1.1], [-0.4, 0.7, -0.5]),
-        ] {
-            let normal = normalize_or(normal, [0.0, 1.0, 0.0]);
-            let pdfs: Vec<f32> = (0..42)
-                .map(|index| tree.pdf_for_light(&lights, point, normal, false, index))
-                .collect();
-            let total: f32 = pdfs.iter().sum();
-            // Unreachable selections return no emitter, so the reachable
-            // densities may sum below one; that wasted mass is unbiased.
-            assert!(
-                total <= 1.0 + 1e-4,
-                "the reachable selection PDFs sum to {total}"
-            );
-            let samples = 200_000_u32;
-            let mut counts = [0_u32; 42];
-            let mut rng = Random::new(0x5EED);
-            for _ in 0..samples {
-                if let Some(selected) = tree.sample(&lights, point, normal, false, rng.uniform()) {
-                    let index = selected.light_index;
-                    let expected = tree.pdf_for_light(&lights, point, normal, false, index);
-                    assert!(
-                        (selected.pdf_selection - expected).abs() <= 1e-4 * expected.max(1e-6),
-                        "light {index}: sampled density {} against PDF {expected}",
-                        selected.pdf_selection
-                    );
-                    counts[index] += 1;
-                }
-            }
-            for (index, &pdf) in pdfs.iter().enumerate() {
-                let empirical = counts[index] as f32 / samples as f32;
-                let tolerance = 4.0 * (pdf * (1.0 - pdf) / samples as f32).sqrt() + 1.0e-3;
-                assert!(
-                    (empirical - pdf).abs() <= tolerance,
-                    "light {index}: empirical {empirical} against PDF {pdf}"
-                );
-            }
-        }
-    }
-
-    impl LightTree {
-        fn sample_light_frequency(
-            &self,
-            lights: &[LightRecord],
-            point: [f32; 3],
-            normal: [f32; 3],
-            light_index: usize,
-            samples: u32,
-        ) -> f32 {
-            let mut rng = Random::new(0x1234_5678);
-            let mut count = 0_u32;
-            for _ in 0..samples {
-                if let Some(selected) = self.sample(lights, point, normal, false, rng.uniform())
-                    && selected.light_index == light_index
-                {
-                    count += 1;
-                }
-            }
-            count as f32 / samples as f32
-        }
-    }
-}
+mod tests;

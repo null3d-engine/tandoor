@@ -2,9 +2,13 @@
 name = "tandoor-core"
 version.workspace = true
 edition.workspace = true
+description = "Scene loading, bake descriptions, rasterising, EXR writing and manifests for the tandoor light-map baker."
+readme = "../../README.md"
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+keywords = ["lightmap", "baker", "gltf", "raytracing", "exr"]
+categories = ["rendering", "graphics"]
 
 [dependencies]
 bytemuck.workspace = true

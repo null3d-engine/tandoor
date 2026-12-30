@@ -15,12 +15,39 @@ only executes a line does not count.
 
 | Check | Command | When |
 | --- | --- | --- |
-| Unit and integration tests | `cargo test --workspace` | Every push and pull request |
+| Unit and integration tests | `cargo test --workspace` | Every push and pull request, on Ubuntu |
 | Format and lints | `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` | Every push and pull request |
 | GPU tests with an adapter required | `TANDOOR_GPU_REQUIRED=1 cargo test --workspace` | Every push and pull request, on macOS |
 | GPU tests with ray queries required | `TANDOOR_GPU_REQUIRED=1 TANDOOR_RAY_QUERY_REQUIRED=1 cargo test --workspace` | Every push and pull request, on Ubuntu with lavapipe |
 | Coverage floors | `cargo llvm-cov ...` then `scripts/check_coverage.py` | Every push and pull request |
 | Mutation score | `cargo mutants --package tandoor-core` | Monday at 03:17 UTC, or manually |
+
+## The time limit of a CI job
+
+No CI job may run for more than 20 minutes. Every job sets `timeout-minutes` to
+20 or less, and the Docs job runs `scripts/check_ci.py`, which fails when a job
+has no limit or a higher one.
+
+The GPU, ray-query, coverage and mutation runs need more time than that, so CI
+splits each of them into parts that run side by side:
+
+| Run | Parts | How the parts share the work |
+| --- | --- | --- |
+| GPU tests, coverage | 4 each | `cargo nextest run --partition slice:N/4`. N runs from 1 to 4, and each part takes every fourth test. |
+| Ray-query tests | 8 | The same, with `slice:N/8`. Every eighth test goes to one part. |
+| Mutation | 104 | `cargo mutants --shard N/104 --sharding round-robin`, where N runs from 0 to 103. Each part takes every 104th mutant. |
+
+The parts of one run cover every test or mutant once. When a part comes near the
+limit, add a number to the `part` list of its job; the mutation workflow also
+states the number of parts in its last step. Do not raise the limit, and do not
+drop a test to stay below it.
+
+A runner can be half as fast as the next one, so a single long test can bring a
+part near the limit. `.config/nextest.toml` names the slowest tests, and they
+start first. Add a test there when it needs 90 seconds or more in the ray-query
+job, and cut it in two when it needs more than about five minutes.
+`scripts/check_ci.py` fails when an exact name there, `test(=name)`, has no test
+in its test program.
 
 ## Coverage
 
@@ -30,6 +57,10 @@ of skipping the GPU path. The job runs on macOS because Mesa's lavapipe device o
 Ubuntu segfaulted (signal 11) under instrumentation at the first device test. The
 Metal software path instruments cleanly, so the numbers come from a real adapter
 running the software trace path.
+
+Four parts measure the tests and keep their raw profiles. The coverage job then
+builds the same programs, joins the profiles and checks the floors. It needs all
+four parts, because a missing one would show tested lines as untested.
 
 These are the floors:
 
@@ -106,8 +137,8 @@ tested without a graphics card. It tests one driver; it does not measure speed.
 The skip functions in `tandoor_gpu` own these rules, and
 `tandoor_gpu::open_ray_query_device` opens the device for the hardware half of a
 test or skips that half. Each skip writes a line that starts with `skipping` and
-names the test. The line goes past the test harness's capture, so it is in the CI
-log of a passing run.
+names the test. The line goes past the test harness's capture, and CI prints the
+output of passing tests too, so it is in the CI log of a passing run.
 
 On Ubuntu 24.04, run the same tests with:
 
@@ -147,10 +178,21 @@ its floor. It prints the table either way.
 The mutation run changes one operator, constant or return value at a time and
 asks whether the tests notice. A mutant that survives marks a test gap.
 
-`.cargo/mutants.toml` scopes the run to `crates/core/src`. The glTF loader and
+`.cargo/mutants.toml` scopes the run to `crates/core/src` and its folders. The glTF loader and
 the file hasher are excluded: their mutants are slow, need a fixture on every
 build, and mostly exercise `gltf-rs` and the filesystem rather than tandoor's
-own logic. The fixture tests still cover them.
+own logic. The fixture tests still cover them. The closure tables are excluded
+because they hold copied numbers and no logic. A mutant there only flips the sign
+of one value, and one test pins every value of all twelve tables by its digest.
+
+The run uses the `mutants` build profile of the workspace, which optimises the
+tests lightly. It cuts the time of one test run by about five. The workflow also
+turns incremental builds on, because the CI toolchain step turns them off and one
+tree builds again for each mutant. It also limits the address space of each
+process to 6 GiB: a mutant can allocate without end, and without the limit it
+stops the whole runner. Set the same limit before a local run on Linux with
+`ulimit -v 6291456`. A compiler that meets the limit makes its mutant unviable,
+so look for the cause when the number of unviable mutants rises.
 
 The run tests the core package only. A facade bake takes seconds and adds
 nothing to the verdict on a core mutant.
@@ -163,8 +205,10 @@ score = caught / (total mutants - unviable mutants)
 
 An unviable mutant does not build, so it says nothing about the tests and leaves
 the denominator. A timed-out mutant stays in the denominator and is not a catch.
-The workflow fails when the score is below 90 and prints each survivor with its
-file, line and the change it makes. Do not lower the floor without a recorded
+The last job of the workflow joins the outcomes of all parts into one score. It
+fails when the score is below 90, when a part is missing or when a part did not
+reach its end, and it prints each survivor with its file, line and the change it
+makes. Do not lower the floor without a recorded
 reason in this guide.
 
 The checker also fails on an empty report, a report with no viable mutants, and
@@ -181,86 +225,68 @@ Run it locally:
 ```sh
 cargo install cargo-mutants --locked
 cargo mutants --package tandoor-core --no-times --jobs 4
-python3 scripts/check_mutation.py mutants.out/outcomes.json 90
+python3 scripts/check_mutation.py mutants.out/outcomes.json
 ```
 
 A quick check of one file:
 
 ```sh
-cargo mutants --package tandoor-core --file crates/core/src/exr.rs
+cargo mutants --package tandoor-core --re 'src/exr\.rs'
 ```
+
+The `--file` option of cargo-mutants adds to the files of the configuration, so it
+runs every file.
 
 A survivor usually means one of three things: a missing assertion, an
 equivalent mutation that changes nothing observable, or code that no test can
 reach. Kill the first with a test. Mark the second and third in the configuration
 or in this guide, with the reason.
 
-### First run
+### Mutants that cannot change a result
 
-The first pass ran before the validation and hierarchy tests below were added,
-and stopped after 474 mutants when `raster.rs` changed under a concurrent edit.
-It caught 363 of 464 viable mutants (78.2%). The 100 survivors were 87 in the
-hierarchy, 10 in the description checks and 3 in the area basis. The description
-boundaries now have tests. The split-axis, barycentric and shared-edge tests pin
-the hierarchy; the width-axis tests pin the sides of an area light.
+`.cargo/mutants.toml` leaves out the mutants that no test can catch, because the
+changed code gives the same result. Each pattern names the change and its
+function, and has the reason above it. Three rules hold for a new pattern:
 
-The leaf flag and the first index share no bit, so an OR/XOR change gives the
-same word. Two triangles at exactly the same distance are both the nearest, so
-the equal-distance tie is not a property. Those two remain as reported
-survivors.
+- the reason is a proof, not a guess, and it holds for every valid input;
+- `cargo mutants --list` with and without the pattern shows that it leaves out
+  only the mutants that the reason covers;
+- a change that can move a ray hit or a radiance value is never left out.
 
-`.cargo/mutants.toml` has eight exclusion patterns covering 28 gated-equivalent
-mutations. None changes a ray hit. Each entry names the mutation text and the
-function, and carries a one-line reason:
+A mutant stays in the score as a survivor when its pattern would also match one
+that matters, or when it can change the last bit of a value.
 
-| Excluded mutation | Why it cannot change a hit |
-| --- | --- |
-| `+`/`/` changes in `centroid` | The centroid only orders the median split. The alternate values still give a valid median tree and the same hits. |
-| `-` changes in `longest_axis` | The extent scale changes the chosen axis only through balance; the split-axis test pins the documented axis. |
-| `>` to `>=` in `longest_axis` | An equal-extent tie; either axis is a valid split. |
-| `>` to `>=` in `intersect_triangle` | An equal-direction-extent tie; both shear axes give the same barycentrics. |
-| `<` to `<=` in `front_face` | A valid hit needs a non-zero determinant, so the face dot is never exactly zero. |
-| `|` to `&&` and `>` to `==` in `box_hit` | A parallel slab that accepts a ray outside the box is a conservative false positive; the triangle test still rejects the hit. |
+### Known survivors
 
-Excluding a mutation that changes a ray hit is not allowed. The sign
-normalisation and determinant boundaries in `intersect_triangle` stay as
-reported survivors rather than line-specific exclusions, which would go stale
-when the file moves.
+The last job of the workflow prints the score and every survivor. These kinds
+stay in the score, because a pattern for them would also leave out mutants that
+matter:
 
-The current measured evidence is a targeted run, not the full core:
-
-```sh
-cargo mutants --package tandoor-core --no-times --jobs 6 \
-  --re 'in (centroid|centroid_bounds|longest_axis|intersect_triangle|box_hit|front_face|cross|dot|area_axes)' \
-  --output target/mutants-targeted7
-python3 scripts/check_mutation.py target/mutants-targeted7/mutants.out/outcomes.json 90
-```
-
-The outcome file has 202 mutants, 194 caught, 8 missed, 0 timed out and 0
-unviable: 96.0% over 202 viable mutants, above the 90 floor. The 8 survivors:
-
-| file:line | change | class |
+| Where | Change | Why no test catches it |
 | --- | --- | --- |
-| `bvh.rs:264:23` | `<` to `==`, `<` to `<=` | slab-epsilon boundary |
-| `bvh.rs:264:65` | `>` to `>=` | slab-epsilon boundary |
-| `bvh.rs:299:22` | `<` to `==`, `<` to `>`, `<` to `<=` | sign normalisation |
-| `bvh.rs:328:49` | `<` to `<=` | determinant zero boundary |
-| `light.rs:536:21` | `-` to `+` in `cross` | the axis helper leaves that term unchanged |
+| `intersect_triangle` | The sign tests of the direction and of the determinant, and the zero test | The first sign only turns the winding, which the second undoes. A zero returned before. |
+| `light_tree_importance`, `differential_dudv`, `closest_barycentric`, `uv_point_segment_distance` | `<` to `<=` and similar | Both branches give the same value at the limit, or the limit cannot occur. |
+| `should_split` | The last `<` to `<=` | The least cost is only set below the cost of the whole run. |
+| `flat_scene`, `later_charts_near`, `widen_dd_scaled`, `nearest` | A limit | The equal case cannot occur, or an earlier line takes it. |
+| `light_contribution` | `\|\|` to `&&` in the first check | A later check drops the same lamp, so the light is zero either way. |
+| `clip_half_plane` | `*` to `/` with the sign | The sign is 1 or -1. |
+| `area_width_axis` | The sign of the fallback normal | A normal and its opposite have the same plane. |
+| `cluster_select_emitter` | The sign of a marker | The first lamp with a weight is always taken. |
+| The mip level functions | The sign of the bias beside `-1e30` | The bias is lost in the rounding. |
+| `fresnel_iridescence_channel_dielectric`, `thin_glass_fresnel` | The sign of a cosine, and `*` to `/` with a phase factor | The Fresnel terms use the square or the size of the cosine. The factor is 1 or -1. |
+| `fresnel_iridescence_channel_dielectric`, `fresnel_iridescence_channel_conductor` | `<` to `<=` at a film of 1 nm | The blend has a weight of one there, so only rounding can differ. |
+| `random_walk_coefficients`, `sheen_setup`, `sample_uniform_disk` | `<` to `<=` and similar | The branch gives the same value at the limit, or a later test drops the lobe. |
+| `MicrofacetBsdf::eval`, `MicrofacetBsdf::sample` | The limits of the index and of a cosine, the sign of a half vector, and `*` to `/` in a sign test | The value is zero at a cosine of zero, no float32 index meets the other limit, or the terms use the size and the sign alone. |
+| `oren_nayar_intensity`, `ggx_sample_vndf`, `dipole_alpha_prime` | A limit, or the sign of the smallest float | Only an exact coincidence of rounding meets it. |
+| `safe_normalize_fallback`, `make_orthonormals_tangent`, `ensure_valid_specular_reflection`, `valid_reflection_normal` | A limit, or an early return | A computed length does not meet the limit, and the code below returns the same normal. |
+| `ggx_glass_energy` | `1.0 / ior` to `1.0 * ior` | The table coordinate is the same for an index and its inverse. |
+| `PrincipledClosure::evaluate_at_wavelength` | `>` to `>=` at the film limit | The index of the film is read only above the limit. |
+| `sample_anisotropic_chain`, `primary_footprint_weights` | The order of a sum, a last factor, one more unused random number | Only the last bit can change. |
+| `libcxx_nth_element`, `part_ties`, `chart_labels`, `uv_islands`, `intersect_excluding` | A step of a loop | The loop never ends, so the mutant times out. |
 
-The face-sign test hits three triangles from the front and from behind and
-checks all three cross components. A re-run of the `*` to `+` cross mutants
-caught all 13, including the two that survived the previous measurement.
+A survivor of another kind is a test gap.
 
-The full-core score cannot be measured cleanly on this shared, loaded machine.
-The targeted set above is the measured evidence. The full set is about 1370
-mutants; the 28 gated equivalents and the boundary survivors leave the expected
-full score well above 90, and the weekly full run prints the gated
-caught-over-viable figure.
-
-A re-run of the description checks caught all 47 viable mutants it reached, with
-no survivors. The four boundary survivors at `bake.rs:301` and `:311` are gone
-because the page and sampled-size limits now have tests at 4096 and above. The
-full-core score still waits for a quiet machine; the weekly job produces it.
+### Timeouts and a loaded machine
 
 The timed-out and unviable builds are reported separately. A timed-out mutant
 stays in the denominator and is not a catch, so a hanging traversal lowers the
