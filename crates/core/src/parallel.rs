@@ -157,4 +157,30 @@ mod tests {
             assert_eq!(total.load(Ordering::Relaxed), 101);
         }
     }
+
+    #[test]
+    fn a_wide_machine_gets_more_than_one_worker() {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(worker_count() > 1, threads > 1);
+    }
+
+    /// Every worker makes one state. One worker alone is the caller's thread.
+    #[test]
+    fn each_worker_makes_one_state_on_its_own_thread() {
+        let caller = std::thread::current().id();
+        for workers in [1, 4] {
+            let made = Mutex::new(Vec::new());
+            let init = || {
+                made.lock()
+                    .expect("the list")
+                    .push(std::thread::current().id())
+            };
+            for_each_chunk_mut(&mut [0; 8], 2, workers, init, |_, _, _| {});
+            for_each_index(8, workers, init, |_, _| {});
+            let made = made.into_inner().expect("the list");
+            assert_eq!(made.len(), 2 * workers);
+            let on_caller = made.iter().filter(|thread| **thread == caller).count();
+            assert_eq!(on_caller, if workers == 1 { 2 } else { 0 });
+        }
+    }
 }

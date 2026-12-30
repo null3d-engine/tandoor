@@ -128,4 +128,17 @@ mod tests {
         assert_eq!(list(&names), "0, 1, 2, 3, 4, 5, 6, 7 and 2 more");
         assert_eq!(list(&names[..8]), "0, 1, 2, 3, 4, 5, 6, 7");
     }
+
+    #[test]
+    fn a_name_may_differ_by_a_third_of_its_letters() {
+        assert_eq!(nearest("ceilng", ["ceilings"]), Some("ceilings"));
+        assert_eq!(nearest("ceilng", ["ceilingss"]), None);
+    }
+
+    #[test]
+    fn the_closer_candidate_wins_in_any_order() {
+        for candidates in [["ceiling", "ceilings"], ["ceilings", "ceiling"]] {
+            assert_eq!(nearest("ceilng", candidates), Some("ceiling"));
+        }
+    }
 }

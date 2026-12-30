@@ -289,3 +289,140 @@ fn check_range(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use gltf::Document;
+    use gltf::json::Root;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// A glTF's JSON with the given members, before any check of its own.
+    fn root(mut members: Value) -> Root {
+        members["asset"] = json!({ "version": "2.0" });
+        serde_json::from_value(members).expect("the glTF's JSON")
+    }
+
+    #[test]
+    fn positions_past_the_last_accessor_name_their_node() {
+        let scene = |accessor: usize| {
+            root(json!({
+                "accessors": [
+                    { "componentType": 5126, "count": 3, "type": "VEC3" },
+                    { "componentType": 5126, "count": 3, "type": "VEC3" },
+                ],
+                "meshes": [
+                    { "primitives": [{ "attributes": { "POSITION": 0 } }] },
+                    { "primitives": [
+                        { "attributes": { "POSITION": 1 } },
+                        { "attributes": { "POSITION": accessor } },
+                    ]},
+                ],
+                "nodes": [{ "name": "wall", "mesh": 0 }, { "name": "door", "mesh": 1 }],
+            }))
+        };
+        check_positions(&scene(1)).expect("the last accessor");
+        let error = check_positions(&scene(2)).expect_err("one past the last accessor");
+        let SceneError::MeshData {
+            node,
+            mesh,
+            primitive,
+            fault,
+        } = error
+        else {
+            panic!("{error}");
+        };
+        assert_eq!(
+            (node.as_str(), mesh.as_str(), primitive),
+            ("door", "mesh-1", 1)
+        );
+        assert_eq!(fault, "there is no accessor 2 for POSITION");
+    }
+
+    /// The check's fault for nodes with these children, or none.
+    fn hierarchy_fault(children: &[&[usize]]) -> Option<String> {
+        let nodes: Vec<Value> = children
+            .iter()
+            .map(|children| match children {
+                [] => json!({}),
+                _ => json!({ "children": children }),
+            })
+            .collect();
+        let document = Document::from_json_without_validation(root(json!({ "nodes": nodes })));
+        check_hierarchy(&document).err().map(|error| match error {
+            SceneError::Hierarchy { fault, .. } => fault,
+            other => panic!("{other}"),
+        })
+    }
+
+    #[test]
+    fn a_hierarchy_is_a_set_of_trees() {
+        assert_eq!(hierarchy_fault(&[&[1, 2], &[], &[3], &[], &[]]), None);
+        assert_eq!(
+            hierarchy_fault(&[&[], &[0], &[1]]),
+            None,
+            "a parent after its child"
+        );
+        let shared = hierarchy_fault(&[&[2], &[2], &[]]);
+        assert_eq!(
+            shared.as_deref(),
+            Some("node-2 is a child of both node-0 and node-1")
+        );
+        for ring in [&[&[0_usize][..]][..], &[&[], &[2], &[3], &[1]]] {
+            let fault = hierarchy_fault(ring).expect("a node inside itself");
+            assert!(fault.ends_with("is its own ancestor"), "{fault}");
+        }
+    }
+
+    /// The fault of a mesh of three vertices with one more attribute, whose
+    /// accessor reads a buffer of 48 zero bytes.
+    fn mesh_fault(attribute: &str, accessor: Value) -> Option<String> {
+        let mut attributes = json!({ "POSITION": 0 });
+        attributes[attribute] = json!(1);
+        let document = Document::from_json_without_validation(root(json!({
+            "buffers": [{ "byteLength": 48 }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 48 }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                accessor,
+            ],
+            "meshes": [{ "primitives": [{ "attributes": attributes }] }],
+        })));
+        let mesh = document.meshes().next().expect("the mesh");
+        check_mesh("wall", &mesh, &[buffer::Data(vec![0; 48])])
+            .err()
+            .map(|error| match error {
+                SceneError::MeshData { fault, .. } => fault,
+                other => panic!("{other}"),
+            })
+    }
+
+    #[test]
+    fn a_vertex_colour_has_three_or_four_channels() {
+        let colour = |kind: &str| {
+            mesh_fault(
+                "COLOR_0",
+                json!({ "bufferView": 0, "componentType": 5126, "count": 3, "type": kind }),
+            )
+        };
+        assert_eq!(colour("VEC3"), None);
+        assert_eq!(colour("VEC4"), None);
+        assert_eq!(
+            colour("VEC2").as_deref(),
+            Some("COLOR_0 holds Vec2 F32 values, which glTF does not allow there")
+        );
+    }
+
+    #[test]
+    fn a_list_without_a_buffer_view_holds_zeros() {
+        let list = |count: usize| {
+            mesh_fault(
+                "NORMAL",
+                json!({ "componentType": 5126, "count": count, "type": "VEC3" }),
+            )
+        };
+        assert_eq!(list(3), None, "the values are zero");
+        assert_eq!(list(0).as_deref(), Some("NORMAL is empty"));
+    }
+}

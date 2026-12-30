@@ -89,4 +89,23 @@ mod tests {
         let result = write_radiance("/tmp/tandoor-never-written.exr", 2, 2, &[[0.0; 4]; 3]);
         assert!(matches!(result, Err(ExrError::Size { .. })));
     }
+
+    #[test]
+    fn a_direction_map_keeps_its_signed_vectors() {
+        let path =
+            std::env::temp_dir().join(format!("tandoor-direction-{}.exr", std::process::id()));
+        let data = [[0.6, -0.8, 0.0, 1.0], [0.0, 0.28, -0.96, 1.0]];
+        write_direction(&path, 2, 1, &data).expect("write the direction");
+        let image = ::exr::prelude::read_first_rgba_layer_from_file(
+            &path,
+            |size, _| vec![[0.0_f32; 3]; size.area()],
+            |pixels, place, (x, y, z, _): (f32, f32, f32, f32)| pixels[place.x()] = [x, y, z],
+        )
+        .expect("read the direction");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            image.layer_data.channel_data.pixels,
+            [[0.6, -0.8, 0.0], [0.0, 0.28, -0.96]]
+        );
+    }
 }

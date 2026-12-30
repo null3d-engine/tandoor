@@ -668,4 +668,22 @@ mod tests {
         assert!(!target_footprint_fails(35_199, 678));
         assert!(!target_footprint_fails(17_587, 279));
     }
+
+    /// Each count has its own decimal digit, so the total shows every band once.
+    #[test]
+    fn the_distance_bands_keep_their_order_and_sum_to_the_total() {
+        let buckets = FootprintDistanceBuckets::from_counts([1, 20, 300, 4_000, 50_000, 600_000]);
+        assert_eq!(
+            buckets,
+            FootprintDistanceBuckets {
+                under_one: 1,
+                under_two: 20,
+                under_three: 300,
+                under_eight: 4_000,
+                under_sixteen: 50_000,
+                sixteen_or_more: 600_000,
+            }
+        );
+        assert_eq!(buckets.total(), 654_321);
+    }
 }

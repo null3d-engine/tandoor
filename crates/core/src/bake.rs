@@ -1961,4 +1961,212 @@ mod tests {
         assert!(!TextureFilter::Level0EncodedBilinear.uses_mips());
         assert!(!TextureFilter::Nearest.uses_mips());
     }
+
+    #[test]
+    fn a_page_counts_the_lights_it_selects() {
+        let value = two_group_bake();
+        let selection = value.lights_for_page(&value.pages[0]).expect("selection");
+        assert_eq!(selection.len(), 3);
+        assert!(!selection.is_empty());
+    }
+
+    #[test]
+    fn a_margin_map_that_is_no_map_says_what_it_should_be() {
+        let error = serde_json::from_str::<Page>(
+            r#"{"name":"room","width":8,"height":8,"chartMarginTexels":7.5}"#,
+        )
+        .expect_err("a number in place of the map");
+        assert!(
+            error
+                .to_string()
+                .contains("expected a map from sampled page size to a margin in texels"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn emission_needs_an_emissive_surface_and_a_diffuse_bounce() {
+        let folder =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/analytic");
+        let mut value =
+            BakeDescription::load(folder.join("analytic.bake.json")).expect("the description");
+        let mut scene =
+            Scene::load(folder.join("analytic.gltf"), &value.pages[0]).expect("the scene");
+        for (emissive, bounces, expected) in [
+            ([0.0; 3], 1, false),
+            ([0.0, 0.2, 0.0], 0, false),
+            ([0.0, 0.2, 0.0], 1, true),
+            ([0.0, 0.2, 0.0], 8, true),
+        ] {
+            scene.materials[0].emissive = emissive;
+            scene.materials[0].emission_strength = 1.0;
+            value.settings.diffuse_bounces = bounces;
+            assert_eq!(
+                value.emission_lights(&scene),
+                expected,
+                "{emissive:?} with {bounces} bounce(s)"
+            );
+        }
+    }
+
+    /// A 32-bit counter holds 17 hits for each of 252,645,135 path segments and
+    /// no more: 17 * 252,645,135 is 2³² - 1.
+    #[test]
+    fn a_footprint_counter_may_be_filled_to_its_last_hit() {
+        let mut value = minimal();
+        value.settings.diffuse_bounces = 2;
+        value.settings.samples = 252_645_135 / 3;
+        value.validate().expect("the counter's largest value");
+        value.settings.samples += 1;
+        let error = value.validate().expect_err("one sample more");
+        assert!(error.to_string().contains("at most 252645135"), "{error}");
+    }
+
+    /// Two thousandths is the least sine between the width and the direction.
+    /// A width of `sine` to one has that sine once it has unit length.
+    #[test]
+    fn a_width_direction_may_lean_up_to_the_stated_angle() {
+        let mut lamp = minimal().lights.remove(0);
+        lamp.kind = LightKind::Area;
+        lamp.direction = Some([0.0, -1.0, 0.0]);
+        let limit = 2.000_004e-3_f32;
+        for (sine, refused) in [(limit.next_down(), true), (limit, false)] {
+            lamp.width_direction = Some([sine, 1.0, 0.0]);
+            assert_eq!(lamp.width_direction_problem().is_some(), refused, "{sine}");
+        }
+        assert_eq!(normalize_or([limit, 1.0, 0.0], [0.0; 3])[0], MIN_WIDTH_SINE);
+    }
+
+    /// The problems that one edit of an empty override gives.
+    fn override_problems(edit: impl FnOnce(&mut MaterialOverride)) -> Vec<String> {
+        let mut material = MaterialOverride::default();
+        edit(&mut material);
+        let mut problems = Vec::new();
+        material.validate("oak", &mut problems);
+        problems
+    }
+
+    /// Every number of an override takes both ends of its range and nothing
+    /// past them. A range that ends at the largest float refuses infinity.
+    #[test]
+    fn an_override_number_stays_in_its_range() {
+        type Field = fn(&mut MaterialOverride) -> &mut Option<f32>;
+        let share = (0.0, 1.0);
+        let positive = (0.0_f32.next_up(), f32::MAX);
+        let fields: [(&str, Field, (f32, f32)); 23] = [
+            ("baseColorAlpha", |value| &mut value.base_color_alpha, share),
+            ("metallic", |value| &mut value.metallic, share),
+            ("roughness", |value| &mut value.roughness, share),
+            ("ior", |value| &mut value.ior, (1e-5, f32::MAX)),
+            (
+                "specularFactor",
+                |value| &mut value.specular_factor,
+                (0.0, 2.0),
+            ),
+            (
+                "emissionStrength",
+                |value| &mut value.emission_strength,
+                (0.0, f32::MAX),
+            ),
+            (
+                "diffuseRoughness",
+                |value| &mut value.diffuse_roughness,
+                share,
+            ),
+            ("anisotropic", |value| &mut value.anisotropic, share),
+            (
+                "anisotropicRotation",
+                |value| &mut value.anisotropic_rotation,
+                (f32::MIN, f32::MAX),
+            ),
+            (
+                "transmissionWeight",
+                |value| &mut value.transmission_weight,
+                share,
+            ),
+            (
+                "transmissionDispersionScale",
+                |value| &mut value.transmission_dispersion_scale,
+                share,
+            ),
+            (
+                "transmissionDispersionAbbeNumber",
+                |value| &mut value.transmission_dispersion_abbe,
+                (0.0, f32::MAX),
+            ),
+            (
+                "subsurfaceWeight",
+                |value| &mut value.subsurface_weight,
+                share,
+            ),
+            (
+                "subsurfaceScale",
+                |value| &mut value.subsurface_scale,
+                (0.0, f32::MAX),
+            ),
+            (
+                "subsurfaceAnisotropy",
+                |value| &mut value.subsurface_anisotropy,
+                share,
+            ),
+            (
+                "subsurfaceIor",
+                |value| &mut value.subsurface_ior,
+                (1.01, 3.8),
+            ),
+            ("coatWeight", |value| &mut value.coat_weight, share),
+            ("coatRoughness", |value| &mut value.coat_roughness, share),
+            ("coatIor", |value| &mut value.coat_ior, (1.0, f32::MAX)),
+            ("sheenWeight", |value| &mut value.sheen_weight, share),
+            ("sheenRoughness", |value| &mut value.sheen_roughness, share),
+            (
+                "thinFilmThickness",
+                |value| &mut value.thin_film_thickness,
+                (0.0, f32::MAX),
+            ),
+            ("thinFilmIor", |value| &mut value.thin_film_ior, positive),
+        ];
+        for (name, field, (low, high)) in fields {
+            let problems = |number| override_problems(|value| *field(value) = Some(number));
+            for number in [low, high] {
+                assert_eq!(problems(number), [""; 0], "{name} {number}");
+            }
+            for number in [low.next_down(), high.next_up(), f32::NAN] {
+                let found = problems(number);
+                assert_eq!(found.len(), 1, "{name} {number}");
+                assert!(
+                    found[0].starts_with(&format!("material oak {name} must be finite")),
+                    "{found:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_override_colour_is_finite_and_not_negative() {
+        type Field = fn(&mut MaterialOverride) -> &mut Option<[f32; 3]>;
+        let fields: [(&str, Field); 6] = [
+            ("baseColor", |value| &mut value.base_color),
+            ("specularTint", |value| &mut value.specular_tint),
+            ("emissive", |value| &mut value.emissive),
+            ("coatTint", |value| &mut value.coat_tint),
+            ("sheenTint", |value| &mut value.sheen_tint),
+            ("subsurfaceRadius", |value| &mut value.subsurface_radius),
+        ];
+        for (name, field) in fields {
+            let problems =
+                |channel| override_problems(|value| *field(value) = Some([0.5, channel, 2.0]));
+            for channel in [0.0, f32::MAX] {
+                assert_eq!(problems(channel), [""; 0], "{name} {channel}");
+            }
+            for channel in [0.0_f32.next_down(), f32::INFINITY, f32::NAN] {
+                assert_eq!(
+                    problems(channel),
+                    [format!(
+                        "material oak {name} must be finite and non-negative"
+                    )],
+                );
+            }
+        }
+    }
 }
