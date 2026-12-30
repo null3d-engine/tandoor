@@ -922,6 +922,10 @@ fn same_island_sub_texel_triangles_do_not_fail_the_overlap_audit() {
         "{:?}",
         audit_faults(&audit, &scene, &raster)
     );
+    // One island's own rounding is accepted without a record. Only the parts
+    // of different islands are counted as shares.
+    assert!(!raster.overlaps.is_empty());
+    assert!(audit.sizes[0].sub_texel_shares.is_none());
 }
 
 #[test]
