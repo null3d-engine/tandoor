@@ -707,6 +707,21 @@ fn a_point_on_the_sphere_samples_from_the_inside() {
     );
 }
 
+/// The square root rounds the distance of a point just above a unit sphere to
+/// the radius. A ray straight at the centre then has no length, and a sample
+/// at no distance is not a sample.
+#[test]
+fn a_point_that_rounds_onto_the_sphere_has_no_ray_to_it() {
+    let light = LightRecord {
+        position: [0.0; 3],
+        ..sphere_lamp(LightKind::Point, 1.0)
+    };
+    let point = [1.0, f32::EPSILON.sqrt(), 0.0];
+    let squared = length_squared(point);
+    assert!(squared > 1.0 && squared.sqrt() == 1.0, "{squared}");
+    assert_eq!(light.sample(point, AXIS, 0.0, 0.2, false), None);
+}
+
 /// The two panel corners are worked by hand: with the lamp facing down, its
 /// width runs along x and its height along z.
 #[test]

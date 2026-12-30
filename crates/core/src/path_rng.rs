@@ -922,6 +922,24 @@ mod tests {
         assert!(weights.iter().all(|weight| *weight > 0.0), "{weights:?}");
     }
 
+    /// The weights at a corner are one for the corner and zero for the others.
+    #[test]
+    fn a_sample_at_a_chart_corner_takes_that_corner() {
+        // Every retry misses this chart, whose corner is the texel's centre.
+        let tiny = [[5.5_f32, 2.5], [5.503, 2.5], [5.5, 2.503]];
+        assert_eq!(footprint(tiny, 7), Some([1.0, 0.0, 0.0]));
+
+        // On a page this wide the first centre lies inside the chart, at a
+        // distance from the corner that is lost beside one.
+        let side = 1 << 30;
+        let centre = 0.5 / side as f32;
+        let chart = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        assert_eq!(
+            primary_footprint_weights(chart, [0, 0], [side, side], 0, 1, 0),
+            Some([1.0, centre, centre])
+        );
+    }
+
     /// Every retry misses a chart this small, so the sample falls back to the
     /// centre. A centre on the chart's edge still counts, up to a weight of
     /// one millionth below zero.
