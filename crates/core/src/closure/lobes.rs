@@ -3,7 +3,7 @@
 
 use super::fresnel::{
     FresnelCoeff, FresnelThinFilm, conductor_fresnel_f82, conductor_nk_from_f0_f82, f0_from_ior,
-    fresnel_dielectric, generalized_schlick_fresnel_rgb,
+    fresnel_dielectric_with_cos_t, generalized_schlick_fresnel_rgb,
 };
 use super::math::{
     Color, M_1_PI, PI, add, average, clamp, cross, dot, length, length_squared, make_orthonormals,
@@ -516,32 +516,30 @@ impl MicrofacetBsdf {
         match self.fresnel {
             FresnelModel::None => {
                 let mut coeff = FresnelCoeff::from_flags(has_reflection, has_transmission);
-                if has_transmission && fresnel_dielectric(cos_theta_i, self.ior) == 1.0 {
+                let (f, cos_t) = fresnel_dielectric_with_cos_t(cos_theta_i, self.ior);
+                if f == 1.0 {
                     coeff.transmittance = [0.0; 3];
                 }
-                (coeff, None)
+                (coeff, if has_transmission { cos_t } else { None })
             }
             FresnelModel::Dielectric { thin_film } => {
-                if thin_film.is_valid() {
-                    let mut f = [0.0_f32; 3];
-                    for (channel, slot) in f.iter_mut().enumerate() {
-                        *slot = super::fresnel::thin_film_dielectric_channel(
+                // A film changes how much light refracts, not where it goes.
+                let (f, cos_t) = fresnel_dielectric_with_cos_t(cos_theta_i, self.ior);
+                let f = if thin_film.is_valid() {
+                    std::array::from_fn(|channel| {
+                        super::fresnel::thin_film_dielectric_channel(
                             channel,
                             1.0,
                             thin_film,
                             self.ior,
                             cos_theta_i,
-                        );
-                    }
-                    let coeff = FresnelCoeff::from_flags(has_reflection, has_transmission).split(f);
-                    (coeff, None)
+                        )
+                    })
                 } else {
-                    let (f, cos_t) =
-                        super::fresnel::fresnel_dielectric_with_cos_t(cos_theta_i, self.ior);
-                    let coeff =
-                        FresnelCoeff::from_flags(has_reflection, has_transmission).split([f; 3]);
-                    (coeff, if has_transmission { cos_t } else { None })
-                }
+                    [f; 3]
+                };
+                let coeff = FresnelCoeff::from_flags(has_reflection, has_transmission).split(f);
+                (coeff, if has_transmission { cos_t } else { None })
             }
             FresnelModel::GeneralizedSchlick {
                 thin_film,
