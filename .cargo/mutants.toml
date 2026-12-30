@@ -58,6 +58,15 @@ exclude_re = [
     # maximum-edge comparison can reject a real hit, and the max-plane test
     # pins that one.
     'replace (\|\| with &&|> with ==) in box_hit',
+    # A folded coordinate of exactly one is its own mirror image: 2 - 1 = 1.
+    'replace > with >= in WrapMode::apply',
+    # The coarser level only repeats the finer one at the end of the chain,
+    # where the clamped level is whole. Its weight is then zero, and a blend
+    # with a zero weight returns the finer sample.
+    'replace \|\| with && in sample_trilinear_chain',
+    # A footprint of exactly zero gives the ratio 0 / 1e-20, which the clamp
+    # raises to the same one that the other branch returns.
+    'replace > with >= in sample_anisotropic_chain',
 ]
 
 # The sign normalisation in the watertight test and its determinant sign differ
