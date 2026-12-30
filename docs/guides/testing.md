@@ -273,6 +273,14 @@ matter:
 | `area_width_axis` | The sign of the fallback normal | A normal and its opposite have the same plane. |
 | `cluster_select_emitter` | The sign of a marker | The first lamp with a weight is always taken. |
 | The mip level functions | The sign of the bias beside `-1e30` | The bias is lost in the rounding. |
+| `fresnel_iridescence_channel_dielectric`, `thin_glass_fresnel` | The sign of a cosine, and `*` to `/` with a phase factor | The Fresnel terms use the square or the size of the cosine. The factor is 1 or -1. |
+| `fresnel_iridescence_channel_dielectric`, `fresnel_iridescence_channel_conductor` | `<` to `<=` at a film of 1 nm | The blend has a weight of one there, so only rounding can differ. |
+| `random_walk_coefficients`, `sheen_setup`, `sample_uniform_disk` | `<` to `<=` and similar | The branch gives the same value at the limit, or a later test drops the lobe. |
+| `MicrofacetBsdf::eval`, `MicrofacetBsdf::sample` | The limits of the index and of a cosine, the sign of a half vector, and `*` to `/` in a sign test | No float32 value meets the limit, or the terms use the size and the sign alone. |
+| `oren_nayar_intensity`, `ggx_sample_vndf`, `dipole_alpha_prime` | A limit, or the sign of the smallest float | Only an exact coincidence of rounding meets it. |
+| `safe_normalize_fallback`, `make_orthonormals_tangent`, `ensure_valid_specular_reflection`, `valid_reflection_normal` | A limit, or an early return | A computed length does not meet the limit, and the code below returns the same normal. |
+| `ggx_glass_energy` | `1.0 / ior` to `1.0 * ior` | The table coordinate is the same for an index and its inverse. |
+| `PrincipledClosure::evaluate_at_wavelength` | `>` to `>=` at the film limit | The index of the film is read only above the limit. |
 | `sample_anisotropic_chain`, `primary_footprint_weights` | The order of a sum, a last factor, one more unused random number | Only the last bit can change. |
 | `libcxx_nth_element`, `part_ties`, `chart_labels`, `uv_islands`, `intersect_excluding` | A step of a loop | The loop never ends, so the mutant times out. |
 

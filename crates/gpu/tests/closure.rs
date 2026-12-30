@@ -104,6 +104,13 @@ fn probe_principled_sample(mode: u32) -> PrincipledSample {
         s.subsurface_weight = 0.8;
         s.subsurface_scale = 2.0;
         s.subsurface_anisotropy = 0.3;
+    } else if mode == 9u {
+        s.base = vec3f(0.9, 0.7, 0.2);
+        s.metallic = 0.7;
+        s.roughness = 0.3;
+        s.specular_tint = vec3f(0.8, 0.9, 1.0);
+        s.thin_film_thickness = 350.0;
+        s.thin_film_ior = 1.4;
     }
     return s;
 }
@@ -402,6 +409,14 @@ fn cpu_material(mode: u32) -> PrincipledMaterial {
             m.subsurface_anisotropy = 0.3;
             m.subsurface_method = SubsurfaceMethod::RandomWalk;
         }
+        9 => {
+            m.base_color = [0.9, 0.7, 0.2];
+            m.metallic = 0.7;
+            m.roughness = 0.3;
+            m.specular_tint = [0.8, 0.9, 1.0];
+            m.thin_film_thickness = 350.0;
+            m.thin_film_ior = 1.4;
+        }
         _ => unreachable!(),
     }
     m
@@ -460,6 +475,7 @@ fn the_general_closure_matches_the_cpu_stack() {
         (6, 1.0, false),
         (7, 1.0, false),
         (8, 1.0, true),
+        (9, 1.0, false),
     ] {
         let wavelength = if mode == 3 || mode == 8 { 0.65 } else { 0.0 };
         let out = probe.run(mode, alpha, backfacing, wavelength);

@@ -241,8 +241,9 @@ pub struct StackSample {
 ///
 /// The legacy summary fields describe the dielectric/metal/diffuse path used
 /// by the reference scene. `layers` holds every active Cycles closure in
-/// allocation order for the general model, with the transparent and emission
-/// weights reported separately.
+/// allocation order for the general model, except that the diffuse part of a
+/// subsurface layer stands before its volume part. The transparent and emission
+/// weights are reported separately.
 #[derive(Debug, Clone)]
 pub struct PrincipledClosure {
     /// The saturated surface roughness.
@@ -281,7 +282,7 @@ pub struct PrincipledClosure {
     pub transparent_weight: Color,
     /// The emission *weight*, already attenuated by alpha, sheen and coat.
     pub emission: Color,
-    /// Every active BSDF/BSSRDF closure in Cycles allocation order.
+    /// Every active BSDF/BSSRDF closure, in the order above.
     pub layers: Vec<Layer>,
     /// The sum of all layer sample weights.
     pub total_sample_weight: f32,
@@ -378,11 +379,9 @@ impl PrincipledClosure {
         // Alpha transparency: Cycles allocates the transparent BSDF at
         // weight * (1 - alpha) when its sample weight passes the cutoff and
         // scales the upper surface weight by alpha.
-        if alpha < 1.0 {
-            let transparent = 1.0 - alpha;
-            if transparent >= CLOSURE_WEIGHT_CUTOFF {
-                closure.transparent_weight = [transparent; 3];
-            }
+        let transparent = 1.0 - alpha;
+        if transparent >= CLOSURE_WEIGHT_CUTOFF {
+            closure.transparent_weight = [transparent; 3];
         }
         let mut weight: Color = [alpha; 3];
 
@@ -854,47 +853,40 @@ impl PrincipledClosure {
                 let diffuse_roughness = saturate(material.diffuse_roughness);
                 let reflection_weight = scale(closure_weight, saturate(0.5 * (1.0 - anisotropy)));
                 let transmission_weight = scale(closure_weight, saturate(0.5 * (1.0 + anisotropy)));
-                if average(reflection_weight) >= CLOSURE_WEIGHT_CUTOFF
-                    || average(transmission_weight) >= CLOSURE_WEIGHT_CUTOFF
-                {
-                    if diffuse_roughness_is_almost_zero(diffuse_roughness) {
-                        if average(reflection_weight) >= CLOSURE_WEIGHT_CUTOFF {
-                            closure.layers.push(Layer {
-                                kind: LayerKind::Diffuse { normal },
-                                weight: reflection_weight,
-                                sample_weight: average(reflection_weight),
-                            });
-                        }
-                        if average(transmission_weight) >= CLOSURE_WEIGHT_CUTOFF {
-                            closure.layers.push(Layer {
-                                kind: LayerKind::Translucent { normal },
-                                weight: transmission_weight,
-                                sample_weight: average(transmission_weight),
-                            });
-                        }
-                    } else {
-                        let param = oren_nayar_param(
-                            clamped_base_color,
-                            dot(normal, view),
-                            diffuse_roughness,
-                        );
-                        if average(reflection_weight) >= CLOSURE_WEIGHT_CUTOFF {
-                            closure.layers.push(Layer {
-                                kind: LayerKind::OrenNayar { normal, param },
-                                weight: reflection_weight,
-                                sample_weight: average(reflection_weight),
-                            });
-                        }
-                        if average(transmission_weight) >= CLOSURE_WEIGHT_CUTOFF {
-                            closure.layers.push(Layer {
-                                kind: LayerKind::RoughTranslucent {
-                                    stored_normal: scale(normal, -1.0),
-                                    param,
-                                },
-                                weight: transmission_weight,
-                                sample_weight: average(transmission_weight),
-                            });
-                        }
+                if diffuse_roughness_is_almost_zero(diffuse_roughness) {
+                    if average(reflection_weight) >= CLOSURE_WEIGHT_CUTOFF {
+                        closure.layers.push(Layer {
+                            kind: LayerKind::Diffuse { normal },
+                            weight: reflection_weight,
+                            sample_weight: average(reflection_weight),
+                        });
+                    }
+                    if average(transmission_weight) >= CLOSURE_WEIGHT_CUTOFF {
+                        closure.layers.push(Layer {
+                            kind: LayerKind::Translucent { normal },
+                            weight: transmission_weight,
+                            sample_weight: average(transmission_weight),
+                        });
+                    }
+                } else {
+                    let param =
+                        oren_nayar_param(clamped_base_color, dot(normal, view), diffuse_roughness);
+                    if average(reflection_weight) >= CLOSURE_WEIGHT_CUTOFF {
+                        closure.layers.push(Layer {
+                            kind: LayerKind::OrenNayar { normal, param },
+                            weight: reflection_weight,
+                            sample_weight: average(reflection_weight),
+                        });
+                    }
+                    if average(transmission_weight) >= CLOSURE_WEIGHT_CUTOFF {
+                        closure.layers.push(Layer {
+                            kind: LayerKind::RoughTranslucent {
+                                stored_normal: scale(normal, -1.0),
+                                param,
+                            },
+                            weight: transmission_weight,
+                            sample_weight: average(transmission_weight),
+                        });
                     }
                 }
             } else {
@@ -916,7 +908,7 @@ impl PrincipledClosure {
                     anisotropy,
                     false,
                 );
-                if setup.channels < 3 && average(setup.diffuse_weight) >= CLOSURE_WEIGHT_CUTOFF {
+                if average(setup.diffuse_weight) >= CLOSURE_WEIGHT_CUTOFF {
                     closure.layers.push(Layer {
                         kind: LayerKind::Diffuse {
                             normal: setup.normal,
@@ -925,7 +917,7 @@ impl PrincipledClosure {
                         sample_weight: average(setup.diffuse_weight),
                     });
                 }
-                if setup.channels > 0 && setup.sample_weight >= CLOSURE_WEIGHT_CUTOFF {
+                if setup.sample_weight >= CLOSURE_WEIGHT_CUTOFF {
                     closure.layers.push(Layer {
                         kind: LayerKind::Bssrdf(setup),
                         weight: setup.weight,
@@ -1075,7 +1067,7 @@ impl PrincipledClosure {
         rand_selection: f32,
         rand_direction: [f32; 3],
     ) -> Option<StackSample> {
-        if self.layers.is_empty() || self.total_sample_weight <= 0.0 {
+        if self.layers.is_empty() {
             return None;
         }
         let target = clamp(rand_selection, 0.0, 0.999_999) * self.total_sample_weight;

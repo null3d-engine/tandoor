@@ -160,34 +160,6 @@ fn the_real_curve_between_f0_and_f90_matches_cycles() {
     }
 }
 
-/// Cycles `generalized_schlick_fresnel` with a positive exponent. Below an
-/// index of one the refracted angle leads.
-#[test]
-fn the_power_curve_matches_cycles() {
-    for (cosine, ior, expected) in [
-        (0.35, 1.45, [0.238_198_25, 0.454_986_8, 0.777_859_03]),
-        (0.8, 0.7, [0.117_494_45, 0.355_583_67, 0.792_059_5]),
-        // At an index of one the incident angle leads. The refracted one is
-        // the same angle, but it has lost its digits this near to grazing.
-        (3e-4, 1.0, [0.899_107_8, 0.999_265_3, 0.700_104_95]),
-    ] {
-        let value = generalized_schlick_fresnel_power(cosine, ior, F0, F90, 3.5);
-        within(
-            &value.expect("a refracted ray"),
-            &expected,
-            1e-5,
-            &format!("cosine {cosine} index {ior}"),
-        );
-    }
-    for (cosine, ior) in [(0.2, 0.7), (0.0, 1.0)] {
-        assert_eq!(
-            generalized_schlick_fresnel_power(cosine, ior, F0, F90, 3.5),
-            None,
-            "total internal reflection"
-        );
-    }
-}
-
 /// Cycles `fresnel_f82tint_B`, `fresnel_f82_Fss` and `fresnel_f82`, and the
 /// definition of the tint: at a cosine of 1/7 the curve is Schlick's times the
 /// tint.
@@ -527,10 +499,4 @@ fn a_coefficient_pair_keeps_its_halves_apart() {
     assert_eq!(only(true, false).transmittance, [0.0; 3]);
     assert!(!only(true, false).is_zero() && !only(false, true).is_zero());
     assert!(only(false, false).is_zero());
-    // A black base stays black under a negative power too.
-    same(
-        &safe_pow_color([0.0, 0.25, 4.0], -0.5),
-        &[0.0, 2.0, 0.5],
-        "power",
-    );
 }

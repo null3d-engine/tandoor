@@ -3583,6 +3583,11 @@ fn micro_estimate_coat(bsdf: GMicroBsdf, wi: vec3f) -> vec3f {
 // #if GENERAL_METAL
 fn micro_estimate_metal(bsdf: GMicroBsdf, wi: vec3f) -> vec3f {
     let cos_ni = dot(bsdf.normal, wi);
+    // #if THIN_FILM
+    if gthin_film_valid(GThinFilm(bsdf.film_thickness, bsdf.film_ior)) {
+        return micro_fresnel(bsdf, cos_ni).coeff.reflectance;
+    }
+    // #endif
     let s = ggx_metal_interpolation(micro_roughness_index(bsdf), cos_ni);
     return bsdf.f0 + (vec3f(1.0) - bsdf.f0) * s;
 }
@@ -5068,6 +5073,8 @@ fn general_closure(
                 let b = gfresnel_f82tint_b(clamped_base, f82_tint);
                 c.metal_f82_b = b;
                 var bsdf = micro_make(valid_normal, tangent, tangent_present, alpha_x, alpha_y, 1.0, false, 3u);
+                bsdf.film_thickness = thinfilm.thickness;
+                bsdf.film_ior = thinfilm.ior;
                 bsdf.f0 = clamped_base;
                 bsdf.b = b;
                 let cos_ni = dot(valid_normal, view);
