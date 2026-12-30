@@ -567,7 +567,23 @@ fn each_layer_is_picked_by_its_weight() {
     let last = closure.sample_layer(view, normal, 1.0, direction);
     assert_eq!(last.map(|sample| sample.layer), Some(picked.len() - 1));
 
-    // A stack without layers has no value and no density.
+    // Two equal layers part the numbers in the middle, and the middle itself
+    // belongs to the second one.
+    let halves = PrincipledMaterial {
+        thin_wall: true,
+        subsurface_weight: 1.0,
+        subsurface_anisotropy: 0.0,
+        specular_factor: 0.0,
+        ..PLAIN
+    };
+    let halves = PrincipledClosure::evaluate(&halves, &GEOMETRY, true);
+    assert_eq!(halves.layers.len(), 2);
+    for (rand, layer) in [(0.499_99, 0), (0.5, 1)] {
+        let sample = halves.sample_layer(view, normal, rand, direction);
+        assert_eq!(sample.map(|sample| sample.layer), Some(layer), "{rand}");
+    }
+
+    // A stack without layers has no sample, no value and no density.
     let black = PrincipledMaterial {
         base_color: [0.0; 3],
         specular_factor: 0.0,
@@ -576,4 +592,20 @@ fn each_layer_is_picked_by_its_weight() {
     let empty = PrincipledClosure::evaluate(&black, &GEOMETRY, true);
     let nothing = empty.evaluate_layers_pdf(view, normal, normal);
     assert_eq!(nothing, ([0.0; 3], 0.0));
+    assert!(empty.sample_layer(view, normal, 0.5, direction).is_none());
+}
+
+/// The short constructor passes on its five inputs and leaves the rest alone.
+#[test]
+fn the_short_constructor_keeps_its_inputs() {
+    let expected = PrincipledMaterial {
+        base_color: [0.1, 0.2, 0.3],
+        metallic: 0.4,
+        roughness: 0.6,
+        ior: 1.3,
+        specular_factor: 0.7,
+        ..PrincipledMaterial::default()
+    };
+    let material = PrincipledMaterial::legacy([0.1, 0.2, 0.3], 0.4, 0.6, 1.3, 0.7);
+    assert_eq!(material, expected);
 }

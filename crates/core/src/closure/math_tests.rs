@@ -216,8 +216,12 @@ fn a_turned_normal_reflects_just_above_the_surface() {
     // How high the view stands, and how high its reflection must stand: nine
     // tenths of a low view, or a hundredth. A normal that must turn by less than
     // a thousandth of a radian keeps only a few digits of that turn.
-    for (height, least, tolerance) in [(0.4, 0.01, 2e-5), (0.03, 0.01, 2e-5), (0.009, 0.0081, 2e-4)]
-    {
+    for (height, least, tolerance) in [
+        (0.9, 0.01, 2e-5),
+        (0.4, 0.01, 2e-5),
+        (0.03, 0.01, 2e-5),
+        (0.007, 0.0063, 2e-4),
+    ] {
         let level = (1.0_f32 - height * height).sqrt();
         for turn in [0.3_f32, 2.8] {
             let view = direction(height, level * turn.cos(), level * turn.sin());
