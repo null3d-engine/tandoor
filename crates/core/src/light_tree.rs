@@ -36,15 +36,19 @@ impl Bounds {
         max: [-f32::MAX; 3],
     };
 
-    /// The box of a lamp that reaches `half` to both sides of its centre.
-    ///
-    /// Each side rounds outwards, so a lamp smaller than the spacing of f32 at
-    /// its place still has a size.
+    /// The box of a lamp that reaches `half` to both sides of its centre, with
+    /// the rounding of Cycles.
     fn around(centre: [f32; 3], half: [f32; 3]) -> Self {
-        let mut bounds = Self {
+        Self {
             min: subtract(centre, half),
             max: add(centre, half),
-        };
+        }
+    }
+
+    /// The same box with each side rounded outwards, so it holds the whole lamp.
+    /// A lamp smaller than the spacing of f32 at its place still has a size.
+    fn holding(centre: [f32; 3], half: [f32; 3]) -> Self {
+        let mut bounds = Self::around(centre, half);
         // The difference of two f32 values is exact in f64.
         let reach = |from: f32, to: f32| f64::from(to) - f64::from(from);
         for axis in 0..3 {
@@ -340,7 +344,11 @@ pub struct LightTree {
 struct BuildEmitter {
     light_index: usize,
     centroid: [f32; 3],
+    /// What the splits compare. Lamps in a regular grid give equal costs, so
+    /// its box keeps the rounding of Cycles.
     measure: LightTreeMeasure,
+    /// The box that holds the whole lamp, for the weights.
+    bounds: Bounds,
     light_set: u64,
     bit_trail: u32,
 }
@@ -416,6 +424,7 @@ impl LightTree {
                 right: right_index,
             },
         };
+        hold_every_lamp(&mut nodes, &emitters);
         Self {
             nodes,
             emitters: emitters
@@ -423,7 +432,7 @@ impl LightTree {
                 .map(|emitter| LightTreeEmitter {
                     light_index: emitter.light_index,
                     centroid: emitter.centroid,
-                    bbox: emitter.measure.bbox,
+                    bbox: emitter.bounds,
                     axis: emitter.measure.bcone.axis,
                     theta_o: emitter.measure.bcone.theta_o,
                     theta_e: emitter.measure.bcone.theta_e,
@@ -1137,15 +1146,17 @@ fn build_emitter(light_index: usize, light: &LightRecord) -> Option<BuildEmitter
         LightKind::Area => (0.0, std::f32::consts::FRAC_PI_2),
         LightKind::Sun => (0.0, 0.0),
     };
-    let bbox = match light.kind {
-        LightKind::Point | LightKind::Spot => Bounds::around(centroid, [light.radius.max(0.0); 3]),
+    let half = match light.kind {
+        LightKind::Point | LightKind::Spot => Some([light.radius.max(0.0); 3]),
         LightKind::Area => {
             let (width, height) = light.area_sides();
             let half = |axis: usize| 0.5 * (width[axis].abs() + height[axis].abs());
-            Bounds::around(centroid, std::array::from_fn(half))
+            Some(std::array::from_fn(half))
         }
-        LightKind::Sun => Bounds::EMPTY,
+        LightKind::Sun => None,
     };
+    let bbox = half.map_or(Bounds::EMPTY, |half| Bounds::around(centroid, half));
+    let bounds = half.map_or(Bounds::EMPTY, |half| Bounds::holding(centroid, half));
     Some(BuildEmitter {
         light_index,
         centroid,
@@ -1158,9 +1169,30 @@ fn build_emitter(light_index: usize, light: &LightRecord) -> Option<BuildEmitter
             },
             energy,
         },
+        bounds,
         light_set: 1,
         bit_trail: 0,
     })
+}
+
+/// Give each node of a finished tree the box that holds all of its lamps.
+fn hold_every_lamp(nodes: &mut [LightTreeNode], emitters: &[BuildEmitter]) {
+    // A node comes before its children.
+    for index in (0..nodes.len()).rev() {
+        let mut bbox = Bounds::EMPTY;
+        match nodes[index].kind {
+            TreeNodeKind::Inner { left, right } => {
+                bbox.grow(&nodes[left].measure.bbox);
+                bbox.grow(&nodes[right].measure.bbox);
+            }
+            TreeNodeKind::Leaf { first, count } | TreeNodeKind::Distant { first, count } => {
+                for emitter in &emitters[first..first + count] {
+                    bbox.grow(&emitter.bounds);
+                }
+            }
+        }
+        nodes[index].measure.bbox = bbox;
+    }
 }
 
 /// One split candidate's bucket measure.

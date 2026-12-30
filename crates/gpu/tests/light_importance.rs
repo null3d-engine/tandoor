@@ -209,7 +209,7 @@ const CLUSTER_PROBE: &str = r#"
 fn probe_cluster(@builtin(global_invocation_id) id: vec3u) {
     let node = light_tree_nodes[id.x];
     let point = vec3f(0.0, probe_heights[id.x], 0.0);
-    let bounds = light_tree_node_importance(node, point, vec3f(0.0, 1.0, 0.0), true);
+    let bounds = light_tree_node_importance(node, point, vec3f(0.0, 1.0, 0.0), false);
     out[id.x] = vec4f(bounds, 0.0, 0.0);
 }
 "#;

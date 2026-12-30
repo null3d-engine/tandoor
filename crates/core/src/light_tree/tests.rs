@@ -1152,6 +1152,24 @@ fn the_tree_splits_lamps_as_cycles_does() {
     }
 }
 
+/// Equal lamps in a regular grid give splits of one cost, so the last bit of a
+/// box decides. The splits compare the boxes as Cycles rounds them. With the
+/// boxes that hold the whole lamps, the tree is "((0 1) (2,4 3,5))".
+#[test]
+fn a_grid_of_spheres_splits_by_the_boxes_of_cycles() {
+    let row = |z: f32| {
+        [0.3, 0.8].map(|x| LightRecord {
+            position: [x, 2.4, z],
+            ..sphere_light(0.05)
+        })
+    };
+    let tree = LightTree::build(&[0.3, 0.8, 1.3].map(row).concat());
+    let TreeNodeKind::Inner { left, .. } = tree.nodes[0].kind else {
+        panic!("the root is a leaf");
+    };
+    assert_eq!(topology(&tree, left), "((0,2 1,3) (4 5))");
+}
+
 /// Emitters at the given coordinates along z, numbered in order.
 fn emitters_along_z(coordinates: impl Iterator<Item = f32>) -> Vec<BuildEmitter> {
     coordinates
@@ -1799,7 +1817,7 @@ fn the_box_of_a_lamp_holds_all_of_the_lamp() {
     let sizes = [0.0, 1e-12, 5.9e-8, 0.1, 3.0];
     for place in places {
         for half in sizes {
-            let bounds = Bounds::around([place; 3], [half, 0.0, half]);
+            let bounds = Bounds::holding([place; 3], [half, 0.0, half]);
             for (axis, half) in [half, 0.0, half].into_iter().enumerate() {
                 let room = f64::from(place.abs() + half) * f64::from(f32::EPSILON);
                 for gap in [
