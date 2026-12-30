@@ -6,6 +6,7 @@
 //! triangle's tangent basis turns it into UV derivatives, and a non-specular
 //! bounce widens the direction spread by the closure roughness.
 
+use crate::closure::make_orthonormals;
 use crate::texture::UvDerivatives;
 
 /// The angular spread a rough bounce adds to the ray direction differential.
@@ -30,14 +31,6 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
 fn length(value: [f32; 3]) -> f32 {
     dot(value, value).sqrt()
 }
@@ -52,29 +45,6 @@ fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 
 fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-/// Cycles' `make_orthonormals`: two unit vectors tangent to `normal`.
-pub fn make_orthonormals(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-    let first = if normal[0].abs() > normal[1].abs() {
-        let span = normal[0] * normal[0] + normal[2] * normal[2];
-        if span > 0.0 {
-            let inverse = span.sqrt().recip();
-            [normal[2] * inverse, 0.0, -normal[0] * inverse]
-        } else {
-            [1.0, 0.0, 0.0]
-        }
-    } else {
-        let span = normal[1] * normal[1] + normal[2] * normal[2];
-        if span > 0.0 {
-            let inverse = span.sqrt().recip();
-            [0.0, normal[2] * inverse, -normal[1] * inverse]
-        } else {
-            [0.0, 1.0, 0.0]
-        }
-    };
-    let second = cross(normal, first);
-    (first, second)
 }
 
 /// A triangle's world-space derivatives with respect to its material UVs.
@@ -260,6 +230,146 @@ pub fn primary_differentials(
 mod tests {
     use super::*;
 
+    /// A light-map triangle, its material UVs and its corners, with no two
+    /// equal edges and no edge along an axis.
+    const LIGHT_UVS: [[f32; 2]; 3] = [[0.13, 0.21], [0.83, 0.37], [0.29, 0.91]];
+    const MATERIAL_UVS: [[f32; 2]; 3] = [[0.4, -0.3], [1.9, 0.45], [0.75, 2.6]];
+    const POSITIONS: [[f32; 3]; 3] = [[0.7, -1.2, 2.1], [3.4, 0.3, 1.2], [-0.8, 2.6, 4.7]];
+
+    fn assert_close<const N: usize>(actual: [f32; N], expected: [f32; N], label: &str) {
+        for (component, (a, e)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (a - e).abs() <= 2e-5 * e.abs().max(0.1),
+                "{label} component {component}: {actual:?} against {expected:?}"
+            );
+        }
+    }
+
+    /// The weighted sum of three corner values.
+    fn blend<const N: usize>(corners: [[f32; N]; 3], weights: [f64; 3]) -> [f64; N] {
+        std::array::from_fn(|axis| {
+            corners
+                .iter()
+                .zip(weights)
+                .map(|(corner, weight)| f64::from(corner[axis]) * weight)
+                .sum()
+        })
+    }
+
+    /// The barycentric weights of a point, as ratios of signed areas.
+    fn weights_at(corners: [[f32; 2]; 3], point: [f64; 2]) -> [f64; 3] {
+        let corners = corners.map(|corner| corner.map(f64::from));
+        let area = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+            a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1])
+        };
+        let whole = area(corners[0], corners[1], corners[2]);
+        [
+            area(point, corners[1], corners[2]) / whole,
+            area(corners[0], point, corners[2]) / whole,
+            area(corners[0], corners[1], point) / whole,
+        ]
+    }
+
+    /// Stepping one page texel across the light map and looking up the
+    /// material coordinate and the position at both ends gives the primary
+    /// derivatives, because all three maps are linear over the triangle.
+    #[test]
+    fn primary_differentials_match_a_one_texel_step() {
+        let (width, height) = (5_u32, 3_u32);
+        let start = [0.41, 0.47];
+        let at = |point: [f64; 2]| {
+            let weights = weights_at(LIGHT_UVS, point);
+            (blend(MATERIAL_UVS, weights), blend(POSITIONS, weights))
+        };
+        let (uv, position) = at(start);
+        let ends = [
+            at([start[0] + 1.0 / f64::from(width), start[1]]),
+            at([start[0], start[1] + 1.0 / f64::from(height)]),
+        ];
+        let step = |axis: usize| ends.map(|(end, _)| (end[axis] - uv[axis]) as f32);
+        let edges = ends.map(|(_, end)| {
+            let square: f64 = (0..3)
+                .map(|axis| (end[axis] - position[axis]).powi(2))
+                .sum();
+            square.sqrt() as f32
+        });
+
+        let mapped = primary_differentials(LIGHT_UVS, MATERIAL_UVS, POSITIONS, width, height);
+        assert_close(mapped.uv.du, step(0), "u");
+        assert_close(mapped.uv.dv, step(1), "v");
+        assert_close(
+            [mapped.d_p_compact],
+            [(edges[0] + edges[1]) / 2.0],
+            "the mean edge",
+        );
+    }
+
+    /// The tangents are the linear map from UV steps to world steps, so they
+    /// carry both UV edges of the triangle onto its world edges. Two edges
+    /// determine the map.
+    #[test]
+    fn triangle_tangents_carry_uv_edges_onto_world_edges() {
+        let (d_p_du, d_p_dv) = triangle_dpdu_dpdv(POSITIONS, MATERIAL_UVS);
+        for corner in [1, 2] {
+            let u = MATERIAL_UVS[corner][0] - MATERIAL_UVS[0][0];
+            let v = MATERIAL_UVS[corner][1] - MATERIAL_UVS[0][1];
+            let carried: [f32; 3] = std::array::from_fn(|axis| d_p_du[axis] * u + d_p_dv[axis] * v);
+            let edge: [f32; 3] =
+                std::array::from_fn(|axis| POSITIONS[corner][axis] - POSITIONS[0][axis]);
+            assert_close(carried, edge, "edge");
+        }
+        // UVs on one line give no map, and the tangents are zero, not a
+        // division by zero.
+        let line = [[0.25, 0.5], [0.5, 1.0], [1.0, 2.0]];
+        assert_eq!(triangle_dpdu_dpdv(POSITIONS, line), ([0.0; 3], [0.0; 3]));
+    }
+
+    /// Build a world step from known UV steps and solve it back. The plane
+    /// faces each axis in turn, and the components that tie follow Cycles'
+    /// choice of the axis to drop: z unless x or y is larger, then the larger
+    /// of the two, and y when they are equal. A step along the dropped axis
+    /// does not count.
+    #[test]
+    fn uv_derivatives_solve_back_in_the_plane_of_every_dominant_axis() {
+        let du = [0.35, -1.4];
+        let dv = [0.9, 0.55];
+        for (normal, dropped) in [
+            ([0.0, 0.0, 1.0], 2),
+            ([1.0, 0.0, 0.0], 0),
+            ([0.0, -1.0, 0.0], 1),
+            ([0.48, 0.6, 0.64], 2),
+            ([-0.64, 0.6, 0.48], 0),
+            ([0.64, 0.48, 0.6], 0),
+            ([0.48, 0.64, -0.6], 1),
+            ([0.6, -0.64, 0.48], 1),
+            // Equal components.
+            ([0.6, 0.4, 0.6], 2),
+            ([0.4, 0.6, 0.6], 2),
+            ([0.6, 0.6, 0.4], 1),
+            ([0.5, 0.5, 0.5], 2),
+        ] {
+            // Two directions in the plane that are not perpendicular.
+            let (tangent, bitangent) = make_orthonormals(normal);
+            let in_plane = |a: f32, b: f32| add(scale(tangent, a), scale(bitangent, b));
+            let d_p_du = in_plane(1.3, -0.4);
+            let d_p_dv = in_plane(0.7, 2.1);
+            let steps = [0, 1].map(|screen| {
+                let mut step = add(scale(d_p_du, du[screen]), scale(d_p_dv, dv[screen]));
+                step[dropped] += 3.0;
+                step
+            });
+            let solved = differential_dudv(d_p_du, d_p_dv, steps[0], steps[1], normal);
+            assert_close(solved.du, du, &format!("u at {normal:?}"));
+            assert_close(solved.dv, dv, &format!("v at {normal:?}"));
+        }
+        // Two equal tangents have no inverse, and Cycles returns zero.
+        let tangent = [0.3, 0.8, 0.0];
+        assert_eq!(
+            differential_dudv(tangent, tangent, [1.0, 2.0, 0.0], tangent, [0.0, 0.0, 1.0]),
+            UvDerivatives::ZERO
+        );
+    }
+
     #[test]
     fn the_primary_footprint_maps_both_uv_sets_and_world_size() {
         let light_uvs = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
@@ -299,16 +409,16 @@ mod tests {
     #[test]
     fn a_compact_hit_footprint_transfers_and_solves_uv_derivatives() {
         assert_eq!(transfer_compact(0.5, 3.0, 0.25), 1.25);
-        // A unit tangent basis on a plane facing +z. make_orthonormals gives
-        // (0,1,0) and (-1,0,0). With a world footprint of 2, dPdx = (0,2,0)
-        // and dPdy = (-2,0,0). Solving against identity dPdu/dPdv gives
-        // du = (0, -2) and dv = (2, 0).
+        // Cycles expands the footprint along its own tangent pair: on a plane
+        // facing +z the first axis is (1,1,1) x (0,0,1) = (1,-1,0) / sqrt(2)
+        // and the second is the normal crossed with it, (1,1,0) / sqrt(2). An
+        // identity dPdu/dPdv makes the UV derivatives those two axes, each two
+        // footprints long.
         let derivatives =
             differential_dudv_compact([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 2.0, [0.0, 0.0, 1.0]);
-        assert!(derivatives.du[0].abs() < 1e-6, "{derivatives:?}");
-        assert!((derivatives.du[1] + 2.0).abs() < 1e-6, "{derivatives:?}");
-        assert!((derivatives.dv[0] - 2.0).abs() < 1e-6, "{derivatives:?}");
-        assert!(derivatives.dv[1].abs() < 1e-6, "{derivatives:?}");
+        let side = std::f32::consts::SQRT_2;
+        assert_close(derivatives.du, [side, side], "u");
+        assert_close(derivatives.dv, [-side, side], "v");
     }
 
     #[test]
