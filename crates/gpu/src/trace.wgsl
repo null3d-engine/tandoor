@@ -6964,9 +6964,12 @@ fn bssrdf_pdf_vec(radius: vec3f, r: f32) -> vec3f {
     );
 }
 fn bssrdf_disk_eval(radius: vec3f, disk_r: f32, r: f32) -> vec3f {
-    let eval = bssrdf_pdf_vec(radius, r);
-    let pdf = (eval.x + eval.y + eval.z) / max(bssrdf_num_channels(radius), 1.0);
-    return eval / max(pdf, 1.0e-20);
+    let density = bssrdf_pdf_vec(radius, disk_r);
+    let pdf = (density.x + density.y + density.z) / max(bssrdf_num_channels(radius), 1.0);
+    if pdf > 0.0 {
+        return bssrdf_pdf_vec(radius, r) / pdf;
+    }
+    return vec3f(0.0);
 }
 fn gsubsurface_disk(
     entry_point: vec3f,
